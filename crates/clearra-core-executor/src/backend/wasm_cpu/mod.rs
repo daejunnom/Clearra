@@ -11,9 +11,9 @@ pub use buildup::{
     CompactBuildUpEdge, CompactBuildUpNode, CompactBuildUpSnapshot, CompactBuildUpSnapshotError,
     CompactBuildUpTransitionMode, RustCompactBuildUpWorkspace,
 };
-mod catalog;
-mod candidate_row_projection;
 mod candidate_relation;
+mod candidate_row_projection;
+mod catalog;
 mod compact_exact_u64_map;
 mod compact_kick_authority;
 #[cfg(test)]
@@ -70,6 +70,9 @@ mod pc_chance_constraints;
 mod piece_order_language;
 #[cfg(feature = "local-search-ab")]
 pub use piece_order_language::{count_distinct_no_hold_one_bag_poset, DistinctNoHoldOneBagCount};
+mod movement_topology;
+#[cfg(feature = "parallel")]
+mod ordered_candidate_digest;
 #[cfg(any(test, feature = "local-search-ab"))]
 mod placement_conditions;
 #[cfg(any(test, feature = "local-search-ab"))]
@@ -78,11 +81,8 @@ mod placement_dependency;
 mod placement_dependency_integration_tests;
 #[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
 mod placement_poset;
-mod queue_observation_policy;
 mod prefix_dependency;
-mod movement_topology;
-#[cfg(feature = "parallel")]
-mod ordered_candidate_digest;
+mod queue_observation_policy;
 mod reachability;
 mod realization_feasibility;
 mod result;
@@ -91,7 +91,6 @@ mod setup_coverage_graph;
 mod setup_finder;
 mod setup_graph_builder;
 mod setup_observation_language;
-mod subset_node_index;
 mod setup_parallel;
 mod setup_parallel_segmented;
 mod setup_parallel_wire;
@@ -106,6 +105,7 @@ mod static_influence_integration_tests;
 mod structural_graph_probability_tests;
 #[cfg(any(test, feature = "local-search-ab"))]
 mod structural_order;
+mod subset_node_index;
 #[cfg(any(
     test,
     feature = "placement-dependency-pc",

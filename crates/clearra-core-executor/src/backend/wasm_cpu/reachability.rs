@@ -11,8 +11,10 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_replay::{RotationRequest, ScoringLockEvidence};
+#[cfg(any(test, feature = "local-search-ab"))]
+use clearra_rules::kicks::normalized_kick_delta;
 #[cfg(test)]
-use clearra_rules::kicks::{normalized_kick_delta, KickTableProfile};
+use clearra_rules::kicks::KickTableProfile;
 use clearra_rules::kicks::{KickTableProfileId, KickTransition};
 use std::sync::{Arc, OnceLock};
 

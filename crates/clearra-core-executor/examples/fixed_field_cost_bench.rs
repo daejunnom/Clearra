@@ -500,8 +500,8 @@ mod run {
             "pc_placement_dependency_eligible": problem.pc_placement_dependency_eligible(),
             "height_fits_compact_pc": fixture.height() <= 6,
             "extended_geometry_required_cells_fit_u64": fixture.pieces() * 4 <= 64,
-            "extended_physical_dense_subset_piece_limit_met": fixture.pieces() <= 15,
-            "scope": "eligibility and storage thresholds only; a fixed-queue witness fast path can avoid graph work; actual execution is described by stages and completed backend fields",
+            "extended_physical_subset_index": "paged-reached-subsets",
+            "scope": "eligibility and storage representation only; the extended physical subset index has no piece-count dispatch threshold; a fixed-queue witness fast path can avoid graph work; actual execution is described by stages and completed backend fields",
         });
         let profile = ExecutorSearchProfileSession::start()
             .map_err(|error| format!("cannot start search stage profile: {error:?}"))?;
