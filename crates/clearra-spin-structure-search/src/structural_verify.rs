@@ -254,6 +254,7 @@ impl StructuralBuildVerifier {
     /// structure. Operations with the same piece kind remain distinct and are
     /// matched exhaustively; the reserved scoring operation must be the final
     /// element of the supplied order.
+    #[cfg(test)]
     pub(crate) fn accepts_piece_order(
         &mut self,
         query: &SpinStructureQuery,

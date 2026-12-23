@@ -1,6 +1,5 @@
-#![cfg(feature = "native-c-core")]
-
-use std::{fs, path::PathBuf};
+use crate::support::workspace_root;
+use std::fs;
 
 use clearra_core_domain::piece::piece_kind::PieceKind;
 use clearra_core_executor::CoreExecutor;
@@ -55,14 +54,6 @@ fn scenario_fixtures() -> Vec<ScenarioFixture> {
         .any(|fixture| fixture.expected.unsupported_reason.as_deref()
             == Some(REQUIRES_180_UNSUPPORTED_REASON)));
     fixtures
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf()
 }
 
 fn assert_field(fields: &[(String, String)], key: &str, expected: bool) {
@@ -268,6 +259,7 @@ mod case_scenario_fixtures_drive_clear_to_empty_search_and_count_contracts {
             );
 
             let problem = ProblemCompiler::compile_scenario_pc(&query).expect("scenario problem");
+            let _guard = crate::support::native_execution_guard();
             let result = CoreExecutor::execute_native_c_reference(&problem)
                 .expect("C reference scenario fixture execution");
             let fields = result.summary_fields();

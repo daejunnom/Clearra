@@ -464,15 +464,16 @@ mod tests {
             });
         query
     }
-    #[test]
-    fn wire_bootstrap_and_reordered_target_workers_preserve_the_complete_source() {
-        let query = query();
+
+    fn drive_reordered_workers(
+        coordinator: &mut SpinStructureParallelCoordinator,
+        flush_at: usize,
+    ) -> usize {
         let control = ExecutionControl::default();
-        let mut coordinator = SpinStructureParallelCoordinator::new(query.clone(), 4).unwrap();
-        assert!(coordinator.merger.is_none());
-        assert!(coordinator.progress().preparing);
+        let mut order_receipts = 0;
+        let mut next_worker = 0;
         let init = coordinator.worker_initialization();
-        let mut workers = (0..4)
+        let mut workers = (0..coordinator.workers)
             .map(|_| SpinStructureParallelWorker::new(&init).unwrap())
             .collect::<Vec<_>>();
         let mut pending = Vec::new();
@@ -483,17 +484,24 @@ mod tests {
                 break;
             }
             if status == SpinStructureParallelProduce::Batch {
-                let index = (coordinator.progress.tasks_dispatched + 3) % workers.len();
-                let worker = &mut workers[index];
-                assert!(worker.consume(&bytes, &control).unwrap().is_none());
+                // Bootstrap is a real packet, but is not a dispatched search task.
+                let worker = &mut workers[next_worker];
+                next_worker = (next_worker + 1) % coordinator.workers;
+                // consume performs the first slice. A small order packet can
+                // complete there, while source packets need more slices.
+                let mut reply = worker.consume(&bytes, &control).unwrap();
                 let output = loop {
-                    if let Some(output) = worker.advance(41, &control).unwrap() {
-                        break output;
+                    if let Some(bytes) = reply {
+                        assert!(!worker.has_pending_work());
+                        break bytes;
                     }
+                    assert!(worker.has_pending_work());
+                    reply = worker.advance(41, &control).unwrap();
                 };
+                order_receipts += usize::from(output.starts_with(b"SSOR"));
                 pending.push(output);
             }
-            if pending.len() >= 3 || status == SpinStructureParallelProduce::Pending {
+            if pending.len() >= flush_at || status == SpinStructureParallelProduce::Pending {
                 while let Some(output) = pending.pop() {
                     coordinator.absorb(&output, &control).unwrap();
                 }
@@ -501,6 +509,16 @@ mod tests {
             ticks += 1;
             assert!(ticks < 1_000_000);
         }
+        order_receipts
+    }
+
+    #[test]
+    fn wire_bootstrap_and_reordered_target_workers_preserve_the_complete_source() {
+        let query = query();
+        let mut coordinator = SpinStructureParallelCoordinator::new(query.clone(), 4).unwrap();
+        assert!(coordinator.merger.is_none());
+        assert!(coordinator.progress().preparing);
+        assert_eq!(drive_reordered_workers(&mut coordinator, 3), 0);
         let actual = coordinator.finish().unwrap();
         let mut expected = SpinStructureSearcher::run(query)
             .unwrap()
@@ -539,42 +557,10 @@ mod tests {
             },
         ] {
             for count in [1, 2, 4, 8] {
-                let control = ExecutionControl::default();
                 let mut coordinator =
                     SpinStructureParallelCoordinator::new_with_mode(query.clone(), count, mode)
                         .unwrap();
-                let initialization = coordinator.worker_initialization();
-                let mut workers = (0..count)
-                    .map(|_| SpinStructureParallelWorker::new(&initialization).unwrap())
-                    .collect::<Vec<_>>();
-                let mut pending = Vec::new();
-                let mut order_receipts = 0;
-                let mut ticks = 0;
-                loop {
-                    let (status, bytes) = coordinator.produce(31, &control).unwrap();
-                    if status == SpinStructureParallelProduce::Completed {
-                        break;
-                    }
-                    if status == SpinStructureParallelProduce::Batch {
-                        let index = (coordinator.progress().tasks_dispatched - 1) % count;
-                        let worker = &mut workers[index];
-                        assert!(worker.consume(&bytes, &control).unwrap().is_none());
-                        let output = loop {
-                            if let Some(output) = worker.advance(41, &control).unwrap() {
-                                break output;
-                            }
-                        };
-                        order_receipts += usize::from(output.starts_with(b"SSOR"));
-                        pending.push(output);
-                    }
-                    if pending.len() >= count || status == SpinStructureParallelProduce::Pending {
-                        while let Some(output) = pending.pop() {
-                            coordinator.absorb(&output, &control).unwrap();
-                        }
-                    }
-                    ticks += 1;
-                    assert!(ticks < 1_000_000);
-                }
+                let order_receipts = drive_reordered_workers(&mut coordinator, count);
                 assert!(
                     order_receipts > 0,
                     "the product used real order worker packets"

@@ -256,6 +256,33 @@ mod opening_metadata_fields {
             field("checkpoint_results", "not-executed-label-metadata"),
         ]
     }
+
+    #[test]
+    fn observed_four_line_opening_renders_checkpoint_labels_without_search() {
+        use clearra_core_domain::piece::piece_kind::PieceKind;
+        use clearra_pc_graph::request::{OpeningPcSearchQuery, PcQueueInput};
+        use clearra_problem::ProblemCompiler;
+        use clearra_supply::queue::observed_queue::ObservedQueue;
+
+        let query =
+            OpeningPcSearchQuery::new(PcTarget::four_lines()).with_queue(PcQueueInput::observed(
+                ObservedQueue::new(vec![PieceKind::I, PieceKind::O, PieceKind::T]),
+            ));
+        let problem = ProblemCompiler::compile_opening_pc(&query).unwrap();
+        let target = problem.scenario().exact_target_policy().unwrap();
+        let fields = opening_metadata_fields(&problem, target);
+        for (name, expected) in [
+            ("checkpoint_schedule_source", "clearra-pc-graph-labels"),
+            ("checkpoint_schedule_partitions", "4|2+2"),
+            ("checkpoint_schedule_checkpoint_count", "3"),
+            ("checkpoint_results", "not-executed-label-metadata"),
+        ] {
+            assert!(
+                fields.contains(&(name.to_owned(), expected.to_owned())),
+                "{name}"
+            );
+        }
+    }
 }
 mod opening_profile_fields {
     use clearra_core_domain::pc::pc_target::PcTarget;

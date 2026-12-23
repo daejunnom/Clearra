@@ -1,7 +1,7 @@
+use crate::support::workspace_root;
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
-    path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
@@ -33,14 +33,6 @@ where
 
 fn read_json_value(path: &str) -> Value {
     read_json(path)
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
 }
 
 fn assert_no_forbidden_image_golden_keys(path: &str, value: &Value) {

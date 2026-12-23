@@ -100,6 +100,7 @@ impl FillSeedMetrics {
 ///
 /// The optional metrics sink is additive so callers can accumulate many
 /// target operations without allocating a per-target report.
+#[cfg(test)]
 pub(crate) fn enumerate_fill_seeds(
     query: &SpinStructureQuery,
     catalog: &LogicalOperationCatalog,

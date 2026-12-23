@@ -65,8 +65,24 @@ fn custom_piece_runtime_not_connected_until_runtime_exists() {
 
 #[test]
 fn custom_piece_schema_validates_but_runtime_guarded() {
-    custom_piece_schema_validates();
-    custom_piece_runtime_not_connected_until_runtime_exists();
+    let bridge = custom_only_bridge("custom:tri-v1");
+    let [descriptor] = bridge.generic_operation_descriptors() else {
+        panic!("one custom piece must produce exactly one operation descriptor");
+    };
+    assert_eq!(
+        descriptor.piece_definition_id(),
+        bridge.stable_piece_ids().first()
+    );
+    assert_eq!(descriptor.piece_area(), 3);
+    assert_eq!(descriptor.operation_count(), 1);
+    assert_eq!(
+        descriptor.candidate_runtime_guard_reason(),
+        Some("custom_candidate_runtime_unsupported")
+    );
+    assert_eq!(
+        descriptor.reachability_runtime_guard_reason(),
+        Some("custom_reachability_runtime_unsupported")
+    );
 }
 
 #[test]
@@ -115,7 +131,32 @@ fn piece_definition_id_included_in_cache_keys() {
 
 #[test]
 fn generic_cache_key_includes_piece_definition_id() {
-    piece_definition_id_included_in_cache_keys();
+    // Keep geometry, piece set and area fixed while changing only the piece ID.
+    let a = custom_only_bridge("custom:tri-v1");
+    let b = custom_only_bridge("custom:tri-v2");
+    assert_eq!(a.piece_set_profile_id(), b.piece_set_profile_id());
+    assert_eq!(
+        a.piece_area_multiset_fingerprint(),
+        b.piece_area_multiset_fingerprint()
+    );
+    assert_ne!(
+        a.piece_definition_id_fingerprint(),
+        b.piece_definition_id_fingerprint()
+    );
+    assert_ne!(
+        a.generic_operation_descriptors()[0].piece_definition_fingerprint(),
+        b.generic_operation_descriptors()[0].piece_definition_fingerprint()
+    );
+}
+
+fn custom_only_bridge(id: &str) -> PieceRegistryBridge {
+    let set = MixedPieceSet::new(
+        "custom-tri",
+        "Custom triomino",
+        vec![MixedPieceSetEntry::Custom(custom_piece(id))],
+    )
+    .expect("custom piece set");
+    PieceRegistryBridge::from_mixed_piece_set(&set).expect("custom piece bridge")
 }
 
 fn custom_piece(id: &str) -> CustomPieceDefinition {

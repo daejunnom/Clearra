@@ -77,6 +77,7 @@ struct AcceptedSet {
     target_full_rows: u32,
 }
 
+#[cfg(test)]
 pub(crate) fn expand_and_verify(
     query: &SpinStructureQuery,
     catalog: &LogicalOperationCatalog,

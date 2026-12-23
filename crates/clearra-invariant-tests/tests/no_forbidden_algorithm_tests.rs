@@ -1,42 +1,8 @@
+use crate::support::{read_workspace_file, workspace_root};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
-
-pub fn read_workspace_directory(path: &str) -> String {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let directory = root.join(path);
-    let mut entries = std::fs::read_dir(&directory)
-        .unwrap_or_else(|error| panic!("failed to read directory {path}: {error}"))
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|error| panic!("failed to enumerate directory {path}: {error}"));
-    entries.sort_by_key(|entry| entry.path());
-
-    let mut text = String::new();
-    for entry in entries {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            let relative = entry_path
-                .strip_prefix(&root)
-                .expect("workspace child")
-                .to_string_lossy()
-                .replace('\\', "/");
-            text.push_str(&read_workspace_directory(&relative));
-        } else {
-            text.push_str(
-                &std::fs::read_to_string(&entry_path).unwrap_or_else(|error| {
-                    panic!("failed to read {}: {error}", entry_path.display())
-                }),
-            );
-            text.push('\n');
-        }
-    }
-    text
-}
 
 #[test]
 fn algorithm_policy_documents_forbidden_mitm_backend_names() {
@@ -207,17 +173,4 @@ fn assert_contains(text: &str, needle: &str) {
         text.contains(needle),
         "expected forbidden algorithm contract text to contain {needle:?}"
     );
-}
-
-fn read_workspace_file(path: &str) -> String {
-    fs::read_to_string(workspace_root().join(path))
-        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf()
 }

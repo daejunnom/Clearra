@@ -1,4 +1,5 @@
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use crate::support::workspace_root;
+use std::{collections::BTreeSet, fs};
 
 use clearra_core_domain::{
     ids::piece_id::PieceDefinitionId,
@@ -283,12 +284,4 @@ fn parse_symmetry(value: &str) -> PieceSymmetryClass {
 fn read_fixture(relative_path: &str) -> Value {
     let contents = fs::read_to_string(workspace_root().join(relative_path)).expect("fixture");
     serde_json::from_str(&contents).expect("fixture json")
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf()
 }

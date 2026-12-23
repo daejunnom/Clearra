@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [features]
 default = []
@@ -11,6 +12,11 @@ native-c-core = ["clearra-core-executor/native-c-core"]
 
 [lib]
 test = false
+doctest = false
+
+[[test]]
+name = "workspace_invariant_tests"
+path = "tests/invariants.rs"
 
 [dependencies]
 clearra-build-coverage = { path = "../clearra-build-coverage" }

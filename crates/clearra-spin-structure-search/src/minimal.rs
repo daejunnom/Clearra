@@ -38,6 +38,7 @@ impl KeyedOutcome {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn finalize(report: SpinStructureReport) -> SpinStructureReport {
     finalize_with_control(report, &ExecutionControl::default())
         .expect("serial finalization has no cancellation or worker failure")

@@ -43,15 +43,6 @@ pub(crate) fn target_operations(
     }
 }
 
-pub(crate) fn run_target(
-    query: SpinStructureQuery,
-    catalog: &LogicalOperationCatalog,
-    target: StructureOperation,
-) -> SpinStructureReport {
-    run_target_with_control(query, catalog, target, &ExecutionControl::default())
-        .expect("serial target search has no cancellation or worker failure")
-}
-
 pub(crate) fn run_target_with_control(
     query: SpinStructureQuery,
     catalog: &LogicalOperationCatalog,

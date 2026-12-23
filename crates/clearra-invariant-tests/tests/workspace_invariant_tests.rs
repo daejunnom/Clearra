@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "native-c-core"), allow(unused_imports))]
 
+use crate::support::{read_workspace_contract_surface, workspace_root};
 use clearra_build_coverage::template::{BuildSlot, BuildSlotId, BuildTemplate};
 use clearra_core_domain::{
     board::cell::CellCoord,
@@ -41,146 +42,6 @@ use clearra_validation::{
 };
 use std::{fs, path::Path};
 
-pub fn read_workspace_directory(path: &str) -> String {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let directory = root.join(path);
-    let mut entries = std::fs::read_dir(&directory)
-        .unwrap_or_else(|error| panic!("failed to read directory {path}: {error}"))
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|error| panic!("failed to enumerate directory {path}: {error}"));
-    entries.sort_by_key(|entry| entry.path());
-
-    let mut text = String::new();
-    for entry in entries {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            let relative = entry_path
-                .strip_prefix(&root)
-                .expect("workspace child")
-                .to_string_lossy()
-                .replace('\\', "/");
-            text.push_str(&read_workspace_directory(&relative));
-        } else {
-            text.push_str(
-                &std::fs::read_to_string(&entry_path).unwrap_or_else(|error| {
-                    panic!("failed to read {}: {error}", entry_path.display())
-                }),
-            );
-            text.push('\n');
-        }
-    }
-    text
-}
-pub fn read_workspace_responsibility(path: &str) -> String {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let relative_path = std::path::Path::new(path);
-    let mut text = std::fs::read_to_string(root.join(relative_path))
-        .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
-    let parent = relative_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new(""));
-    let stem = relative_path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .expect("responsibility file stem");
-
-    for suffix in ["functions", "types", "impls", "methods", "api"] {
-        let companion = parent.join(format!("{stem}_{suffix}"));
-        if root.join(&companion).is_dir() {
-            text.push('\n');
-            text.push_str(&read_workspace_directory(
-                &companion.to_string_lossy().replace('\\', "/"),
-            ));
-        }
-    }
-    text
-}
-pub fn read_workspace_contract_surface(path: &str) -> String {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let relative_path = std::path::Path::new(path);
-    let mut text = read_workspace_responsibility(path);
-    let file_name = relative_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .expect("contract file name");
-
-    if file_name == "lib.rs" || file_name == "mod.rs" {
-        let parent = relative_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""));
-        text.push('\n');
-        text.push_str(&read_workspace_directory(
-            &parent.to_string_lossy().replace('\\', "/"),
-        ));
-    }
-
-    if relative_path.extension().and_then(|value| value.to_str()) == Some("rs") {
-        let parent = relative_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""));
-        let stem = relative_path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .expect("Rust contract stem");
-        for suffix in ["tests", "contract_tests"] {
-            let test_file = parent.join(format!("{stem}_{suffix}.rs"));
-            if root.join(&test_file).is_file() {
-                text.push('\n');
-                text.push_str(&read_workspace_responsibility(
-                    &test_file.to_string_lossy().replace('\\', "/"),
-                ));
-            }
-        }
-    }
-
-    if relative_path.extension().and_then(|value| value.to_str()) == Some("ps1") {
-        let parent = relative_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(""));
-        let stem = relative_path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .expect("PowerShell contract stem");
-        let mut entries = std::fs::read_dir(root.join(parent))
-            .expect("PowerShell contract directory")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("PowerShell contract entries");
-        entries.sort_by_key(|entry| entry.path());
-        for entry in entries {
-            let entry_name = entry.file_name().to_string_lossy().to_string();
-            if !entry_name.starts_with(&format!("{stem}."))
-                && !entry_name.starts_with(&format!("{stem}_"))
-            {
-                continue;
-            }
-            let companion = parent.join(&entry_name);
-            text.push('\n');
-            if entry.path().is_dir() {
-                text.push_str(&read_workspace_directory(
-                    &companion.to_string_lossy().replace('\\', "/"),
-                ));
-            } else {
-                text.push_str(&read_workspace_responsibility(
-                    &companion.to_string_lossy().replace('\\', "/"),
-                ));
-            }
-        }
-    }
-    text
-}
-
 fn variant(id: u32, patterns: impl IntoIterator<Item = PatternId>) -> BuildVariant {
     BuildVariant::new(
         BuildVariantId::new(id),
@@ -205,10 +66,6 @@ fn setup_probability<'a>(
     union_probability(union.covered_patterns(), weights)
         .expect("probability")
         .get()
-}
-
-fn workspace_root() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn active_manifest_lines(contents: &str) -> impl Iterator<Item = &str> {
@@ -318,6 +175,7 @@ mod case_invariant_core_executor_uses_checkpoint_schedule_metadata_without_cache
             ])),
         );
         let problem = ProblemCompiler::compile_opening_pc(&query).expect("opening problem");
+        let _guard = crate::support::native_execution_guard();
         let result = CoreExecutor::execute_native_c_reference(&problem)
             .expect("C reference opening execution");
         let fields = result.summary_fields();
@@ -342,11 +200,14 @@ mod case_invariant_observed_opening_uses_same_schedule_metadata_without_cache_co
 
     #[test]
     fn invariant_observed_opening_uses_same_schedule_metadata_without_cache_counters() {
+        // Use the same two-line target as the fixed-queue test above. The
+        // four-line metadata renderer has a direct test without a full search.
         let query =
-            OpeningPcSearchQuery::new(PcTarget::four_lines()).with_queue(PcQueueInput::observed(
+            OpeningPcSearchQuery::new(PcTarget::two_lines()).with_queue(PcQueueInput::observed(
                 ObservedQueue::new(vec![PieceKind::I, PieceKind::O, PieceKind::T]),
             ));
         let problem = ProblemCompiler::compile_opening_pc(&query).expect("opening problem");
+        let _guard = crate::support::native_execution_guard();
         let result = CoreExecutor::execute_native_c_reference(&problem)
             .expect("C reference opening execution");
         let fields = result.summary_fields();
@@ -355,13 +216,10 @@ mod case_invariant_observed_opening_uses_same_schedule_metadata_without_cache_co
             "checkpoint_schedule_source".to_owned(),
             "clearra-pc-graph-labels".to_owned()
         )));
-        assert!(fields.contains(&(
-            "checkpoint_schedule_partitions".to_owned(),
-            "4|2+2".to_owned()
-        )));
+        assert!(fields.contains(&("checkpoint_schedule_partitions".to_owned(), "2".to_owned())));
         assert!(fields.contains(&(
             "checkpoint_schedule_checkpoint_count".to_owned(),
-            "3".to_owned()
+            "1".to_owned()
         )));
         assert!(fields.contains(&("queue_mode".to_owned(), "observed".to_owned())));
         assert!(fields.iter().all(|(key, _)| !key.contains("cache")));
@@ -404,6 +262,7 @@ mod case_invariant_scenario_service_keeps_full_queue_for_min_remaining_queue {
         .with_min_remaining_queue(4);
 
         let problem = ProblemCompiler::compile_scenario_pc(&query).expect("scenario problem");
+        let _guard = crate::support::native_execution_guard();
         let result = CoreExecutor::execute_native_c_reference(&problem)
             .expect("C reference scenario execution");
         let fields = result.summary_fields();
