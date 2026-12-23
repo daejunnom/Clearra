@@ -89,6 +89,40 @@ impl MaterializedPatternUniverse {
         Some((len, boundaries))
     }
 
+    /// A fixed draw followed by two independent complete bags. The draw is
+    /// part of the queue, but consumes no rank digit. Each rank is local to
+    /// this one prefix, unlike the seven prefix blocks of P1P7P7.
+    pub fn fixed_draw_then_two_full_bags(&self) -> Option<PieceKind> {
+        const COUNT: usize = 5040 * 5040;
+        let UniformCompactPatternSource::FactorizedExpression(shape) =
+            self.uniform_compact_source()?
+        else {
+            return None;
+        };
+        let mut atoms = shape.atoms();
+        if !self.complete()
+            || self.total_possible_pattern_count() != COUNT as u128
+            || shape.pattern_count() != COUNT
+            || shape.visible_sequence_len() != 15
+            || shape.full_sequence_len() != 15
+            || atoms.len() != 3
+        {
+            return None;
+        }
+        let first = atoms.next()?;
+        let [piece] = first.choices() else {
+            return None;
+        };
+        (first.draw_count() == 1
+            && first.variant_count() == 1
+            && atoms.all(|atom| {
+                atom.choices() == PieceKind::STANDARD_TETROMINOES
+                    && atom.draw_count() == 7
+                    && atom.variant_count() == 5040
+            }))
+        .then_some(*piece)
+    }
+
     pub fn uniform_compact_source(&self) -> Option<UniformCompactPatternSource<'_>> {
         // Equality of two Uniform variants is O(1). Explicit and terminal-
         // remainder variants do not compare equal, even if their samples do.
@@ -619,7 +653,38 @@ mod tests {
     };
 
     use super::{checked_add_bytes, MaterializedPatternUniverse, PatternSequenceStorage};
-    use crate::queue::queue_pattern_expression::QueuePatternExpression;
+    use crate::{
+        pattern_universe::pattern_universe_materializer::PatternUniverseMaterializer,
+        queue::queue_pattern_expression::QueuePatternExpression,
+    };
+
+    #[test]
+    fn fixed_draw_then_two_full_bags_preserves_local_ranks() {
+        let materialize = |source: &str, visible| {
+            let expression = QueuePatternExpression::parse(source, 0)
+                .unwrap()
+                .prefix(visible);
+            PatternUniverseMaterializer::queue_pattern_expression(&expression, 1).unwrap()
+        };
+        let all = materialize("P1P7P7", 15);
+        assert_eq!(all.fixed_draw_then_two_full_bags(), None);
+        for (index, piece) in PieceKind::STANDARD_TETROMINOES.into_iter().enumerate() {
+            let fixed = materialize(&format!("{}P7P7", piece.as_ascii()), 15);
+            assert_eq!(fixed.fixed_draw_then_two_full_bags(), Some(piece));
+            assert_eq!(fixed.canonical_bag_permutations(), None);
+            assert_eq!(fixed.pattern_count(), 5040 * 5040);
+            let offset = index * fixed.pattern_count();
+            for rank in [0, 5039, 5040, fixed.pattern_count() - 1] {
+                assert_eq!(fixed.sequence_at(rank), all.sequence_at(offset + rank));
+            }
+        }
+        for (source, visible) in [("OP7P7", 14), ("OP7P7I", 15), ("P7P7O", 15)] {
+            assert_eq!(
+                materialize(source, visible).fixed_draw_then_two_full_bags(),
+                None
+            );
+        }
+    }
 
     #[test]
     fn explicit_retained_capacity_is_flat_sequences_plus_weight_payload() {

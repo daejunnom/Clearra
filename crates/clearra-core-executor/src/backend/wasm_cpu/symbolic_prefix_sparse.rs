@@ -2,7 +2,10 @@
 //! 15 locks would have 512 words per operation and per clear frame. Instead
 //! propagate the grounded upper relation from zero, then pack only its live
 //! unresolved edges into 64-lane reverse pose queries.
-use super::super::{grounded_cut::Inventory, MAX_BOARD64_PIECES};
+use super::super::{
+    grounded_cut::{original_row_support, Inventory},
+    MAX_BOARD64_PIECES,
+};
 use super::{
     map_relation_error, occupancy_planes, set_bit_indices, CandidateGeometry, CatalogStaticGuard,
     ExecutionControl, ExecutorSearchStage, GeometryCandidate, GeometryCatalog, LockStatus,
@@ -101,7 +104,8 @@ impl Frame {
 
 /// The same edge relation as the bulk compiler, consumed existentially.
 /// A visited set that has failed all its successors stays dead regardless of
-/// the order used to reach it. No successful path, row or rank is retained.
+/// the order used to reach it. A live suffix needs a separate legal entry
+/// from each immediate parent. No path, row or rank is retained.
 struct Membership<'a> {
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
@@ -110,8 +114,11 @@ struct Membership<'a> {
     control: &'a ExecutionControl,
     workspace: &'a mut ReachabilityWorkspace,
     work: &'a mut SymbolicPrefixWork,
-    frames: Vec<Frame>,
-    slots: [u8; MAX_FRAMES],
+    cells: &'a [u64; MAX_BOARD64_PIECES],
+    known: [u16; MAX_FRAMES],
+    available: [u16; MAX_FRAMES],
+    live: [u64; (1 << MAX_BOARD64_PIECES) / 64],
+    suffix_first: bool,
     dead: [u64; (1 << MAX_BOARD64_PIECES) / 64],
     full: u16,
 }
@@ -125,6 +132,13 @@ pub(super) fn has_order(
     control: &ExecutionControl,
     work: &mut SymbolicPrefixWork,
 ) -> Result<bool, SymbolicPrefixRefusal> {
+    #[cfg(feature = "local-search-ab")]
+    let suffix_first = {
+        static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| std::env::var("CLEARRA_AB_SUFFIX_FIRST").as_deref() != Ok("0"))
+    };
+    #[cfg(not(feature = "local-search-ab"))]
+    let suffix_first = true;
     Membership {
         catalog,
         candidate,
@@ -133,16 +147,24 @@ pub(super) fn has_order(
         control,
         workspace,
         work,
-        frames: Vec::new(),
-        slots: [u8::MAX; MAX_FRAMES],
+        cells: geometry.original_cells(),
+        known: [0; MAX_FRAMES],
+        available: [0; MAX_FRAMES],
+        live: [0; (1 << MAX_BOARD64_PIECES) / 64],
+        suffix_first,
         dead: [0; (1 << MAX_BOARD64_PIECES) / 64],
         full: (1 << geometry.pieces().len()) - 1,
     }
-    .visit(0)
+    .visit(0, catalog.initial_board(), 0)
 }
 
 impl Membership<'_> {
-    fn visit(&mut self, subset: u16) -> Result<bool, SymbolicPrefixRefusal> {
+    fn visit(
+        &mut self,
+        subset: u16,
+        board: u64,
+        blocked: u16,
+    ) -> Result<bool, SymbolicPrefixRefusal> {
         if subset == self.full {
             return Ok(true);
         }
@@ -151,44 +173,108 @@ impl Membership<'_> {
         }
         self.work.represented_prefixes += 1;
         let deleted = self.geometry.symbolic_deleted_rows(subset);
-        let slot = &mut self.slots[usize::from(deleted)];
-        if *slot == u8::MAX {
-            *slot = self.frames.len() as u8;
-            append(
-                &mut self.frames,
-                Frame::compile(
-                    self.catalog,
-                    self.candidate,
-                    self.geometry,
-                    deleted,
-                    self.work,
-                )?,
-            )?;
+        let frame = usize::from(deleted);
+        let width = u32::from(self.catalog.width());
+        let (support, mut shadow) = original_row_support(board, deleted, width);
+        // Compacting the live rows preserves strict vertical order. Spread
+        // each live cell down its original column, skipping no intervening
+        // height. The target is unplaced and disjoint from the board.
+        let mut shift = width;
+        while shift < u64::BITS {
+            shadow |= shadow >> shift;
+            shift *= 2;
         }
-        let (possible, unknown) =
-            self.frames[usize::from(*slot)].upper(subset, self.inventory.as_ref(), self.work);
-        // Free corridors already prove exact entry. For obstructed ones
-        // use the normal ordered kick solver with the actual occupancy.
-        // A dead successor needs neither a new pose query nor recursion.
-        for mut remaining in [possible & !unknown, unknown] {
-            while remaining != 0 {
-                let op = remaining.trailing_zeros() as usize;
-                remaining &= remaining - 1;
-                let bit = 1_u16 << op;
-                let child = subset | bit;
-                if self.dead[usize::from(child >> 6)] & (1_u64 << (child & 63)) != 0 {
-                    continue;
-                }
-                if unknown & bit != 0 && !self.can_enter(subset, deleted, op)? {
-                    continue;
-                }
-                if self.visit(child)? {
-                    return Ok(true);
+        let mut pending = self.full & !(subset | blocked);
+        debug_assert_eq!(
+            pending,
+            self.inventory.as_ref().map_or(self.full & !subset, |i| i
+                .permitted(subset, self.full & !subset))
+        );
+        let mut obstructed = 0;
+        while pending != 0 {
+            let op = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let bit = 1_u16 << op;
+            let cells = self.cells[op];
+            self.work.concrete_guards += 1;
+            if cells & support == 0 {
+                self.work.ungrounded_rejections += 1;
+                continue;
+            }
+            let child = subset | bit;
+            if self.dead[usize::from(child >> 6)] & (1_u64 << (child & 63)) != 0 {
+                continue;
+            }
+            // Only query exposed operations. The catalog admits exactly
+            // those poses projecting onto this skeleton in this clear frame.
+            if self.known[frame] & bit == 0 {
+                self.work.frame_count += usize::from(self.known[frame] == 0);
+                self.known[frame] |= bit;
+                let id = self.candidate.row_ids()[op];
+                if self.catalog.instantiations(id, deleted).next().is_some() {
+                    self.available[frame] |= bit;
+                    self.work.projected_locks += 1;
                 }
             }
+            if self.available[frame] & bit == 0 {
+                continue;
+            }
+            if shadow & cells != 0 {
+                obstructed |= bit;
+                continue;
+            }
+            self.work.harddrop_certificates += 1;
+            if self.suffix(child, board | cells, op, blocked)? {
+                return Ok(true);
+            }
         }
-        self.dead[usize::from(subset >> 6)] |= 1_u64 << (subset & 63);
+        while obstructed != 0 {
+            let op = obstructed.trailing_zeros() as usize;
+            obstructed &= obstructed - 1;
+            let child = subset | (1 << op);
+            let next = board | self.cells[op];
+            // Existence requires both predicates. A failed completion
+            // eliminates *all* approaches to this child. A successful
+            // completion alone never authorizes the obstructed move.
+            if self.suffix_first {
+                if self.suffix(child, next, op, blocked)? && self.can_enter(subset, deleted, op)? {
+                    return Ok(true);
+                }
+            } else if self.can_enter(subset, deleted, op)?
+                && self.suffix(child, next, op, blocked)?
+            {
+                return Ok(true);
+            }
+        }
         Ok(false)
+    }
+
+    fn suffix(
+        &mut self,
+        subset: u16,
+        board: u64,
+        op: usize,
+        blocked: u16,
+    ) -> Result<bool, SymbolicPrefixRefusal> {
+        let word = usize::from(subset >> 6);
+        let bit = 1_u64 << (subset & 63);
+        if self.live[word] & bit != 0 {
+            return Ok(true);
+        }
+        let next_blocked = self.inventory.as_ref().map_or(0, |i| {
+            i.blocked_after(
+                subset,
+                super::super::piece_index(self.geometry.pieces()[op]),
+                blocked,
+            )
+        });
+        let found = self.visit(subset, board, next_blocked)?;
+        if found {
+            self.live[word] |= bit;
+        } else {
+            self.dead[word] |= bit;
+        }
+        Ok(found)
     }
 
     fn can_enter(
@@ -199,20 +285,17 @@ impl Membership<'_> {
     ) -> Result<bool, SymbolicPrefixRefusal> {
         let locks = super::target_locks(self.catalog, self.candidate.row_ids()[op], deleted)?;
         let board = self.geometry.symbolic_physical_board(subset, deleted);
-        let occupied = occupancy_planes(board, &[], &[], 1, self.work);
         self.work.target_operations += 1;
         self.workspace
-            .compile_prefix_target_lanes_from_planes(
+            .compile_prefix_target_board(
                 self.catalog,
                 self.geometry.pieces()[op],
-                &occupied,
-                1,
+                board,
                 &locks,
                 self.control,
                 &mut self.work.pose,
             )
             .map_err(map_relation_error)?
-            .map(|lanes| lanes & 1 != 0)
             .ok_or(RelationLimit)
     }
 }
@@ -611,6 +694,142 @@ mod tests {
             .unwrap();
             assert_eq!(exists, expected);
             assert_eq!(exists, complete.allowed(0) != 0);
+        }
+    }
+
+    #[test]
+    fn sparse_op7p7_replays_slide_and_half_turn_after_a_clear() {
+        use crate::reachability_reference::{
+            reference_entry_lock_anchors, reference_spawn_lock_anchors,
+            ReferenceReachabilityEntryPose,
+        };
+        use clearra_core_domain::piece::rotation::RotationState::{Left, Right, Two, Zero};
+        use KickTableProfileId::{Jstris180, Srs90};
+        use PieceKind::{I, J, L, O, S, T, Z};
+
+        const AFTER_TOP_CLEAR: u64 = 0x0003_7fc3_f0f8_7e3f;
+        // Queue O | TLZOJSI | TZISLOJ. Hold O, swap at the first bag's I,
+        // swap again at the second bag's O, then release O at the end.
+        // Masks use the original six rows. Rotation and anchor refer to the
+        // physical board immediately before the lock, after any row clears.
+        let path = [
+            (T, 0x0000_0000_0000_0807, Zero, 0),
+            (L, 0x0000_0000_3008_0200, Left, 8),
+            (Z, 0x0000_0000_8030_0400, Right, 10),
+            (O, 0x0000_0000_00c0_3000, Zero, 12),
+            (J, 0x000c_0100_4000_0000, Right, 30),
+            (S, 0x0000_1803_0000_0000, Zero, 32),
+            (O, 0x0003_00c0_0000_0000, Zero, 38),
+            (T, 0x0000_0000_0000_4038, Zero, 3), // slide left along the floor
+            (Z, 0x00c0_6000_0000_0000, Zero, 44),
+            (I, 0x0f00_0000_0000_0000, Zero, 56),
+            (S, 0x0030_0600_0000_0000, Two, 41), // clears the top row
+            (L, 0x0000_0000_0004_01c0, Zero, 6), // requires a half turn
+            (I, 0x0000_8020_0802_0000, Right, 7),
+            (J, 0x0000_0010_0401_8000, Left, 5),
+            (O, 0x0000_000c_0300_0000, Zero, 4),
+        ];
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 6, 0, (1_u64 << 60) - 1)
+                .unwrap();
+        let rows = path.map(|(piece, cells, _, _)| catalog.skeleton_id(piece, cells).unwrap());
+        let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
+        let mut workspace = ReachabilityWorkspace::default();
+        for profile in [Jstris180, Srs90] {
+            let orders = SymbolicPrefixOrders::compile_product_with_workspace(
+                &catalog,
+                &candidate,
+                profile,
+                &ExecutionControl::default(),
+                &mut workspace,
+                &mut SymbolicPrefixWork::default(),
+                0,
+            )
+            .unwrap();
+            let mut prefix = 0;
+            let mut filled = 0_u64;
+            for (step, (piece, cells, rotation, anchor)) in path.into_iter().enumerate() {
+                let op = candidate.row_ids().binary_search(&rows[step]).unwrap();
+                // The 90-degree relation may prune earlier prefixes that
+                // have no completion. Only compare the disputed edge there.
+                if profile == Jstris180 || step == 11 {
+                    let geometry = orders.geometry();
+                    let deleted = geometry.symbolic_deleted_rows(prefix);
+                    let board = (0..6).rev().fold(0_u64, |board, y| {
+                        let row = (filled >> (10 * y)) & 0x3ff;
+                        if row == 0x3ff {
+                            board
+                        } else {
+                            (board << 10) | row
+                        }
+                    });
+                    assert_eq!(geometry.symbolic_physical_board(prefix, deleted), board);
+                    if step == 11 {
+                        assert_eq!(deleted, 1 << 5);
+                        assert_eq!(board, AFTER_TOP_CLEAR);
+                    }
+                    // Positive witnesses start upright in one open column.
+                    // For rejection, allow even the entire set of sky entries.
+                    let locks = if profile == Jstris180 {
+                        let entry = ReferenceReachabilityEntryPose {
+                            rotation: Zero,
+                            x: 4,
+                            y: if piece == O { 6 } else { 8 },
+                        };
+                        reference_entry_lock_anchors(10, 6, board, piece, profile, &[entry])
+                    } else {
+                        reference_spawn_lock_anchors(10, 6, board, piece, profile)
+                    }
+                    .unwrap();
+                    let reached = locks[rotation.quarter_turns() as usize] & (1_u64 << anchor) != 0;
+                    assert_eq!(reached, profile == Jstris180, "{profile:?} step {step}");
+                    let allowed = orders.live_operations_after(prefix).any(|(id, _)| id == op);
+                    assert_eq!(allowed, reached, "{profile:?} step {step}");
+                }
+                prefix |= 1 << op;
+                filled |= cells;
+            }
+            assert_eq!(prefix, orders.terminal_prefix());
+        }
+
+        // Starting at this boundary prevents the existential search from
+        // moving the L earlier. No remaining first lock is legal with SRS90.
+        let tail = GeometryCatalog::compile_for_required_cells_on_dimensions(
+            10,
+            5,
+            AFTER_TOP_CLEAR,
+            ((1_u64 << 50) - 1) & !AFTER_TOP_CLEAR,
+        )
+        .unwrap();
+        let rows = [11, 12, 13, 14].map(|step| {
+            let (piece, cells, _, _) = path[step];
+            let row = tail.skeleton_id(piece, cells).unwrap();
+            let locks = reference_spawn_lock_anchors(10, 5, AFTER_TOP_CLEAR, piece, Srs90).unwrap();
+            for lock in tail.instantiations(row, 0) {
+                let anchor = lock.lock_y as usize * 10 + lock.x as usize;
+                assert_eq!(
+                    locks[lock.rotation.quarter_turns() as usize] & (1 << anchor),
+                    0
+                );
+            }
+            row
+        });
+        let candidate = GeometryCandidate::from_rows(&tail, 0, &rows).unwrap();
+        let geometry =
+            CandidateGeometry::for_symbolic_prefix_completion(&tail, &candidate, 0).unwrap();
+        for profile in [Jstris180, Srs90] {
+            workspace.configure_kick_profile(profile, false);
+            let exists = has_order(
+                &tail,
+                &candidate,
+                &geometry,
+                None,
+                &mut workspace,
+                &ExecutionControl::default(),
+                &mut SymbolicPrefixWork::default(),
+            )
+            .unwrap();
+            assert_eq!(exists, profile == Jstris180);
         }
     }
 

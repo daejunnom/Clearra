@@ -461,6 +461,11 @@ impl SymbolicPrefixOrders {
             return Ok(None);
         }
         workspace.configure_kick_profile(profile, false);
+        let before = (
+            work.represented_prefixes,
+            work.target_operations,
+            work.pose.attempted_relations,
+        );
         let span = SearchStageSpan::begin(ExecutorSearchStage::WasmLazyMembership);
         let exists = sparse::has_order(
             catalog,
@@ -470,8 +475,21 @@ impl SymbolicPrefixOrders {
             workspace,
             control,
             work,
-        )?;
-        span.finish(u64::from(exists));
+        );
+        span.finish(u64::from(matches!(exists, Ok(true))));
+        SearchStageSpan::count(
+            ExecutorSearchStage::WasmLazySubsets,
+            work.represented_prefixes - before.0,
+        );
+        SearchStageSpan::count(
+            ExecutorSearchStage::WasmLazyPoses,
+            (work.target_operations - before.1) as u64,
+        );
+        SearchStageSpan::count(
+            ExecutorSearchStage::WasmLazyReverse,
+            work.pose.attempted_relations - before.2,
+        );
+        let exists = exists?;
         if control.is_cancelled() {
             return Err(SymbolicPrefixRefusal::Cancelled);
         }

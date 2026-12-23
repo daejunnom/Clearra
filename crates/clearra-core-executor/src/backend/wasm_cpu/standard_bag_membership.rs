@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::super::exact_collections::ExactHashSet;
 use super::{
     ExecutionControl, PieceKind, PieceOrderLanguageCache, ProductMemoMeaning, SourceState,
-    StandardBagCoverage, SupplyBranchKind, WasmExactSearchError, FULL_STANDARD_BAG,
+    StandardBagCoverage, SupplyBranchKind, WasmExactSearchError,
 };
 
 #[cfg(test)]
@@ -157,10 +157,7 @@ impl StandardBagCoverage {
         let found = self.contains_source_suffix(
             language,
             language_root,
-            SourceState {
-                depth: 0,
-                bag_remainder: FULL_STANDARD_BAG,
-            },
+            self.tables.cursor_transitions.root,
             self.initial_hold_code,
             0,
             control,

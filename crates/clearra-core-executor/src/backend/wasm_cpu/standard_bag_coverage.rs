@@ -347,6 +347,7 @@ struct CompactSupplyStep {
 struct StandardBagCursorTransitions {
     max_source_depth: u8,
     permutation_ends: u64,
+    root: SourceState,
     next_remainders: Box<[u8]>,
 }
 
@@ -365,6 +366,7 @@ impl StandardBagCursorTransitions {
     fn compile(
         sequence_len: u8,
         permutation_ends: u64,
+        first_draws: u8,
         automaton: &SupplyExecutionAutomaton,
         supply_identity: SupplyExecutionState,
         hold_enabled: bool,
@@ -392,9 +394,20 @@ impl StandardBagCursorTransitions {
 
         for depth in 0..=max_source_depth {
             for bag_remainder in 1..=FULL_STANDARD_BAG {
+                // A fixed leading draw is a restriction on the first
+                // permutation, not an advanced cursor or an initial Hold.
+                // Certify it against a fresh bag, but assign no ranks or
+                // transitions to the excluded kinds.
+                if depth == 0 && bag_remainder != first_draws {
+                    continue;
+                }
                 let source = SourceState {
                     depth,
-                    bag_remainder,
+                    bag_remainder: if depth == 0 {
+                        FULL_STANDARD_BAG
+                    } else {
+                        bag_remainder
+                    },
                 }
                 .within_permutation(permutation_ends);
                 if !standard_bag_source_is_reachable(source) {
@@ -404,6 +417,9 @@ impl StandardBagCursorTransitions {
                 for (piece_index, piece) in
                     PieceKind::STANDARD_TETROMINOES.iter().copied().enumerate()
                 {
+                    if bag_remainder & (1 << piece_index) == 0 {
+                        continue;
+                    }
                     let Some(next) = automaton.advance_bag_cursor(state, piece).map_err(|_| {
                         WasmExactSearchError::InvalidProblem(
                             "wasm_standard_bag_cursor_transition_invalid",
@@ -437,13 +453,22 @@ impl StandardBagCursorTransitions {
         Ok(Self {
             max_source_depth,
             permutation_ends,
+            root: SourceState {
+                depth: 0,
+                bag_remainder: first_draws,
+            },
             next_remainders: next_remainders.into_boxed_slice(),
         })
     }
 
     fn validate_source(&self, source: SourceState) -> Result<SourceState, WasmExactSearchError> {
         let source = source.normalized();
-        if !standard_bag_source_is_reachable(source.within_permutation(self.permutation_ends)) {
+        let reachable = if source.depth == 0 {
+            source == self.root
+        } else {
+            standard_bag_source_is_reachable(source.within_permutation(self.permutation_ends))
+        };
+        if !reachable {
             return Err(WasmExactSearchError::InvalidProblem(
                 "wasm_standard_bag_cursor_source_unreachable",
             ));
@@ -623,9 +648,34 @@ pub(super) struct SharedStandardBagRequest {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+struct BagProduct {
+    sequence_len: usize,
+    permutation_ends: u64,
+    first_draws: u8,
+}
+
+impl BagProduct {
+    fn for_universe(universe: &MaterializedPatternUniverse) -> Option<Self> {
+        if let Some((sequence_len, permutation_ends)) = universe.canonical_bag_permutations() {
+            return Some(Self {
+                sequence_len,
+                permutation_ends,
+                first_draws: FULL_STANDARD_BAG,
+            });
+        }
+        let first = universe.fixed_draw_then_two_full_bags()?;
+        Some(Self {
+            sequence_len: 15,
+            permutation_ends: 1 | (1 << 7) | (1 << 14),
+            first_draws: 1 << (piece_code(first) - 1),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct StandardBagRequestIdentity {
     structure: MaterializedPatternUniverseStructure,
-    permutation_ends: Option<u64>,
+    product: Option<BagProduct>,
     pattern_count: usize,
     initial_hold: HoldAutomatonState,
     hold_enabled: bool,
@@ -658,7 +708,12 @@ impl StandardBagRequestTables {
         initial_hold: HoldAutomatonState,
         hold_enabled: bool,
     ) -> Result<Option<Self>, WasmExactSearchError> {
-        let Some((sequence_len, permutation_ends)) = universe.canonical_bag_permutations() else {
+        let Some(BagProduct {
+            sequence_len,
+            permutation_ends,
+            first_draws,
+        }) = BagProduct::for_universe(universe)
+        else {
             return Ok(None);
         };
         let sequence_len = u8::try_from(sequence_len).map_err(|_| {
@@ -692,6 +747,7 @@ impl StandardBagRequestTables {
         let cursor_transitions = StandardBagCursorTransitions::compile(
             sequence_len,
             permutation_ends,
+            first_draws,
             &supply_automaton,
             supply_identity,
             hold_enabled,
@@ -717,7 +773,7 @@ impl SharedStandardBagRequest {
     ) -> Result<Option<Arc<StandardBagRequestTables>>, WasmExactSearchError> {
         let identity = StandardBagRequestIdentity {
             structure: universe.structure(),
-            permutation_ends: universe.canonical_bag_permutations().map(|(_, ends)| ends),
+            product: BagProduct::for_universe(universe),
             pattern_count: universe.pattern_count(),
             initial_hold,
             hold_enabled,
@@ -1004,7 +1060,7 @@ impl StandardBagCoverage {
     /// buffers coexist, plus the immutable Arc allocation. A caller using an
     /// already initialized shared request may conservatively use this bound.
     pub fn checked_creation_future_bytes(universe: &MaterializedPatternUniverse) -> Option<u128> {
-        let Some((sequence_len, _)) = universe.canonical_bag_permutations() else {
+        let Some(BagProduct { sequence_len, .. }) = BagProduct::for_universe(universe) else {
             return Some(0);
         };
         let sequence_len = u8::try_from(sequence_len).ok()?;
@@ -1090,7 +1146,11 @@ impl StandardBagCoverage {
         universe: &MaterializedPatternUniverse,
         initial_hold: HoldAutomatonState,
     ) -> bool {
-        let Some((_, ends)) = universe.canonical_bag_permutations() else {
+        let Some(BagProduct {
+            permutation_ends: ends,
+            ..
+        }) = BagProduct::for_universe(universe)
+        else {
             return false;
         };
         #[cfg(test)]
@@ -1253,6 +1313,11 @@ impl StandardBagCoverage {
         })
     }
 
+    pub(super) fn independent_permutations(&self) -> bool {
+        self.tables.cursor_transitions.permutation_ends != 0
+            || (self.sequence_len >= 14 && self.sequence_len.is_multiple_of(7))
+    }
+
     pub fn cover_language(
         &mut self,
         language: &PieceOrderLanguageCache,
@@ -1312,18 +1377,8 @@ impl StandardBagCoverage {
         control: &ExecutionControl,
     ) -> Result<StandardBagCoverageResult, WasmExactSearchError> {
         self.require_coverage_root_mode()?;
-        let state = SourceState {
-            depth: 0,
-            bag_remainder: FULL_STANDARD_BAG,
-        };
-        let key = product_key(
-            language_root,
-            SourceState {
-                depth: 0,
-                bag_remainder: FULL_STANDARD_BAG,
-            },
-            self.initial_hold_code,
-        );
+        let root_source = self.tables.cursor_transitions.root;
+        let key = product_key(language_root, root_source, self.initial_hold_code);
         let cache_hit = self.product_memo.contains_key(&key);
         if cache_hit {
             self.root_cache_hits = self.root_cache_hits.saturating_add(1);
@@ -1335,15 +1390,11 @@ impl StandardBagCoverage {
         let root = self.solve_draws(
             language,
             language_root,
-            state,
+            root_source,
             self.initial_hold_code,
             first_draws,
             control,
         )?;
-        let root_source = SourceState {
-            depth: 0,
-            bag_remainder: FULL_STANDARD_BAG,
-        };
         let summary = self.summary(root, root_source)?;
         let witness_pattern_id = (summary.first_pattern_offset
             < self.materialized_pattern_count as u64)
@@ -1415,7 +1466,7 @@ impl StandardBagCoverage {
     // Independent permutation products retain all original queue ranks.
     // Empty and complete sets have exact constant-size representations.
     fn factorized_interval(&self, covered: usize) -> Option<PatternBitSet> {
-        if self.tables.cursor_transitions.permutation_ends != 0
+        if self.independent_permutations()
             && (covered == 0 || covered == self.materialized_pattern_count)
         {
             PatternBitSet::from_contiguous_range(self.materialized_pattern_count, 0..covered)
@@ -1504,10 +1555,7 @@ impl StandardBagCoverage {
         words.resize(word_count, 0);
         self.accumulate_into(
             root,
-            SourceState {
-                depth: 0,
-                bag_remainder: FULL_STANDARD_BAG,
-            },
+            self.tables.cursor_transitions.root,
             0,
             self.materialized_pattern_count as u128,
             &mut words,
@@ -1828,7 +1876,7 @@ impl StandardBagCoverage {
     pub(super) fn checked_cursor_transition_retained_bytes(
         universe: &MaterializedPatternUniverse,
     ) -> Option<u128> {
-        let Some((sequence_len, _)) = universe.canonical_bag_permutations() else {
+        let Some(BagProduct { sequence_len, .. }) = BagProduct::for_universe(universe) else {
             return Some(0);
         };
         let sequence_len = u8::try_from(sequence_len).ok()?;
@@ -2680,7 +2728,7 @@ impl StandardBagCoverage {
         if root == REJECT {
             return Ok(());
         }
-        if self.tables.cursor_transitions.permutation_ends != 0 && self.global_is_complete() {
+        if self.independent_permutations() && self.global_is_complete() {
             self.global_covered_pattern_count = self.materialized_pattern_count;
             self.global_words = Vec::new();
             self.epoch_global_root = REJECT;
@@ -2692,7 +2740,7 @@ impl StandardBagCoverage {
             .global_covered_pattern_count
             .saturating_add(newly_covered)
             .min(self.materialized_pattern_count);
-        if self.tables.cursor_transitions.permutation_ends != 0 && self.global_is_complete() {
+        if self.independent_permutations() && self.global_is_complete() {
             self.global_words = Vec::new();
         }
         self.epoch_global_root = REJECT;
@@ -3134,6 +3182,92 @@ mod supply_automaton_tests {
             coverage.merge_global(result.root).unwrap();
         }
         assert!(coverage.global_words.is_empty());
+    }
+
+    #[test]
+    fn fixed_lead_preserves_local_ordinals_and_binds_the_request() {
+        let (fixed, initial) = factorized_universe("OP7P7");
+        let request = SharedStandardBagRequest::default();
+        let mut owner =
+            StandardBagCoverage::for_universe_with_shared(&fixed, initial, false, false, &request)
+                .unwrap()
+                .unwrap();
+        let (other, _) = factorized_universe("IP7P7");
+        assert!(matches!(
+            StandardBagCoverage::for_universe_with_shared(&other, initial, false, false, &request),
+            Err(WasmExactSearchError::InvalidProblem(
+                "wasm_standard_bag_shared_request_identity_mismatch"
+            ))
+        ));
+        let mut languages = PieceOrderLanguageCache::default();
+        let ranks = [0, 5039, 5040, 19_210_379, fixed.pattern_count() - 1];
+        for rank in ranks {
+            let result = cover_chain(&mut owner, &mut languages, &fixed.sequence_at(rank));
+            assert_eq!(result.covered_pattern_count, 1);
+            assert_eq!(result.witness_pattern_id, Some(rank as u32));
+            owner.merge_global(result.root).unwrap();
+        }
+        assert!(!cover_chain(&mut owner, &mut languages, &other.sequence_at(0)).covers_any_pattern);
+        let union = owner.materialize_global().unwrap();
+        assert_eq!(union.count_ones() as usize, ranks.len());
+        for rank in ranks {
+            assert_ne!(union.words()[rank / 64] & (1 << (rank % 64)), 0);
+        }
+        // Exercise the separate post-saturation visitor on the last rank.
+        owner.merge_global(ACCEPT).unwrap();
+        let last = fixed.pattern_count() - 1;
+        let root = chain_language(&mut languages, &fixed.sequence_at(last));
+        assert_eq!(
+            owner
+                .first_pattern_witness(&languages, root, &ExecutionControl::default())
+                .unwrap(),
+            Some(last as u32),
+        );
+    }
+
+    #[test]
+    fn fixed_lead_and_held_lead_produce_identical_original_queue_sets() {
+        let (fixed, initial) = factorized_universe("OP7P7");
+        let mut literal = StandardBagCoverage::for_universe(&fixed, initial, true, true)
+            .unwrap()
+            .unwrap();
+        let bags =
+            PatternUniverseMaterializer::standard_7_bag(14, fixed.pattern_count(), 97).unwrap();
+        let held = HoldAutomatonState::new(
+            PieceSourceId::new(97),
+            0,
+            Some(PieceKind::O),
+            0,
+            BagState::fresh_standard_7_bag().packed_remainder_key(),
+            SupplyProvenanceId(97),
+        );
+        let mut normalized = StandardBagCoverage::for_universe(&bags, held, true, true)
+            .unwrap()
+            .unwrap();
+        let mut languages = PieceOrderLanguageCache::default();
+        // Play O immediately, then hold O through both bags, then swap it
+        // out in the second bag. Each language has a different rank set.
+        for (rank, release) in [(0, 0), (19_210_379, 14), (25_401_599, 10)] {
+            let mut sequence = fixed.sequence_at(rank).to_vec();
+            sequence[..=release].rotate_left(1);
+            let a = cover_chain(&mut literal, &mut languages, &sequence);
+            let b = cover_chain(&mut normalized, &mut languages, &sequence);
+            assert_eq!(a.witness_pattern_id, b.witness_pattern_id);
+            assert_eq!(a.covered_pattern_count, b.covered_pattern_count);
+            let row = literal.materialize_root(a.root).unwrap();
+            assert_ne!(row.words()[rank / 64] & (1 << (rank % 64)), 0);
+            assert_eq!(row, normalized.materialize_root(b.root).unwrap());
+        }
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            literal.merge_global(ACCEPT).unwrap();
+            let mut invalid = fixed.sequence_at(0).to_vec();
+            invalid[0] = PieceKind::I;
+            let root = chain_language(&mut languages, &invalid);
+            assert!(!literal
+                .contains_pattern_language(&languages, root, &ExecutionControl::default())
+                .unwrap());
+        }
     }
 
     #[test]

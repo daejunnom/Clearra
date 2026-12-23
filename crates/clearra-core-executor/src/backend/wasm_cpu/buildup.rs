@@ -1817,9 +1817,10 @@ impl BuildUpWorkspace {
             // across this request. Eviction flushes the exact union and
             // never limits geometry expansion or candidate verification.
             if self.shared_standard_bag_request.is_some()
-                && universe
-                    .canonical_bag_permutations()
-                    .is_some_and(|(_, ends)| ends != 0)
+                && self
+                    .standard_bag_coverage
+                    .as_ref()
+                    .is_some_and(StandardBagCoverage::independent_permutations)
             {
                 self.shared_symbolic_workers = control.parallelism();
             }
@@ -5687,7 +5688,10 @@ impl BuildOrderGraph {
             && matches!(completion, BuildCompletion::ClearToEmpty)
             && (workspace.legal_board.is_some() || cfg!(feature = "local-search-ab"))
             && crate::search_prune_policy::legal_board_enabled();
-        Self::build_pass_with_retry(
+        // Count actual concrete builds, including failed attempts. The
+        // sampled candidate span also includes work outside this producer.
+        let span = SearchStageSpan::begin(ExecutorSearchStage::WasmLegacyConcreteBuild);
+        let result = Self::build_pass_with_retry(
             problem,
             catalog,
             candidate,
@@ -5701,7 +5705,9 @@ impl BuildOrderGraph {
             movement_proofs,
             representation,
             b2b_policy,
-        )
+        );
+        span.finish(1);
+        result
     }
 
     // The normal entry point owns eligibility. Bounded tests can exercise the

@@ -25,7 +25,7 @@ enum MembershipCertificate {
     None,
     StandardBag(usize),
     #[cfg(feature = "placement-dependency-pc")]
-    SingleThenTwoFullBags,
+    SingleThenTwoFullBags(Option<PieceKind>),
 }
 
 const LOW_DEPTH_LANES: [u64; 8] = low_depth_lanes();
@@ -62,25 +62,26 @@ impl SourcePrefixConstraint {
             inventory,
             ..original.unwrap_or_else(|| Self {
                 distinct_prefix_len: 0,
-                certificate: if Self::single_then_two_full_bags(problem) {
-                    MembershipCertificate::SingleThenTwoFullBags
-                } else {
-                    MembershipCertificate::None
-                },
+                certificate: Self::single_then_two_full_bags(problem),
                 inventory: None,
             })
         })
     }
 
     #[cfg(feature = "placement-dependency-pc")]
-    fn single_then_two_full_bags(problem: &clearra_problem::SearchProblem) -> bool {
+    fn single_then_two_full_bags(
+        problem: &clearra_problem::SearchProblem,
+    ) -> MembershipCertificate {
         use clearra_supply::{hold::hold_policy::HoldPolicy, QueueObservationPolicy};
 
         let initial = problem.initial_hold();
         let oracle = QueueObservationPolicy::FullQueueOracle;
         const COUNT: usize = 7 * 5040 * 5040;
         const ENDS: u64 = 1 | (1 << 7) | (1 << 14);
-        problem.exact_pieces() == Some(15)
+        if let Some(held) = problem.held_then_two_full_bags() {
+            return MembershipCertificate::SingleThenTwoFullBags(Some(held));
+        }
+        if !(problem.exact_pieces() == Some(15)
             && problem.supply().hold_enabled()
             && problem.supply().projects_unplaced_lookahead()
             && !problem.supply().projects_standard_bag_lookahead()
@@ -91,16 +92,24 @@ impl SourcePrefixConstraint {
             && initial.bag_epoch() == 0
             && initial.bag_remainder_key() == 0
             && initial.observation().policy == oracle
-            && problem.queue_observation_policy() == oracle
-            && problem
-                .piece_source()
-                .materialized_universe()
-                .is_some_and(|universe| {
-                    universe.complete()
-                        && universe.pattern_count() == COUNT
-                        && universe.total_possible_pattern_count() == COUNT as u128
-                        && universe.canonical_bag_permutations() == Some((15, ENDS))
-                })
+            && problem.queue_observation_policy() == oracle)
+        {
+            return MembershipCertificate::None;
+        }
+        let Some(universe) = problem.piece_source().materialized_universe() else {
+            return MembershipCertificate::None;
+        };
+        if universe.complete()
+            && universe.pattern_count() == COUNT
+            && universe.total_possible_pattern_count() == COUNT as u128
+            && universe.canonical_bag_permutations() == Some((15, ENDS))
+        {
+            MembershipCertificate::SingleThenTwoFullBags(None)
+        } else if let Some(first) = universe.fixed_draw_then_two_full_bags() {
+            MembershipCertificate::SingleThenTwoFullBags(Some(first))
+        } else {
+            MembershipCertificate::None
+        }
     }
 
     #[cfg(feature = "placement-dependency-pc")]
@@ -177,7 +186,7 @@ impl SourcePrefixConstraint {
     pub(in super::super) fn may_certify_sparse_membership(self) -> bool {
         matches!(
             self.certificate,
-            MembershipCertificate::SingleThenTwoFullBags
+            MembershipCertificate::SingleThenTwoFullBags(_)
         ) && self.inventory.is_some()
     }
 
@@ -204,12 +213,12 @@ impl SourcePrefixConstraint {
             MembershipCertificate::None => return false,
             MembershipCertificate::StandardBag(draws) => draws,
             #[cfg(feature = "placement-dependency-pc")]
-            MembershipCertificate::SingleThenTwoFullBags => {
+            MembershipCertificate::SingleThenTwoFullBags(fixed) => {
                 // Only the sparse compiler enforces inventory on every edge.
                 return operation_count == 15
                     && operation_count > super::MAX_OPERATIONS
                     && self.inventory.is_some_and(|inventory| {
-                        inventory.certifies_single_then_two_full_bags(pieces)
+                        inventory.certifies_single_then_two_full_bags(fixed, pieces)
                     });
             }
         };
@@ -239,16 +248,27 @@ impl SourcePrefixConstraint {
     }
 
     #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
-    pub(in super::super) fn certifies_covered_draw(self, draw: u8, pieces: &[PieceKind]) -> bool {
-        matches!(
+    pub(in super::super) fn for_covered_draw(self, draw: u8) -> Option<Self> {
+        // Restrict only the complete P1P7P7 source to its certified block.
+        // The sparse verifier must still bind the tripled kind to the exact
+        // operation masks before accepting or rejecting a physical path.
+        if !matches!(
             self.certificate,
-            MembershipCertificate::SingleThenTwoFullBags
-        ) && self.certifies_every_word(pieces.len(), pieces.iter().copied())
-            && pieces
-                .iter()
-                .filter(|&&piece| super::super::piece_index(piece) == usize::from(draw))
-                .count()
-                == 3
+            MembershipCertificate::SingleThenTwoFullBags(None)
+        ) {
+            return None;
+        }
+        let first = *PieceKind::STANDARD_TETROMINOES.get(usize::from(draw))?;
+        Some(Self {
+            certificate: MembershipCertificate::SingleThenTwoFullBags(Some(first)),
+            ..self
+        })
+    }
+
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    pub(in super::super) fn certifies_covered_draw(self, draw: u8, pieces: &[PieceKind]) -> bool {
+        self.for_covered_draw(draw)
+            .is_some_and(|block| block.certifies_every_word(pieces.len(), pieces.iter().copied()))
     }
 
     pub(super) fn filter_lanes(self, pieces: &[PieceKind], word: usize, active: u64) -> u64 {
@@ -419,7 +439,10 @@ mod tests {
                 .with_exact_pieces(Some(15)),
             )
             .unwrap();
-            assert!(!SourcePrefixConstraint::single_then_two_full_bags(&problem));
+            assert!(matches!(
+                SourcePrefixConstraint::single_then_two_full_bags(&problem),
+                MembershipCertificate::None
+            ));
         }
     }
 

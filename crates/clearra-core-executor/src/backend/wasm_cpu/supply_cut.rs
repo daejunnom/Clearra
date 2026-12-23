@@ -40,10 +40,18 @@ impl SupplyCut {
             || problem.count_policy() != PcCountPolicy::CountUnique
             || problem.queue_observation_policy() != QueueObservationPolicy::FullQueueOracle
             || initial.cursor() != 0
-            || !initial.hold_empty()
-            || initial.hold_piece().is_some()
         {
             return None;
+        }
+        if !initial.hold_empty() || initial.hold_piece().is_some() {
+            // A preloaded Hold plus seven draws supplies the same seven
+            // locks as storing a fixed lead before drawing the first bag.
+            problem.held_then_two_full_bags()?;
+            return Some(Self {
+                depth: 7,
+                suffix_bags: 1,
+                partial_draws: 1,
+            });
         }
         let universe = problem.piece_source().materialized_universe()?;
         let mut cut = Self::distinct(7 - usize::from(problem.supply().hold_enabled()));

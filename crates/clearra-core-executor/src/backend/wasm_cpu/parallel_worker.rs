@@ -1127,15 +1127,42 @@ fn worker_storage(
     }
 }
 
-// A cancelled branch may already have finished many BuildUp evaluations.
-// Count only successful verifier returns, including the unfinished branch.
+// Each branch owns a disjoint range. Record original ordinals before
+// unwinding so timeout measurements never include unclaimed branches.
+struct BranchTraversal<'a>(&'a mut GeometrySearch);
+
+impl Drop for BranchTraversal<'_> {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0.raw_candidate_progress() {
+            let stats = self.0.physical_prefix_stats();
+            SearchStageSpan::count(ExecutorSearchStage::WasmVisitedRaw, raw as u64);
+            SearchStageSpan::count(
+                ExecutorSearchStage::WasmEmitted,
+                stats.emitted_candidates as u64,
+            );
+            SearchStageSpan::count(
+                ExecutorSearchStage::WasmNegativePrefixes,
+                stats.negative_prefixes as u64,
+            );
+            SearchStageSpan::count(
+                ExecutorSearchStage::WasmDependencyChecks,
+                stats.dependency_checks as u64,
+            );
+        }
+    }
+}
+
+// Count only successful verifier returns, including an unfinished branch.
 struct VerificationProgress {
     span: Option<SearchStageSpan>,
     verified: u64,
+    buildable: u64,
 }
 
 impl Drop for VerificationProgress {
     fn drop(&mut self) {
+        SearchStageSpan::count(ExecutorSearchStage::WasmVerified, self.verified);
+        SearchStageSpan::count(ExecutorSearchStage::WasmBuildable, self.buildable);
         if let Some(span) = self.span.take() {
             span.finish(self.verified);
         }
@@ -1163,12 +1190,15 @@ fn run_branch(
         usize,
     )>,
 ) -> Result<(BranchSearchOutcome, usize), WasmExactSearchError> {
-    let mut search = task.search;
+    let mut branch = task.search;
+    let traversal = BranchTraversal(&mut branch);
+    let search = &mut *traversal.0;
     let mut progress = VerificationProgress {
         span: queue
             .streaming
             .then(|| SearchStageSpan::begin(ExecutorSearchStage::WasmParallelStreamVerify)),
         verified: 0,
+        buildable: 0,
     };
     let mut candidate_digest = CandidateDigestEvidence::new(
         problem.retains_candidate_digest(),
@@ -1341,6 +1371,7 @@ fn run_branch(
                     control,
                 )?;
                 progress.verified += 1;
+                progress.buildable += u64::from(result.buildable);
                 let mut solution_coverage = None;
                 #[cfg(any(test, feature = "local-search-ab"))]
                 if let Some(capture) = solution_coverage_capture {
@@ -1436,10 +1467,11 @@ fn run_branch(
             }
         }
     }
+    drop(traversal);
     Ok((
         BranchSearchOutcome {
             canonical_index: task.canonical_index,
-            geometry: search,
+            geometry: branch,
             candidate_count: covered_family_count.unwrap_or(local_ordinal),
             candidate_digest,
             failed_queue_rows,

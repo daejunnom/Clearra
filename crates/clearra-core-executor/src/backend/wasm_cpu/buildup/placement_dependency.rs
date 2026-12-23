@@ -79,6 +79,15 @@ pub(super) fn supports_candidate(catalog: &GeometryCatalog, candidate: &Geometry
         && (1..=15).contains(&candidate.row_ids().len())
 }
 
+#[cfg(feature = "parallel")]
+fn covered_draw_result() -> CandidateBuildResult {
+    let span = SearchStageSpan::begin(ExecutorSearchStage::WasmCoveredDraw);
+    let mut result = certified_language_result(None);
+    result.buildable = true;
+    span.finish(1);
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_product(
     problem: &SearchProblem,
@@ -114,13 +123,22 @@ pub(super) fn verify_product(
             super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_candidate(
                 problem, inventory,
             );
-        // A complete coverage proof lets this consumer stop at one supplied
-        // physical path. Still run the usual acceptance gate, including the
-        // request owner and Boolean membership capability, before returning.
-        if let Some(constraint) = source_constraint.filter(|c| {
-            c.may_certify_sparse_membership()
-                && !retain_trace
-                && BuildUpWorkspace::bulk_membership_output(problem)
+        // A complete shared block suffices only when every possible queue
+        // for this candidate starts with its covered draw. The restricted
+        // certificate checks the operation masks again inside the visitor.
+        let lazy = source_constraint.and_then(|c| {
+            if !c.may_certify_sparse_membership() || retain_trace {
+                return None;
+            }
+            #[cfg(feature = "parallel")]
+            if let CandidateWitnessMode::CoveredDraw(draw) = witness_mode {
+                return if BuildUpWorkspace::shared_saturation_request_eligible(problem, false) {
+                    c.for_covered_draw(draw)
+                } else {
+                    None
+                };
+            }
+            (BuildUpWorkspace::bulk_membership_output(problem)
                 && BuildUpWorkspace::membership_consumer(problem, witness_mode)
                 && workspace
                     .standard_bag_coverage
@@ -128,8 +146,10 @@ pub(super) fn verify_product(
                     .is_some_and(|owner| {
                         owner.boolean_membership_enabled()
                             && owner.can_use_boolean_pattern_membership()
-                    })
-        }) {
+                    }))
+            .then_some(c)
+        });
+        if let Some(constraint) = lazy {
             if let Some(exists) = SymbolicPrefixOrders::certified_sparse_membership(
                 catalog,
                 candidate,
@@ -144,6 +164,11 @@ pub(super) fn verify_product(
                 if !exists {
                     work.candidates_certified += 1;
                     return Ok(certified_language_result(None));
+                }
+                #[cfg(feature = "parallel")]
+                if matches!(witness_mode, CandidateWitnessMode::CoveredDraw(_)) {
+                    work.candidates_certified += 1;
+                    return Ok(covered_draw_result());
                 }
                 if let Some(result) = workspace.accept_certified_membership(
                     problem,
@@ -192,11 +217,7 @@ pub(super) fn verify_product(
                     return Err(WasmExactSearchError::Cancelled);
                 }
                 work.candidates_certified += 1;
-                let span = SearchStageSpan::begin(ExecutorSearchStage::WasmCoveredDraw);
-                let mut result = certified_language_result(None);
-                result.buildable = true;
-                span.finish(1);
-                return Ok(result);
+                return Ok(covered_draw_result());
             }
         }
         if let Some(result) = workspace.accept_certified_membership(

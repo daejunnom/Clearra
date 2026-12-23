@@ -1884,6 +1884,11 @@ impl WasmExactSearchSession {
                 mode
             };
             geometry.enable_physical_prefix_pruning(mode);
+            if catalog.initial_board() == 0
+                && problem.output_policy() == SearchOutputPolicy::CoverageSummary
+            {
+                geometry.omit_redundant_node_index();
+            }
         }
         geometry_span.finish(geometry.targets().map_or(0, |targets| targets.len()) as u64);
         let peak_cpu_bytes = catalog

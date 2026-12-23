@@ -225,7 +225,6 @@ fn representative_lock(
     control: &ExecutionControl,
     work: &mut PrefixPoseWork,
 ) -> Result<InstantiatedRealization, WasmExactSearchError> {
-    let occupied = core::array::from_fn(|cell| (board >> cell) & 1);
     let key = |lock: InstantiatedRealization| (lock.rotation, lock.x, lock.lock_y);
     let mut selected = None;
     for lock in locks {
@@ -241,20 +240,12 @@ fn representative_lock(
             selected = Some(lock);
             continue;
         }
-        let lanes = reachability
-            .compile_prefix_target_lanes_from_planes(
-                catalog,
-                piece,
-                &occupied,
-                1,
-                &[lock],
-                control,
-                work,
-            )?
+        let reached = reachability
+            .compile_prefix_target_board(catalog, piece, board, &[lock], control, work)?
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "wasm_placement_dependency_witness_relation_limit",
             ))?;
-        if lanes == 1 {
+        if reached {
             selected = Some(lock);
         }
     }

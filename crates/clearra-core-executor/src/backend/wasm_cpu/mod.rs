@@ -374,12 +374,80 @@ const MAX_BOARD64_PIECES: usize = 15;
 fn packing_hold_projection(
     problem: &clearra_problem::SearchProblem,
 ) -> clearra_supply::pattern_universe::PackingHoldProjection {
+    // A projected standard bag can expose a known seventh draw. At the
+    // complete two-bag boundary only the held piece can be placed instead.
     if problem.supply().projects_unplaced_lookahead()
-        && !problem.supply().projects_standard_bag_lookahead()
+        && (!problem.supply().projects_standard_bag_lookahead()
+            || (problem.held_then_two_full_bags().is_some()
+                && problem.pc_placement_dependency_eligible()))
     {
         clearra_supply::pattern_universe::PackingHoldProjection::ReleaseHeldAtTerminal
     } else {
         clearra_supply::pattern_universe::PackingHoldProjection::PreserveFinalHoldLanguage
+    }
+}
+
+#[test]
+fn fixed_draw_then_two_full_bags_matches_projected_held_inventory() {
+    use clearra_core_domain::{pc::pc_target::PcTarget, piece::piece_kind::PieceKind};
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    use clearra_pc_graph::request::{
+        OpeningPcSearchQuery, PcCountPolicy, PcExecutionPolicy, PcQueueInput, PcScenarioBoard,
+        PcScenarioQuery, PieceWindow, SupplyWindowSize,
+    };
+    use clearra_problem::ProblemCompiler;
+    use clearra_supply::{
+        pattern_universe::PackingHoldProjection,
+        queue::queue_pattern_expression::QueuePatternExpression,
+    };
+
+    let literal = OpeningPcSearchQuery::new(PcTarget::six_lines())
+        .with_objective(ObjectivePolicy::unique())
+        .with_queue(PcQueueInput::pattern_expression(
+            QueuePatternExpression::parse("OP7P7", 0).unwrap(),
+        ));
+    let literal = ProblemCompiler::compile_opening_pc(&literal).unwrap();
+    let scenario = |occupied, pieces, limit| {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(6, occupied),
+            PcQueueInput::standard_7_bag(),
+            PieceWindow::new(pieces),
+        )
+        .with_count_policy(PcCountPolicy::CountUnique)
+        .with_hold_piece(Some(PieceKind::O))
+        .with_supply_window_size(SupplyWindowSize::new(pieces - 1))
+        .with_exact_pieces(Some(pieces))
+        .with_execution_policy(PcExecutionPolicy::mvp_default().with_max_patterns(limit));
+        ProblemCompiler::compile_scenario_pc(&query).unwrap()
+    };
+    let held = scenario(0, 15, 0);
+    assert_eq!(held.held_then_two_full_bags(), Some(PieceKind::O));
+    for problem in [&literal, &held] {
+        assert!(problem.pc_placement_dependency_eligible());
+        let projection = packing_hold_projection(problem);
+        assert_eq!(projection, PackingHoldProjection::ReleaseHeldAtTerminal);
+        let universe = problem.piece_source().materialized_universe().unwrap();
+        let family = universe.packing_multiset_family_for_execution(
+            15,
+            problem.initial_hold(),
+            true,
+            projection,
+        );
+        assert_eq!(family.len(), 1);
+        assert_eq!(family.envelope().counts(), [2, 3, 2, 2, 2, 2, 2]);
+        assert_eq!(
+            family.groups()[0].pattern_bits().contiguous_range(),
+            Some(0..5040 * 5040)
+        );
+    }
+    // The 13th draw leaves a known bag complement. A clipped source
+    // cannot certify membership in every order, either.
+    for other in [scenario(0xf, 14, 0), scenario(0, 15, 1)] {
+        assert_eq!(other.held_then_two_full_bags(), None);
+        assert_eq!(
+            packing_hold_projection(&other),
+            PackingHoldProjection::PreserveFinalHoldLanguage
+        );
     }
 }
 

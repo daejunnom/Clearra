@@ -7,7 +7,7 @@
 use super::{
     product_key, reuse_supply_draws, CompactSupplyStep, ExactU64MemoMap, ExecutionControl,
     PieceKind, PieceOrderLanguageCache, ProductMemoMeaning, SourceState, StandardBagCoverage,
-    SupplyBranchKind, WasmExactSearchError, FULL_STANDARD_BAG, REJECT,
+    SupplyBranchKind, WasmExactSearchError, REJECT,
 };
 
 // A supported materialized universe has at most u32::MAX entries, so its
@@ -55,10 +55,7 @@ impl StandardBagCoverage {
         }
         self.enter_first_witness_mode()?;
         self.first_witness_calls = self.first_witness_calls.saturating_add(1);
-        let source = SourceState {
-            depth: 0,
-            bag_remainder: FULL_STANDARD_BAG,
-        };
+        let source = self.tables.cursor_transitions.root;
         let key = product_key(language_root, source, self.initial_hold_code);
         if self.product_memo.contains_key(&key) {
             self.root_cache_hits = self.root_cache_hits.saturating_add(1);

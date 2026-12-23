@@ -134,6 +134,27 @@ pub(crate) enum ExecutorSearchStage {
     WasmCoveredDraw,
     #[cfg(feature = "placement-dependency-pc")]
     WasmLazyMembership,
+    WasmLegacyConcreteBuild,
+    #[cfg(feature = "parallel")]
+    WasmFamilyRaw,
+    #[cfg(feature = "parallel")]
+    WasmVisitedRaw,
+    #[cfg(feature = "parallel")]
+    WasmVerified,
+    #[cfg(feature = "parallel")]
+    WasmBuildable,
+    #[cfg(feature = "parallel")]
+    WasmEmitted,
+    #[cfg(feature = "parallel")]
+    WasmNegativePrefixes,
+    #[cfg(feature = "parallel")]
+    WasmDependencyChecks,
+    #[cfg(feature = "placement-dependency-pc")]
+    WasmLazySubsets,
+    #[cfg(feature = "placement-dependency-pc")]
+    WasmLazyPoses,
+    #[cfg(feature = "placement-dependency-pc")]
+    WasmLazyReverse,
     WasmCoverageRecycle,
     WasmBuildOrderReachability,
     WasmCoverageLanguageProduct,
@@ -266,6 +287,27 @@ impl ExecutorSearchStage {
         Self::WasmCoveredDraw,
         #[cfg(feature = "placement-dependency-pc")]
         Self::WasmLazyMembership,
+        Self::WasmLegacyConcreteBuild,
+        #[cfg(feature = "parallel")]
+        Self::WasmFamilyRaw,
+        #[cfg(feature = "parallel")]
+        Self::WasmVisitedRaw,
+        #[cfg(feature = "parallel")]
+        Self::WasmVerified,
+        #[cfg(feature = "parallel")]
+        Self::WasmBuildable,
+        #[cfg(feature = "parallel")]
+        Self::WasmEmitted,
+        #[cfg(feature = "parallel")]
+        Self::WasmNegativePrefixes,
+        #[cfg(feature = "parallel")]
+        Self::WasmDependencyChecks,
+        #[cfg(feature = "placement-dependency-pc")]
+        Self::WasmLazySubsets,
+        #[cfg(feature = "placement-dependency-pc")]
+        Self::WasmLazyPoses,
+        #[cfg(feature = "placement-dependency-pc")]
+        Self::WasmLazyReverse,
         Self::WasmCoverageRecycle,
         Self::WasmBuildOrderReachability,
         Self::WasmCoverageLanguageProduct,
@@ -391,6 +433,27 @@ impl ExecutorSearchStage {
             Self::WasmCoveredDraw => "wasm.candidate.covered_draw",
             #[cfg(feature = "placement-dependency-pc")]
             Self::WasmLazyMembership => "wasm.candidate.lazy_membership",
+            Self::WasmLegacyConcreteBuild => "wasm.candidate.legacy_concrete_build",
+            #[cfg(feature = "parallel")]
+            Self::WasmFamilyRaw => "wasm.parallel.family_raw",
+            #[cfg(feature = "parallel")]
+            Self::WasmVisitedRaw => "wasm.parallel.visited_raw",
+            #[cfg(feature = "parallel")]
+            Self::WasmVerified => "wasm.parallel.verified",
+            #[cfg(feature = "parallel")]
+            Self::WasmBuildable => "wasm.parallel.buildable",
+            #[cfg(feature = "parallel")]
+            Self::WasmEmitted => "wasm.parallel.emitted",
+            #[cfg(feature = "parallel")]
+            Self::WasmNegativePrefixes => "wasm.parallel.negative_prefixes",
+            #[cfg(feature = "parallel")]
+            Self::WasmDependencyChecks => "wasm.parallel.dependency_checks",
+            #[cfg(feature = "placement-dependency-pc")]
+            Self::WasmLazySubsets => "wasm.candidate.lazy_subsets",
+            #[cfg(feature = "placement-dependency-pc")]
+            Self::WasmLazyReverse => "wasm.candidate.lazy_reverse",
+            #[cfg(feature = "placement-dependency-pc")]
+            Self::WasmLazyPoses => "wasm.candidate.lazy_poses",
             Self::WasmCoverageRecycle => "wasm.coverage.recycle",
             Self::WasmBuildOrderReachability => "wasm.candidate.build_order_reachability",
             Self::WasmCoverageLanguageProduct => "wasm.candidate.coverage_language_product",
@@ -627,6 +690,23 @@ pub(crate) struct SearchStageSpan {
 }
 
 impl SearchStageSpan {
+    /// Exact units without timing or sampling. Used for completed work
+    /// snapshots even when the search returns through cancellation.
+    #[cfg(any(feature = "parallel", feature = "placement-dependency-pc"))]
+    #[inline]
+    pub(crate) fn count(stage: ExecutorSearchStage, units: u64) {
+        #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
+        ACTIVE_PROFILE.with(|profile| {
+            if let Some(profile) = profile.borrow_mut().as_mut() {
+                let totals = &mut profile.totals[stage as usize];
+                totals.invocation_count = totals.invocation_count.saturating_add(1);
+                totals.work_item_count = totals.work_item_count.saturating_add(units);
+            }
+        });
+        #[cfg(not(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling")))]
+        let _ = (stage, units);
+    }
+
     #[inline]
     pub(crate) fn begin(stage: ExecutorSearchStage) -> Self {
         Self::begin_scaled(stage, 1)

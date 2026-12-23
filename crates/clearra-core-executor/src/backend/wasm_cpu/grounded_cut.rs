@@ -40,9 +40,12 @@ impl Inventory {
     #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn certifies_single_then_two_full_bags(
         &self,
+        fixed: Option<clearra_core_domain::piece::piece_kind::PieceKind>,
         pieces: impl IntoIterator<Item = clearra_core_domain::piece::piece_kind::PieceKind>,
     ) -> bool {
-        if self.depth != 7 {
+        // In a fixed-leading source only its named kind can be the A
+        // carried into the first bag. P1 permits any tripled kind.
+        if self.depth != 7 || fixed.is_some_and(|piece| self.supply[piece_index(piece)] != 2) {
             return false;
         }
         // Bind the exact operation masks as well as the total counts.
@@ -61,6 +64,21 @@ impl Inventory {
             && kinds.iter().zip(self.supply).all(|(mask, limit)| {
                 (1..=2).contains(&limit) && mask.count_ones() == u32::from(limit) + 1
             })
+    }
+
+    /// Only the newly consumed kind can become exhausted. Discard the
+    /// entire restriction as soon as the first-bag boundary is crossed.
+    #[inline]
+    pub(super) fn blocked_after(&self, child: u16, kind: usize, blocked: u16) -> u16 {
+        if child.count_ones() as usize >= self.depth {
+            return 0;
+        }
+        let same = self.kinds[kind];
+        if (child & same).count_ones() >= u32::from(self.supply[kind]) {
+            blocked | same
+        } else {
+            blocked
+        }
     }
 
     pub(super) fn permitted(&self, placed: u16, mut pending: u16) -> u16 {
@@ -176,6 +194,23 @@ pub(super) fn decide(
     (prefix.visit(0, initial, 0, 0, 0), Some(prefix.inventory))
 }
 
+/// Support in original coordinates. Pass the support directly below each
+/// deleted row up to its successor, bottom to top (including adjacent
+/// clears). Deleted cells themselves cannot obstruct a vertical entry.
+#[inline]
+pub(super) fn original_row_support(board: u64, mut deleted: u16, width: u32) -> (u64, u64) {
+    let floor = (1_u64 << width) - 1;
+    let mut support = (board << width) | floor;
+    let mut live = board;
+    while deleted != 0 {
+        let lane = floor << (deleted.trailing_zeros() * width);
+        deleted &= deleted - 1;
+        live &= !lane;
+        support = (support & !(lane << width)) | ((support & lane) << width);
+    }
+    (support, live)
+}
+
 impl Prefix {
     fn visit(
         &mut self,
@@ -200,15 +235,7 @@ impl Prefix {
         if depth < self.inventory.depth {
             pending &= !blocked;
         }
-        // Coordinates stay in the original field. Propagate support through
-        // deleted rows from bottom to top, including consecutive line clears.
-        let mut support = (board << 10) | FLOOR;
-        let mut gone = deleted;
-        while gone != 0 {
-            let lane = FLOOR << (gone.trailing_zeros() * 10);
-            gone &= gone - 1;
-            support = (support & !(lane << 10)) | ((support & lane) << 10);
-        }
+        let (support, _) = original_row_support(board, deleted, 10);
         while pending != 0 {
             let bit = pending & pending.wrapping_neg();
             pending ^= bit;
@@ -217,14 +244,7 @@ impl Prefix {
                 continue;
             }
             let child = used | bit;
-            let same = self.inventory.kinds[op.kind];
-            let unavailable = if depth < self.inventory.depth
-                && (child & same).count_ones() >= u32::from(self.inventory.supply[op.kind])
-            {
-                blocked | same
-            } else {
-                blocked
-            };
+            let unavailable = self.inventory.blocked_after(child, op.kind, blocked);
             let next = board | op.cells;
             let mut lines = deleted;
             let mut touched = op.rows;
@@ -253,12 +273,47 @@ mod tests {
     #[test]
     fn source_certificate_single_then_two_bags_replays_swaps_and_terminal_release() {
         use super::super::symbolic_prefix_orders::SourcePrefixConstraint;
-        use clearra_core_domain::piece::piece_kind::PieceKind;
+        use clearra_core_domain::{pc::pc_target::PcTarget, piece::piece_kind::PieceKind};
+        use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+        use clearra_pc_graph::request::{
+            OpeningPcSearchQuery, PcQueueInput, PcScenarioBoard, PcScenarioQuery, PieceWindow,
+            SupplyWindowSize,
+        };
+        use clearra_problem::ProblemCompiler;
         use clearra_supply::execution_automaton::{SupplyBranchKind, SupplyExecutionAutomaton};
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
         use SupplyBranchKind::{Current, StoreCurrent, SwapHeld};
 
         let problem = super::super::geometry::prefix_pruning_tests::p1p7p7_problem();
         let cut = SupplyCut::for_problem(&problem).unwrap();
+        let literal = ProblemCompiler::compile_opening_pc(
+            &OpeningPcSearchQuery::new(PcTarget::six_lines())
+                .with_objective(ObjectivePolicy::unique())
+                .with_queue(PcQueueInput::pattern_expression(
+                    QueuePatternExpression::parse("OP7P7", 0).unwrap(),
+                )),
+        )
+        .unwrap();
+        let held = ProblemCompiler::compile_scenario_pc(
+            &PcScenarioQuery::new(
+                PcScenarioBoard::standard_10(6, 0),
+                PcQueueInput::standard_7_bag(),
+                PieceWindow::new(15),
+            )
+            .with_count_policy(clearra_pc_graph::request::PcCountPolicy::CountUnique)
+            .with_hold_piece(Some(PieceKind::O))
+            .with_supply_window_size(SupplyWindowSize::new(14))
+            .with_exact_pieces(Some(15)),
+        )
+        .unwrap();
+        for fixed in [&literal, &held] {
+            let fixed_cut = SupplyCut::for_problem(fixed).unwrap();
+            assert_eq!(fixed_cut.depth, cut.depth);
+            assert_eq!(
+                fixed_cut.counts_for([2, 3, 2, 2, 2, 2, 2]),
+                Some([1, 2, 1, 1, 1, 1, 1])
+            );
+        }
         let automaton = SupplyExecutionAutomaton::sequence();
         const KINDS: [PieceKind; 7] = PieceKind::STANDARD_TETROMINOES;
         // Vary the tripled kind, the carry between bags and the EOF release.
@@ -311,11 +366,23 @@ mod tests {
                     let proof =
                         SourcePrefixConstraint::for_candidate(&problem, Some(inventory)).unwrap();
                     assert!(proof.certifies_every_word(15, word));
+                    for fixed in [&literal, &held] {
+                        let proof =
+                            SourcePrefixConstraint::for_candidate(fixed, Some(inventory)).unwrap();
+                        assert_eq!(proof.certifies_every_word(15, word), a == PieceKind::O);
+                        #[cfg(feature = "parallel")]
+                        assert!(proof.for_covered_draw(piece_index(a) as u8).is_none());
+                    }
                     #[cfg(feature = "parallel")]
                     {
                         let draw = piece_index(a) as u8;
                         assert!(proof.certifies_covered_draw(draw, &word));
                         assert!(!proof.certifies_covered_draw((draw + 1) % 7, &word));
+                        assert!(proof.for_covered_draw(7).is_none());
+                        let block = proof.for_covered_draw(draw).unwrap();
+                        assert!(block.certifies_every_word(15, word));
+                        assert!(!block.certifies_every_word(15, [a; 15]));
+                        assert!(block.for_covered_draw(draw).is_none());
                     }
                     assert!(!proof.certifies_every_word(14, word));
                     assert!(!proof.certifies_every_word(15, [a; 15]));

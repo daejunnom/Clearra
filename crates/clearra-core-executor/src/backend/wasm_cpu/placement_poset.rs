@@ -641,6 +641,11 @@ impl CandidateGeometry {
     }
 
     #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn original_cells(&self) -> &[u64; MAX_BOARD64_PIECES] {
+        &self.cells
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn symbolic_deleted_rows(&self, executed: u16) -> u16 {
         self.projection.deleted_rows(u64::from(executed)) as u16
     }

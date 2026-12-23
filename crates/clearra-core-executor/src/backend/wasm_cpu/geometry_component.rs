@@ -279,37 +279,39 @@ fn decompose(
     remaining: u64,
     feasible_piece_mask: u8,
 ) -> Option<Vec<u64>> {
-    let mut parents = core::array::from_fn(|index| index as u8);
-    let mut supported = 0_u64;
-    for row_id in 0..catalog.skeleton_count() as u32 {
-        if !row_feasible(catalog, row_id, remaining, feasible_piece_mask) {
-            continue;
+    // The same hypergraph as the placement catalog. Flood only cells
+    // reached in this residual. A connecting hyperedge proves support for
+    // every cell it adds. Once all cells are connected, no other catalog
+    // row can change the partition.
+    let mut unseen = remaining;
+    let mut components = Vec::new();
+    while unseen != 0 {
+        let mut frontier = unseen & unseen.wrapping_neg();
+        let mut connected = frontier;
+        unseen ^= frontier;
+        while frontier != 0 && unseen != 0 {
+            let cell = frontier.trailing_zeros() as u8;
+            frontier &= frontier - 1;
+            for &id in catalog.support(cell) {
+                let cells = catalog.skeleton(id).cells;
+                let added = cells & unseen;
+                if added == 0 || !row_feasible(catalog, id, remaining, feasible_piece_mask) {
+                    continue;
+                }
+                connected |= added;
+                frontier |= added;
+                unseen ^= added;
+                if unseen == 0 {
+                    break;
+                }
+            }
         }
-        let row = catalog.skeleton(row_id).cells;
-        let first = row.trailing_zeros() as u8;
-        let mut rest = row & !(1_u64 << first);
-        while rest != 0 {
-            let cell = rest.trailing_zeros() as u8;
-            rest &= rest - 1;
-            union_cells(&mut parents, first, cell);
+        // A supported seed always belongs to a four-cell hyperedge.
+        if connected.is_power_of_two() {
+            return None;
         }
-        supported |= row;
+        components.push(connected);
     }
-    if supported & remaining != remaining {
-        return None;
-    }
-    let mut groups = [0_u64; 64];
-    let mut cells = remaining;
-    while cells != 0 {
-        let cell = cells.trailing_zeros() as u8;
-        cells &= cells - 1;
-        let root = find_root(&mut parents, cell);
-        groups[root as usize] |= 1_u64 << cell;
-    }
-    let mut components = groups
-        .into_iter()
-        .filter(|component| *component != 0)
-        .collect::<Vec<_>>();
     components
         .sort_unstable_by_key(|component| (component.count_ones(), component.trailing_zeros()));
     Some(components)
@@ -489,28 +491,22 @@ fn spatial_component_count(catalog: &GeometryCatalog, remaining: u64) -> usize {
     count
 }
 
-fn find_root(parents: &mut [u8; 64], cell: u8) -> u8 {
-    let mut root = cell;
-    while parents[root as usize] != root {
-        root = parents[root as usize];
-    }
-    let mut cursor = cell;
-    while parents[cursor as usize] != cursor {
-        let next = parents[cursor as usize];
-        parents[cursor as usize] = root;
-        cursor = next;
-    }
-    root
-}
-
-fn union_cells(parents: &mut [u8; 64], left: u8, right: u8) {
-    let mut left_root = find_root(parents, left);
-    let mut right_root = find_root(parents, right);
-    if left_root == right_root {
-        return;
-    }
-    if right_root < left_root {
-        core::mem::swap(&mut left_root, &mut right_root);
-    }
-    parents[right_root as usize] = left_root;
+#[cfg(test)]
+#[test]
+fn component_flood_uses_actual_gapped_cells_and_respects_piece_exhaustion() {
+    use clearra_core_domain::piece::piece_kind::PieceKind;
+    let full = (1_u64 << 40) - 1;
+    let catalog =
+        GeometryCatalog::compile_for_required_cells_on_dimensions(10, 4, 0, full).unwrap();
+    let only_o = 1 << piece_index(PieceKind::O);
+    // An O can span deleted rows. A missing wing in either chamber
+    // leaves an unsupported cell, including a singleton after the flood.
+    let left = 3 | (3 << 30);
+    let right = (3 << 8) | (3 << 18);
+    let both = left | right;
+    assert_eq!(decompose(&catalog, both, only_o), Some(vec![left, right]));
+    assert_eq!(decompose(&catalog, both | (1 << 39), only_o), None);
+    assert_eq!(decompose(&catalog, both, 0), None);
+    let strip = 0xff | (0xff << 10);
+    assert_eq!(decompose(&catalog, strip, only_o), Some(vec![strip]));
 }

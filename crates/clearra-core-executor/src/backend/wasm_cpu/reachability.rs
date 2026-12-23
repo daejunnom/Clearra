@@ -1974,6 +1974,48 @@ impl ReachabilityWorkspace {
         control: &ExecutionControl,
         work: &mut PrefixPoseWork,
     ) -> Result<Option<u64>, super::WasmExactSearchError> {
+        let (template, scratch) = self.prefix_target_workspace(catalog, piece, control)?;
+        symbolic_target::compile_prefix_target::<true>(
+            template, occupied, lanes, locks, control, work, scratch,
+        )
+    }
+
+    /// One obstructed target under the same guard as the packed query.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn compile_prefix_target_board(
+        &mut self,
+        catalog: &GeometryCatalog,
+        piece: PieceKind,
+        board: u64,
+        locks: &[InstantiatedRealization],
+        control: &ExecutionControl,
+        work: &mut PrefixPoseWork,
+    ) -> Result<Option<bool>, super::WasmExactSearchError> {
+        let (template, scratch) = self.prefix_target_workspace(catalog, piece, control)?;
+        let reached = symbolic_target::compile_prefix_target::<true>(
+            template, &board, 1, locks, control, work, scratch,
+        )?;
+        Ok(reached.map(|bit| bit != 0))
+    }
+
+    #[cfg(any(
+        test,
+        feature = "placement-dependency-pc",
+        all(
+            feature = "local-search-ab",
+            feature = "parallel",
+            not(target_family = "wasm")
+        )
+    ))]
+    fn prefix_target_workspace(
+        &mut self,
+        catalog: &GeometryCatalog,
+        piece: PieceKind,
+        control: &ExecutionControl,
+    ) -> Result<
+        (&ReachabilityTemplate, &mut symbolic_target::ReverseScratch),
+        super::WasmExactSearchError,
+    > {
         if control.is_cancelled() {
             return Err(super::WasmExactSearchError::Cancelled);
         }
@@ -1981,15 +2023,7 @@ impl ReachabilityWorkspace {
         let template = self.templates[piece_index(piece)]
             .as_deref()
             .expect("symbolic reverse reachability initialized the template");
-        symbolic_target::compile_prefix_target_lanes_from_planes::<true>(
-            template,
-            occupied,
-            lanes,
-            locks,
-            control,
-            work,
-            &mut self.symbolic_reverse_scratch,
-        )
+        Ok((template, &mut self.symbolic_reverse_scratch))
     }
 
     fn template(&mut self, catalog: &GeometryCatalog, piece: PieceKind) -> &ReachabilityTemplate {

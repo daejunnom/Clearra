@@ -65,7 +65,8 @@ mod run {
     };
     use clearra_pc_graph::request::{
         PcCountPolicy, PcExecutionPolicy, PcQueueInput, PcScenarioBoard, PcScenarioQuery,
-        PcSolutionProbabilityPolicy, PieceWindow, RequestedSearchBackend, WorkerPolicy,
+        PcSolutionProbabilityPolicy, PieceWindow, RequestedSearchBackend, SupplyWindowSize,
+        WorkerPolicy,
     };
     use clearra_problem::{ProblemCompiler, SearchOutputPolicy};
     use clearra_rules::profile::builtin_rules::srs_plus;
@@ -75,7 +76,7 @@ mod run {
 
     const MAX_CANCEL_MS: u64 = 600_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7] [--cancel-after-ms 1..600000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7|op7p7|held-o-p7p7] [--cancel-after-ms 1..600000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -90,10 +91,12 @@ mod run {
         StepsI15,
         StepsI16,
         P1P7P7,
+        OP7P7,
+        HeldOP7P7,
     }
 
     impl Fixture {
-        const ALL: [Self; 11] = [
+        const ALL: [Self; 13] = [
             Self::H5I10,
             Self::H6I11,
             Self::H6I12,
@@ -105,6 +108,8 @@ mod run {
             Self::StepsI15,
             Self::StepsI16,
             Self::P1P7P7,
+            Self::OP7P7,
+            Self::HeldOP7P7,
         ];
 
         fn name(self) -> &'static str {
@@ -120,6 +125,8 @@ mod run {
                 Self::StepsI15 => "steps-i15",
                 Self::StepsI16 => "steps-i16",
                 Self::P1P7P7 => "p1p7p7",
+                Self::OP7P7 => "op7p7",
+                Self::HeldOP7P7 => "held-o-p7p7",
             }
         }
 
@@ -133,7 +140,7 @@ mod run {
         fn height(self) -> u16 {
             match self {
                 Self::H5I10 => 5,
-                Self::H6I11 | Self::H6I12 | Self::P1P7P7 => 6,
+                Self::H6I11 | Self::H6I12 | Self::P1P7P7 | Self::OP7P7 | Self::HeldOP7P7 => 6,
                 Self::H7I14 => 7,
                 Self::H8I15 | Self::H8I16 | Self::StepsI14 | Self::StepsI15 | Self::StepsI16 => 8,
                 Self::H9I18 => 9,
@@ -146,7 +153,7 @@ mod run {
                 Self::H6I11 => 11,
                 Self::H6I12 => 12,
                 Self::H7I14 | Self::StepsI14 => 14,
-                Self::H8I15 | Self::StepsI15 | Self::P1P7P7 => 15,
+                Self::H8I15 | Self::StepsI15 | Self::P1P7P7 | Self::OP7P7 | Self::HeldOP7P7 => 15,
                 Self::H8I16 | Self::StepsI16 => 16,
                 Self::H9I18 => 18,
             }
@@ -166,7 +173,7 @@ mod run {
             for row in 0..usize::from(self.height()) {
                 for x in 0..10 {
                     let cell = row * 10 + x;
-                    let occupied = if self == Self::P1P7P7 {
+                    let occupied = if self.mixed() {
                         false
                     } else if self.stepped() {
                         // Three full columns retain the 35-way split. Raising the open
@@ -219,11 +226,24 @@ mod run {
             Ok(())
         }
 
+        fn mixed(self) -> bool {
+            matches!(self, Self::HeldOP7P7 | Self::OP7P7 | Self::P1P7P7)
+        }
+
+        fn queue(self) -> String {
+            match self {
+                Self::OP7P7 => "OP7P7".to_owned(),
+                Self::HeldOP7P7 => "P7P7".to_owned(),
+                Self::P1P7P7 => "P1P7P7".to_owned(),
+                _ => "I".repeat(self.pieces()),
+            }
+        }
+
         fn patterns(self) -> usize {
-            if self == Self::P1P7P7 {
-                7 * 5040 * 5040
-            } else {
-                1
+            match self {
+                Self::OP7P7 | Self::HeldOP7P7 => 5040 * 5040,
+                Self::P1P7P7 => 7 * 5040 * 5040,
+                _ => 1,
             }
         }
 
@@ -236,10 +256,10 @@ mod run {
                 "initial_words_hex_lsw_first": initial.map(|w| format!("{w:016x}")),
                 "required_words_hex_lsw_first": required.map(|w| format!("{w:016x}")),
                 "cell_index": "y * 10 + x; y=0 is bottom; x=0 is left",
-                "initial_layout": if self == Self::P1P7P7 { "empty" } else if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
+                "initial_layout": if self.mixed() { "empty" } else if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
                 "top_row_extra_initial_cells": self.top_extra(),
-                "goal": "clear-to-empty", "rule": if self == Self::P1P7P7 { "jstris180" } else { "srs+" }, "hold": self == Self::P1P7P7,
-                "queue": if self == Self::P1P7P7 { "P1P7P7".to_owned() } else { "I".repeat(self.pieces()) }, "queue_count": self.patterns(),
+                "goal": "clear-to-empty", "rule": if self.mixed() { "jstris180" } else { "srs+" }, "hold": self.mixed(),
+                "initial_hold": (self == Self::HeldOP7P7).then_some("O"), "queue": self.queue(), "queue_count": self.patterns(),
                 "exact_pieces": self.pieces(), "count_policy": "unique",
                 "output_policy": "summary", "solution_probability_policy": "omit",
                 "retained_trace_limit": 0,
@@ -336,6 +356,8 @@ mod run {
             );
         }
         for key in [
+            "CLEARRA_AB_SUFFIX_FIRST",
+            "CLEARRA_AB_FAMILY_INDEX",
             "CLEARRA_AB_LEAF_ILC",
             "CLEARRA_AB_NO_DIGEST_ONLY",
             "CLEARRA_AB_NO_SHARED_LOCKS",
@@ -502,10 +524,12 @@ mod run {
             .with_exact_legal_board_enabled(false)
             .with_conditioned_reachability_enabled(false)
             .with_tablebase_requested(false);
-        let mixed = fixture == Fixture::P1P7P7;
-        let queue = if mixed {
+        let mixed = fixture.mixed();
+        let queue = if fixture == Fixture::HeldOP7P7 {
+            PcQueueInput::standard_7_bag()
+        } else if mixed {
             use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
-            let expression = QueuePatternExpression::parse("P1P7P7", fixture.patterns())
+            let expression = QueuePatternExpression::parse(&fixture.queue(), fixture.patterns())
                 .map_err(|err| format!("{err:?}"))?;
             PcQueueInput::pattern_expression(expression)
         } else {
@@ -523,6 +547,13 @@ mod run {
             .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
             .with_retained_trace_limit(0)
             .with_execution_policy(policy);
+        let query = if fixture == Fixture::HeldOP7P7 {
+            query
+                .with_hold_piece(Some(PieceKind::O))
+                .with_supply_window_size(SupplyWindowSize::new(14))
+        } else {
+            query
+        };
         let compiled = ProblemCompiler::compile_scenario_pc(&query);
         report["timing_ms"]["problem_compile"] = json!(millis(compile_started.elapsed()));
         let problem = compiled
@@ -736,6 +767,14 @@ mod run {
         caller: Vec<ExecutorSearchProfileStage>,
         workers: Vec<ExecutorSearchProfileStage>,
     ) -> Value {
+        let total = |name: &str| {
+            caller
+                .iter()
+                .chain(&workers)
+                .filter(|s| s.name == name)
+                .map(|s| s.work_item_count)
+                .fold(0_u64, u64::saturating_add)
+        };
         let stages: Vec<_> = caller
             .iter()
             .zip(&workers)
@@ -762,6 +801,18 @@ mod run {
             "caller_identity": "caller_* is the budgeted compute owner that submitted the backend work, not the requesting thread; the profile starts and finishes inside that owner",
             "sampling": "*_ns and *_invocations include sample expansion; *_measured_ns and *_measured_samples contain only observed spans; neither is end-to-end wall time",
             "incomplete_call_scope": "on cancellation or failure, only spans published by the backend are present; an unfinished operation need not publish a full stage duration",
+            "parallel_progress": {
+                "scope": "original weights visited in disjoint prefix-pruned branches including certified negatives, excluding coverage-only retirement. Counts saturate at u64::MAX. Partial weights and emitted candidates do not predict time or final solution count.",
+                "family_raw": total("wasm.parallel.family_raw"),
+                "visited_raw": total("wasm.parallel.visited_raw"),
+                "emitted": total("wasm.parallel.emitted"),
+                "verified": total("wasm.parallel.verified"),
+                "buildable_before_dedup": total("wasm.parallel.buildable"),
+                "legacy_concrete_builds": total("wasm.candidate.legacy_concrete_build"),
+                "membership_subsets": total("wasm.candidate.lazy_subsets"),
+                "membership_obstructed_queries": total("wasm.candidate.lazy_poses"),
+                "membership_reverse_searches": total("wasm.candidate.lazy_reverse"),
+            },
             "stages": stages,
         })
     }
@@ -860,6 +911,8 @@ mod run {
                 (8, 15, 20),
                 (8, 16, 16),
                 (6, 15, 0),
+                (6, 15, 0),
+                (6, 15, 0),
             ];
             for (fixture, (height, pieces, initial_count)) in Fixture::ALL.into_iter().zip(expected)
             {
@@ -880,7 +933,7 @@ mod run {
                 );
                 // Independently specify each row rather than reusing masks().
                 for row in 0..usize::from(height) {
-                    let expected_row = if fixture == Fixture::P1P7P7 {
+                    let expected_row = if fixture.mixed() {
                         0
                     } else if fixture.stepped() {
                         match row {

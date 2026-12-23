@@ -709,9 +709,15 @@ mod model {
     }
 }
 mod pc_placement_dependency {
-    use clearra_core_domain::objective::objective_kind::ObjectiveKind;
+    use clearra_core_domain::{
+        objective::objective_kind::ObjectiveKind, piece::piece_kind::PieceKind,
+    };
     use clearra_pc_graph::request::RequestedSearchBackend;
-    use clearra_supply::QueueObservationPolicy;
+    use clearra_supply::{
+        bag::BagState, hold::hold_policy::HoldPolicy,
+        pattern_universe::materialized_pattern_universe::UniformCompactPatternSource,
+        QueueObservationPolicy,
+    };
 
     use crate::goal::SearchGoal;
 
@@ -720,6 +726,43 @@ mod pc_placement_dependency {
     };
 
     impl SearchProblem {
+        /// Scenario inputs may represent the leading piece as an occupied
+        /// hold. After exactly two full bags, no next piece is determined:
+        /// the projected final action can only release the held piece.
+        pub fn held_then_two_full_bags(&self) -> Option<PieceKind> {
+            const COUNT: usize = 5040 * 5040;
+            let initial = self.initial_hold();
+            let held = initial.hold_piece()?;
+            let supply = self.supply();
+            if self.exact_pieces() != Some(15)
+                || !supply.hold_enabled()
+                || !supply.projects_standard_bag_lookahead()
+                || supply.source_sequence_length() != 14
+                || supply.hold_piece() != Some(held)
+                || initial.hold_empty()
+                || initial.hold_policy() != HoldPolicy::Allowed
+                || initial.cursor() != 0
+                || initial.bag_epoch() != 0
+                || initial.bag_remainder_key()
+                    != BagState::fresh_standard_7_bag().packed_remainder_key()
+                || initial.observation().policy != QueueObservationPolicy::FullQueueOracle
+                || self.queue_observation_policy() != QueueObservationPolicy::FullQueueOracle
+            {
+                return None;
+            }
+            let universe = self.piece_source().materialized_universe()?;
+            (universe.complete()
+                && universe.total_possible_pattern_count() == COUNT as u128
+                && matches!(
+                    universe.uniform_compact_source()?,
+                    UniformCompactPatternSource::Standard7Bag {
+                        sequence_len: 14,
+                        pattern_count: COUNT,
+                    }
+                ))
+            .then_some(held)
+        }
+
         /// Compatibility query for the former explicit dependency option.
         /// A false legacy flag does not disable the automatic eligible route.
         pub fn pc_placement_dependency_requested(&self) -> bool {
@@ -794,8 +837,10 @@ mod pc_placement_dependency {
                 // product. Retain the previous evidence limits for Chance.
                 || (required / 4 > 11 && (!ordinary
                     || self.objective().kind() != ObjectiveKind::Unique
-                    || !self.piece_source().materialized_universe()
-                        .is_some_and(|u| u.canonical_bag_permutations().is_some())))
+                    || !self.piece_source().materialized_universe().is_some_and(|u| {
+                        u.canonical_bag_permutations().is_some()
+                            || (required / 4 == 15 && u.fixed_draw_then_two_full_bags().is_some())
+                    })))
                 || self.compact_pc_proven_empty_family_depth().is_some()
                 || self.compact_pc_has_unqualified_capped_family()
             {

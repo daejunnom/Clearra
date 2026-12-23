@@ -4943,6 +4943,12 @@ impl GeometrySearch {
         if let Some(span) = family_span {
             span.finish(self.expanded_nodes as u64);
         }
+        if let Some(total) = self.candidate_family_count {
+            SearchStageSpan::count(
+                ExecutorSearchStage::WasmFamilyRaw,
+                u64::try_from(total).unwrap_or(u64::MAX),
+            );
+        }
         let balanced_workers = self
             .candidate_family_count
             .map_or(requested_workers, |count| {
@@ -5181,6 +5187,30 @@ impl GeometrySearch {
 
     pub const fn parallel_family_dispatch_bytes(&self) -> usize {
         self.parallel_family_dispatch_bytes
+    }
+
+    /// For one exact inventory, selected cells plus the chosen kinds
+    /// already identify each ordinary suffix in the residual memo. Avoid a
+    /// second global index over its nodes. Small component subgraphs may be
+    /// repeated and their internal node IDs can change, so the caller must
+    /// not require original traversal order, digest or witness evidence.
+    pub(super) fn omit_redundant_node_index(&mut self) {
+        if self.physical_prefix_mode() != PhysicalPrefixMode::SkipSubtrees {
+            return;
+        }
+        #[cfg(feature = "local-search-ab")]
+        if std::env::var("CLEARRA_AB_FAMILY_INDEX").as_deref() == Ok("1") {
+            return;
+        }
+        if let Some(compiler) = self.compiler.as_mut() {
+            if compiler.targets.len() == 1
+                && !compiler.resource_authoritative
+                && compiler.expanded_nodes == 0
+                && !compiler.residual_memo.insertion_disabled
+            {
+                compiler.family.disable_interning();
+            }
+        }
     }
 
     /// Set once before enumeration, after the caller has qualified the whole

@@ -25,11 +25,12 @@ impl TailUnion {
     pub(super) fn new(tables: &StandardBagRequestTables, count: usize) -> Self {
         let ends = tables.cursor_transitions.permutation_ends;
         let depth = tables.sequence_len;
-        // A standard repeating bag may be longer than the boundary
-        // bitmap. Only finite products encode explicit permutation ends.
+        // A repeating source has implicit resets at multiples of seven.
+        // A finite product instead encodes explicit permutation ends.
         let enabled = (8..=64).contains(&depth)
-            && ends >> (depth - 8) == 0x81
-            && tables.suffix_counts[usize::from(FULL_STANDARD_BAG)] == count as u128;
+            && (ends >> (depth - 8) == 0x81 || (ends == 0 && depth.is_multiple_of(7)))
+            && tables.suffix_counts[usize::from(tables.cursor_transitions.root.bag_remainder)]
+                == count as u128;
         #[cfg(feature = "local-search-ab")]
         let enabled = enabled && std::env::var_os("CLEARRA_AB_NO_TAIL_UNION").is_none();
         Self {
@@ -153,10 +154,7 @@ impl StandardBagCoverage {
         );
         self.accumulate_blocks(
             root,
-            SourceState {
-                depth: 0,
-                bag_remainder: FULL_STANDARD_BAG,
-            },
+            self.tables.cursor_transitions.root,
             0,
             limit,
             &mut sink,
@@ -195,10 +193,7 @@ impl StandardBagCoverage {
     }
 
     pub(super) fn accumulate_epoch(&mut self, root: u32) -> Result<usize, WasmExactSearchError> {
-        let source = SourceState {
-            depth: 0,
-            bag_remainder: FULL_STANDARD_BAG,
-        };
+        let source = self.tables.cursor_transitions.root;
         let limit = self.materialized_pattern_count;
         if self.use_tail_blocks() && self.prepare_tail_cache() {
             let mut words = core::mem::take(&mut self.global_words);

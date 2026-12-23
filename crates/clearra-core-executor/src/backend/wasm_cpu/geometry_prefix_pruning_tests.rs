@@ -82,6 +82,49 @@ fn collect(search: &mut GeometrySearch, catalog: &GeometryCatalog) -> Vec<(Recor
     panic!("finite geometry fixture must complete");
 }
 
+#[test]
+fn single_inventory_without_node_index_preserves_raw_weight_and_candidate_set() {
+    use clearra_supply::queue::fixed_sequence::FixedSequence;
+    let queue = FixedSequence::new(vec![PieceKind::O; 10]);
+    let problem = ProblemCompiler::compile_scenario_pc(
+        &PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(4, 0),
+            PcQueueInput::fixed_sequence(queue),
+            PieceWindow::new(10),
+        )
+        .with_allow_hold(false)
+        .with_exact_pieces(Some(10))
+        .with_count_policy(PcCountPolicy::CountUnique),
+    )
+    .unwrap();
+    let catalog = GeometryCatalog::compile(&problem).unwrap();
+    let universe = problem.piece_source().materialized_universe().unwrap();
+    let family = universe.packing_multiset_family_for_execution(
+        10,
+        problem.initial_hold(),
+        false,
+        super::super::packing_hold_projection(&problem),
+    );
+    let run = |omit| {
+        let mut search =
+            GeometrySearch::new(universe, &family, catalog.required_cells(), false).unwrap();
+        search.enable_physical_prefix_pruning(PhysicalPrefixMode::SkipSubtrees);
+        if omit {
+            search.omit_redundant_node_index();
+        }
+        let mut rows: Vec<_> = collect(&mut search, &catalog)
+            .into_iter()
+            .map(|(record, _)| record.3)
+            .collect();
+        rows.sort_unstable();
+        (search.candidate_family_count(), rows)
+    };
+    let reference = run(false);
+    assert_eq!(reference.0, Some(3_u128.pow(5)));
+    assert!(!reference.1.is_empty());
+    assert_eq!(run(true), reference);
+}
+
 fn full_negative(catalog: &GeometryCatalog, record: &Record) -> bool {
     let candidate = GeometryCandidate::from_rows(catalog, record.1, &record.3).unwrap();
     RealizationFeasibilityWorkspace::reference_relaxed_ilc_order_is_impossible(catalog, &candidate)
@@ -398,11 +441,15 @@ fn physical_prefix_parallel_seeds_preserve_ordinals_and_release_shared_counts() 
 }
 
 pub(in super::super) fn p1p7p7_problem() -> clearra_problem::SearchProblem {
+    full_bag_problem("P1P7P7")
+}
+
+fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
     use clearra_pc_graph::request::{
         PcExecutionPolicy, PcSolutionProbabilityPolicy, RequestedSearchBackend,
     };
     use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
-    let queue = QueuePatternExpression::parse("P1P7P7", 7 * 5040 * 5040).unwrap();
+    let queue = QueuePatternExpression::parse(expression, 7 * 5040 * 5040).unwrap();
     let query = PcScenarioQuery::new(
         PcScenarioBoard::standard_10(6, 0),
         PcQueueInput::pattern_expression(queue),
@@ -453,7 +500,12 @@ fn p1p7p7_completed_subtree_diagnostic() {
     };
     let verify = setting("CLEARRA_P1P7P7_VERIFY", 0);
     let cut_budget = setting("CLEARRA_P1P7P7_CUT_BUDGET", 128);
-    let problem = p1p7p7_problem();
+    let fixed = setting("CLEARRA_P1P7P7_FIXED_O", 0) != 0;
+    let problem = if fixed {
+        full_bag_problem("OP7P7")
+    } else {
+        p1p7p7_problem()
+    };
     let catalog = GeometryCatalog::compile(&problem).unwrap();
     let universe = problem.piece_source().materialized_universe().unwrap();
     let family = universe.packing_multiset_family_for_execution(
@@ -473,7 +525,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
             ),
     )
     .unwrap();
-    assert_eq!(targets.len(), 7);
+    assert_eq!(targets.len(), if fixed { 1 } else { 7 });
     let mut compiler = FamilyCompiler::new(catalog.required_cells(), targets.into());
     let depth = compiler.target_depth;
     assert_eq!(depth, 15);
