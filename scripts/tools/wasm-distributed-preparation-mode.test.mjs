@@ -27,7 +27,11 @@ test('ABI ready preparation bypasses serial replay and distributed workers', asy
   assert.deepEqual(calls, ['ready']);
 });
 
-test('unknown ABI distributed modes fail closed', () => {
+test('retired GPU and unknown ABI distributed modes fail closed', () => {
+  assert.throws(
+    () => decodeWasmDistributedPreparationMode(2),
+    /invalid Clearra WASM distributed mode 2/u,
+  );
   assert.throws(
     () => decodeWasmDistributedPreparationMode(4),
     /invalid Clearra WASM distributed mode 4/u,

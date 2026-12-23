@@ -5,10 +5,8 @@ param(
     [ValidateSet('srs-plus', 'srs')]
     [string]$Rule = 'srs-plus',
 
-    [ValidateSet('auto', 'cpu', 'gpu', 'hybrid')]
+    [ValidateSet('auto', 'cpu')]
     [string]$Backend = 'auto',
-
-    [string]$GpuDevice = 'auto',
 
     [ValidateSet('default', 'all', 'unique')]
     [string]$Count = 'default',
@@ -24,8 +22,6 @@ param(
     [switch]$NoFallback,
     [switch]$UseAllCpuThreads,
     [switch]$CpuWarmup,
-    [switch]$ListGpuDevices,
-    [switch]$PrewarmGpu,
     [switch]$SkipFumen,
     [switch]$ProfileStages,
     [switch]$VerboseLog,
@@ -50,6 +46,9 @@ if ($Workers -lt 1) {
     throw '-Workers must be at least 1.'
 }
 $logicalProcessors = [Math]::Max(1, [Environment]::ProcessorCount)
+if ($UseAllCpuThreads.IsPresent -and -not $PSBoundParameters.ContainsKey('Workers')) {
+    $Workers = $logicalProcessors
+}
 $defaultWorkerLimit = [Math]::Max(1, $logicalProcessors - 1)
 if ($Workers -gt $logicalProcessors) {
     throw "-Workers $Workers exceeds the hard limit of $logicalProcessors logical processors."
@@ -66,14 +65,9 @@ if ($MaxCandidates -lt 0 -or $MaxCandidates -gt 4294967294) {
 if ($MaxFrontierStates -lt 0 -or $MaxFrontierStates -gt 4294967294) {
     throw '-MaxFrontierStates must be 0 (memory-bounded auto) or between 1 and 4294967294.'
 }
-if ($GpuDevice -ne 'auto' -and $GpuDevice -notmatch '^\d+$') {
-    throw '-GpuDevice must be auto or a non-negative adapter index.'
-}
 if ($Engine -eq 'RustFamily' -and
-    ($Backend -in @('gpu', 'hybrid') -or $GpuDevice -ne 'auto' -or
-     $ListGpuDevices.IsPresent -or $PrewarmGpu.IsPresent -or $ProfileStages.IsPresent -or
-     -not [string]::IsNullOrWhiteSpace($SfinderOutputPath))) {
-    throw 'RustFamily export is CPU-only; use NativeCReference for GPU, stage profiling, or the legacy Sfinder comparison.'
+    ($ProfileStages.IsPresent -or -not [string]::IsNullOrWhiteSpace($SfinderOutputPath))) {
+    throw 'Stage profiling and Sfinder comparison require NativeCReference.'
 }
 
 $applicationControl = Get-ClearraApplicationControlStatus
@@ -146,7 +140,6 @@ $arguments.AddRange([string[]]@(
     '--scenario', $Scenario,
     '--rule', $Rule,
     '--backend', $Backend,
-    '--gpu-device', $GpuDevice,
     '--workers', $Workers.ToString(),
     '--output-dir', $resolvedOutput
 ))
@@ -181,12 +174,6 @@ if ($UseAllCpuThreads.IsPresent) {
 }
 if ($CpuWarmup.IsPresent) {
     $arguments.Add('--cpu-warmup')
-}
-if ($ListGpuDevices.IsPresent) {
-    $arguments.Add('--list-gpu-devices')
-}
-if ($PrewarmGpu.IsPresent) {
-    $arguments.Add('--prewarm-gpu')
 }
 if ($SkipFumen.IsPresent) {
     $arguments.Add('--skip-fumen')

@@ -1,10 +1,10 @@
 function Invoke-SecurityRegressionTestsContractValidation() {
 $requiredFiles = @(
         "core-c/tests/memory_tests.c",
+        "core-c/tests/gpu_worker_tests.c",
         "crates/clearra-core-ffi/src/buildup/build_variant_view.rs",
         "crates/clearra-core-ffi/src/buildup/build_variant_view_tests.rs",
         "crates/clearra-core-ffi/src/raw/native_slice.rs",
-        "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_contract_tests.rs",
         "crates/clearra-render/src/lib_tests.rs",
         "crates/clearra-render/src/skin/skin_manifest_validator.rs",
         "crates/clearra-gui-host/src/desktop_host/desktop_request_bridge.rs",
@@ -12,8 +12,6 @@ $requiredFiles = @(
         "packages/clearra-ui/src/lib/host/clearraDesktopHost.ts",
         "packages/clearra-ui/src/lib/stores/desktopJobStore.ts",
         "crates/clearra-wasm/src/lib_tests.rs",
-        "crates/clearra-webgpu/src/shader_contract.rs",
-        "crates/clearra-webgpu/src/shader_contract_tests.rs",
         "scripts/architecture/validate_host_runtime_contract.ps1",
         "scripts/clearra.ps1",
         "scripts/verify.ps1",
@@ -90,18 +88,14 @@ foreach ($requiredMarker in @(
             Add-ArchitectureError "Rust FFI native slice boundary must keep bounded copied-slice marker '$requiredMarker'"
         }
     }
-$gpuWorkerTests = Read-Text "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_contract_tests.rs"
+$gpuWorkerTests = Read-PhysicalText "core-c/tests/gpu_worker_tests.c"
 foreach ($requiredMarker in @(
-        "gpu_worker_missing_memory_ticket_rejected",
-        "gpu_worker_request_requires_memory_ticket",
-        "gpu_worker_result_requires_memory_ticket",
-        "gpu_unconfirmed_probability_rejected",
+        "gpu_worker_unavailable_result_is_not_exact",
         "gpu_worker_unconfirmed_result_cannot_source_exact_probability",
-        "GpuWorkerResultReducer::reduce",
-        "GpuWorkerReduction::PrefilterOnly"
+        "EXPECT_FALSE(result.can_source_exact_probability)"
     )) {
         if ($gpuWorkerTests.IndexOf($requiredMarker, [System.StringComparison]::Ordinal) -lt 0) {
-            Add-ArchitectureError "GPU worker tests must keep T5 security regression marker '$requiredMarker'"
+            Add-ArchitectureError "C worker fallback tests must preserve marker '$requiredMarker'"
         }
     }
 $renderTests = Read-PhysicalText "crates/clearra-render/src/lib_tests.rs"
@@ -179,21 +173,6 @@ foreach ($requiredMarker in @(
             Add-ArchitectureError "WASM command tests must keep T5 user shader rejection marker '$requiredMarker'"
         }
     }
-$webGpuShaderSurface = @(
-    Read-PhysicalText "crates/clearra-webgpu/src/shader_contract.rs"
-    Read-PhysicalText "crates/clearra-webgpu/src/shader_contract_tests.rs"
-) -join "`n"
-foreach ($requiredMarker in @(
-        "webgpu_user_shader_rejected",
-        "reject_user_provided_wgsl",
-        "E_WEBGPU_USER_PROVIDED_WGSL_REJECTED",
-        "embedded_reviewed",
-        "no_runtime_shader_injection"
-    )) {
-        if ($webGpuShaderSurface.IndexOf($requiredMarker, [System.StringComparison]::Ordinal) -lt 0) {
-            Add-ArchitectureError "WebGPU shader contract must keep T5 embedded-only marker '$requiredMarker'"
-        }
-    }
 $taskList = Read-Text "scripts/lib/architecture-validation-tasks.ps1"
 foreach ($requiredMarker in @(
         "T5 Security Regression Tests",
@@ -230,7 +209,6 @@ foreach ($requiredMarker in @(
         "T5 security regression tests",
         "memory_context_double_release_does_not_deref_freed_memory",
         "ffi_kick_evidence_count_exceeded_rejected_before_pointer_read",
-        "gpu_worker_missing_memory_ticket_rejected",
         "gpu_buffer_release_without_fence_rejected",
         "wasm_user_shader_rejected",
         "release acceptance cannot pass"

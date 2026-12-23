@@ -104,36 +104,6 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
         throw "typed assertion failed: field '$FieldName' reported inconsistent values '$($actualValues -join ', ')'"
     }
     return $actualValues[0]
-}function Test-ProductE2EGpuUnavailableReason([string]$Reason) {
-    return $Reason -in @(
-        "gpu_device_not_found",
-        "gpu_kernel_unavailable",
-        "gpu_binding_unavailable",
-        "gpu_backend_not_connected"
-    )
-}function Assert-ProductE2EJsonFieldGpuUnavailableReason(
-    [object]$Json,
-    [string]$FieldName
-) {
-    $values = New-Object System.Collections.Generic.List[object]
-    Add-ProductE2EJsonFieldValues $Json $FieldName $values
-    if ($values.Count -eq 0) {
-        throw "typed assertion failed: expected field '$FieldName' to exist"
-    }
-
-    $actualReasons = @(
-        $values.ToArray() |
-            ForEach-Object { ConvertTo-ProductE2ETypedScalar $_ } |
-            Sort-Object -Unique
-    )
-    $invalidReasons = @($actualReasons | Where-Object { -not (Test-ProductE2EGpuUnavailableReason $_) })
-    if ($invalidReasons.Count -gt 0) {
-        throw "typed assertion failed: field '$FieldName' reported unsupported GPU unavailable reason '$($invalidReasons -join ', ')'"
-    }
-    if ($actualReasons.Count -ne 1) {
-        throw "typed assertion failed: field '$FieldName' reported inconsistent GPU unavailable reasons '$($actualReasons -join ', ')'"
-    }
-    return $actualReasons[0]
 }function Assert-ProductE2EJsonFieldNoFallbackReason([object]$Json) {
     $values = New-Object System.Collections.Generic.List[object]
     Add-ProductE2EJsonFieldValues $Json "backend_fallback_reason" $values
@@ -149,10 +119,10 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
     if ($unexpected.Count -gt 0) {
         throw "typed assertion failed: no-fallback result reported reason '$($unexpected -join ', ')'"
     }
-}function Assert-ProductE2EMissingGpuDenial([string]$Output) {
+}function Assert-ProductE2EGpuDenial([string]$Output) {
     # The JSON-request error contract is stderr-only for unsupported requests.
-    if ($Output -cnotmatch '(?m)^error E_BACKEND_GPU_UNAVAILABLE\b[^\r\n]*\bgpu_device_not_found\b') {
-        throw "typed assertion failed: denied GPU fallback must report the missing device without exposing a CPU result"
+    if ($Output -cnotmatch '(?m)^error E_BACKEND_GPU_UNAVAILABLE\b') {
+        throw "typed assertion failed: denied GPU fallback must report GPU unavailability without exposing a CPU result"
     }
     if ($Output -match '(?im)^\s*\{|(?:backend_selected|actual_backend|selected_backend)["'']?\s*[:=]\s*["'']?(?:wasm-cpu|cpu)(?![\w-])') {
         throw "typed assertion failed: denied GPU fallback included a result or CPU selection"
@@ -235,91 +205,51 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
     if ($actual -ne $expectedScalar) {
         throw "typed assertion failed: backend_report.$FieldName expected '$expectedScalar' actual '$actual'"
     }
-}function Assert-ProductE2EBackendReportGpuUnavailableReason(
+}function Assert-ProductE2ECpuSelectionReport(
     [object]$Json,
-    [string]$FieldName
+    [ValidateSet("cpu", "hybrid")]
+    [string]$RequestedBackend = "cpu"
 ) {
-    $report = Get-ProductE2EBackendReport $Json
-    if (-not ($report.PSObject.Properties.Name -contains $FieldName)) {
-        throw "typed assertion failed: backend_report.$FieldName must be present"
-    }
-    $actual = ConvertTo-ProductE2ETypedScalar $report.$FieldName
-    if (-not (Test-ProductE2EGpuUnavailableReason $actual)) {
-        throw "typed assertion failed: backend_report.$FieldName reported unsupported GPU unavailable reason '$actual'"
-    }
-    return $actual
-}function Assert-ProductE2ECpuSelectionReport([object]$Json) {
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" "cpu"
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" $RequestedBackend
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_selected" "wasm-cpu"
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_fallback_used" "false"
-    Assert-ProductE2EBackendReportFieldEquals $Json "backend_requested" "cpu"
+    Assert-ProductE2EBackendReportFieldEquals $Json "backend_requested" $RequestedBackend
     Assert-ProductE2EBackendReportFieldEquals $Json "backend_selected" "wasm-cpu"
+    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_available" "false"
     Assert-ProductE2EBackendReportFieldEquals $Json "fallback_used" "false"
     Assert-ProductE2EBackendReportFieldEquals $Json "fallback_backend" "none"
     Assert-ProductE2EBackendReportFieldEquals $Json "backend_fallback_reason" $null
     Assert-ProductE2EJsonFieldNoFallbackReason $Json
-}function Assert-ProductE2EGpuCpuFallbackReport(
-    [object]$Json,
-    [string]$RequestedBackend = "gpu",
-    [switch]$MissingDevice
-) {
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" $RequestedBackend
+    if ($RequestedBackend -eq "hybrid") {
+        Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "cpu-selected"
+        Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_disabled_reason" "gpu_kernel_unavailable"
+        Assert-ProductE2EBackendReportFieldEquals $Json "gpu_disabled_reason" "gpu_kernel_unavailable"
+    } else {
+        Assert-ProductE2EBackendReportFieldEquals $Json "gpu_disabled_reason" "not_requested"
+        Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "not-requested"
+    }
+}
+function Assert-ProductE2EGpuCpuFallbackReport([object]$Json) {
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" "gpu"
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_selected" "wasm-cpu"
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_fallback_allowed" "true"
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_fallback_used" "true"
-    Assert-ProductE2EBackendReportFieldEquals $Json "backend_requested" $RequestedBackend
+    Assert-ProductE2EBackendReportFieldEquals $Json "backend_requested" "gpu"
     Assert-ProductE2EBackendReportFieldEquals $Json "backend_selected" "wasm-cpu"
     Assert-ProductE2EBackendReportFieldEquals $Json "gpu_available" "false"
     Assert-ProductE2EBackendReportFieldEquals $Json "gpu_trust_state" "fallback-used"
     Assert-ProductE2EBackendReportFieldEquals $Json "gpu_failure_class" "unavailable"
-    $disabledReason = Assert-ProductE2EBackendReportGpuUnavailableReason $Json "gpu_disabled_reason"
-    $recursiveDisabledReason = Assert-ProductE2EJsonFieldGpuUnavailableReason $Json "gpu_disabled_reason"
+    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_failure_stage" "capability-query"
     Assert-ProductE2EBackendReportFieldEquals $Json "fallback_used" "true"
     Assert-ProductE2EBackendReportFieldEquals $Json "fallback_backend" "wasm-cpu"
     Assert-ProductE2EBackendReportFieldEquals $Json "discarded_partial_gpu_result" "false"
-    $fallbackReason = Assert-ProductE2EBackendReportGpuUnavailableReason $Json "backend_fallback_reason"
-    $recursiveFallbackReason = Assert-ProductE2EJsonFieldGpuUnavailableReason $Json "backend_fallback_reason"
-    if ($fallbackReason -ne $disabledReason) {
-        throw "typed assertion failed: GPU disabled and fallback reasons must match"
+    Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "not-requested"
+    foreach ($field in @("backend_fallback_reason", "gpu_disabled_reason")) {
+        Assert-ProductE2EBackendReportFieldEquals $Json $field "gpu_kernel_unavailable"
+        Assert-ProductE2EJsonFieldUniqueEquals $Json $field "gpu_kernel_unavailable"
     }
-    if ($disabledReason -ne $recursiveDisabledReason) {
-        throw "typed assertion failed: GPU disabled reason must match every product layer"
-    }
-    if ($fallbackReason -ne $recursiveFallbackReason) {
-        throw "typed assertion failed: GPU fallback reason must match every product layer"
-    }
-    if ($MissingDevice.IsPresent) {
-        if ($disabledReason -cne "gpu_device_not_found") {
-            throw "typed assertion failed: explicit nonexistent adapter reported '$disabledReason'"
-        }
-        Assert-ProductE2EBackendReportFieldEquals $Json "gpu_failure_stage" "capability-query"
-    }
-    if ($RequestedBackend -eq "hybrid") {
-        Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "cpu-selected"
-        Assert-ProductE2EJsonFieldUniqueEquals $Json "hybrid_disabled_reason" $disabledReason
-    } else {
-        Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "not-requested"
-    }
-}function Assert-ProductE2EGpuSelectionReport([object]$Json, [string]$RequestedBackend) {
-    if ((Get-ProductE2EJsonFieldScalar $Json "backend_selected") -cne "webgpu") {
-        Assert-ProductE2EGpuCpuFallbackReport $Json $RequestedBackend
-        return
-    }
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" $RequestedBackend
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_fallback_used" "false"
-    Assert-ProductE2EBackendReportFieldEquals $Json "backend_requested" $RequestedBackend
-    Assert-ProductE2EBackendReportFieldEquals $Json "backend_selected" "webgpu"
-    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_available" "true"
-    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_trust_state" "gpu-computed-cpu-confirmed"
-    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_disabled_reason" $null
-    Assert-ProductE2EBackendReportFieldEquals $Json "gpu_failure_class" $null
-    Assert-ProductE2EBackendReportFieldEquals $Json "discarded_partial_gpu_result" "false"
-    Assert-ProductE2EBackendReportFieldEquals $Json "fallback_used" "false"
-    Assert-ProductE2EBackendReportFieldEquals $Json "fallback_backend" "none"
-    Assert-ProductE2EBackendReportFieldEquals $Json "backend_fallback_reason" $null
-    Assert-ProductE2EJsonFieldNoFallbackReason $Json
-    Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" $(if ($RequestedBackend -eq "hybrid") { "gpu-ready" } else { "not-requested" })
-}function Assert-ProductE2EU0BackendCapabilityReport(
+}
+function Assert-ProductE2EU0BackendCapabilityReport(
     [object]$CpuJson,
     [object]$GpuJson,
     [object]$HybridJson
@@ -329,12 +259,8 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
     }
 
     Assert-ProductE2ECpuSelectionReport $CpuJson
-    Assert-ProductE2EBackendReportFieldEquals $CpuJson "gpu_available" "false"
-    Assert-ProductE2EBackendReportFieldEquals $CpuJson "gpu_disabled_reason" "not_requested"
-    Assert-ProductE2EBackendReportFieldEquals $CpuJson "hybrid_status" "not-requested"
-
-    Assert-ProductE2EGpuSelectionReport $GpuJson "gpu"
-    Assert-ProductE2EGpuSelectionReport $HybridJson "hybrid"
+    Assert-ProductE2EGpuCpuFallbackReport $GpuJson
+    Assert-ProductE2ECpuSelectionReport $HybridJson "hybrid"
 }function Assert-ProductE2EFixtureForbidsAlgorithm(
     [object]$Fixture,
     [string]$AlgorithmName

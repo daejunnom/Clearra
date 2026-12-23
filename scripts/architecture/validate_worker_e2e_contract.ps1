@@ -60,7 +60,7 @@ foreach ($requiredMarker in @(
             "normalized_solution_set_hash",
             "actual_normalized_unique_solution_count",
             "actual_normalized_solution_set_hash",
-            "backend_cpu_gpu_hybrid_equivalence",
+            "Assert-WorkerE2EBackendEquivalence",
             "packing_candidate_is_solution=false",
             "coverage_row_created_after_buildup=true"
         )) {
@@ -137,8 +137,7 @@ foreach ($requiredPath in @(
             "crates/clearra-cli/src/fixture/pc_scenario_fixture_tests.rs",
             "crates/clearra-cli/src/fixture/pc_scenario_fixture.rs",
             "crates/clearra-invariant-tests/tests/external_pc_worker_contract.rs",
-            "crates/clearra-core-executor/tests/external_pc_backend_equivalence.rs",
-            "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_external_pc_contract_tests.rs"
+            "crates/clearra-core-executor/tests/external_pc_backend_equivalence.rs"
         )) {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $requiredPath))) {
             Add-ArchitectureError "WorkerE2E contract file is missing: $requiredPath"
@@ -350,9 +349,7 @@ foreach ($requiredMarker in @(
             "Assert-WorkerE2EBackendOutput",
             "Assert-WorkerE2EBackendEquivalence",
             "Assert-WorkerE2EBackendSolutionSetMatchesSource",
-            "Assert-WorkerE2EBackendGateIsNotSilentlyEnabled",
-            "Assert-WorkerE2EGpuUnavailableReason",
-            "Assert-WorkerE2EHybridUnavailableReason",
+            "Assert-WorkerE2EExecutableFixtureOracle",
             "Assert-WorkerE2ENoFallbackReason",
             "backend_fallback_reason",
             "actual_solution_set_contract",
@@ -361,11 +358,7 @@ foreach ($requiredMarker in @(
             "normalized_solution_set_hash",
             "actual_normalized_unique_solution_count",
             "actual_normalized_solution_set_hash",
-            "gpu_backend_not_connected",
-            "gpu_device_not_found",
             "gpu_kernel_unavailable",
-            "gpu_transient_before_commit",
-            "gpu_resource_incomplete",
             "cpu-selected"
         )) {
         if ($workerE2EBackendAssertions -notlike "*$requiredMarker*") {
@@ -433,19 +426,12 @@ foreach ($requiredMarker in @(
         }
     }
 foreach ($requiredMarker in @(
-            "pco_i_hold_worker_correctness_gate_is_metadata_only",
-            "pco_i_hold_source_labels_are_not_backend_oracle",
-            "pco_i_hold_cpu_gpu_hybrid_use_fumen_materialized_scenario",
-            "tsar_cannon_full_42_cpu_finds_42_unique_solutions",
-            "tsar_cannon_cpu_finds_42_actual_unique_solutions",
-            "tsar_solver_solution_set_hash_matches_full_42_fumen",
-            "tsar_cannon_full_42_gpu_request_falls_back_to_cpu_unique_set",
-            "tsar_cannon_gpu_fallback_matches_cpu_actual_solution_set",
-            "tsar_cannon_full_42_hybrid_matches_cpu_unique_set",
-            "tsar_cannon_hybrid_matches_cpu_actual_solution_set",
-            "tsar_cannon_gpu_unavailable_without_fallback",
-            "tsar_cannon_gpu_request_does_not_fallback_in_acceptance_mode",
-            "tsar_cannon_memory_leak_report_clean",
+            "pco_i_hold_cpu_matches_full_63_solution_set",
+            "tsar_cannon_cpu_matches_full_42_solution_set",
+            "tsar_gpu_request_matches_the_cpu_solution_set_with_trust_or_fallback",
+            "tsar_hybrid_request_matches_the_cpu_solution_set_with_trust_or_fallback",
+            "tsar_gpu_unavailable_without_fallback_returns_error",
+            "tsar_backend_runs_release_native_memory",
             "assert_equivalent_result_contract",
             "assert_matches_source_solution_set",
             "final_board_empty",
@@ -483,12 +469,6 @@ foreach ($forbiddenMarker in @(
 foreach ($requiredMarker in @(
             "ConvertTo-WorkerE2EFixtureMarkerText",
             "Assert-WorkerE2ETypedGoldenAssertions",
-            "backend_cpu_status=success",
-            "backend_gpu_assisted_status=success",
-            "backend_hybrid_status=success",
-            "gpu_result_cpu_confirmed=true",
-            "gpu_cpu_reference_match=true",
-            "gpu_assisted_buildup_reached=true",
             "unique_solution_count=",
             "minimal_solve_set_is_metadata_only=",
             "source_solution_label_count_min",
@@ -606,7 +586,6 @@ $fumenHarness = Read-Text "crates/clearra-fumen/src/codec/fumen_like_reader.rs"
 $fumenNormalizer = Read-Text "crates/clearra-fumen/src/normalize/fumen_normalizer.rs"
 $fumenSolutionKey = Read-Text "crates/clearra-fumen/src/normalize/normalized_solution_key.rs"
 $workerE2EFumenNormalize = Read-Text "scripts/lib/worker-e2e-fumen-normalize.ps1"
-$gpuHarness = Read-Text "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_external_pc_contract_tests.rs"
 foreach ($requiredMarker in @(
             "pco_external_pc_fumen_files_decode_as_contract_payloads",
             "tsar_external_pc_fumen_contract_pins_full_42_metadata"
@@ -683,15 +662,6 @@ foreach ($requiredMarker in @(
         )) {
         if ($workerE2EFumenNormalize -notlike "*$requiredMarker*") {
             Add-ArchitectureError "WorkerE2E fumen normalizer must enforce normalize report marker '$requiredMarker'"
-        }
-    }
-foreach ($requiredMarker in @(
-            "worker_external_pc_gpu_descriptor_uses_piece_source_and_multiset",
-            "pco_worker_external_pc_fixture_declares_human_verified_backend_contract",
-            "tsar_worker_external_pc_fixture_uses_full_42_unique_set_contract"
-        )) {
-        if ($gpuHarness -notlike "*$requiredMarker*") {
-            Add-ArchitectureError "GPU worker unit tests must enforce WorkerE2E marker '$requiredMarker' without adding a new integration test executable"
         }
     }
 }

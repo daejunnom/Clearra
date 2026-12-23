@@ -289,7 +289,7 @@ blocked on a host that cannot execute its required native surfaces.
 
 The execution choice is inherited by child scripts through
 `CLEARRA_EXECUTION_SURFACE`. Direct process scripts such as UX, product E2E,
-desktop, worker, WASM, WebGPU, and targeted Rust tests reject an absent Trusted
+desktop, worker, WASM, and targeted Rust tests reject an absent Trusted
 surface. The shared native runner also guards `cargo test`, `cargo run`, and
 rooted generated `.exe` launches as defense in depth.
 
@@ -408,10 +408,12 @@ JSON and text goldens remain separate.
 Release evidence includes
 `memory_context_double_release_does_not_deref_freed_memory`,
 `ffi_kick_evidence_count_exceeded_rejected_before_pointer_read`,
-`gpu_worker_missing_memory_ticket_rejected`,
-`gpu_buffer_release_without_fence_rejected`,
-`gpu_unconfirmed_probability_rejected`, `runtime_raw_svg_rejected`,
-`gui_subprocess_forbidden`, and `wasm_user_shader_rejected`.
+`runtime_raw_svg_rejected`, `gui_subprocess_forbidden`, and
+`wasm_user_shader_rejected`. The C reference harness also runs
+`gpu_worker_unavailable_result_is_not_exact`,
+`gpu_buffer_release_without_fence_rejected`, and
+`gpu_worker_unconfirmed_result_cannot_source_exact_probability` to check the
+disabled worker and transfer buffer contracts.
 
 ### T6 MVP2 Acceptance Tests
 
@@ -428,8 +430,8 @@ The X10 MVP2 Acceptance Gate runs MVP1 ProductE2E first and enforces
 `mvp2_acceptance_runs_mvp1_product_e2e_first`, `mvp2_exact_claims_guarded`,
 `mvp2_scoring_basic_approximation_disclosed`,
 `mvp2_renderer_exact_only_when_supported`, and
-`mvp2_gpu_fallback_reason_visible`. MVP2 feature failure must not break MVP1
-pc/path/percent.
+`mvp2_gpu_fallback_reason_visible`. The fallback check covers diagnostics
+for legacy requests. MVP2 feature failure must not break MVP1 pc/path/percent.
 
 ### T7 MVP3 Acceptance Tests
 

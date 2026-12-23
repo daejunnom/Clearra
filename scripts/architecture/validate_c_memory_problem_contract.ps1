@@ -236,7 +236,7 @@ foreach ($requiredMarker in @("M2 C Memory Scope", "scope-based pseudo-GC", "Sea
         }
     }
 $memoryLifecycleDoc = Read-Text "docs/memory-lifecycle.md"
-foreach ($requiredMarker in @("GPU Worker v0.1", "GpuMemoryTicket", "GpuWorkerResult", "memory_ticket_id", "fence_epoch", "release queue", "GpuTransferScope", "ContractCoreContext", "borrowed native views escaping")) {
+foreach ($requiredMarker in @("ClearraGpuWorkerRequest", "ClearraGpuWorkerResult", "memory_ticket_id", "fence_epoch", "release queue", "GpuTransferScope", "ContractCoreContext", "borrowed native views escaping")) {
         if ($memoryLifecycleDoc -notlike "*$requiredMarker*") {
             Add-ArchitectureError "docs/memory-lifecycle.md must document memory lifecycle marker '$requiredMarker'"
         }

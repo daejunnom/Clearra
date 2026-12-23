@@ -22,8 +22,9 @@ change requested result meaning, including exactness and resource outcomes.
   replay and postprocess own interpretation and presentation of physical evidence.
 - `clearra-core-ffi` owns native ABI representation, status mapping and lifetime
   adapters, not the Rust rule or replay identity. The native C implementation
-  owns its current board/search/GPU and memory operations while the corresponding
-  native feature routes to it. Test-only references do not become product owners.
+  retains C Geometry Skeleton Exact Cover and C BuildUp BFS for reference and
+  diagnostic use. GPU capability and lifetime declarations remain in the C ABI.
+  The CPU product has no GPU execution dependency.
 
 The [operation, equivalence and ABI contract](research/v090-ownership-and-abi-contract.md)
 indexes the actual owners, per-operation key and lifetime, and conditions for
@@ -44,7 +45,6 @@ retiring a C implementation without changing the product or external ABI.
 - `clearra-postprocess -> clearra-replay`
 - `clearra-postprocess -> clearra-spin`
 - `clearra-postprocess -> clearra-scoring`
-- `clearra-postprocess-gpu -> clearra-postprocess`
 - `clearra-output -> clearra-replay`
 - `clearra-output -> clearra-fumen`
 - `clearra-output -> clearra-render`
@@ -59,8 +59,6 @@ retiring a C implementation without changing the product or external ABI.
 - `clearra-spin -> clearra-scoring`
 - `clearra-scoring -> core-c raw binding`
 - `clearra-postprocess -> clearra-core-executor`
-- `clearra-postprocess-gpu -> clearra-core-executor`
-- `clearra-postprocess-gpu -> clearra-core-ffi`
 - `clearra-render -> clearra-core-executor`
 - `clearra-fumen -> clearra-core-executor`
 - `clearra-core-executor -> clearra-render`

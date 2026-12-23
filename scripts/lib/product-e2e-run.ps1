@@ -73,7 +73,7 @@ function Invoke-ProductE2EClearra {
             }
             $cargoArgs = @(
                 "run", "--quiet", "--locked", "--release", "-p", "clearra-cli",
-                "--features", "wasm-cpu-runtime,webgpu-search", "--bin", "clearra", "--"
+                "--features", "wasm-cpu-runtime", "--bin", "clearra", "--"
             ) + $CommandArgs
             try {
                 $nativeResult = Invoke-NativeWithProgress `
@@ -239,9 +239,8 @@ function Get-ProductE2EOpeningSearchArgs([string]$Backend) {
     return $commandArgs
 }
 
-function Get-ProductE2EMissingAdapterArgs([switch]$DenyFallback) {
-    # The maximum representable device index is intentionally absent on the
-    # product runners. Supplying it tests adapter selection, not compile flags.
+function Get-ProductE2EIndexedGpuArgs([switch]$DenyFallback) {
+    # The legacy index option must preserve the CPU-only fallback policy.
     $commandArgs = @(Get-ProductE2EOpeningSearchArgs "gpu")
     $commandArgs[-1] = if ($DenyFallback.IsPresent) { "--no-backend-fallback" } else { "--allow-backend-fallback" }
     return $commandArgs + @("--gpu-device", "255")
@@ -367,8 +366,8 @@ function Invoke-ProductE2EBackendEquivalenceCase(
             }
 
             Assert-ProductE2ECpuSelectionReport $json["cpu"]
-            Assert-ProductE2EGpuSelectionReport $json["gpu"] "gpu"
-            Assert-ProductE2EGpuSelectionReport $json["hybrid"] "hybrid"
+            Assert-ProductE2EGpuCpuFallbackReport $json["gpu"]
+            Assert-ProductE2ECpuSelectionReport $json["hybrid"] "hybrid"
         } catch {
             $status = "failed"
             $errorMessage = New-ProductE2EFailureMessage `
@@ -423,7 +422,7 @@ function Invoke-ProductE2EGpuNoFallbackUnavailableCase {
         $started = Get-Date
         $status = "passed"
         $errorMessage = $null
-        $commandArgs = @(Get-ProductE2EMissingAdapterArgs -DenyFallback)
+        $commandArgs = @(Get-ProductE2EIndexedGpuArgs -DenyFallback)
         $result = $null
 
         try {
@@ -431,7 +430,7 @@ function Invoke-ProductE2EGpuNoFallbackUnavailableCase {
             if ($result.ExitCode -ne 3) {
                 throw "expected exit 3 but got $($result.ExitCode)"
             }
-            Assert-ProductE2EMissingGpuDenial $result.Output
+            Assert-ProductE2EGpuDenial $result.Output
         } catch {
             $status = "failed"
             $errorMessage = New-ProductE2EFailureMessage `
@@ -465,7 +464,7 @@ function Invoke-ProductE2EGpuAllowFallbackReasonCase {
         $started = Get-Date
         $status = "passed"
         $errorMessage = $null
-        $commandArgs = @(Get-ProductE2EMissingAdapterArgs)
+        $commandArgs = @(Get-ProductE2EIndexedGpuArgs)
         $result = $null
 
         try {
@@ -476,7 +475,7 @@ function Invoke-ProductE2EGpuAllowFallbackReasonCase {
                 throw "expected exit 0 but got $($result.ExitCode)"
             }
             $json = ConvertFrom-ProductE2EJsonOutput $result.Output
-            Assert-ProductE2EGpuCpuFallbackReport $json -MissingDevice
+            Assert-ProductE2EGpuCpuFallbackReport $json
             $cpu = Invoke-ProductE2EClearra `
                 -CommandArgs @(Get-ProductE2EOpeningSearchArgs "cpu") `
                 -ReuseExactReadOnlyProbe
@@ -521,7 +520,7 @@ function Invoke-ProductE2EGpuBackendTrustStateCase {
         $started = Get-Date
         $status = "passed"
         $errorMessage = $null
-        $commandArgs = @(Get-ProductE2EMissingAdapterArgs)
+        $commandArgs = @(Get-ProductE2EIndexedGpuArgs)
         $result = $null
 
         try {
@@ -532,7 +531,7 @@ function Invoke-ProductE2EGpuBackendTrustStateCase {
                 throw "expected exit 0 but got $($result.ExitCode)"
             }
             $json = ConvertFrom-ProductE2EJsonOutput $result.Output
-            Assert-ProductE2EGpuCpuFallbackReport $json -MissingDevice
+            Assert-ProductE2EGpuCpuFallbackReport $json
         } catch {
             $status = "failed"
             $errorMessage = New-ProductE2EFailureMessage `

@@ -41,17 +41,13 @@ export const HOST_CAPABILITY_SNAPSHOT_CONTEXT = Symbol.for(
   '@clearra/ui/host-capability-snapshot'
 );
 
-export const DEFAULT_RUNTIME_WARMUP_POLICY: RuntimeWarmupPolicy = Object.freeze({
-  backend: 'auto',
-  cpuWarmup: true,
-  gpuWarmup: true
-});
-
 export const CPU_ONLY_RUNTIME_WARMUP_POLICY: RuntimeWarmupPolicy = Object.freeze({
   backend: 'cpu',
   cpuWarmup: true,
   gpuWarmup: false
 });
+
+export const DEFAULT_RUNTIME_WARMUP_POLICY = CPU_ONLY_RUNTIME_WARMUP_POLICY;
 
 // Serial browser products still warm the root WASM, but do not speculate on
 // verifier workers. Distributed plans initialize those workers on demand.
@@ -73,7 +69,6 @@ type BrowserCapabilityHost = {
   navigator?: {
     hardwareConcurrency?: number;
     deviceMemory?: number;
-    gpu?: unknown;
   };
   crossOriginIsolated?: boolean;
   crypto?: {
@@ -113,7 +108,8 @@ export function createHostCapabilitySnapshot(
     automaticWorkerCap: Math.max(1, reportedLogicalProcessors - 1),
     reportedDeviceMemoryGiB,
     wasmTransferByteCap: wasmTransferByteCap(reportedDeviceMemoryGiB),
-    webGpuAvailable: input.webGpuAvailable === true,
+    // Keep the v1 snapshot shape for older workers. The engine supports CPU only.
+    webGpuAvailable: false,
     crossOriginIsolated: input.crossOriginIsolated === true
   });
 }
@@ -129,7 +125,6 @@ export function sharedBrowserHostCapabilitySnapshot(
     source: host.navigator ? 'browser-main' : 'conservative-fallback',
     reportedLogicalProcessors: host.navigator?.hardwareConcurrency,
     reportedDeviceMemoryGiB: host.navigator?.deviceMemory,
-    webGpuAvailable: Boolean(host.navigator && 'gpu' in host.navigator),
     crossOriginIsolated: host.crossOriginIsolated === true
   });
   return sharedBrowserSnapshot;
@@ -180,9 +175,9 @@ export function normalizeRuntimeWarmupPolicy(
   policy: RuntimeWarmupPolicy = DEFAULT_RUNTIME_WARMUP_POLICY
 ): RuntimeWarmupPolicy {
   return Object.freeze({
-    backend: policy.backend,
+    backend: 'cpu',
     cpuWarmup: policy.cpuWarmup === true,
-    gpuWarmup: policy.backend !== 'cpu' && policy.gpuWarmup === true,
+    gpuWarmup: false,
     ...(policy.verifierWarmup === false ? { verifierWarmup: false as const } : {})
   });
 }

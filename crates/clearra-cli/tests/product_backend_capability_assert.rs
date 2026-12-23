@@ -18,7 +18,6 @@ pub(super) fn assert_cpu_route(value: &Value) {
     assert_eq!(backend["backend_fallback_reason"], Value::Null);
 }
 
-#[cfg(not(feature = "webgpu-search"))]
 pub(super) fn assert_unavailable_gpu_fallback(value: &Value) {
     let backend = report(value);
     assert_eq!(backend["backend_requested"], "gpu");
@@ -34,7 +33,6 @@ pub(super) fn assert_unavailable_gpu_fallback(value: &Value) {
     assert_eq!(backend["gpu_trust_state"], "fallback-used");
 }
 
-#[cfg(not(feature = "webgpu-search"))]
 pub(super) fn assert_cpu_selected_hybrid(value: &Value) {
     let backend = report(value);
     assert_eq!(backend["backend_requested"], "hybrid");

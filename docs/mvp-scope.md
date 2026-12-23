@@ -67,6 +67,10 @@ Required capability ids:
 - `GpuPackingStrengthening`
 - `HybridScheduler`
 
+The registry retains `GpuPackingStrengthening` and `HybridScheduler` as
+`Unsupported` for compatibility. Their diagnostic reasons are
+`gpu_packing_not_connected` and `hybrid_scheduler_not_connected`, respectively.
+
 Required markers:
 
 - `mvp2_capability_report_lists_all_mvp2_features`
@@ -82,11 +86,10 @@ Forbidden claims:
 ## Security And Capability Honesty
 
 `docs/security-fix-map.md` is release blocking for MVP work that touches C
-memory, Rust FFI, GPU worker results, renderer assets, GUI execution, or future
-Web/WASM entrypoints. MVP 밖 기능은 동작하는 것처럼 보이면 안 된다: GPU
-fallback/trust state, renderer skeleton state, GUI execution mode, capacity
-truncation, and memory leak status must be visible through diagnostics or
-capability reports.
+memory, Rust FFI, renderer assets, GUI execution, or Web/WASM entrypoints.
+Diagnostics and capability reports must expose unsupported backend requests,
+any permitted CPU fallback, renderer availability, GUI execution mode,
+capacity truncation, and memory leak status.
 
 Required MVP security markers:
 
@@ -315,13 +318,14 @@ G8 markers: `custom_rule_editor_schema_validates`,
 
 G9 generic GPU / GPU BuildUp:
 
-- Default capability is `Unsupported` with
-  `generic_gpu_descriptor_not_connected`.
-- Generic descriptor and GPU BuildUp subset types are absent from the default C
-  ABI, Rust FFI, and WebGPU package.
-- A future runtime must be a default-off package with its own exactness and CPU
-  confirmation gate. It may not fall back to the standard descriptor or
-  truncate custom board masks.
+- The capability registry reports `GenericGpuDescriptor` and
+  `GpuBuildUpExpansion` as `Unsupported`, with reasons
+  `generic_gpu_descriptor_not_connected` and
+  `gpu_buildup_expansion_forbidden_until_exact_confirmed`, respectively.
+- Neither ID enables an execution path. Requests must preserve custom board
+  masks and cannot silently switch to the standard descriptor.
+- Any future runtime requires a separate package disabled by default, with
+  independent exactness checks and CPU confirmation.
 
 G10 custom skin / theme editor:
 
@@ -368,8 +372,8 @@ G11 MVP3 acceptance gate:
   not invalidate MVP2 guarded exactness and preview claims.
 - The MVP3 gate includes custom piece schema tests, mixed bag schema tests,
   Board128/Wide descriptor tests, area multiset feasibility tests, DLX tests,
-  custom rule editor validation tests, generic GPU descriptor tests, and
-  unsupported runtime guard tests.
+  custom rule editor validation tests, and unsupported runtime guard tests
+  including the generic GPU capability check.
 - Generic operation, generic BuildUp, and custom skin/theme checks are also
   included because they are part of the current MVP3 guard surface.
 - `standard_fast_path_unchanged_under_mvp3`,

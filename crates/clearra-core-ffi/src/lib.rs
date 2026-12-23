@@ -40,11 +40,6 @@ pub use buildup::{
     C_COVERAGE_ROW_KIND_BUILD, C_SCORE_MATRIX_CAPACITY_EXCEEDED, C_SPIN_COVERAGE_CAPACITY_EXCEEDED,
 };
 pub use core_rows::{CBuildUpResult, CCoverageRow};
-#[cfg(feature = "experimental-native-gpu")]
-pub use gpu::{
-    CGpuPackingBatchDescriptorDebugSnapshot, CGpuPackingBatchDescriptorView,
-    CGpuPackingBatchDescriptorViewError, CGpuPieceMultisetWindow, CGpuWorkerRequestView,
-};
 pub use gpu::{
     NativeGpuCapabilityQuery, NativeGpuCapabilityQueryError, NativeGpuSearchCapability,
     NativeGpuUnavailableReason,

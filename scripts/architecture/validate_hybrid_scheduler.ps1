@@ -24,8 +24,8 @@ function Invoke-HybridSchedulerValidation() {
     }
 
     $cScheduler = @(
-        Read-Text 'core-c/src/scheduler/hybrid_scheduler.c'
-        Read-Text 'core-c/src/scheduler/hybrid_backpressure.c'
+        Read-Text 'core-c/tests/hybrid_support/hybrid_scheduler.c'
+        Read-Text 'core-c/tests/hybrid_support/hybrid_backpressure.c'
         Read-Text 'core-c/src/scheduler/gpu_worker_scheduler_bridge.c'
     ) -join "`n"
     foreach ($required in @(

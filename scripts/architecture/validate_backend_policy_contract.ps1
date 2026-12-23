@@ -12,7 +12,7 @@ foreach ($requiredMarker in @(
             "with_max_candidates",
             "with_max_patterns",
             "requires_gpu",
-            "is_frontier_family"
+            "allow_backend_fallback"
         )) {
         if ($executionPolicy -notlike "*$requiredMarker*") {
             Add-ArchitectureError "M19 PcExecutionPolicy must own backend policy/budget marker '$requiredMarker'"
@@ -20,8 +20,7 @@ foreach ($requiredMarker in @(
     }
 $cliParser = Read-Text "crates/clearra-cli/src/args/cli_parser.rs"
 foreach ($requiredMarker in @(
-            "--backend auto|cpu|gpu|hybrid",
-            "--gpu-device auto|N",
+            "--backend auto|cpu",
             "--allow-backend-fallback",
             "--no-backend-fallback",
             "--max-candidates N",
@@ -84,7 +83,7 @@ $nativeCapabilityQuery = Read-Text "crates/clearra-core-ffi/src/gpu/native_searc
 $nativeCapabilityBinding = Read-Text "crates/clearra-core-ffi/src/raw/bindings.rs"
 $nativeCapabilityImplementation = Read-Text "core-c/src/gpu/gpu_capability.c"
 $gpuFailureStateMachine = Read-Text "crates/clearra-core-executor/src/backend/gpu_execution_failure.rs"
-$gpuFailureBehavior = Read-Text "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_contract_behavior/trust_fallback.rs"
+$gpuFailureBehavior = Read-Text "crates/clearra-core-executor/tests/external_pc_backend_equivalence.rs"
 $backendRuntimeSurface = @(
     $backendSelector
     $backendSelectorTests
@@ -106,7 +105,7 @@ foreach ($requiredMarker in @(
             "GpuKernelUnavailable",
             "max_candidates",
             "gpu_available_selects_gpu",
-            "auto_prefers_exact_connected_gpu_without_hardware_assumptions",
+            "auto_selects_geometry_exact_cover_without_fallback",
             "gpu_device_not_found_falls_back_to_cpu_with_reason",
             "gpu_kernel_unavailable_falls_back_to_cpu_with_reason",
             "no_backend_fallback_returns_error"
@@ -128,8 +127,8 @@ foreach ($requiredMarker in @(
         "FatalInternal",
         "discarded_partial_gpu_result",
         "CpuRerunAfterIncomplete",
-        "gpu_backend_no_fallback_returns_error",
-        "gpu_worker_fallback_result_carries_reason"
+        "tsar_gpu_unavailable_without_fallback_returns_error",
+        "tsar_gpu_request_matches_the_cpu_solution_set_with_trust_or_fallback"
     )) {
     if ("$gpuFailureStateMachine`n$gpuFailureBehavior" -notlike "*$requiredMarker*") {
         Add-ArchitectureError "GPU runtime failure/fallback state machine must own marker '$requiredMarker'"
@@ -206,21 +205,20 @@ foreach ($requiredMarker in @(
             "--allow-backend-fallback",
             "--max-candidates",
             "--max-patterns",
-            '\"backend_requested\":\"gpu\"',
-            '\"backend_selected\":\"cpu\"',
-            '\"backend_fallback_reason\":\"gpu_kernel_unavailable\"',
-            "expected_candidate_backend",
-            "expected_buildup_backend",
-            "expected_native_c_core_executed_json"
+            'summary["backend_requested"], "gpu"',
+            'summary["backend_selected"], "wasm-cpu"',
+            'summary["backend_fallback_reason"], "gpu_kernel_unavailable"',
+            "assert_rust_cpu",
+            "E_BACKEND_GPU_UNAVAILABLE"
         )) {
-        if ($processE2E -notlike "*$requiredMarker*") {
+        if (-not $processE2E.Contains($requiredMarker)) {
             Add-ArchitectureError "M19 process E2E must verify backend policy/fallback output marker '$requiredMarker'"
         }
     }
 $architectureDoc = Read-Text "docs/architecture.md"
 foreach ($requiredMarker in @(
             "M19 Backend Policy and Fallback",
-            "auto|cpu|gpu|hybrid",
+            "auto|cpu",
             "backend_requested",
             "backend_selected",
             "backend_fallback_reason",
@@ -258,7 +256,7 @@ foreach ($requiredMarker in @(
         'if ($MaxFrontierStates -gt 0)',
         'memory-bounded auto'
     )) {
-    if ($artifactScript -notlike "*$requiredMarker*") {
+    if (-not $artifactScript.Contains($requiredMarker)) {
         Add-ArchitectureError "PC artifact PowerShell surface must preserve demand-grown auto limit marker '$requiredMarker'"
     }
 }

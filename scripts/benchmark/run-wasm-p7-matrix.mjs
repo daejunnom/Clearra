@@ -40,10 +40,8 @@ const problems = [
   }
 ];
 const modes = [
-  { name: 'cpu-1', backend: 'cpu', workers: 1, multi: false },
-  { name: 'cpu-multi', backend: 'cpu', workers, multi: true },
-  { name: 'gpu-1', backend: 'gpu', workers: 1, multi: false },
-  { name: 'gpu-multi', backend: 'gpu', workers, multi: true }
+  { name: 'cpu-1', workers: 1, multi: false },
+  { name: 'cpu-multi', workers, multi: true }
 ];
 const surfaces = ['local', 'browser'];
 
@@ -63,7 +61,7 @@ const metadata = {
 fs.writeFileSync(resolve(reportRoot, 'metadata.json'), JSON.stringify(metadata, null, 2));
 
 const runsPath = resolve(reportRoot, 'runs.ndjson');
-const runs = readExistingRuns(runsPath);
+const runs = readExistingRuns(runsPath).filter(run => modes.some(mode => mode.name === run.mode));
 const completedRuns = new Set(runs.map(runKey));
 for (const problem of problems) {
   for (const surface of surfaces) {
@@ -81,7 +79,7 @@ for (const problem of problems) {
         const stderrPath = resolve(reportRoot, `${label}.stderr.txt`);
         const raw = await execute(surface, mode, command, rawPath, stderrPath);
         const run = normalize(raw, { problem, surface, mode, repetition, command, rawPath });
-        validate(run, problem, surface, mode);
+        validate(run, problem, mode);
         runs.push(run);
         fs.appendFileSync(runsPath, `${JSON.stringify(run)}\n`);
         completedRuns.add(key);
@@ -99,8 +97,6 @@ fs.writeFileSync(resolve(reportRoot, 'summary.csv'), toCsv(runs));
 console.log(JSON.stringify(report, null, 2));
 
 function commandFor(problem, mode) {
-  const warmup = mode.backend === 'gpu' ? '--gpu-warmup' : '--cpu-warmup';
-  const fallback = mode.backend === 'gpu' ? '--no-backend-fallback' : '';
   return [
     'clearra pc',
     '--lines 4',
@@ -109,10 +105,9 @@ function commandFor(problem, mode) {
     `--workers ${mode.workers}`,
     '--max-patterns 5040',
     '--max-candidates 100000000',
-    `--backend ${mode.backend}`,
-    warmup,
-    fallback
-  ].filter(Boolean).join(' ');
+    '--backend cpu',
+    '--cpu-warmup'
+  ].join(' ');
 }
 
 async function execute(surface, mode, command, rawPath, stderrPath) {
@@ -155,7 +150,6 @@ function normalize(raw, context) {
   const search = direct ?? event?.search_report ?? null;
   const response = event?.response ?? null;
   const backendReport = response?.backend_report ?? null;
-  const webgpu = event?.webgpu_backend ?? null;
   return {
     problem: context.problem.name,
     surface: context.surface,
@@ -172,10 +166,7 @@ function normalize(raw, context) {
     actual_backend: search?.backend_selected ?? backendReport?.backend_selected ?? null,
     workers_used: search?.workers_used ?? null,
     cpu_parallel_execution: search?.cpu_parallel_execution ?? null,
-    fallback_used: backendReport?.fallback_used ?? webgpu?.fallback_used ?? false,
-    gpu_trust_state: webgpu?.gpu_trust_state ?? null,
-    gpu_warmup_performed: webgpu?.gpu_warmup_performed ?? null,
-    gpu_session_reused: webgpu?.gpu_session_reused ?? null,
+    fallback_used: backendReport?.fallback_used ?? false,
     supply_window_resolution: search?.supply_window_resolution ?? null,
     projects_unplaced_lookahead: search?.projects_unplaced_lookahead ?? null,
     source_sequence_length: search?.source_sequence_length ?? null,
@@ -186,22 +177,11 @@ function normalize(raw, context) {
     resource_truncated: search?.resource_truncated ?? null,
     peak_cpu_bytes: search?.peak_cpu_bytes ?? null,
     searched_nodes: search?.searched_nodes ?? null,
-    peak_frontier_states: search?.peak_frontier_states ?? null,
-    local_gpu_capability_unavailable:
-      context.surface === 'local' &&
-      context.mode.backend === 'gpu' &&
-      (direct?.status ?? response?.status) === 'unsupported'
+    peak_frontier_states: search?.peak_frontier_states ?? null
   };
 }
 
-function validate(run, problem, surface, mode) {
-  if (run.local_gpu_capability_unavailable) {
-    const explicit = run.diagnostics.some(
-      (diagnostic) => diagnostic.code === 'E_PRODUCT_RUNTIME_UNSUPPORTED'
-    );
-    if (!explicit) throw new Error(`${run.problem}/${run.mode}: local GPU failure was not explicit`);
-    return;
-  }
+function validate(run, problem, mode) {
   requireEqual(run.status, 'success', run, 'status');
   requireEqual(run.solution_count, problem.expectedCount, run, 'solution_count');
   requireEqual(run.solution_hash, problem.expectedHash, run, 'solution_hash');
@@ -220,15 +200,10 @@ function validate(run, problem, surface, mode) {
     run,
     'projects_unplaced_lookahead'
   );
-  requireEqual(run.actual_backend, mode.backend === 'gpu' ? 'webgpu' : 'wasm-cpu', run, 'actual_backend');
+  requireEqual(run.actual_backend, 'wasm-cpu', run, 'actual_backend');
   requireEqual(run.fallback_used, false, run, 'fallback_used');
   requireEqual(run.workers_used, mode.workers, run, 'workers_used');
   requireEqual(run.cpu_parallel_execution, mode.multi, run, 'cpu_parallel_execution');
-  if (surface === 'browser' && mode.backend === 'gpu') {
-    if (!String(run.gpu_trust_state).startsWith('Trusted')) {
-      throw new Error(`${run.problem}/${run.mode}: untrusted GPU result ${run.gpu_trust_state}`);
-    }
-  }
 }
 
 function requireEqual(actual, expected, run, field) {
@@ -249,7 +224,6 @@ function aggregateRuns(runs) {
   }
   return [...groups.entries()].map(([key, group]) => {
     const elapsed = group
-      .filter((run) => !run.local_gpu_capability_unavailable)
       .map((run) => run.elapsed_ms)
       .filter(Number.isFinite)
       .sort((left, right) => left - right);
@@ -283,8 +257,7 @@ function toCsv(runs) {
     'problem', 'surface', 'mode', 'repetition', 'status', 'elapsed_ms', 'actual_backend',
     'workers_used', 'cpu_parallel_execution', 'solution_count', 'solution_hash',
     'supply_window_resolution', 'source_sequence_length', 'count_complete',
-    'resource_truncated', 'peak_cpu_bytes', 'searched_nodes', 'peak_frontier_states',
-    'gpu_trust_state', 'gpu_warmup_performed', 'gpu_session_reused'
+    'resource_truncated', 'peak_cpu_bytes', 'searched_nodes', 'peak_frontier_states'
   ];
   const rows = runs.map((run) => columns.map((column) => csvCell(run[column])).join(','));
   return `${columns.join(',')}\n${rows.join('\n')}\n`;

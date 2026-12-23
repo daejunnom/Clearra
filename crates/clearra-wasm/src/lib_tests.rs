@@ -2016,8 +2016,8 @@ fn build_probability_explicit_gpu_without_fallback_is_unsupported() {
         .app_response()
         .diagnostics()
         .iter()
-        .find(|diagnostic| diagnostic.code() == "E_PRODUCT_RUNTIME_UNSUPPORTED")
-        .expect("unsupported build-probability diagnostic");
+        .find(|diagnostic| diagnostic.code() == "E_BACKEND_GPU_UNAVAILABLE")
+        .expect("denied GPU fallback must report the unavailable backend");
     assert!(diagnostic.message().contains("webgpu_backend_unavailable"));
     assert!(!result.app_response().backend_report().fallback_used());
     assert_eq!(
@@ -5697,33 +5697,5 @@ fn build_probability_hybrid_distributed_preparation_selects_cpu_without_fallback
             );
         }
         _ => panic!("hybrid build-probability must preserve the CPU distributed path"),
-    }
-}
-
-#[cfg(feature = "webgpu-search")]
-#[test]
-fn gpu_multi_request_selects_the_webgpu_distributed_product_path() {
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
-    let preparation = WasmDistributedCoordinator::prepare(
-        &runtime,
-        "clearra pc --lines 4 --count unique --backend gpu --workers 2 --queue IOTSZJLIOTS",
-    )
-    .expect("WebGPU distributed preparation");
-
-    match preparation {
-        WasmDistributedPreparation::Coordinator(coordinator) => {
-            assert_eq!(coordinator.mode(), WasmDistributedMode::WebGpuMulti);
-            assert_eq!(coordinator.worker_count(), 2);
-            assert_eq!(
-                coordinator.requested_backend(),
-                WasmDistributedRequestedBackend::Gpu
-            );
-            assert_eq!(
-                coordinator.preparation_fallback_reason(),
-                WasmDistributedFallbackReason::None
-            );
-        }
-        _ => panic!("4L two-worker GPU request must select gpu-multi"),
     }
 }

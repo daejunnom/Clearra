@@ -125,8 +125,7 @@ export function normalizeWorkspaceRequest(
   request: SolverWorkspaceRequest
 ): SolverWorkspaceRequest {
   assertGuiScoreMode(request.scoreMode);
-  // PC products use the exact CPU path. Retain GPU engines and transport
-  // options for explicit non-GUI callers, but never select them implicitly.
+  // Normalize saved backend and device drafts to the current CPU product.
   // The retired beta control selected an optional feasibility prepass, not the
   // automatic candidate dependency optimizations. Ignore its saved draft value.
   request = { ...request, backend: 'cpu', gpuDevice: 'auto', precomputeBuildDependencies: false };

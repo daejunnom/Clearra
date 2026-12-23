@@ -2,33 +2,15 @@
 # Keep functions side-effect free at load time; validation runs only when invoked.
 
 function Invoke-GpuSchedulerMetricsContractValidation() {
-$gpuPipelineDoc = Read-Text "docs/gpu-pipeline.md"
-foreach ($requiredMarker in @(
-            "Scheduler metrics are derived from queue stats",
-            "hybrid_candidate_queue.c",
-            "GPU queue records submitted and completed batches",
-            "readback queue records pending readback batches",
-            "CPU confirm queue records confirm queue depth",
-            "ClearraHybridBackendMetrics",
-            "ClearraHybridAutotuneMetrics",
-            "hybrid_gpu_queue_tracks_submitted_completed_and_latency",
-            "hybrid_readback_queue_tracks_pending_and_candidate_pressure",
-            "hybrid_cpu_confirm_queue_tracks_confirm_and_buildup_depth",
-            "hybrid_scheduler_metrics_are_derived_from_queue_stats"
-        )) {
-        if ($gpuPipelineDoc -notlike "*$requiredMarker*") {
-            Add-ArchitectureError "docs/gpu-pipeline.md must document scheduler metrics marker '$requiredMarker'"
-        }
-    }
 foreach ($requiredPath in @(
-            "core-c/src/scheduler/hybrid_candidate_queue.c",
-            "core-c/src/scheduler/hybrid_scheduler.c"
+            "core-c/tests/hybrid_support/hybrid_candidate_queue.c",
+            "core-c/tests/hybrid_support/hybrid_scheduler.c"
         )) {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $requiredPath))) {
             Add-ArchitectureError "GPU scheduler metrics required file is missing: $requiredPath"
         }
     }
-$schedulerHeader = Read-Text "core-c/src/scheduler/hybrid_scheduler.h"
+$schedulerHeader = Read-Text "core-c/tests/hybrid_support/hybrid_scheduler.h"
 foreach ($requiredMarker in @(
             "ClearraHybridGpuQueueStats",
             "ClearraHybridReadbackQueueStats",
@@ -49,7 +31,7 @@ foreach ($requiredMarker in @(
         }
     }
 $queueSources = @(
-        Read-Text "core-c/src/scheduler/hybrid_candidate_queue.c"
+        Read-Text "core-c/tests/hybrid_support/hybrid_candidate_queue.c"
     ) -join "`n"
 foreach ($requiredMarker in @(
             "clearra_hybrid_gpu_queue_submit",
@@ -64,7 +46,7 @@ foreach ($requiredMarker in @(
             Add-ArchitectureError "scheduler queue sources must preserve marker '$requiredMarker'"
         }
     }
-$schedulerSource = Read-Text "core-c/src/scheduler/hybrid_scheduler.c"
+$schedulerSource = Read-Text "core-c/tests/hybrid_support/hybrid_scheduler.c"
 foreach ($requiredMarker in @(
             "clearra_hybrid_gpu_queue_apply_metrics",
             "clearra_hybrid_readback_queue_apply_metrics",
@@ -76,13 +58,13 @@ foreach ($requiredMarker in @(
             Add-ArchitectureError "hybrid_scheduler.c must derive metrics from queue stats marker '$requiredMarker'"
         }
     }
-$cMake = Read-Text "core-c/CMakeLists.txt"
+$cMake = Read-Text "core-c/cmake/test_targets.cmake"
 foreach ($requiredMarker in @(
-            "src/scheduler/hybrid_candidate_queue.c",
-            "src/scheduler/hybrid_scheduler.c"
+            "tests/hybrid_support/hybrid_candidate_queue.c",
+            "tests/hybrid_support/hybrid_scheduler.c"
         )) {
         if ($cMake -notlike "*$requiredMarker*") {
-            Add-ArchitectureError "core-c/CMakeLists.txt must compile scheduler metric source '$requiredMarker'"
+            Add-ArchitectureError "core-c/cmake/test_targets.cmake must compile scheduler metric source '$requiredMarker'"
         }
     }
 $schedulerTests = Get-SchedulerTestsValidationSurface
@@ -90,7 +72,7 @@ foreach ($requiredMarker in @(
             "hybrid_gpu_queue_tracks_submitted_completed_and_latency",
             "hybrid_readback_queue_tracks_pending_and_candidate_pressure",
             "hybrid_cpu_confirm_queue_tracks_confirm_and_buildup_depth",
-            "hybrid_scheduler_metrics_are_derived_from_queue_stats"
+            "hybrid_cpu_fallback_metrics_exclude_gpu_queue_stats"
         )) {
         if ($schedulerTests -notlike "*$requiredMarker*") {
             Add-ArchitectureError "scheduler tests must verify metrics queue marker '$requiredMarker'"

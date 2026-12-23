@@ -3,7 +3,7 @@
 function Invoke-GpuBackendAdapterContractValidation() {
     foreach ($requiredFile in @(
         'core-c/src/gpu/gpu_backend_adapter.h',
-        'core-c/src/gpu/gpu_backend.c',
+        'core-c/tests/oracle/gpu_backend.c',
         'core-c/src/gpu/gpu_worker_unavailable.c'
     )) {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $requiredFile))) {
@@ -20,7 +20,7 @@ function Invoke-GpuBackendAdapterContractValidation() {
             Add-ArchitectureError "GPU adapter ABI is missing '$required'"
         }
     }
-    $source = Read-Text 'core-c/src/gpu/gpu_backend.c'
+    $source = Read-Text 'core-c/tests/oracle/gpu_backend.c'
     foreach ($required in @(
         'clearra_gpu_backend_unavailable_vtable',
         'CLEARRA_GPU_UNAVAILABLE_KERNEL_UNAVAILABLE',

@@ -85,10 +85,18 @@ impl RealizationFeasibilityWorkspace {
         Self::relaxed_ilc_order_is_impossible(catalog, candidate)
     }
 
-    /// The existing complete-candidate closure without a product policy gate.
-    /// Shared by the optional prepass and prefix-subset differential tests;
-    /// a pass still does not certify physical buildability.
+    /// The product and optional prepass share the same negative-only closure.
     pub(super) fn relaxed_ilc_order_is_impossible(
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+    ) -> bool {
+        super::prefix_dependency::complete_compact_candidate_stalls(catalog, candidate.row_ids())
+    }
+
+    /// Preserve the previous 16-bit scalar implementation as an independent
+    /// differential oracle for the shared production closure.
+    #[cfg(test)]
+    pub(super) fn reference_relaxed_ilc_order_is_impossible(
         catalog: &GeometryCatalog,
         candidate: &GeometryCandidate,
     ) -> bool {
@@ -513,6 +521,7 @@ impl RealizationFeasibilityWorkspace {
 /// any operation is a finite impossibility certificate rather than a search
 /// heuristic. In particular, `A requires row(B)` and `B requires row(A)` is
 /// the `2 > 3 > 2` cycle: neither operation can be the first one placed.
+#[cfg(test)]
 fn dependency_relaxation_stalls(
     operation_count: usize,
     height: u8,

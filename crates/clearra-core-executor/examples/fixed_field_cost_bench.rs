@@ -271,7 +271,6 @@ mod run {
             ("CLEARRA_INCREMENTAL_DOMAIN", "0"),
             ("CLEARRA_MINIMUM_DOMAIN_CUTOFF", "0"),
             ("CLEARRA_MINIMUM_DOMAIN_WORK", "0"),
-            ("CLEARRA_ROW_STACK_GEOMETRY", "0"),
             ("CLEARRA_APDP_PARENT_RECHECK", "0"),
             ("CLEARRA_FIRST_KICK_INTERVAL", "0"),
             ("CLEARRA_ORDERED_KICK_INTERVAL", "0"),

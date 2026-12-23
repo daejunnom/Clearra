@@ -8,8 +8,8 @@ use accelerator_commands::{
     accelerator_asset_start_download, AcceleratorState,
 };
 use commands::{
-    cancel_job, get_job_events, prewarm_search_backend, product_page_get, product_page_next,
-    product_page_release, run_request, start_job, validate_request, DesktopBridgeState,
+    cancel_job, get_job_events, product_page_get, product_page_next, product_page_release,
+    run_request, start_job, validate_request, DesktopBridgeState,
 };
 
 fn main() {
@@ -27,7 +27,6 @@ fn main() {
             product_page_next,
             product_page_get,
             product_page_release,
-            prewarm_search_backend,
             accelerator_asset_action,
             accelerator_asset_start_download,
             accelerator_asset_progress,

@@ -63,12 +63,30 @@ foreach ($requiredMarker in @("PackingRunner::run", "BuildUpRunner::run", "Searc
     }
 $packingRunner = Read-PhysicalText "crates/clearra-core-executor/src/packing/packing_runner.rs"
 $packingProblemPreparer = Read-PhysicalText "crates/clearra-core-executor/src/packing/packing_problem_preparer.rs"
-$packingNativeBridge = Read-PhysicalText "crates/clearra-core-executor/src/packing/packing_native_bridge.rs"
 $packingMetrics = Read-PhysicalText "crates/clearra-core-executor/src/packing/packing_metrics.rs"
 $buildablePackingExecutor = Read-PhysicalText "crates/clearra-core-executor/src/backend/buildable_packing_executor.rs"
 $buildableGraphExecutor = Read-PhysicalText "crates/clearra-core-executor/src/backend/buildable_geometry_graph_executor.rs"
 $buildableTaskReducer = Read-PhysicalText "crates/clearra-core-executor/src/backend/buildable_geometry_task_reducer.rs"
-$packingSurface = "$packingRunner`n$packingProblemPreparer`n$packingNativeBridge`n$packingMetrics`n$buildablePackingExecutor`n$buildableGraphExecutor`n$buildableTaskReducer"
+foreach ($requiredMarker in @(
+        "NativeCandidateReducer::new",
+        "stream_buildable_rows",
+        "BuildabilitySourceSelection::ConcretePatterns",
+        "NativeBuildUpWorkspace",
+        "source_pattern_bits"
+    )) {
+    if ($buildableTaskReducer -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "Native BuildUp reducer must preserve marker '$requiredMarker'"
+    }
+}
+foreach ($forbiddenProductMarker in @(
+        "clearra_gpu_readback_reduce_result(",
+        "clearra_gpu_confirmed_candidate_queue_from_result("
+    )) {
+    if ($buildableTaskReducer -like "*$forbiddenProductMarker*") {
+        Add-ArchitectureError "Native BuildUp reducer must not call legacy C checkpoint '$forbiddenProductMarker'"
+    }
+}
+$packingSurface = "$packingRunner`n$packingProblemPreparer`n$packingMetrics`n$buildablePackingExecutor`n$buildableGraphExecutor`n$buildableTaskReducer"
 foreach ($requiredMarker in @("CPackingProblemBuilder::from_search_problem", "PcBackendSelector::select_with_context", "CPackingState::empty", "execute_selected_buildable_packing", "CoreCNative::compile_geometry_catalog_with_cancellation", "CoreCNative::search_geometry_solution_graph", "stream_buildable_task", "NativeCandidateReducer", "PackingRunResult", "PackingCandidate", ".map_err(PackingRunnerError::Native)")) {
         if ($packingSurface -notlike "*$requiredMarker*") {
             Add-ArchitectureError "PackingRunner must own M17 C PackingProblem/result boundary marker '$requiredMarker'"

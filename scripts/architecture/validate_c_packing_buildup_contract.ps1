@@ -181,17 +181,17 @@ $cmake = Read-Text "core-c/cmake/source_manifest.cmake"
             Add-ArchitectureError "core-c source manifest must build exact geometry source '$requiredMarker'"
         }
     }
-    $testingBoundary = $cmake.IndexOf("if(BUILD_TESTING)")
+    $oracle = [regex]::Match($cmake, '(?s)set\(CLEARRA_CORE_TEST_ORACLE_SOURCES\s+[^)]*\)')
+    $production = if ($oracle.Success) { $cmake.Replace($oracle.Value, '') } else { $cmake }
     foreach ($checkpointSource in @(
-            "src/gpu/gpu_backend.c",
-            "src/gpu/gpu_readback_reduce.c",
-            "src/gpu/gpu_host_confirm.c",
-            "src/packing/cpu_packing_reference.c",
-            "src/packing/packing_enumerator_cpu.c"
+            'tests/oracle/gpu_backend.c',
+            'tests/oracle/gpu_readback_reduce.c',
+            'tests/oracle/gpu_host_confirm.c',
+            'tests/oracle/cpu_packing_reference.c',
+            'tests/oracle/packing_enumerator_cpu.c'
         )) {
-        $sourceIndex = $cmake.IndexOf($checkpointSource)
-        if ($testingBoundary -lt 0 -or $sourceIndex -lt $testingBoundary) {
-            Add-ArchitectureError "checkpoint adapter must be isolated under BUILD_TESTING: $checkpointSource"
+        if (-not $oracle.Value.Contains($checkpointSource) -or $production.Contains($checkpointSource)) {
+            Add-ArchitectureError "Checkpoint adapter must be isolated in the test oracle: $checkpointSource"
         }
     }
 $placementCandidate = Read-Text "core-c/src/packing/placement_candidate.c"
@@ -275,7 +275,7 @@ $architectureDoc = Read-Text "docs/architecture.md"
         }
     }
 $algorithmsDoc = Read-Text "docs/algorithms.md"
-    foreach ($requiredMarker in @("product reducer consumes only BuildUp-accepted catalog rows", "hash bucket", "exact piece", "raw CPU/GPU", "equivalence")) {
+    foreach ($requiredMarker in @("product reducer consumes only BuildUp-accepted catalog rows", "hash bucket", "exact piece", "equivalence")) {
         if ($algorithmsDoc -notlike "*$requiredMarker*") {
             Add-ArchitectureError "docs/algorithms.md must include M11 host reducer marker '$requiredMarker'"
         }

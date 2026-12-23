@@ -76,7 +76,6 @@ impl ArtifactScenarioSpec {
     pub fn query(self, args: &ArtifactArgs) -> PcScenarioQuery {
         let execution_policy = PcExecutionPolicy::mvp_default()
             .with_requested_backend(args.backend)
-            .with_gpu_device(args.gpu_device.clone())
             .with_allow_backend_fallback(args.allow_fallback)
             .with_workers(args.workers)
             .with_use_all_logical_processors(args.use_all_logical_processors)

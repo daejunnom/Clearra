@@ -226,9 +226,8 @@ workspace and in every crate under `crates/`.
 is built only by the explicit `DesktopHost` gate. Tauri requires its standard
 `tauri-build` build script to generate application context and Windows resource
 metadata. This build script does not build or link the C core. The runner builds
-the exact WASM CPU backend and WebGPU adapter directly into the Tauri
-executable. The retired Windows native C execution path is not linked into the
-desktop release.
+the CPU search engine directly into the Tauri executable. The retired Windows
+native C execution path is not linked into the desktop release.
 
 `scripts/desktop-host-check.ps1` runs the isolated manifest with
 the same canonical `CARGO_TARGET_DIR` used by other tasks in its owner transaction,
@@ -252,9 +251,9 @@ WSL, signs, unblocks, copies, retries, or weakens the requested evidence.
 
 The browser product computation surface is the WASM deployment unit produced
 from `clearra-wasm-abi`: `clearra_wasm.js` and `clearra_wasm_bg.wasm`. The
-source-built `wasm-bindgen` CLI matching
-`Cargo.lock` creates the reviewed host imports needed by WebGPU/wgpu while the
-implementation crate `clearra-wasm` remains an `rlib`.
+source-built `wasm-bindgen` CLI matching `Cargo.lock` generates the JavaScript
+bindings for the module. The implementation crate `clearra-wasm` remains an
+`rlib`.
 
 Tagged releases also compile the same exact WASM CPU algorithm into standalone
 Windows CLI and SvelteKit/Tauri GUI executables. The GUI embeds its frontend;
@@ -269,9 +268,8 @@ not ship with either artifact.
 The release and command-runtime gates stage the exact binding/module pair,
 verify the scalar/memory ABI through those bindings, and execute the PCO command
 contract before publishing it. The browser worker and Node command probe
-consume the same pair; preparation time is kept outside search timings. Empty
-imports and direct raw-WASM instantiation are not a product surface because
-WebGPU requires reviewed host imports.
+consume the same pair and keep preparation time outside search timings. Both
+load the generated bindings to initialize the module and verify the ABI.
 
 Successful development builds and explicit staging use the same generation
 retention transaction. `clearra_wasm.manifest.json` remains the sole current

@@ -122,7 +122,6 @@ mod request_profile_selection;
 mod resource_contract;
 pub mod response;
 pub mod run_request;
-pub mod search_backend_warmup;
 mod search_output_surface_postprocess;
 #[cfg(feature = "online-pc4-tablebase")]
 mod setup_pc_candidate_acceleration;
@@ -437,7 +436,6 @@ pub use render::{AppMessage, AppRenderModel, AppResultKind, SetupRenderModel};
 pub use request_profile_selection::{
     RequestProfileSelection, RequestProfileSelectionError, RequestStructuralProfiles,
 };
-pub use search_backend_warmup::{prewarm_search_backend, GpuSearchWarmupReport};
 #[cfg(feature = "online-pc4-tablebase")]
 pub use setup_pc_candidate_acceleration::{
     admit_setup_pc_candidate_input, PreparedSetupPcCandidateInput,

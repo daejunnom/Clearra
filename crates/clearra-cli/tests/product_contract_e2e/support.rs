@@ -13,7 +13,6 @@ use clearra_coverage::{
 };
 use serde_json::Value;
 
-#[cfg(not(feature = "webgpu-search"))]
 pub(super) fn assert_same_pc(cpu: &Value, other: &Value) {
     for field in [
         "normalized_unique_solution_count",

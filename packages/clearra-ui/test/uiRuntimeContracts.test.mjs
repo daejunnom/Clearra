@@ -577,7 +577,7 @@ test('root worker runtime imports stay outside the component-bearing WASM barrel
   }
 });
 
-test('CPU-only policies suppress GPU warmup in build and forward production paths', () => {
+test('all runtime policies suppress GPU warmup including legacy worker messages', () => {
   const normalized = production.normalizeRuntimeWarmupPolicy({
     backend: 'cpu',
     cpuWarmup: true,
@@ -596,14 +596,16 @@ test('CPU-only policies suppress GPU warmup in build and forward production path
     );
     assert.match(source, /CPU_ONLY_RUNTIME_WARMUP_POLICY/u, file);
   }
-  const workerSource = readFileSync(
-    new URL('../../../apps/clearra-web/src/workers/clearraWorker.ts', import.meta.url),
-    'utf8'
-  );
-  assert.match(
-    workerSource,
-    /if \(normalizedWarmupPolicy\.gpuWarmup\) void startGpuWarmupAfterWasm/u
-  );
+  assert.deepEqual(production.normalizeRuntimeWarmupPolicy(), production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  for (const backend of ['auto', 'gpu', 'hybrid']) {
+    assert.deepEqual(
+      production.normalizeRuntimeWarmupPolicy({ backend, cpuWarmup: false, gpuWarmup: true }),
+      { backend: 'cpu', cpuWarmup: false, gpuWarmup: false }
+    );
+  }
+  const snapshot = production.createHostCapabilitySnapshot({ webGpuAvailable: true });
+  assert.equal(snapshot.webGpuAvailable, false);
+  assert.equal(production.isHostCapabilitySnapshot(snapshot), true);
 });
 
 test('serial product warmup preserves requested worker authority and legacy policy shape', () => {
@@ -645,7 +647,7 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
     new URL('../../../apps/clearra-web/src/workers/clearraWorker.ts', import.meta.url), 'utf8'
   );
   const start = source.indexOf('function startRuntimePrewarm(');
-  const end = source.indexOf('\nfunction startGpuWarmupAfterWasm(', start);
+  const end = source.indexOf('\nfunction interruptIncompleteRuntimePrewarm(', start);
   assert.ok(start >= 0 && end > start);
   const { code } = await transform(source.slice(start, end), { loader: 'ts', format: 'cjs' });
   const peers = [];
@@ -672,7 +674,6 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
       return { compiled_module: () => ({}) };
     },
     wasmHostCapabilities: () => ({}), startTablebaseWarmupAfterWasm: async () => {},
-    startGpuWarmupAfterWasm: async () => {},
     prewarmDistributedWorkers: async (workers) => {
       peers.push(workers);
       if (failPeers) throw new Error('injected verifier warmup failure');
@@ -748,7 +749,7 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
     return source.slice(from, to);
   };
   const { code } = await transform([
-    extract('startRuntimePrewarm', 'startGpuWarmupAfterWasm'),
+    extract('startRuntimePrewarm', 'interruptIncompleteRuntimePrewarm'),
     extract('interruptIncompleteRuntimePrewarm', 'setTablebaseRequested'),
     extract('disposeRuntime', 'postStarted')
   ].join('\n'), { loader: 'ts', format: 'cjs' });
@@ -769,13 +770,12 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
       pendingRuntimePrewarm: null, failClosed: false,
       dedicatedManagerWorker: null,
       completedPrewarmWorkerCount: 0, completedRootOnlyPrewarm: false,
-      loadedWasm: null, runtimePrewarmGeneration: 0, gpuWarmup: null,
-      gpuWarmupGeneration: 0, gpuWarmupCompleted: false,
+      loadedWasm: null, runtimePrewarmGeneration: 0,
       tablebaseWarmupGeneration: 0, tablebaseWarmup: null,
       lifecycleOwnerId: 'test', RUNTIME_PREWARM_TIMEOUT_MS: 30000,
       setTablebaseRequested: () => {}, postRuntimePrewarmPhase: () => {},
       loadClearraWasmModule: () => load, wasmHostCapabilities: () => ({}),
-      startTablebaseWarmupAfterWasm: async () => {}, startGpuWarmupAfterWasm: async () => {},
+      startTablebaseWarmupAfterWasm: async () => {},
       prewarmDistributedWorkers: async (workers) => {
         peers.push(workers);
         if (scenario === 'already-started') await peerGate;
@@ -829,7 +829,7 @@ test('active search retains the latest warmup policy, while cancellation remains
     .replaceAll('import.meta.env.MODE', "'test'");
   const { code } = await transform([
     run,
-    slice('function startRuntimePrewarm(', '\nfunction startGpuWarmupAfterWasm('),
+    slice('function startRuntimePrewarm(', '\nfunction interruptIncompleteRuntimePrewarm('),
     slice('function updateRuntimeAuthority(', '\nfunction wasmHostCapabilities('),
     slice('function cancelActiveJob(', '\nfunction disposeRuntime(')
   ].join('\n'), { loader: 'ts', format: 'cjs' });

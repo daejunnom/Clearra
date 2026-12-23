@@ -6,7 +6,7 @@ use clearra_host_contract::{
 use crate::wasm_worker_job::WasmWorkerJobEvent;
 
 // R2 flow marker: command text -> CliCommandParser -> AppRequest -> Web Worker
-// -> WASM CPU or WebGPU -> AppResponse / JobEvent.
+// -> WASM CPU -> AppResponse / JobEvent.
 pub fn wasm_worker_event_to_host_contract(event: &WasmWorkerJobEvent) -> JobEvent {
     match event {
         WasmWorkerJobEvent::Started { job_id } => JobEvent::Started(JobStarted::new(job_id.get())),

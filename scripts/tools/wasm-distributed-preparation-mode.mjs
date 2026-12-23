@@ -1,7 +1,7 @@
 const MODES = Object.freeze([
   Object.freeze({ label: 'serial', route: 'serial' }),
   Object.freeze({ label: 'cpu-multi', route: 'distributed' }),
-  Object.freeze({ label: 'gpu-multi', route: 'distributed' }),
+  undefined, // retired GPU preparation mode, keep App-terminal mode at ABI value 3
   Object.freeze({ label: 'ready', route: 'ready' }),
 ]);
 

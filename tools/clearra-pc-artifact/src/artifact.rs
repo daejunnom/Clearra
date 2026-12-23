@@ -72,21 +72,9 @@ struct BackendSummary {
     workers_used: usize,
     fallback_used: bool,
     fallback_reason: Option<String>,
-    fallback_backend: Option<String>,
-    gpu_failure_class: Option<String>,
-    gpu_failure_stage: Option<String>,
-    discarded_partial_gpu_result: bool,
-    original_gpu_result_incomplete: bool,
     trust_state: String,
     cpu_confirmed: bool,
     exact_probability_authorized: bool,
-    gpu_device_requested: String,
-    gpu_device_selected_index: Option<u8>,
-    gpu_device_selected_name: Option<String>,
-    gpu_device_selected_type: Option<String>,
-    gpu_device_selected_backend: Option<String>,
-    gpu_device_selected_vendor: Option<u32>,
-    gpu_device_selected_device: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -116,7 +104,6 @@ struct SearchSummary {
     peak_frontier_states: usize,
     peak_candidate_rows: usize,
     peak_cpu_bytes: usize,
-    peak_gpu_bytes: usize,
     retained_search_bytes: usize,
     buildup_workspace_bytes: usize,
 }
@@ -491,7 +478,7 @@ pub fn run_and_write(args: ArtifactArgs) -> Result<ArtifactOutcome, String> {
     let resource = packing.resource_report();
     let memory = packing.memory_report();
     let summary = ArtifactSummary {
-        schema_version: 2,
+        schema_version: 3,
         execution_engine: EXECUTION_ENGINE,
         scenario: scenario.id.to_owned(),
         rule_profile: args.rule.as_str().to_owned(),
@@ -511,47 +498,9 @@ pub fn run_and_write(args: ArtifactArgs) -> Result<ArtifactOutcome, String> {
             fallback_reason: report
                 .fallback_reason()
                 .map(|reason| reason.as_str().to_owned()),
-            fallback_backend: report
-                .gpu_failure()
-                .and_then(|failure| failure.fallback_backend())
-                .map(|backend| backend.as_str().to_owned()),
-            gpu_failure_class: report
-                .gpu_failure()
-                .map(|failure| failure.class().as_str().to_owned()),
-            gpu_failure_stage: report
-                .gpu_failure()
-                .map(|failure| failure.stage().as_str().to_owned()),
-            discarded_partial_gpu_result: report
-                .gpu_failure()
-                .is_some_and(|failure| failure.discarded_partial_gpu_result()),
-            original_gpu_result_incomplete: report
-                .gpu_failure()
-                .is_some_and(|failure| failure.original_gpu_result_incomplete()),
             trust_state: packing.trust_report().state().as_str().to_owned(),
             cpu_confirmed: packing.trust_report().cpu_confirmed(),
             exact_probability_authorized: packing.trust_report().can_source_exact_probability(),
-            gpu_device_requested: args.gpu_device.as_display_string(),
-            gpu_device_selected_index: report
-                .gpu_device()
-                .and_then(|device| device.selected_index()),
-            gpu_device_selected_name: report
-                .gpu_device()
-                .and_then(|device| device.selected_name())
-                .map(str::to_owned),
-            gpu_device_selected_type: report
-                .gpu_device()
-                .and_then(|device| device.selected_device_type())
-                .map(str::to_owned),
-            gpu_device_selected_backend: report
-                .gpu_device()
-                .and_then(|device| device.selected_backend())
-                .map(str::to_owned),
-            gpu_device_selected_vendor: report
-                .gpu_device()
-                .and_then(|device| device.selected_vendor()),
-            gpu_device_selected_device: report
-                .gpu_device()
-                .and_then(|device| device.selected_device()),
         },
         supply: SupplySummary {
             piece_source_id: format!("{:016x}", problem.piece_source().id().get()),
@@ -585,7 +534,6 @@ pub fn run_and_write(args: ArtifactArgs) -> Result<ArtifactOutcome, String> {
             peak_cpu_bytes: resource
                 .peak_cpu_bytes
                 .saturating_add(buildup.peak_workspace_bytes()),
-            peak_gpu_bytes: resource.peak_gpu_bytes,
             retained_search_bytes: memory
                 .retained_search_bytes()
                 .saturating_add(buildup.peak_workspace_bytes()),

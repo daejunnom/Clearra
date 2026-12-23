@@ -152,13 +152,13 @@ try {
             Write-Output "[verify] ManagedLocal does not compile Rust tests because Cargo build helpers are generated executables"
         }
     }
-    Invoke-ClearraProgressCase -Scope $progress -Name "WebGPU test surface" -Body {
+    Invoke-ClearraProgressCase -Scope $progress -Name "parallel CPU test surface" -Body {
         if ($trustedExecution) {
             Invoke-VerifyCargoCompile @(
-                "check", "--locked", "-p", "clearra-core-executor", "--features", "parallel,webgpu-search", "--tests"
-            ) "cargo check clearra-core-executor WebGPU tests"
+                "check", "--locked", "-p", "clearra-core-executor", "--features", "parallel", "--tests"
+            ) "cargo check clearra-core-executor parallel CPU tests"
         } else {
-            Write-Output "[verify] ManagedLocal leaves WebGPU compilation to Trusted execution"
+            Write-Output "[verify] ManagedLocal leaves parallel CPU compilation to Trusted execution"
         }
     }
 
@@ -178,7 +178,7 @@ try {
     Invoke-ClearraProgressCase -Scope $progress -Name "product contract" -Body {
         if ($nativeTestExecutionAllowed) {
             $output = Invoke-VerifyCargoCompile @(
-                "test", "--locked", "-p", "clearra-cli", "--features", "wasm-cpu-runtime,webgpu-search",
+                "test", "--locked", "-p", "clearra-cli", "--features", "wasm-cpu-runtime",
                 "--lib", "product_contract_e2e::",
                 "--", "--test-threads=1"
             ) "product contract E2E"

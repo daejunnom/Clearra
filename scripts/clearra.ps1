@@ -74,9 +74,6 @@ $script:ClearraAllowedTasks = @(
     "WasmBuildProducer",
     "WasmBuildTest",
     "RenderGolden",
-    "GpuWorkerAcceptance",
-    "GpuWorkerNative",
-    "GpuWorkerRelease",
     "Mvp2Acceptance",
     "Mvp3Acceptance",
     "Validate",
@@ -102,7 +99,6 @@ $ClearraScriptRoot = $PSScriptRoot
 . (Join-Path $ClearraScriptRoot "lib/progress.ps1")
 . (Join-Path $ClearraScriptRoot "lib/independent-gate-sequence.ps1")
 . (Join-Path $ClearraScriptRoot "lib/product-process-surface.ps1")
-. (Join-Path $ClearraScriptRoot "lib/gpu-worker-tasks.ps1")
 . (Join-Path $ClearraScriptRoot "lib/clearra-task-dispatch.ps1")
 
 if ($Workers -lt 1) {
@@ -168,10 +164,6 @@ try {
                     } else {
                         "release-acceptance-$($ReleaseAcceptanceShard.ToLowerInvariant())"
                     }
-                    $script:ClearraReleaseAcceptanceMode = $true
-                }
-                "gpuworkerrelease" {
-                    $progressScopeName = "gpu-worker-release"
                     $script:ClearraReleaseAcceptanceMode = $true
                 }
                 "workeracceptance" { $progressScopeName = "worker-acceptance" }

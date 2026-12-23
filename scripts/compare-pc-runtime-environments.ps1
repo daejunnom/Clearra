@@ -2,12 +2,9 @@
 param(
     [ValidateSet('auto', 'all', 'windows', 'wsl', 'wasm')]
     [string]$Environment = 'auto',
-    [ValidateSet('auto', 'cpu', 'gpu', 'hybrid')]
+    [ValidateSet('auto', 'cpu')]
     [string]$Backend = 'auto',
-    [string]$GpuDevice = 'auto',
-    [ValidateSet('auto', 'always', 'never')]
-    [string]$GpuInventoryMode = 'auto',
-    [int]$Workers = [Math]::Max(1, [Environment]::ProcessorCount),
+    [int]$Workers = [Math]::Max(1, [Environment]::ProcessorCount - 1),
     [long]$WasmMaxNodes = 100000000,
     [string]$Distribution,
     [string]$OutputDirectory = '',
@@ -61,8 +58,7 @@ $cases = @(
 function Invoke-CapturedCommand(
     [string]$FilePath,
     [string[]]$Arguments,
-    [string]$WorkingDirectory = $Root,
-    [switch]$AllowNonZeroExit
+    [string]$WorkingDirectory = $Root
 ) {
     $started = [Diagnostics.Stopwatch]::StartNew()
     Push-Location $WorkingDirectory
@@ -84,50 +80,13 @@ function Invoke-CapturedCommand(
     if ($null -eq $exitCode -and -not $commandSucceeded) {
         $exitCode = if (Test-ClearraApplicationControlBlockOutput $lines) { 4551 } else { 1 }
     }
-    if ($exitCode -ne 0 -and -not $AllowNonZeroExit.IsPresent) {
+    if ($exitCode -ne 0) {
         throw "Command failed ($exitCode): $FilePath $($Arguments -join ' ')`n$text"
     }
     return [pscustomobject]@{
         output = $text
         elapsed_ms = $started.Elapsed.TotalMilliseconds
         exit_code = $exitCode
-    }
-}
-
-function Convert-GpuInventoryResult([object]$Inventory) {
-    if ($Inventory.exit_code -ne 0) {
-        return [pscustomobject]@{
-            query_status = 'unavailable'
-            unavailable_reason = $Inventory.output.Trim()
-            query_elapsed_ms = [double]$Inventory.elapsed_ms
-            adapters = @()
-        }
-    }
-    $parsed = $Inventory.output | ConvertFrom-Json
-    $adapters = [System.Collections.Generic.List[object]]::new()
-    foreach ($adapter in @($parsed)) {
-        $adapters.Add($adapter)
-    }
-    return [pscustomobject]@{
-        query_status = 'ok'
-        unavailable_reason = $null
-        query_elapsed_ms = [double]$Inventory.elapsed_ms
-        adapters = $adapters.ToArray()
-    }
-}
-
-function Get-GpuInventoryRequested {
-    if ($GpuInventoryMode -eq 'always') { return $true }
-    if ($GpuInventoryMode -eq 'never') { return $false }
-    return $Backend -in @('gpu', 'hybrid')
-}
-
-function New-SkippedGpuInventory {
-    return [pscustomobject]@{
-        query_status = 'not-requested'
-        unavailable_reason = $null
-        query_elapsed_ms = 0.0
-        adapters = @()
     }
 }
 
@@ -149,14 +108,10 @@ function NativeBatchArtifactArguments([string]$BatchOutput, [int]$WorkerCount) {
         '--rule', 'srs-plus',
         '--count', 'all',
         '--backend', $Backend,
-        '--gpu-device', $GpuDevice,
         '--workers', $WorkerCount.ToString(),
         '--max-patterns', '5040',
         '--output-dir', $BatchOutput
     ))
-    if ($Backend -in @('gpu', 'hybrid')) {
-        $arguments.Add('--prewarm-gpu')
-    }
     if ($ProfileStages.IsPresent) {
         $arguments.Add('--profile-stages')
     }
@@ -177,19 +132,9 @@ function Invoke-WindowsEnvironment {
     if ($workerCount -gt [Math]::Max(1, [Environment]::ProcessorCount)) {
         throw 'Requested workers exceed the Windows logical processor count; no silent reduction is permitted.'
     }
-    $prepareMs = 0.0
-    if ($Prepare.IsPresent) {
-        $prepareArguments = [System.Collections.Generic.List[string]]::new()
-        $prepareArguments.AddRange([string[]]@(
-            '-NoProfile', '-File', (Join-Path $Root 'scripts/export-pc-artifact.ps1'),
-            '-ListGpuDevices', '-ExecutionSurface', 'Trusted', '-Workers', $workerCount.ToString()
-        ))
-        if ($ProfileStages.IsPresent) {
-            $prepareArguments.Add('-ProfileStages')
-        }
-        $prepareResult = Invoke-CapturedCommand 'powershell.exe' $prepareArguments.ToArray()
-        $prepareMs = $prepareResult.elapsed_ms
-    }
+    # Native Windows consumes a prebuilt binary. Measure its validation
+    # separately from execution without creating a new build owner.
+    $prepareTimer = [Diagnostics.Stopwatch]::StartNew()
     $binary = if ([string]::IsNullOrWhiteSpace($WindowsBinaryPath)) {
         Join-Path (Get-ClearraBuildTransactionRoot -RepositoryRoot $Root) 'cargo-target/release/clearra-pc-artifact.exe'
     } else {
@@ -201,13 +146,7 @@ function Invoke-WindowsEnvironment {
     Assert-ClearraWindowsRuntimeArtifactAllowed `
         $binary `
         'Windows PC runtime comparison' | Out-Null
-    $inventory = if (Get-GpuInventoryRequested) {
-        Convert-GpuInventoryResult (
-            Invoke-CapturedCommand $binary @('--list-gpu-devices') -AllowNonZeroExit
-        )
-    } else {
-        New-SkippedGpuInventory
-    }
+    $prepareTimer.Stop()
     $batchOutput = Join-Path $outputRoot 'windows-batch'
     New-Item -ItemType Directory -Force -Path $batchOutput | Out-Null
     $batch = Invoke-CapturedCommand $binary (NativeBatchArtifactArguments $batchOutput $workerCount)
@@ -248,13 +187,13 @@ function Invoke-WindowsEnvironment {
         environment = 'windows-native'
         runtime_root = $Root
         runtime_artifact = $binary
-        prepared_this_run = $Prepare.IsPresent
+        prepared_this_run = $false
         preparation_excluded_from_case_timings = $true
-        preparation_elapsed_ms = $prepareMs
+        preparation_elapsed_ms = 0.0
+        validation_elapsed_ms = $prepareTimer.Elapsed.TotalMilliseconds
         host_batch_elapsed_ms = $batch.elapsed_ms
         logical_processors = [Environment]::ProcessorCount
         workers_used_limit = $workerCount
-        gpu_inventory = $inventory
         results = @($results)
     }
 }
@@ -272,12 +211,11 @@ function Invoke-WslEnvironment {
     } else {
         'auto'
     }
-    $inventoryMode = if (Get-GpuInventoryRequested) { 'query' } else { 'skip' }
     $profileMode = if ($ProfileStages.IsPresent) { 'profile' } else { 'no-profile' }
     $cargoFeatures = if ($ProfileStages.IsPresent) {
-        'gpu-backend,stage-profiling'
+        'native-c-reference,stage-profiling'
     } else {
-        'gpu-backend'
+        'native-c-reference'
     }
     $sessionOutput = Join-Path $outputRoot '_wsl-managed-session'
     New-Item -ItemType Directory -Force -Path $sessionOutput | Out-Null
@@ -288,8 +226,9 @@ function Invoke-WslEnvironment {
         -Distribution $Distribution `
         -CommandArguments @(
         '--host-output', $sessionOutput,
-        $cargoFeatures, $Backend, $GpuDevice,
-        $workerSelection, $inventoryMode, $profileMode
+        # Fixed managed WSL guest ABI. Slots 3 and 5 are reserved.
+        $cargoFeatures, $Backend, 'auto',
+        $workerSelection, 'skip', $profileMode
     )
     $batch = Invoke-CapturedCommand $manager $arguments
     $prepareTime = [regex]::Match($batch.output, '(?m)^wsl_preparation_elapsed_ns=(\d+)\s*$')
@@ -308,23 +247,6 @@ function Invoke-WslEnvironment {
     $workerCount = [int]$hostInfo.workers
     if ($workerCount -gt [int]$hostInfo.logical_processors) {
         throw 'The managed WSL session accepted an invalid worker count.'
-    }
-    $inventoryStatus = (Get-Content -LiteralPath (Join-Path $sessionOutput 'gpu-inventory.status') -Raw).Trim()
-    $inventoryElapsedMs = [double]((Get-Content -LiteralPath (Join-Path $sessionOutput 'gpu-inventory-time-ns') -Raw).Trim()) / 1000000.0
-    if ($inventoryStatus -eq 'not-requested') {
-        $inventory = New-SkippedGpuInventory
-    } elseif ([int]$inventoryStatus -eq 0) {
-        $inventory = Convert-GpuInventoryResult ([pscustomobject]@{
-            exit_code = 0
-            output = Get-Content -LiteralPath (Join-Path $sessionOutput 'gpu-inventory.json') -Raw
-            elapsed_ms = $inventoryElapsedMs
-        })
-    } else {
-        $inventory = Convert-GpuInventoryResult ([pscustomobject]@{
-            exit_code = [int]$inventoryStatus
-            output = (Get-Content -LiteralPath (Join-Path $sessionOutput 'gpu-inventory.error') -Raw).Trim()
-            elapsed_ms = $inventoryElapsedMs
-        })
     }
     $caseTimes = @{}
     foreach ($line in @(Get-Content -LiteralPath (Join-Path $sessionOutput 'case-times.tsv'))) {
@@ -382,7 +304,6 @@ function Invoke-WslEnvironment {
         host_batch_elapsed_ms = [double]$batchTime.Groups[1].Value / 1000000.0
         logical_processors = [int]$hostInfo.logical_processors
         workers_used_limit = $workerCount
-        gpu_inventory = $inventory
         results = @($results)
     }
 }
@@ -473,7 +394,6 @@ function Invoke-WasmEnvironment {
         preparation_environment = $prepareEnvironmentUsed
         logical_processors = 1
         workers_used_limit = 1
-        gpu_inventory = New-SkippedGpuInventory
         results = @($results)
     }
 }
@@ -523,10 +443,9 @@ foreach ($selected in $selectedEnvironments) {
 }
 
 $comparison = [pscustomobject]@{
-    schema_version = 1
+    schema_version = 2
     run_id = $runId
     requested_backend = $Backend
-    gpu_device = $GpuDevice
     build_and_deployment_excluded_from_runtime_timings = $true
     preparation_requested = $Prepare.IsPresent
     preparation_environment_requested = $PrepareEnvironment

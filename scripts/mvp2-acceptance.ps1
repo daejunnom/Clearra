@@ -53,7 +53,7 @@ function Invoke-Mvp2AcceptanceStep {
 
 $script:Scope = New-ClearraProgressScope `
     -Name "mvp2-acceptance" `
-    -Total 10 `
+    -Total 9 `
     -Workers 1 `
     -VerboseLog:$VerboseLog.IsPresent
 
@@ -101,11 +101,6 @@ try {
     Invoke-Mvp2AcceptanceStep `
         -Name "Render/Fumen transform tests" `
         -ScriptPath "scripts/fumen-render-product-check.ps1" `
-        -Arguments @("-CargoPath", $CargoPath, "-Workers", [string]$Workers)
-
-    Invoke-Mvp2AcceptanceStep `
-        -Name "GPU portable/reference tests" `
-        -ScriptPath "scripts/gpu-packing-strengthening-check.ps1" `
         -Arguments @("-CargoPath", $CargoPath, "-Workers", [string]$Workers)
 
     Invoke-Mvp2AcceptanceStep `

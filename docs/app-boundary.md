@@ -75,7 +75,7 @@ attached to the response.
 
 ## R Host Runtime Contract
 
-Native CLI, the desktop host, the WASM command runtime, and WebGPU use the same
+Native CLI, the desktop host, and the WASM command runtime use the same
 product contract. Host-side event streams use
 `clearra-host-contract::JobEvent`:
 
@@ -91,7 +91,7 @@ product contract. Host-side event streams use
 
 WASM command runtime flow is:
 
-`command text -> CliCommandParser -> AppRequest -> clearra-wasm -> Web Worker -> WASM CPU or WebGPU -> AppResponse / JobEvent`
+`command text -> CliCommandParser -> AppRequest -> clearra-wasm -> Web Worker -> WASM CPU -> AppResponse / JobEvent`
 
 The command runtime does not assemble a second WASM-specific request model.
 `CliCommandParser` owns public `Pc` lowering and keeps maintenance-only variants
@@ -112,43 +112,38 @@ emits `Cancelled`; it never emits a final solution, count, or probability.
 The web build compiles `clearra-wasm-abi` for `wasm32-unknown-unknown` and uses
 the source-built `wasm-bindgen` version pinned by `Cargo.lock` to publish
 `clearra_wasm.js` with `clearra_wasm_bg.wasm`. The browser worker loads that
-deployment unit once and binds the small scalar/memory ABI. The bindings provide
-reviewed browser/WebGPU imports only; there is no native-process or WSL
-fallback.
+deployment unit once and binds the small scalar/memory ABI. The worker starts
+without probing a GPU adapter. It cannot fall back to a native process or WSL.
 
 The desktop host flow is:
 
 `SvelteKit static SPA -> Tauri command -> clearra-gui-host -> clearra-app -> AppResponse / JobEvent`
 
-Allowed Tauri commands are `run_request`, `validate_request`, `start_job`,
+The search and job commands are `run_request`, `validate_request`, `start_job`,
 `cancel_job`, and `get_job_events`. The event command returns an ordered JSON
 array and releases the active worker slot after `Completed`, `Failed`, or
 `Cancelled`. Tauri commands must call the GUI host only;
 they must not call C ABI functions, spawn `clearra.exe`, or parse CLI text as an
 execution shortcut.
 
-WebGPU uses pre-reviewed embedded shaders only. User-provided WGSL and runtime
-shader injection are forbidden. Reports must expose shader hash/version,
-adapter/device limit checks, storage-buffer limits, chunked batch policy,
-browser memory pressure, and fallback to `wasm-cpu` with a visible reason.
+The WASM command runtime rejects user-provided WGSL. It retains the
+`webgpu_backend` response fields for compatibility with older clients.
+A legacy GPU request must report unavailability or an explicitly permitted
+CPU fallback with its reason. CPU results must never claim GPU execution.
 
 ## WASM Geometry Exact-Cover Scope
 
 The stable WASM command boundary parses commands into typed `AppRequest` values
 and executes the immutable geometry catalog, canonical exact-cover family DAG,
 realization feasibility, BuildOrder language, exact reachability, and symbolic
-standard-bag coverage pipeline inside the module. Its WASM CPU executor is the
-baseline exact implementation. A WebGPU executor may accelerate the same state
-graph only when it consumes the same catalog identity and produces the same
-canonical tiling and coverage contracts. WebGPU unavailability falls back only
-to this WASM CPU executor and never to a legacy algorithm, native process, or
-fixture result.
+standard-bag coverage pipeline inside the module. The WASM CPU executor owns
+the exact search for both serial and distributed browser execution.
 
 R completion markers: `cli_gui_wasm_share_app_request_schema`,
 `job_event_reports_resource_budget`,
 `job_event_reports_search_and_post_backend`,
-`wasm_runtime_does_not_spawn_process`, `webgpu_user_shader_rejected`,
-`shader_hash_reported`, `desktop_tauri_command_calls_gui_host_only`, and
+`wasm_runtime_does_not_spawn_process`, `wasm_user_shader_rejected`,
+`desktop_tauri_command_calls_gui_host_only`, and
 `gui_does_not_spawn_clearra_exe`.
 
 Completion markers:

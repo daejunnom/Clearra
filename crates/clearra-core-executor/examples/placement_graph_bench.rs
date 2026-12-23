@@ -6,9 +6,8 @@
 //! Product diagnostics also require CLEARRA_STANDARD_BAG_UNION_MEMO=compact;
 //! minimum-domain cutoff remains opt-in (default 0); the visited-first and
 //! complete-global-union optimizations default to 1 with independent off arms.
-//! CLEARRA_ROW_STACK_GEOMETRY=1 selects experimental geometry with the ordinary
-//! verifier; CLEARRA_APDP_PARENT_RECHECK=1 restores the redundant APDP reference.
-//! Both axes default to 0 and are labeled separately from the product route.
+//! CLEARRA_APDP_PARENT_RECHECK=1 restores the redundant APDP reference.
+//! The reference is opt-in and labeled separately from the product route.
 //! Diagnostic reports cannot serve as uninstrumented timing adoption evidence.
 //! With --summary and ordinary stage profiling, setting
 //! CLEARRA_SEARCH_DIAGNOSTIC_CANCEL_MS to 1..60000 emits a separate, bounded
@@ -300,16 +299,6 @@ mod run {
         Ok(())
     }
 
-    fn validate_row_stack_fixture(fixture: Fixture, row_stack: bool) -> Result<(), String> {
-        if row_stack && fixture.is_grounded_o() {
-            return Err(
-                "row-stack geometry is not qualified for grounded O fixtures: they request per-solution probabilities, and CountAll is also outside the experimental scope"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
     pub fn main() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|arg| arg == "--compare") {
@@ -364,9 +353,7 @@ mod run {
         let incremental_domain_mode = experiment_mode("CLEARRA_INCREMENTAL_DOMAIN")?;
         let minimum_domain_cutoff_mode = experiment_mode("CLEARRA_MINIMUM_DOMAIN_CUTOFF")?;
         let minimum_domain_work_mode = experiment_mode("CLEARRA_MINIMUM_DOMAIN_WORK")?;
-        let row_stack_geometry_mode = experiment_mode("CLEARRA_ROW_STACK_GEOMETRY")?;
         let apdp_parent_recheck_mode = experiment_mode("CLEARRA_APDP_PARENT_RECHECK")?;
-        validate_row_stack_fixture(fixture, row_stack_geometry_mode == "1")?;
         let reachability_visited_first_mode =
             experiment_mode_with_default("CLEARRA_REACHABILITY_VISITED_FIRST", "1")?;
         let standard_bag_global_saturation_mode =
@@ -445,7 +432,6 @@ mod run {
         // opt-in experiment after its measured end-to-end regression.
         let other_axis_enabled = auxiliary_axis_enabled
             || minimum_domain_cutoff_mode != "0"
-            || row_stack_geometry_mode != "0"
             || apdp_parent_recheck_mode != "0";
         let product_optimization_enabled =
             reachability_visited_first_mode != "0" || standard_bag_global_saturation_mode != "0";
@@ -463,12 +449,7 @@ mod run {
             valid_experiment_source(option_env!("CLEARRA_SOURCE_COMMIT")),
             minimum_domain_cutoff_mode == "1",
         )?
-        .map(|diagnostic| {
-            diagnostic.with_geometry_experiments(
-                row_stack_geometry_mode == "1",
-                apdp_parent_recheck_mode == "1",
-            )
-        });
+        .map(|diagnostic| diagnostic.with_apdp_parent_recheck(apdp_parent_recheck_mode == "1"));
         validate_cancel_diagnostic(
             diagnostic_cancel_ms,
             stage_diagnostic,
@@ -537,11 +518,10 @@ mod run {
         )?;
         if fixture.is_grounded_o()
             && geometric_edge_reuse_arm.is_some()
-            && (row_stack_geometry_mode == "1" || apdp_parent_recheck_mode == "1")
+            && apdp_parent_recheck_mode == "1"
         {
             return Err(
-                "grounded geometric-edge reuse arms require row-stack geometry and APDP parent recheck disabled"
-                    .into(),
+                "grounded geometric-edge reuse arms require APDP parent recheck disabled".into(),
             );
         }
         if fixture == Fixture::EmptyTenI
@@ -565,7 +545,9 @@ mod run {
             .into_iter()
             .any(|mode| mode != "0")
         {
-            return Err("--empty-ten-i isolates minimum-domain, row-stack geometry and APDP parent-recheck axes".into());
+            return Err(
+                "--empty-ten-i isolates minimum-domain and APDP parent-recheck axes".into(),
+            );
         }
         let binary_sha = file_sha(&std::env::current_exe().map_err(|e| e.to_string())?)?;
         let capacity = CpuCapacity::current();
@@ -656,7 +638,6 @@ mod run {
                 Err(WasmCpuSearchError::Cancelled) => ("cancelled", None),
                 Err(error) => ("failed", Some(format!("{error:?}"))),
             };
-            let row_stack = clearra_core_executor::backend::row_stack_experiment_totals();
             let output = join_report_sections([
                 json!({
                     "schema": "clearra.placement-graph-cancel-diagnostic.v1",
@@ -675,8 +656,7 @@ mod run {
                     "compiled_source_commit": option_env!("CLEARRA_SOURCE_COMMIT"),
                     "supervisor_run_id": std::env::var("CLEARRA_RUNTIME_RUN_ID").ok(),
                     "search_output_policy": format!("{:?}", problem.output_policy()),
-                    "requested_geometry_candidate_domain": if row_stack_geometry_mode == "1" { "row-stack-noncrossing" } else { "raw" },
-                    "row_stack_geometry_mode": row_stack_geometry_mode,
+                    "requested_geometry_candidate_domain": "raw",
                     "apdp_parent_recheck_mode": apdp_parent_recheck_mode,
                     "minimum_domain_cutoff_mode": minimum_domain_cutoff_mode,
                     "cpu": { "hard_limit": capacity.hard_limit(), "worker_policy": "auto", "use_all_logical_processors": true },
@@ -693,15 +673,6 @@ mod run {
                     standard_bag_boolean_membership_mode == "1",
                     standard_bag_shared_saturation_mode == "1",
                 ),
-                json!({ "row_stack_geometry": {
-                    "scope": "dispatch counters are published at dispatch; expanded_nodes and emitted_candidates count only completed generator partitions, excluding every still-live or cancelled partition",
-                    "dispatch_searches": row_stack.dispatch_searches,
-                    "dispatch_private_bytes": row_stack.dispatch_private_bytes,
-                    "dispatch_private_bytes_scope": "sum of private generator backing at dispatch; excludes shared catalog, targets and verifier; not an RSS peak",
-                    "completed_searches": row_stack.completed_searches,
-                    "expanded_nodes_completed_partitions_only": row_stack.expanded_nodes,
-                    "emitted_candidates_completed_partitions_only": row_stack.emitted_candidates,
-                }}),
                 memory_observation.map_or_else(
                     || json!({}),
                     |observation| json!({ "product_memory_profile": observation }),
@@ -830,7 +801,6 @@ mod run {
         let structural_totals =
             clearra_core_executor::backend::structural_order_experiment_totals();
         let geometry_domains = clearra_core_executor::backend::geometry_domain_experiment_totals();
-        let row_stack_totals = clearra_core_executor::backend::row_stack_experiment_totals();
         let geometric_edges =
             clearra_core_executor::backend::geometric_edge_reuse_experiment_totals();
         let evidence_started = Instant::now();
@@ -844,27 +814,8 @@ mod run {
                 same_tile_reuse: same_tile_parent_reuse_mode == "1",
                 minimum_cutoff: minimum_domain_cutoff_mode == "1",
                 minimum_work: minimum_domain_work_mode == "1",
-                row_stack_geometry: row_stack_geometry_mode == "1",
             },
         );
-        if row_stack_geometry_mode == "1" && fixture == Fixture::P7P4 {
-            if row_stack_totals.dispatch_searches == 0
-                || row_stack_totals.completed_searches != row_stack_totals.dispatch_searches
-            {
-                errors
-                    .push("P7P4 row-stack must complete every dispatched generator search".into());
-            }
-            if result
-                .usize_field("packing_candidate_count")
-                .and_then(|count| u64::try_from(count).ok())
-                != Some(row_stack_totals.emitted_candidates)
-            {
-                errors.push(
-                    "P7P4 row-stack emitted candidates must match the reported packing count"
-                        .into(),
-                );
-            }
-        }
         let union_storage = std::env::var("CLEARRA_STANDARD_BAG_UNION_MEMO").ok();
         if stage_diagnostic.is_some_and(SearchStageDiagnostic::is_product) {
             if let Err(error) = validate_product_memo_observation(
@@ -979,9 +930,9 @@ mod run {
             "structural_mode": structural_mode,
             "static_influence_mode": static_influence_mode,
             "translation_interval_mode": translation_interval_mode,
-            "requested_geometry_candidate_domain": if row_stack_geometry_mode == "1" { "row-stack-noncrossing" } else { "raw" },
+            "requested_geometry_candidate_domain": "raw",
             "observed_geometry_candidate_domain": result.field("packing_candidate_domain"),
-            "variant": format!("{},movement_clear={movement_clear_certificates_mode},incremental_domain={incremental_domain_mode},first_kick={first_kick_interval_mode},ordered_kick={ordered_kick_interval_mode},ordered_kick_guard_reuse={ordered_kick_guard_reuse_mode},geometric_edge_reuse={geometric_edge_reuse_mode},ilc_lazy_frame={ilc_lazy_frame_mode},no_entry_components={no_entry_components_mode},same_tile_parent_reuse={same_tile_parent_reuse_mode},conditional_order={conditional_order_mode},terminal_identity_move={terminal_identity_move_mode},minimum_domain_cutoff={minimum_domain_cutoff_mode},minimum_domain_work={minimum_domain_work_mode},row_stack_geometry={row_stack_geometry_mode},apdp_parent_recheck={apdp_parent_recheck_mode}",
+            "variant": format!("{},movement_clear={movement_clear_certificates_mode},incremental_domain={incremental_domain_mode},first_kick={first_kick_interval_mode},ordered_kick={ordered_kick_interval_mode},ordered_kick_guard_reuse={ordered_kick_guard_reuse_mode},geometric_edge_reuse={geometric_edge_reuse_mode},ilc_lazy_frame={ilc_lazy_frame_mode},no_entry_components={no_entry_components_mode},same_tile_parent_reuse={same_tile_parent_reuse_mode},conditional_order={conditional_order_mode},terminal_identity_move={terminal_identity_move_mode},minimum_domain_cutoff={minimum_domain_cutoff_mode},minimum_domain_work={minimum_domain_work_mode},apdp_parent_recheck={apdp_parent_recheck_mode}",
                 variant(&mode, &structural_mode, &static_influence_mode, &translation_interval_mode)),
         });
         let follow_on_axes = json!({
@@ -989,7 +940,6 @@ mod run {
             "incremental_domain_mode": incremental_domain_mode,
             "minimum_domain_cutoff_mode": minimum_domain_cutoff_mode,
             "minimum_domain_work_mode": minimum_domain_work_mode,
-            "row_stack_geometry_mode": row_stack_geometry_mode,
             "apdp_parent_recheck_mode": apdp_parent_recheck_mode,
             "reachability_visited_first_mode": reachability_visited_first_mode,
             "standard_bag_global_saturation_mode": standard_bag_global_saturation_mode,
@@ -1215,17 +1165,6 @@ mod run {
         );
         #[cfg(not(feature = "wasm-stage-profiling"))]
         let diagnostic_section = json!({});
-        let row_stack_metrics = json!({
-            "row_stack_geometry": {
-                "scope": "process-lifetime counters for this one-search process; published at partition dispatch/completion, without hot-path atomics",
-                "dispatch_searches": row_stack_totals.dispatch_searches,
-                "dispatch_private_bytes": row_stack_totals.dispatch_private_bytes,
-                "dispatch_private_bytes_scope": "sum of private generator backing at dispatch; excludes shared catalog, targets and verifier; not an RSS peak",
-                "completed_searches": row_stack_totals.completed_searches,
-                "expanded_nodes": row_stack_totals.expanded_nodes,
-                "emitted_candidates": row_stack_totals.emitted_candidates,
-            }
-        });
         let output = join_report_sections([
             metadata,
             follow_on_axes,
@@ -1237,7 +1176,6 @@ mod run {
             operation_mask_section,
             strict_prefix_section,
             diagnostic_section,
-            row_stack_metrics,
             memory_observation.map_or_else(
                 || json!({}),
                 |observation| json!({ "product_memory_profile": observation }),
@@ -1302,20 +1240,18 @@ mod run {
                         Self::ProductDefault if reachability_visited_first && standard_bag_global_saturation && physical_prefix_pruning && candidate_ilc_pruning && standard_bag_boolean_membership && standard_bag_shared_saturation => "product-default",
                         Self::ProductDefault => "product-ablation",
                         Self::ProductCutoffExperiment => "product-cutoff-experiment",
-                        Self::ProductRowStackExperiment { .. } => "product-row-stack-experiment",
                         Self::ProductApdpReference { .. } => "product-apdp-reference",
                         Self::Reference => "strict-reference",
                         Self::OptimizedUpper => "strict-optimized-upper",
                         Self::LegacyUpper => "strict-legacy-upper",
                     },
                     "upper_strategy": match self {
-                        Self::ProductDefault | Self::ProductCutoffExperiment | Self::ProductRowStackExperiment { .. } | Self::ProductApdpReference { .. } | Self::Reference => "not-applicable",
+                        Self::ProductDefault | Self::ProductCutoffExperiment | Self::ProductApdpReference { .. } | Self::Reference => "not-applicable",
                         Self::OptimizedUpper => "optimized",
                         Self::LegacyUpper => "legacy",
                     },
                     "product_optimizations": self.is_product().then(|| json!({
                         "minimum_domain_cutoff": self.minimum_domain_cutoff(),
-                        "row_stack_geometry": self.row_stack_geometry(),
                         "apdp_parent_recheck": self.apdp_parent_recheck(),
                         "reachability_visited_first": reachability_visited_first,
                         "standard_bag_global_saturation": standard_bag_global_saturation,
@@ -1324,7 +1260,7 @@ mod run {
                         "standard_bag_boolean_membership": standard_bag_boolean_membership,
                         "standard_bag_shared_saturation": standard_bag_shared_saturation,
                     })),
-                    "geometry_domain_scope": if self.row_stack_geometry() { "bypassed-by-row-stack; minimum-domain and APDP parent-recheck settings are not exercised" } else { "residual-domain" },
+                    "geometry_domain_scope": "residual-domain",
                     "scope": "submitting-thread and pool-worker accumulated stage times; spans may nest; do not sum as wall time",
                     "sampling": "*_ns and *_invocations include sample expansion; *_measured_ns and *_measured_samples contain only observed spans; neither is end-to-end wall time",
                     "stages": stages,
@@ -1942,7 +1878,6 @@ mod run {
         same_tile_reuse: bool,
         minimum_cutoff: bool,
         minimum_work: bool,
-        row_stack_geometry: bool,
     }
 
     fn validate_empty_minimum_work(
@@ -2043,13 +1978,8 @@ mod run {
         modes: DomainValidationModes,
     ) -> Vec<String> {
         let mut errors = Vec::new();
-        if modes.row_stack_geometry
-            && result.field("packing_candidate_domain") != Some("row-stack-noncrossing")
-        {
-            errors.push(format!(
-                "row-stack geometry was requested but the result reported packing_candidate_domain={:?}",
-                result.field("packing_candidate_domain"),
-            ));
+        if result.field("packing_candidate_domain") != Some("raw") {
+            errors.push("expected the raw geometry candidate domain".into());
         }
         for key in ["count_complete", "probability_complete"] {
             if result.bool_field(key) != Some(true) {
@@ -2133,18 +2063,6 @@ mod run {
                 errors.push(format!(
                     "{label} must report an actual worker count within the Auto cap"
                 ));
-            }
-            if modes.row_stack_geometry {
-                // Identity, coverage and worker-topology checks above still
-                // apply. Only residual-domain work is absent in this route.
-                if geometry.minimum_compiles != 0
-                    || geometry.advanced_full_compiles != 0
-                    || geometry.advanced_incremental_compiles != 0
-                {
-                    errors
-                        .push("row-stack geometry must bypass residual-domain compilation".into());
-                }
-                return errors;
             }
             if fixture == Fixture::EmptyTenI {
                 validate_empty_minimum_work(
@@ -2305,75 +2223,16 @@ mod run {
         }
     }
 
-    fn report_candidate_domain(report: &Value) -> Result<&str, String> {
-        fn domain_field(value: &Value) -> Result<Option<&str>, String> {
-            if value.is_null() {
-                Ok(None)
-            } else {
-                value.as_str().map(Some).ok_or_else(|| {
-                    "packing candidate domain must be a string when present".to_owned()
-                })
-            }
-        }
-        let summary = domain_field(&report["summary"]["packing_candidate_domain"])?;
-        let observed = domain_field(&report["observed_geometry_candidate_domain"])?;
-        if summary
-            .zip(observed)
-            .is_some_and(|(left, right)| left != right)
-        {
-            return Err(
-                "packing candidate domain disagrees with observed geometry metadata".into(),
-            );
-        }
-        // Old reports predate this axis and therefore describe the raw family.
-        // A declared row-stack arm must provide observed noncrossing evidence.
-        let domain = summary.or(observed).unwrap_or("raw");
-        let row_stack = report_experiment_mode(report, "row_stack_geometry_mode")?;
-        match (domain, row_stack) {
-            ("raw", "0") | ("row-stack-noncrossing", "1") => Ok(domain),
-            _ => Err(format!(
-                "declared row-stack mode {row_stack} does not match packing candidate domain {domain}"
-            )),
-        }
-    }
-
-    fn comparable_candidate_domains(first: &Value, other: &Value) -> Result<bool, String> {
-        if report_candidate_domain(first)? == report_candidate_domain(other)? {
-            return Ok(true);
-        }
-        validate_isolated_row_stack_axes(first, other)?;
-        Ok(false)
-    }
-
-    fn validate_isolated_row_stack_axes(first: &Value, other: &Value) -> Result<(), String> {
-        // Changing the candidate universe is legitimate only for an isolated,
-        // declared row-stack switch. APDP-only A/B keeps exact raw comparison.
-        for key in [
-            "mode",
-            "structural_mode",
-            "static_influence_mode",
-            "translation_interval_mode",
-            "movement_clear_certificates_mode",
-            "incremental_domain_mode",
-            "minimum_domain_cutoff_mode",
-            "minimum_domain_work_mode",
-            "apdp_parent_recheck_mode",
-            "first_kick_interval_mode",
-            "ordered_kick_interval_mode",
-            "ordered_kick_guard_reuse_mode",
-            "geometric_edge_reuse_mode",
-            "ilc_lazy_frame_mode",
-            "no_entry_components_mode",
-            "same_tile_parent_reuse_mode",
-            "conditional_order_mode",
-            "terminal_identity_move_mode",
-            "operation_mask_mode",
-            "strict_prefix_mode",
+    fn validate_raw_candidate_domain(report: &Value) -> Result<(), String> {
+        // Legacy reports without domain metadata used the raw family. Reports
+        // declaring another candidate universe cannot establish count parity.
+        for value in [
+            &report["summary"]["packing_candidate_domain"],
+            &report["observed_geometry_candidate_domain"],
+            &report["requested_geometry_candidate_domain"],
         ] {
-            if report_experiment_mode(first, key)? != report_experiment_mode(other, key)? {
-                return Err(format!(
-                    "different candidate domains require only the declared row-stack axis to change; {key} also changed"
-                ));
+            if !value.is_null() && value.as_str() != Some("raw") {
+                return Err("expected the raw geometry candidate domain".into());
             }
         }
         Ok(())
@@ -2391,7 +2250,6 @@ mod run {
             })
             .collect::<Result<_, String>>()?;
         let first = &reports[0];
-        let mut candidate_domains_differ = false;
         let operation_mask_comparison = reports
             .iter()
             .any(|report| report.get("operation_mask_mode").is_some());
@@ -2406,6 +2264,8 @@ mod run {
         .any(|fixture| first["case"] == fixture.name());
         let mut differences = Vec::new();
         let summary_keys = [
+            "packing_candidate_count",
+            "packing_candidate_set_digest",
             "normalized_unique_solution_count",
             "normalized_solution_set_hash",
             "build_variant_count",
@@ -2444,15 +2304,7 @@ mod run {
                     differences.push(format!("{}: summary.{key} mismatch", paths[index]));
                 }
             }
-            let same_candidate_domain = comparable_candidate_domains(first, report)?;
-            candidate_domains_differ |= !same_candidate_domain;
-            if same_candidate_domain {
-                for key in ["packing_candidate_count", "packing_candidate_set_digest"] {
-                    if report["summary"][key] != first["summary"][key] {
-                        differences.push(format!("{}: summary.{key} mismatch", paths[index]));
-                    }
-                }
-            }
+            validate_raw_candidate_domain(report)?;
             if rectangle_fixture || grounded_o_fixture {
                 if report["output_mode"] != "global-only" {
                     differences.push(format!("{}: fixture must be global-only", paths[index]));
@@ -2540,13 +2392,6 @@ mod run {
                 }
             }
         }
-        if candidate_domains_differ {
-            // Do not admit an additional APDP or other treatment merely
-            // because that report shares the first report's raw domain.
-            for report in &reports {
-                validate_isolated_row_stack_axes(first, report)?;
-            }
-        }
         // Missing experimental axes in old reports mean disabled. Keep their
         // original grouping when every report predates that axis. A binary
         // mismatch remains a parity error, even for otherwise compatible JSON.
@@ -2626,7 +2471,6 @@ mod run {
             let incremental = extra_mode("incremental_domain_mode")?;
             let minimum_domain_cutoff = extra_mode("minimum_domain_cutoff_mode")?;
             let minimum_domain_work = extra_mode("minimum_domain_work_mode")?;
-            let row_stack_geometry = extra_mode("row_stack_geometry_mode")?;
             let apdp_parent_recheck = extra_mode("apdp_parent_recheck_mode")?;
             let first_kick = extra_mode("first_kick_interval_mode")?;
             let ordered_kick = extra_mode("ordered_kick_interval_mode")?;
@@ -2638,7 +2482,7 @@ mod run {
             let conditional = extra_mode("conditional_order_mode")?;
             let terminal_move = extra_mode("terminal_identity_move_mode")?;
             let mut all_axes = format!(
-                "{mode},movement_clear={movement},incremental_domain={incremental},first_kick={first_kick},ordered_kick={ordered_kick},ordered_kick_guard_reuse={ordered_kick_guard_reuse},geometric_edge_reuse={geometric_edge_reuse},ilc_lazy_frame={ilc_lazy_frame},no_entry_components={no_entry_components},same_tile_parent_reuse={same_tile_parent_reuse},conditional_order={conditional},terminal_identity_move={terminal_move},minimum_domain_cutoff={minimum_domain_cutoff},minimum_domain_work={minimum_domain_work},row_stack_geometry={row_stack_geometry},apdp_parent_recheck={apdp_parent_recheck}"
+                "{mode},movement_clear={movement},incremental_domain={incremental},first_kick={first_kick},ordered_kick={ordered_kick},ordered_kick_guard_reuse={ordered_kick_guard_reuse},geometric_edge_reuse={geometric_edge_reuse},ilc_lazy_frame={ilc_lazy_frame},no_entry_components={no_entry_components},same_tile_parent_reuse={same_tile_parent_reuse},conditional_order={conditional},terminal_identity_move={terminal_move},minimum_domain_cutoff={minimum_domain_cutoff},minimum_domain_work={minimum_domain_work},apdp_parent_recheck={apdp_parent_recheck}"
             );
             if operation_mask_comparison {
                 let op = extra_mode("operation_mask_mode")?;
@@ -2651,7 +2495,6 @@ mod run {
                     incremental,
                     minimum_domain_cutoff,
                     minimum_domain_work,
-                    row_stack_geometry,
                     apdp_parent_recheck,
                     first_kick,
                     ordered_kick,
@@ -2686,7 +2529,6 @@ mod run {
                 && incremental == "0"
                 && minimum_domain_cutoff == "0"
                 && minimum_domain_work == "0"
-                && row_stack_geometry == "0"
                 && apdp_parent_recheck == "0"
                 && first_kick == "0"
                 && ordered_kick == "0"
@@ -2785,7 +2627,7 @@ mod run {
         let mut comparison = json!({
             "schema": "clearra.placement-graph-comparison.v1", "files": paths,
             "equivalent": differences.is_empty(), "differences": differences,
-            "raw_candidate_comparison": if candidate_domains_differ { "not-equivalent-domains" } else { "exact-matching-domain" },
+            "raw_candidate_comparison": "exact-matching-domain",
             "mode_grouping": if legacy_modes { "dependency-only (legacy reports)" }
                 else if has_translation_interval_mode { "dependency-structural-static-influence-translation-interval" }
                 else if has_static_influence_mode { "dependency-structural-static-influence" }
@@ -2859,60 +2701,24 @@ mod run {
         use super::*;
 
         #[test]
-        fn candidate_comparison_requires_observed_domains_and_an_isolated_row_stack_switch() {
+        fn candidate_comparison_requires_raw_geometry_for_every_report() {
+            assert!(validate_raw_candidate_domain(&json!({})).is_ok());
             let raw = json!({
-                "row_stack_geometry_mode": "0",
-                "apdp_parent_recheck_mode": "0",
+                "requested_geometry_candidate_domain": "raw",
+                "observed_geometry_candidate_domain": "raw",
                 "summary": {"packing_candidate_domain": "raw"},
             });
-            let row_stack = json!({
-                "row_stack_geometry_mode": "1",
-                "apdp_parent_recheck_mode": "0",
-                "observed_geometry_candidate_domain": "row-stack-noncrossing",
-                "summary": {"packing_candidate_domain": "row-stack-noncrossing"},
-            });
-            assert_eq!(comparable_candidate_domains(&raw, &row_stack), Ok(false));
-            let mut apdp_reference = raw.clone();
-            apdp_reference["apdp_parent_recheck_mode"] = json!("1");
-            assert_eq!(
-                comparable_candidate_domains(&raw, &apdp_reference),
-                Ok(true)
-            );
-            assert!(comparable_candidate_domains(&apdp_reference, &row_stack).is_err());
-            assert!(validate_isolated_row_stack_axes(&raw, &apdp_reference).is_err());
-
-            let mut undeclared = row_stack.clone();
-            undeclared["row_stack_geometry_mode"] = json!("0");
-            assert!(report_candidate_domain(&undeclared).is_err());
-            let mut unobserved = raw.clone();
-            unobserved["row_stack_geometry_mode"] = json!("1");
-            assert!(report_candidate_domain(&unobserved).is_err());
-            let mut inconsistent = row_stack.clone();
-            inconsistent["observed_geometry_candidate_domain"] = json!("raw");
-            assert!(report_candidate_domain(&inconsistent).is_err());
-            assert_eq!(report_candidate_domain(&json!({})), Ok("raw"));
-            for invalid in [json!("yes"), json!(2), json!(true), Value::Null] {
-                let report = json!({"row_stack_geometry_mode": invalid});
-                assert!(report_experiment_mode(&report, "row_stack_geometry_mode").is_err());
-            }
-        }
-
-        #[test]
-        fn row_stack_admission_rejects_unqualified_grounded_probability_fixtures() {
-            for fixture in [
-                Fixture::GroundedOTwoLinesAll,
-                Fixture::GroundedOTwoLinesUnique,
-            ] {
-                assert!(validate_row_stack_fixture(fixture, true).is_err());
-                assert!(validate_row_stack_fixture(fixture, false).is_ok());
-            }
-            for fixture in [
-                Fixture::OneI,
-                Fixture::P7P4,
-                Fixture::NonemptyEightI,
-                Fixture::EmptyTenI,
-            ] {
-                assert!(validate_row_stack_fixture(fixture, true).is_ok());
+            assert!(validate_raw_candidate_domain(&raw).is_ok());
+            for invalid in [json!("filtered"), json!(2), json!(true)] {
+                let mut report = raw.clone();
+                report["observed_geometry_candidate_domain"] = invalid.clone();
+                assert!(validate_raw_candidate_domain(&report).is_err());
+                let mut report = raw.clone();
+                report["summary"]["packing_candidate_domain"] = invalid.clone();
+                assert!(validate_raw_candidate_domain(&report).is_err());
+                let mut report = raw.clone();
+                report["requested_geometry_candidate_domain"] = invalid;
+                assert!(validate_raw_candidate_domain(&report).is_err());
             }
         }
 
@@ -2953,16 +2759,13 @@ mod run {
                         }
                     })
                     .is_ok());
-                    for row_stack in [false, true] {
-                        for apdp_recheck in [false, true] {
-                            let labeled = diagnostic.map(|diagnostic| {
-                                diagnostic.with_geometry_experiments(row_stack, apdp_recheck)
-                            });
-                            assert!(validate_fixture_diagnostic_route(
-                                fixture, labeled, None, cutoff, None, false,
-                            )
-                            .is_ok());
-                        }
+                    for apdp_recheck in [false, true] {
+                        let labeled = diagnostic
+                            .map(|diagnostic| diagnostic.with_apdp_parent_recheck(apdp_recheck));
+                        assert!(validate_fixture_diagnostic_route(
+                            fixture, labeled, None, cutoff, None, false,
+                        )
+                        .is_ok());
                     }
                 }
             }
@@ -3101,7 +2904,6 @@ mod run {
                     profile["product_optimizations"],
                     json!({
                         "minimum_domain_cutoff": false,
-                        "row_stack_geometry": false,
                         "apdp_parent_recheck": false,
                         "reachability_visited_first": visited_first,
                         "standard_bag_global_saturation": global_saturation,
@@ -3117,56 +2919,45 @@ mod run {
 
         #[cfg(feature = "wasm-stage-profiling")]
         #[test]
-        fn row_stack_and_apdp_reference_reports_label_the_actual_geometry_route() {
+        fn apdp_reference_reports_label_the_actual_geometry_route() {
             for cutoff in [false, true] {
-                for row_stack in [false, true] {
-                    for apdp_recheck in [false, true] {
-                        let diagnostic = SearchStageDiagnostic::select_product(
-                            true, None, false, false, true, true, cutoff,
-                        )
+                for apdp_recheck in [false, true] {
+                    let diagnostic = SearchStageDiagnostic::select_product(
+                        true, None, false, false, true, true, cutoff,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .with_apdp_parent_recheck(apdp_recheck);
+                    let report = diagnostic.report(
+                        Vec::new(),
+                        Vec::new(),
+                        true,
+                        true,
+                        true,
+                        true,
+                        true,
+                        true,
+                    );
+                    let profile = &report["product_stage_profile"];
+                    assert!(report.get("strict_stage_profile").is_none());
+                    assert_eq!(profile["execution_route"], diagnostic.execution_route());
+                    assert_eq!(
+                        profile["product_optimizations"]["minimum_domain_cutoff"],
+                        cutoff
+                    );
+                    assert_eq!(
+                        profile["product_optimizations"]["apdp_parent_recheck"],
+                        apdp_recheck
+                    );
+                    assert_eq!(profile["timing_adoption_authority"], false);
+                    assert_eq!(profile["upper_strategy"], "not-applicable");
+                    assert!(profile["scope"]
+                        .as_str()
                         .unwrap()
-                        .unwrap()
-                        .with_geometry_experiments(row_stack, apdp_recheck);
-                        let report = diagnostic.report(
-                            Vec::new(),
-                            Vec::new(),
-                            true,
-                            true,
-                            true,
-                            true,
-                            true,
-                            true,
-                        );
-                        let profile = &report["product_stage_profile"];
-                        assert!(report.get("strict_stage_profile").is_none());
-                        assert_eq!(profile["execution_route"], diagnostic.execution_route());
-                        assert_eq!(
-                            profile["product_optimizations"]["minimum_domain_cutoff"],
-                            cutoff
-                        );
-                        assert_eq!(
-                            profile["product_optimizations"]["row_stack_geometry"],
-                            row_stack
-                        );
-                        assert_eq!(
-                            profile["product_optimizations"]["apdp_parent_recheck"],
-                            apdp_recheck
-                        );
-                        assert_eq!(profile["timing_adoption_authority"], false);
-                        assert_eq!(profile["upper_strategy"], "not-applicable");
-                        assert!(profile["scope"]
-                            .as_str()
-                            .unwrap()
-                            .contains("submitting-thread and pool-worker"));
-                        if row_stack {
-                            assert_eq!(profile["configuration"], "product-row-stack-experiment");
-                            assert!(profile["geometry_domain_scope"]
-                                .as_str()
-                                .unwrap()
-                                .starts_with("bypassed-by-row-stack"));
-                        } else if apdp_recheck {
-                            assert_eq!(profile["configuration"], "product-apdp-reference");
-                        }
+                        .contains("submitting-thread and pool-worker"));
+                    assert_eq!(profile["geometry_domain_scope"], "residual-domain");
+                    if apdp_recheck {
+                        assert_eq!(profile["configuration"], "product-apdp-reference");
                     }
                 }
             }

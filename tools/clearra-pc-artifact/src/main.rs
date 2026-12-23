@@ -1,29 +1,16 @@
 mod args;
 mod artifact;
 mod artifact_batch;
-mod gpu_inventory;
 mod scenario;
 mod sfinder_reference;
 
 const EXECUTION_ENGINE: &str = "native-c-reference";
 
 fn main() {
-    let result = args::ArtifactArgs::parse(std::env::args().skip(1)).and_then(|args| {
-        if args.list_gpu_devices {
-            gpu_inventory::print_gpu_inventory()?;
-            return Ok(None);
-        }
-        if args.probe_gpu_warmup {
-            gpu_inventory::print_gpu_warmup_probe(args.gpu_device)?;
-            return Ok(None);
-        }
-        if args.prewarm_gpu {
-            gpu_inventory::prewarm_gpu(args.gpu_device.clone())?;
-        }
-        artifact_batch::run_and_write(args).map(Some)
-    });
+    let result =
+        args::ArtifactArgs::parse(std::env::args().skip(1)).and_then(artifact_batch::run_and_write);
     match result {
-        Ok(Some(outcomes)) => {
+        Ok(outcomes) => {
             for outcome in outcomes {
                 println!(
                     "artifact complete | engine={EXECUTION_ENGINE} | output={} | solutions={} | covered_patterns={}/{} | probability={}",
@@ -35,7 +22,6 @@ fn main() {
                 );
             }
         }
-        Ok(None) => {}
         Err(error) => {
             eprintln!("clearra-pc-artifact: {error}");
             std::process::exit(1);

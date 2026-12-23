@@ -45,9 +45,9 @@ Examples of claims that marker presence cannot prove:
 - BuildOrders and HoldReachableOrders types do not prove an independent
   language intersection implementation.
 - Proof-carrying pruning types do not prove that a hot path prunes safely.
-- PostProcess GPU types do not prove a connected backend. The executed WebGPU
-  batch and deterministic CPU confirmation provide that evidence; static scans
-  enforce only its public outcome and API boundaries.
+- A legacy GPU report field provides no evidence of hardware execution.
+  The C reference tests exercise worker unavailability, memory ownership,
+  and CPU fallback. Product searches execute on the CPU.
 
 ## Executed Correctness Authority
 
@@ -74,7 +74,7 @@ produce byte-checked PNG/GIF artifacts.
 | Ledger strict retention | C pruning suite plus Rust domain and executor CompleteRequired tests |
 | Same candidate, different pattern execution | Rust ExecutionVariantSet retention test |
 
-The C harness is `clearra_adversarial_tests`. The runner requires each named
-Rust case to appear as passed in its complete library suite. It executes the suites for the
-core domain, executor, FFI, coverage, and guarded PostProcess GPU crates so the
-focused proofs do not narrow the surrounding regression gate.
+The C harness is `clearra_adversarial_tests`. The standalone runner checks each
+named Rust case in the full `clearra-core-domain` and `clearra-core-executor`
+library suites. During release acceptance, `RustExactTests` owns the Rust cases
+so the runner executes them only once.

@@ -81,7 +81,6 @@ try {
       if (options['prewarm-workers']) {
         url.searchParams.set('prewarmWorkers', options['prewarm-workers']);
       }
-      if (options['prewarm-gpu']) url.searchParams.set('prewarmGpu', options['prewarm-gpu']);
       if (options['runtime-prewarm-workers']) {
         url.searchParams.set('runtimePrewarmWorkers', options['runtime-prewarm-workers']);
       }
@@ -369,6 +368,7 @@ function parseArgs(args) {
     const key = args[index];
     const value = args[index + 1];
     if (!key?.startsWith('--') || value === undefined) throw new Error(`invalid argument: ${key ?? ''}`);
+    if (key === '--prewarm-gpu' && value !== 'false') throw new Error('GPU warmup has been retired');
     parsed[key.slice(2)] = value;
   }
   if (!parsed.root || (!parsed.command && !parsed['prewarm-workers'])) {

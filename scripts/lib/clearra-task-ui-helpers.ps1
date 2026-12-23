@@ -138,19 +138,16 @@ function Expand-ClearraTasks {
                 foreach ($releaseTask in @(Get-ClearraReleaseAcceptanceTasks $ReleaseAcceptanceShard)) {
                     $expanded.Add($releaseTask)
                 }
-            } elseif ($canonicalTaskName -eq "GpuWorkerRelease") {
-                $expanded.Add("ReleaseAcceptance")
-                $expanded.Add("GpuWorkerAcceptance")
             } elseif ($canonicalTaskName -eq "WorkerAcceptance") {
                 $expanded.Add("WorkerE2E")
                 $expanded.Add("WorkerE2EStress")
                 $expanded.Add("ProductE2E")
-                $expanded.Add("GpuWorkerAcceptance")
+                $expanded.Add("DesktopHost")
                 $expanded.Add("Validate")
             } elseif ($canonicalTaskName -eq "WorkerRelease") {
                 $expanded.Add("WorkerE2E")
                 $expanded.Add("WorkerE2EStress")
-                $expanded.Add("GpuWorkerRelease")
+                $expanded.Add("ReleaseAcceptance")
             } elseif ($canonicalTaskName -eq "Mvp2Acceptance") {
                 $expanded.Add("Mvp2Acceptance")
             } elseif ($canonicalTaskName -eq "Mvp3Acceptance") {

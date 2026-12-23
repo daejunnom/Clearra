@@ -10,7 +10,6 @@ use crate::{
 #[derive(Serialize)]
 struct ArtifactBatchSummary {
     schema_version: u32,
-    process_lifetime_gpu_context_reuse_enabled: bool,
     cases: Vec<ArtifactBatchCase>,
 }
 
@@ -57,8 +56,7 @@ pub fn run_and_write(args: ArtifactArgs) -> Result<Vec<ArtifactOutcome>, String>
     }
 
     let summary = ArtifactBatchSummary {
-        schema_version: 1,
-        process_lifetime_gpu_context_reuse_enabled: true,
+        schema_version: 2,
         cases,
     };
     let bytes = serde_json::to_vec_pretty(&summary)

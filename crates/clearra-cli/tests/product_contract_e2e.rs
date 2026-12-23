@@ -53,7 +53,6 @@ fn backend_report_present_in_json() {
 
 // No-WebGPU builds are the controlled unavailable device. Do not probe the
 // test runner for a hardware-dependent fallback and count that as coverage.
-#[cfg(not(feature = "webgpu-search"))]
 mod without_webgpu {
     use super::product_backend_capability_assert::{
         assert_cpu_selected_hybrid, assert_unavailable_gpu_fallback,

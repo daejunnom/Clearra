@@ -12,8 +12,6 @@ use clearra_app::{
 };
 use clearra_app::{DistributedSpinStructurePreparation, PreparedDistributedSpinStructureSearch};
 use clearra_core_executor::performance::CooperativeWorkQuantum;
-#[cfg(feature = "webgpu-search")]
-use clearra_core_executor::WasmWebGpuCandidateProducer;
 use clearra_core_executor::{
     CoreExecutionError, WasmBuildProbabilityCandidateProducer,
     WasmBuildProbabilityDistributedResultMerger, WasmBuildProbabilityDistributedVerifier,
@@ -22,10 +20,9 @@ use clearra_core_executor::{
     WasmDistributedProgress, WasmDistributedResultMerger, WasmDistributedVerifier,
     WasmFullHeightPcProducer, WasmFullHeightPcResultMerger, WasmFullHeightPcVerifier,
     WasmFullHeightTilingProducer, WasmFullHeightTilingResultMerger, WasmFullHeightTilingWorker,
-    WasmPcRootProducer, WasmPcRootResultMerger, WasmProductSearchBackend,
-    WasmSetupParallelCoordinator, WasmSetupParallelProduce, WasmSetupParallelWorker,
-    WasmTilingRootAdvance, WasmTilingRootProducer, WasmTilingRootResultMerger,
-    WasmTilingRootWorker,
+    WasmPcRootProducer, WasmPcRootResultMerger, WasmSetupParallelCoordinator,
+    WasmSetupParallelProduce, WasmSetupParallelWorker, WasmTilingRootAdvance,
+    WasmTilingRootProducer, WasmTilingRootResultMerger, WasmTilingRootWorker,
 };
 use clearra_forward_search::{
     ForwardParallelCoordinator, ForwardParallelProduce, ForwardParallelWorker,
@@ -1481,8 +1478,6 @@ enum DistributedCandidateProducer {
     Setup(WasmSetupParallelCoordinator),
     Recovery(RecoveryBuildParallelCoordinator),
     SpinStructure(SpinStructureParallelCoordinator),
-    #[cfg(feature = "webgpu-search")]
-    WebGpu(WasmWebGpuCandidateProducer),
 }
 
 pub struct WasmDistributedVerifierRuntime {
@@ -1813,15 +1808,10 @@ impl WasmDistributedCoordinator {
         let requested_backend = problem.backend_policy().requested_backend();
         let distributed_requested_backend = requested_backend.into();
         let explicit_gpu = requested_backend == RequestedSearchBackend::Gpu;
-        let webgpu_connected = build_probability_request.is_none()
-            && !full_height_pc
-            && !full_height_tiling
-            && problem.backend_policy().runtime_webgpu_available()
-            && cfg!(feature = "webgpu-search");
-        if explicit_gpu && !webgpu_connected && !problem.backend_policy().allow_backend_fallback() {
+        if explicit_gpu && !problem.backend_policy().allow_backend_fallback() {
             return Ok(WasmDistributedPreparation::Serial);
         }
-        let unavailable_gpu = (explicit_gpu && !webgpu_connected).then(|| {
+        let unavailable_gpu = explicit_gpu.then(|| {
             if build_probability_request.is_some()
                 || full_height_pc
                 || full_height_tiling
@@ -1850,9 +1840,6 @@ impl WasmDistributedCoordinator {
         let preparation_fallback_reason = unavailable_gpu
             .map(|(_, reason)| reason)
             .unwrap_or(WasmDistributedFallbackReason::None);
-        let selected_product_backend = build_probability_request
-            .is_none()
-            .then(|| WasmCpuSearchBackend::selected_product_backend(problem));
         let (producer, mode, worker_count) = if let Some((field, aggregation)) =
             build_probability_request
         {
@@ -1942,9 +1929,7 @@ impl WasmDistributedCoordinator {
                 WasmDistributedMode::CpuMulti,
                 worker_count,
             )
-        } else if WasmPcRootProducer::supports(problem)
-            && selected_product_backend == Some(WasmProductSearchBackend::Cpu)
-        {
+        } else if WasmPcRootProducer::supports(problem) {
             let producer = WasmPcRootProducer::new_with_workers(problem, worker_count)
                 .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_START", reason))?;
             let root_count = producer.root_count();
@@ -1964,7 +1949,6 @@ impl WasmDistributedCoordinator {
             )
         } else if problem.objective().kind()
             == clearra_core_domain::objective::objective_kind::ObjectiveKind::Tiling
-            && selected_product_backend == Some(WasmProductSearchBackend::Cpu)
         {
             let producer = match pc_tiling_terminal_resource_authority {
                 Some((authority, checked_external_retained_upper_bound_bytes)) => {
@@ -1997,57 +1981,35 @@ impl WasmDistributedCoordinator {
                 worker_count,
             )
         } else {
-            match selected_product_backend.unwrap_or(WasmProductSearchBackend::Cpu) {
-                WasmProductSearchBackend::Cpu => {
-                    let score_authority = prepared
-                        .pc_score_terminal_resource_authority()
-                        .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_START", reason))?;
-                    let producer = match match score_authority {
-                        Some((authority, checked_external_retained_upper_bound_bytes)) => {
-                            WasmCpuCandidateProducer::new_shared_under_terminal_authority(
-                                prepared.problem_arc(),
-                                checked_external_retained_upper_bound_bytes,
-                                authority,
-                            )
-                        }
-                        None => WasmCpuCandidateProducer::new_typed(problem),
-                    } {
-                        Ok(producer) => producer,
-                        Err(WasmCpuSearchError::ResourceAdmission { .. }) => {
-                            return Ok(WasmDistributedPreparation::Serial);
-                        }
-                        Err(error) => {
-                            return Err(distributed_error(
-                                "E_WASM_DISTRIBUTED_START",
-                                error.reason(),
-                            ));
-                        }
-                    };
-                    (
-                        DistributedCandidateProducer::Cpu(producer),
-                        WasmDistributedMode::CpuMulti,
-                        worker_count,
+            let score_authority = prepared
+                .pc_score_terminal_resource_authority()
+                .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_START", reason))?;
+            let producer = match match score_authority {
+                Some((authority, checked_external_retained_upper_bound_bytes)) => {
+                    WasmCpuCandidateProducer::new_shared_under_terminal_authority(
+                        prepared.problem_arc(),
+                        checked_external_retained_upper_bound_bytes,
+                        authority,
                     )
                 }
-                WasmProductSearchBackend::WebGpu => {
-                    #[cfg(feature = "webgpu-search")]
-                    {
-                        (
-                            DistributedCandidateProducer::WebGpu(
-                                WasmWebGpuCandidateProducer::new(problem).map_err(|error| {
-                                    distributed_search_error("E_WASM_DISTRIBUTED_START", error)
-                                })?,
-                            ),
-                            WasmDistributedMode::WebGpuMulti,
-                            worker_count,
-                        )
-                    }
-                    #[cfg(not(feature = "webgpu-search"))]
-                    {
-                        return Ok(WasmDistributedPreparation::Serial);
-                    }
+                None => WasmCpuCandidateProducer::new_typed(problem),
+            } {
+                Ok(producer) => producer,
+                Err(WasmCpuSearchError::ResourceAdmission { .. }) => {
+                    return Ok(WasmDistributedPreparation::Serial);
                 }
-            }
+                Err(error) => {
+                    return Err(distributed_error(
+                        "E_WASM_DISTRIBUTED_START",
+                        error.reason(),
+                    ));
+                }
+            };
+            (
+                DistributedCandidateProducer::Cpu(producer),
+                WasmDistributedMode::CpuMulti,
+                worker_count,
+            )
         };
         let verification_required = producer.verification_required();
         // Geometry remains streaming, so an exact candidate-family size is not
@@ -2492,10 +2454,6 @@ impl WasmDistributedCoordinator {
             DistributedCandidateProducer::FullHeightPc(_)
             | DistributedCandidateProducer::FullHeightTiling(_) => (true, false),
             DistributedCandidateProducer::Cpu(producer) => {
-                (true, producer.target_preparation_pending())
-            }
-            #[cfg(feature = "webgpu-search")]
-            DistributedCandidateProducer::WebGpu(producer) => {
                 (true, producer.target_preparation_pending())
             }
             _ => (false, false),
@@ -3701,8 +3659,6 @@ impl DistributedCandidateProducer {
             Self::BuildProbability(producer) => (producer.progress().candidate_family_count, true),
             Self::Forward(_) | Self::Setup(_) | Self::Recovery(_) => (None, true),
             Self::SpinStructure(_) => (None, false),
-            #[cfg(feature = "webgpu-search")]
-            Self::WebGpu(producer) => (producer.progress().candidate_family_count, true),
         };
         let candidate_family_count = candidate_family_count?;
         // Before the streaming Geometry producer has completed compilation,
@@ -3729,8 +3685,6 @@ impl DistributedCandidateProducer {
             | Self::Setup(_)
             | Self::Recovery(_)
             | Self::SpinStructure(_) => true,
-            #[cfg(feature = "webgpu-search")]
-            Self::WebGpu(producer) => producer.verification_required(),
         }
     }
 
@@ -3764,8 +3718,6 @@ impl DistributedCandidateProducer {
             Self::SpinStructure(_) => Err(invalid_search_error(
                 "spin_structure_requires_source_task_advance",
             )),
-            #[cfg(feature = "webgpu-search")]
-            Self::WebGpu(producer) => producer.advance(control),
         }
     }
 
@@ -3805,8 +3757,6 @@ impl DistributedCandidateProducer {
             Self::SpinStructure(_) => Err(invalid_search_error(
                 "spin_structure_producer_owns_result_merger",
             )),
-            #[cfg(feature = "webgpu-search")]
-            Self::WebGpu(producer) => producer.into_merger().map(DistributedResultMerger::Pc),
         }
     }
 
@@ -3866,8 +3816,6 @@ impl DistributedCandidateProducer {
                     layer_total,
                 }
             }
-            #[cfg(feature = "webgpu-search")]
-            Self::WebGpu(producer) => producer.progress(),
         }
     }
 }

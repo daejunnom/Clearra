@@ -4,8 +4,8 @@
 
 function Invoke-GpuReferenceEquivalenceContractValidation() {
     foreach ($requiredFile in @(
-        'core-c/src/packing/cpu_packing_reference.c',
-        'core-c/src/gpu/gpu_readback_reduce.c',
+        'core-c/tests/oracle/cpu_packing_reference.c',
+        'core-c/tests/oracle/gpu_readback_reduce.c',
         'core-c/src/gpu/gpu_worker_unavailable.c'
     )) {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $requiredFile))) {
@@ -13,8 +13,8 @@ function Invoke-GpuReferenceEquivalenceContractValidation() {
         }
     }
     $surface = @(
-        Read-Text 'core-c/src/packing/cpu_packing_reference.c'
-        Read-Text 'core-c/src/gpu/gpu_backend.c'
+        Read-Text 'core-c/tests/oracle/cpu_packing_reference.c'
+        Read-Text 'core-c/tests/oracle/gpu_backend.c'
         Read-Text 'core-c/src/gpu/gpu_worker_unavailable.c'
     ) -join "`n"
     foreach ($required in @(

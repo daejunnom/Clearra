@@ -993,11 +993,6 @@ impl WasmBuildProbabilityCandidateProducer {
                             .checked_mul(core::mem::size_of::<ProducerPassSpec>() as u128)?,
                     )
                 })?;
-        for summary in &self.summaries {
-            observed = observed.checked_add(checked_backend_execution_nested_retained_bytes(
-                &summary.backend_execution,
-            )?)?;
-        }
         if let Some(active) = &self.active {
             observed = observed.checked_add(active.session.checked_retained_bytes()?)?;
         }
@@ -2123,11 +2118,6 @@ impl WasmBuildProbabilityDistributedResultMerger {
                     )
                 })?
                 .checked_add(self.pattern_weights.checked_storage_retained_bytes()?)?;
-        for summary in &self.summaries {
-            observed = observed.checked_add(checked_backend_execution_nested_retained_bytes(
-                &summary.backend_execution,
-            )?)?;
-        }
         for pass in &self.passes {
             observed = observed.checked_add(pass.checked_retained_bytes()?)?;
         }
@@ -2150,25 +2140,6 @@ impl WasmBuildProbabilityDistributedResultMerger {
             .checked_add(checked_finesse_material_vec_retained_bytes(
                 finesse_materials,
             )?)
-    }
-}
-
-fn checked_backend_execution_nested_retained_bytes(
-    execution: &super::distributed::WasmDistributedBackendExecution,
-) -> Option<u128> {
-    use super::distributed::WasmDistributedBackendExecution;
-
-    match execution {
-        WasmDistributedBackendExecution::Cpu
-        | WasmDistributedBackendExecution::CpuFallback { .. } => Some(0),
-        WasmDistributedBackendExecution::WebGpu {
-            adapter_name,
-            adapter_backend,
-            shader_hash,
-            ..
-        } => (adapter_name.capacity() as u128)
-            .checked_add(adapter_backend.capacity() as u128)?
-            .checked_add(shader_hash.capacity() as u128),
     }
 }
 
@@ -2218,7 +2189,6 @@ fn apply_backend_execution_with_memory_guard(
 ) -> Result<CoreExecutionResult, WasmExactSearchError> {
     use super::distributed::WasmDistributedBackendExecution;
 
-    let hybrid_requested = result.field("backend_requested") == Some("hybrid");
     let cpu_backend = if result.field("board_storage") == Some("board256-canonical") {
         "wasm-cpu-build-probability-extended"
     } else {
@@ -2247,51 +2217,6 @@ fn apply_backend_execution_with_memory_guard(
             ("gpu_failure_stage", failure_stage),
             ("discarded_partial_gpu_result", "false"),
             ("gpu_original_result_incomplete", "false"),
-        ]),
-        WasmDistributedBackendExecution::WebGpu {
-            adapter_index: _,
-            adapter_name,
-            adapter_type,
-            adapter_backend,
-            peak_gpu_bytes: _,
-            shader_hash,
-            shader_version,
-            warmup_performed: _,
-            session_reused: _,
-        } => result.checked_borrowed_field_replacement_projection(&[
-            ("backend_selected", "webgpu"),
-            ("actual_backend", "webgpu"),
-            ("backend_fallback_used", "false"),
-            ("fallback_used", "false"),
-            ("backend_fallback_reason", "none"),
-            ("fallback_backend", "none"),
-            ("gpu_available", "false"),
-            ("gpu_disabled_reason", "none"),
-            ("gpu_trust_state", "gpu-computed-cpu-confirmed"),
-            (
-                "hybrid_status",
-                if hybrid_requested {
-                    "gpu-ready"
-                } else {
-                    "not-requested"
-                },
-            ),
-            ("hybrid_disabled_reason", "none"),
-            ("gpu_failure_class", "none"),
-            ("gpu_failure_stage", "none"),
-            ("discarded_partial_gpu_result", "false"),
-            ("gpu_original_result_incomplete", "false"),
-            // Decimal maxima make this stack-only borrowed projection an
-            // upper bound for every concrete u8/u64 backend value.
-            ("gpu_device_selected_index", "255"),
-            ("gpu_device_selected_name", adapter_name.as_str()),
-            ("gpu_device_selected_type", adapter_type),
-            ("gpu_device_selected_backend", adapter_backend.as_str()),
-            ("resource_peak_gpu_bytes", "18446744073709551615"),
-            ("gpu_shader_hash", shader_hash.as_str()),
-            ("gpu_shader_version", shader_version),
-            ("gpu_warmup_performed", "false"),
-            ("gpu_session_reused", "false"),
         ]),
     }
     .ok_or(WasmExactSearchError::InvalidProblem(
@@ -2324,49 +2249,6 @@ fn apply_backend_execution_with_memory_guard(
                 "gpu_original_result_incomplete",
                 original_gpu_result_incomplete,
             ),
-        ],
-        WasmDistributedBackendExecution::WebGpu {
-            adapter_index,
-            adapter_name,
-            adapter_type,
-            adapter_backend,
-            peak_gpu_bytes,
-            shader_hash,
-            shader_version,
-            warmup_performed,
-            session_reused,
-        } => vec![
-            field("backend_selected", "webgpu"),
-            field("actual_backend", "webgpu"),
-            field("backend_fallback_used", false),
-            field("fallback_used", false),
-            field("backend_fallback_reason", "none"),
-            field("fallback_backend", "none"),
-            field("gpu_available", true),
-            field("gpu_disabled_reason", "none"),
-            field("gpu_trust_state", "gpu-computed-cpu-confirmed"),
-            field(
-                "hybrid_status",
-                if hybrid_requested {
-                    "gpu-ready"
-                } else {
-                    "not-requested"
-                },
-            ),
-            field("hybrid_disabled_reason", "none"),
-            field("gpu_failure_class", "none"),
-            field("gpu_failure_stage", "none"),
-            field("discarded_partial_gpu_result", false),
-            field("gpu_original_result_incomplete", false),
-            field("gpu_device_selected_index", adapter_index),
-            field("gpu_device_selected_name", adapter_name),
-            field("gpu_device_selected_type", adapter_type),
-            field("gpu_device_selected_backend", adapter_backend),
-            field("resource_peak_gpu_bytes", peak_gpu_bytes),
-            field("gpu_shader_hash", shader_hash),
-            field("gpu_shader_version", shader_version),
-            field("gpu_warmup_performed", warmup_performed),
-            field("gpu_session_reused", session_reused),
         ],
     };
     result
@@ -3318,20 +3200,16 @@ mod tests {
     fn backend_field_replacement_is_guarded_before_strings_at_the_one_byte_boundary() {
         use super::super::distributed::WasmDistributedBackendExecution;
 
-        let execution = WasmDistributedBackendExecution::WebGpu {
-            adapter_index: u8::MAX,
-            adapter_name: "adapter-name".repeat(32),
-            adapter_type: "discrete-gpu",
-            adapter_backend: "vulkan".repeat(32),
-            peak_gpu_bytes: u64::MAX,
-            shader_hash: "f".repeat(256),
-            shader_version: "v-test",
-            warmup_performed: true,
-            session_reused: true,
+        let execution = WasmDistributedBackendExecution::CpuFallback {
+            reason: "gpu_kernel_unavailable",
+            failure_class: "unavailable",
+            failure_stage: "capability-query",
+            discarded_partial_gpu_result: false,
+            original_gpu_result_incomplete: false,
         };
         let result = || {
             CoreExecutionResult::default().with_additional_fields(vec![
-                ("backend_requested".to_owned(), "hybrid".to_owned()),
+                ("backend_requested".to_owned(), "gpu".to_owned()),
                 ("board_storage".to_owned(), "board64-canonical".to_owned()),
             ])
         };
@@ -3348,7 +3226,11 @@ mod tests {
                 Ok(())
             })
             .expect("unbounded guarded backend materialization");
-        assert_eq!(materialized.field("backend_selected"), Some("webgpu"));
+        assert_eq!(
+            materialized.field("backend_selected"),
+            Some("wasm-cpu-build-probability")
+        );
+        assert_eq!(materialized.field("backend_fallback_used"), Some("true"));
 
         let problem = exact_probability_problem(4, 1, PcSolutionProbabilityPolicy::Omit);
         let unbounded =

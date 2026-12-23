@@ -142,7 +142,7 @@ function Invoke-ProductBoundaryValidation {
         Get-Item -LiteralPath (Join-Path $Root "crates/clearra-core-ffi/src/problem/mod.rs")
         Get-Item -LiteralPath (Join-Path $Root "crates/clearra-core-ffi/src/problem/generic_buildup.rs")
         Get-Item -LiteralPath (Join-Path $Root "crates/clearra-core-ffi/src/gpu/mod.rs")
-        Get-Item -LiteralPath (Join-Path $Root "crates/clearra-core-ffi/src/gpu/gpu_packing_batch_descriptor_view.rs")
+        Get-Item -LiteralPath (Join-Path $Root "crates/clearra-core-ffi/src/gpu/native_search_capability.rs")
         Get-Item -LiteralPath (Join-Path $Root "crates/clearra-profiles/src/bag/bag_profile.rs")
         Get-Item -LiteralPath (Join-Path $Root "crates/clearra-supply/src/mixed/supply_profile.rs")
     )
@@ -207,7 +207,7 @@ Assert-ProductBoundaryTextContains "docs/search-postprocess-boundary.md" @(
         "PieceSource",
         "HoldAutomatonState",
         "BuildOrders(P) ∩ HoldReachableOrders(Q)",
-        "GPU packing batches may carry compact piece ids",
+        "Packing batches carry PieceSource/pattern identity",
         "Fumen-like data is an adapter format",
         "Internal fields are occupancy-only bitboards",
         'bit index y * width + x',

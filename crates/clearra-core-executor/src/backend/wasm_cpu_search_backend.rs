@@ -11,8 +11,6 @@ use clearra_problem::{SearchOutputPolicy, SearchProblem};
 
 use crate::{resource::WasmCpuTerminalResourceAuthority, CoreExecutionError, CoreExecutionResult};
 
-#[cfg(feature = "webgpu-search")]
-use super::wasm_cpu::WasmWebGpuSearchSession;
 #[cfg(any(test, feature = "local-search-ab"))]
 use super::wasm_cpu::{CapturedSolutionCoverage, SolutionCoverageCapture};
 use super::wasm_cpu::{
@@ -103,12 +101,6 @@ const fn resource_admission_reason(report: ResourceReport) -> &'static str {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WasmCpuSearchBackend;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WasmProductSearchBackend {
-    Cpu,
-    WebGpu,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 // Completed product results move directly across the public backend boundary.
@@ -208,8 +200,6 @@ enum WasmSearchSessionInner {
     Cpu(WasmExactSearchSession),
     ExtendedPc(ExtendedPcSearchSession),
     ExtendedPcTiling(ExtendedPcTilingSession),
-    #[cfg(feature = "webgpu-search")]
-    WebGpu(WasmWebGpuSearchSession),
 }
 
 impl WasmCpuSearchSession {
@@ -239,14 +229,6 @@ impl WasmCpuSearchSession {
             );
             return Ok(Self {
                 inner: WasmSearchSessionInner::Cpu(cpu),
-            });
-        }
-        #[cfg(feature = "webgpu-search")]
-        if should_use_webgpu(problem) {
-            return Ok(Self {
-                inner: WasmSearchSessionInner::WebGpu(
-                    WasmWebGpuSearchSession::new(problem).map_err(map_error)?,
-                ),
             });
         }
         Ok(Self {
@@ -382,8 +364,6 @@ impl WasmCpuSearchSession {
             WasmSearchSessionInner::ExtendedPcTiling(session) => {
                 session.advance(work_budget, control).map_err(map_error)
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(session) => session.advance(work_budget, control),
         }?;
         match advance {
             ExactSearchAdvance::Pending => Ok(WasmCpuSearchAdvance::Pending),
@@ -419,10 +399,6 @@ impl WasmCpuSearchSession {
             WasmSearchSessionInner::ExtendedPcTiling(session) => {
                 session.validate_public_result_memory_with_future(result, checked_future_bytes)
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(session) => {
-                session.validate_public_result_memory_with_future(result, checked_future_bytes)
-            }
         }
         .map_err(map_error)
     }
@@ -437,10 +413,6 @@ impl WasmCpuSearchSession {
             WasmSearchSessionInner::ExtendedPcTiling(session) => {
                 session.admitted_memory_cap_bytes()
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(_) => {
-                unreachable!("test memory-cap probe requires the explicitly selected CPU backend")
-            }
         }
     }
 
@@ -452,8 +424,6 @@ impl WasmCpuSearchSession {
             WasmSearchSessionInner::ExtendedPcTiling(session) => {
                 session.shares_problem_arc(problem)
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(_) => false,
         }
     }
 
@@ -465,8 +435,6 @@ impl WasmCpuSearchSession {
             WasmSearchSessionInner::ExtendedPcTiling(session) => {
                 session.checked_terminal_retained_bytes(result)
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(_) => None,
         }
     }
 
@@ -506,8 +474,6 @@ impl WasmCpuSearchSession {
                     Ok(None)
                 }
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(_) => Ok(None),
         }
     }
 }
@@ -549,14 +515,6 @@ impl WasmCpuSearchBackend {
     /// Capability retained for hosts that select only the four-word runner.
     pub const fn supports_extended_native_tiling_workers() -> bool {
         Self::supports_native_tiling_workers()
-    }
-
-    pub fn selected_product_backend(problem: &SearchProblem) -> WasmProductSearchBackend {
-        if cfg!(feature = "webgpu-search") && should_use_webgpu(problem) {
-            WasmProductSearchBackend::WebGpu
-        } else {
-            WasmProductSearchBackend::Cpu
-        }
     }
 
     pub fn distributed_execution_is_worthwhile(problem: &SearchProblem) -> bool {
@@ -656,8 +614,6 @@ impl WasmCpuSearchBackend {
             WasmSearchSessionInner::ExtendedPc(_) => {
                 unreachable!("explicit compact candidate verifier")
             }
-            #[cfg(feature = "webgpu-search")]
-            WasmSearchSessionInner::WebGpu(_) => unreachable!("explicit CPU candidate verifier"),
         };
         Ok((result?, session))
     }
@@ -831,9 +787,7 @@ impl WasmCpuSearchBackend {
             }
         }
         #[cfg(not(feature = "parallel"))]
-        let gpu_selected = cfg!(feature = "webgpu-search") && should_use_webgpu(problem);
-        #[cfg(not(feature = "parallel"))]
-        if worker_count > 1 && !gpu_selected && Self::distributed_execution_is_worthwhile(problem) {
+        if worker_count > 1 && Self::distributed_execution_is_worthwhile(problem) {
             return terminal(Err(WasmCpuSearchError::WorkerPoolUnavailable), None);
         }
         #[cfg(not(target_family = "wasm"))]
@@ -1059,11 +1013,8 @@ fn validate_shared_terminal_problem(
         });
     }
     match problem.backend_policy().requested_backend() {
-        RequestedSearchBackend::Cpu => {}
-        RequestedSearchBackend::Auto if !should_use_webgpu(problem) => {}
-        RequestedSearchBackend::Auto
-        | RequestedSearchBackend::Gpu
-        | RequestedSearchBackend::Hybrid => {
+        RequestedSearchBackend::Cpu | RequestedSearchBackend::Auto => {}
+        RequestedSearchBackend::Gpu | RequestedSearchBackend::Hybrid => {
             return Err(WasmCpuSearchError::Unsupported {
                 reason: "shared_terminal_memory_authority_requires_cpu_backend",
             });
@@ -1080,14 +1031,6 @@ fn validate_shared_terminal_problem(
         });
     }
     Ok(())
-}
-
-fn should_use_webgpu(problem: &SearchProblem) -> bool {
-    if !problem.backend_policy().runtime_webgpu_available() {
-        return false;
-    }
-    let requested = problem.backend_policy().requested_backend();
-    select_webgpu_for_workload(requested, required_piece_count(problem))
 }
 
 fn required_piece_count(problem: &SearchProblem) -> usize {
@@ -1125,23 +1068,7 @@ fn explicit_gpu_unavailable_reason(problem: &SearchProblem) -> Option<&'static s
     if !problem.backend_policy().runtime_webgpu_available() {
         return Some("gpu_device_not_found");
     }
-    if !cfg!(feature = "webgpu-search") {
-        return Some("gpu_kernel_unavailable");
-    }
-    None
-}
-
-const fn select_webgpu_for_workload(
-    requested: clearra_pc_graph::request::RequestedSearchBackend,
-    required_piece_count: usize,
-) -> bool {
-    use clearra_pc_graph::request::RequestedSearchBackend;
-
-    match requested {
-        RequestedSearchBackend::Cpu => false,
-        RequestedSearchBackend::Gpu | RequestedSearchBackend::Hybrid => true,
-        RequestedSearchBackend::Auto => required_piece_count >= 7,
-    }
+    Some("gpu_kernel_unavailable")
 }
 
 fn runtime_worker_count(requested: usize) -> usize {
@@ -2043,13 +1970,11 @@ mod coverage_summary_tests {
         assert!(session.shares_problem_arc(&auto_cpu));
         drop(session);
 
-        let auto_gpu = Arc::new(ten_piece_auto_gpu_problem());
-        assert!(matches!(
-            WasmCpuSearchSession::new_shared(auto_gpu),
-            Err(WasmCpuSearchError::Unsupported {
-                reason: "shared_terminal_memory_authority_requires_cpu_backend"
-            })
-        ));
+        let large_auto = Arc::new(ten_piece_auto_gpu_problem());
+        let session = WasmCpuSearchSession::new_shared(Arc::clone(&large_auto))
+            .expect("Auto resolves to CPU even when the host advertises a GPU");
+        assert!(session.shares_problem_arc(&large_auto));
+        drop(session);
 
         let parallel_cpu = Arc::new(one_piece_exact_problem_with_policy(
             true,
@@ -2238,38 +2163,6 @@ mod coverage_summary_tests {
         ));
     }
 
-    #[cfg(feature = "webgpu-search")]
-    #[test]
-    fn unavailable_selected_adapter_is_not_reported_available_after_native_cpu_fallback() {
-        use super::{ExactSearchAdvance, WasmExactSearchSession};
-
-        let _resource_guard = score_resource_test_guard();
-        let problem = one_piece_problem(RequestedSearchBackend::Gpu, true, true);
-        let mut fallback = WasmExactSearchSession::new(&problem).expect("CPU replacement session");
-        fallback.mark_cpu_fallback(
-            "gpu_device_not_found",
-            "unavailable",
-            "capability-query",
-            false,
-            false,
-        );
-        let control = ExecutionControl::default();
-        let result = loop {
-            match fallback.advance(4096, &control).expect("CPU replacement") {
-                ExactSearchAdvance::Completed(result) => break result,
-                ExactSearchAdvance::Pending => {}
-                ExactSearchAdvance::Cancelled => panic!("CPU replacement cancelled"),
-            }
-        };
-        assert_eq!(result.field("backend_selected"), Some("wasm-cpu"));
-        assert_eq!(result.field("gpu_available"), Some("false"));
-        assert_eq!(
-            result.field("gpu_disabled_reason"),
-            Some("gpu_device_not_found")
-        );
-        assert_eq!(result.field("gpu_trust_state"), Some("fallback-used"));
-    }
-
     #[test]
     fn unavailable_hybrid_selects_cpu_without_using_fallback() {
         let _resource_guard = score_resource_test_guard();
@@ -2292,7 +2185,6 @@ mod coverage_summary_tests {
         }
     }
 
-    #[cfg(not(feature = "webgpu-search"))]
     #[test]
     fn explicit_gpu_without_a_compiled_kernel_uses_the_kernel_unavailable_contract() {
         let _resource_guard = score_resource_test_guard();
@@ -2319,29 +2211,6 @@ mod coverage_summary_tests {
             Err(WasmCpuSearchError::Unsupported {
                 reason: "webgpu_backend_unavailable"
             })
-        ));
-    }
-}
-
-#[cfg(all(test, feature = "webgpu-search"))]
-mod tests {
-    use clearra_pc_graph::request::RequestedSearchBackend;
-
-    use super::select_webgpu_for_workload;
-
-    #[test]
-    fn auto_uses_cpu_for_small_geometry_and_gpu_for_large_geometry() {
-        assert!(!select_webgpu_for_workload(RequestedSearchBackend::Auto, 5));
-        assert!(select_webgpu_for_workload(RequestedSearchBackend::Auto, 7));
-    }
-
-    #[test]
-    fn explicit_backend_selection_is_not_overridden_by_workload_size() {
-        assert!(!select_webgpu_for_workload(RequestedSearchBackend::Cpu, 20));
-        assert!(select_webgpu_for_workload(RequestedSearchBackend::Gpu, 1));
-        assert!(select_webgpu_for_workload(
-            RequestedSearchBackend::Hybrid,
-            1
         ));
     }
 }

@@ -15,9 +15,7 @@ use clearra_core_domain::{
 use clearra_core_executor::{CoreExecutionResult, SolutionCoverage, WasmCpuSearchBackend};
 use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_fumen::{ColoredSolutionFumenExporter, ColoredSolutionPage, ColoredSolutionPlacement};
-use clearra_pc_graph::request::{
-    GpuDeviceSelection, PcSolutionProbabilityPolicy, RequestedSearchBackend,
-};
+use clearra_pc_graph::request::PcSolutionProbabilityPolicy;
 use clearra_problem::{compile::problem_compiler::ProblemCompiler, SearchProblem};
 use serde::Serialize;
 
@@ -64,19 +62,9 @@ struct FamilyRow {
 }
 
 pub fn run(args: ArtifactArgs) -> Result<(), String> {
-    if !matches!(
-        args.backend,
-        RequestedSearchBackend::Cpu | RequestedSearchBackend::Auto
-    ) || args.gpu_device != GpuDeviceSelection::Auto
-        || args.list_gpu_devices
-        || args.probe_gpu_warmup
-        || args.prewarm_gpu
-        || args.profile_stages
-        || args.sfinder_html.is_some()
-    {
+    if args.profile_stages || args.sfinder_html.is_some() {
         return Err(
-            "Rust family export accepts CPU/Auto only, without GPU, stage-profile or Sfinder options; the native C diagnostic retains those options"
-                .to_owned(),
+            "Stage profiling and Sfinder comparison require the native C diagnostic".to_owned(),
         );
     }
     for scenario in args.scenarios.iter().copied() {
@@ -349,7 +337,7 @@ mod tests {
     use clearra_coverage::pattern::pattern_id::PatternId;
     use clearra_pc_graph::request::{
         PcCountPolicy, PcExecutionPolicy, PcQueueInput, PcScenarioBoard, PcScenarioQuery,
-        PieceWindow, SupplyWindowSize,
+        PieceWindow, RequestedSearchBackend, SupplyWindowSize,
     };
 
     fn one_line_bag_case() -> SearchProblem {

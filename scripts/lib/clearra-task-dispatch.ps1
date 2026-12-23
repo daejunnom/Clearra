@@ -175,17 +175,6 @@ function Invoke-ClearraTask([string]$TaskName, [string]$Root) {
         "ProductE2EBuilt" {
             Invoke-ProductE2EBuiltTask $Root
         }
-        "GpuWorkerAcceptance" {
-            Invoke-GpuWorkerAcceptanceTask $Root
-        }
-        "GpuWorkerNative" {
-            Invoke-GpuWorkerNativeTask $Root
-        }
-        "GpuWorkerRelease" {
-            foreach ($expandedTask in @(Expand-ClearraTasks @("GpuWorkerRelease"))) {
-                Invoke-ClearraTask $expandedTask $Root
-            }
-        }
         "Mvp2Acceptance" {
             $mvp2AcceptanceArgs = @{
                 Workers = $Workers

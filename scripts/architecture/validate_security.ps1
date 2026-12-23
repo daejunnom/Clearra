@@ -13,11 +13,8 @@ $invariantTests = Read-Text "crates/clearra-invariant-tests/tests/workspace_inva
 $memoryTests = Read-Text "core-c/tests/memory_tests.c"
 $gpuWorkerHeader = Read-Text "core-c/include/clr_gpu_worker.h"
 $gpuWorkerTests = Read-Text "core-c/tests/gpu_worker_tests.c"
-$gpuWorkerRequestView = Read-Text "crates/clearra-core-ffi/src/gpu/gpu_worker_request_view.rs"
 $nativeLeakReport = Read-Text "crates/clearra-core-ffi/src/memory/native_leak_report.rs"
 $nativeScope = Read-Text "crates/clearra-core-ffi/src/memory/native_scope.rs"
-$gpuWorkerResult = Read-Text "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_result.rs"
-$gpuWorkerContractTests = Read-Text "crates/clearra-core-executor/src/backend/gpu_worker/gpu_worker_contract_tests.rs"
 $gpuWorkerDiagnostic = Read-Text "crates/clearra-validation/src/diagnostic/gpu_worker_diagnostic.rs"
 $pcJsonContract = Read-Text "crates/clearra-output/src/json/pc_json_contract.rs"
 $backendGpuWorkerContract = Read-Text "crates/clearra-output/src/json/backend_gpu_worker_contract.rs"
@@ -26,7 +23,6 @@ $gpuValidationSurface = @(
         "scripts/architecture/validate_gpu_product_equivalence_contract.ps1",
         "scripts/architecture/validate_gpu_stage_f_visibility.ps1",
         "scripts/architecture/validate_backend_policy_contract.ps1",
-        "docs/gpu-pipeline.md",
         "docs/architecture.md"
     ) | ForEach-Object { Read-Text $_ }
 $gpuValidationSurface = $gpuValidationSurface -join "`n"
@@ -169,20 +165,17 @@ foreach ($requiredMarker in @(
             "scope_epoch",
             "byte_budget"
         )) {
-        $surface = "$gpuWorkerHeader`n$gpuWorkerRequestView`n$gpuWorkerResult`n$gpuWorkerTests`n$gpuWorkerContractTests"
+        $surface = "$gpuWorkerHeader`n$gpuWorkerTests"
         if ($surface -notlike "*$requiredMarker*") {
             Add-ArchitectureError "GPU worker request/result lifetime contract must preserve '$requiredMarker'"
         }
     }
 foreach ($requiredMarker in @(
-            "gpu_worker_request_requires_memory_ticket",
-            "gpu_worker_result_requires_memory_ticket",
-            "gpu_worker_unconfirmed_result_cannot_source_exact_probability",
             "native_batch_scope_drop_releases_c_scope",
             "owned_snapshot_survives_scope_release",
             "borrowed_view_cannot_escape_scope"
         )) {
-        $surface = "$gpuWorkerContractTests`n$nativeScope"
+        $surface = $nativeScope
         if ($surface -notlike "*$requiredMarker*") {
             Add-ArchitectureError "S2 Rust lifetime contract tests must include marker '$requiredMarker'"
         }
@@ -203,9 +196,9 @@ foreach ($requiredMarker in @(
             Add-ArchitectureError "S2 diagnostics/output must preserve marker '$requiredMarker'"
         }
     }
-if ($gpuValidationSurface -notlike "*--no-backend-fallback prevents silent CPU fallback*" -and
-        $gpuValidationSurface -notlike "*architecture_validation_rejects_silent_gpu_fallback*") {
-        Add-ArchitectureError "architecture_validation_rejects_silent_gpu_fallback must be enforced by GPU/backend policy validation"
+if ($gpuValidationSurface -notlike "*product_gpu_no_fallback_returns_error_when_unavailable*" -or
+        $gpuValidationSurface -notlike "*product_gpu_allow_fallback_reports_reason*") {
+        Add-ArchitectureError "architecture_validation_rejects_silent_gpu_fallback requires explicit fallback and refusal checks"
     }
 foreach ($requiredMarker in @(
             "runtime_raw_svg_allowed`": false",

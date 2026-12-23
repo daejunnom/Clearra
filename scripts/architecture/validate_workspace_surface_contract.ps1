@@ -129,5 +129,5 @@ function Invoke-WorkspaceSurfaceArchitectureValidation() {
     . (Join-Path $PSScriptRoot "validate_workspace_surface_setup_score.ps1")
     . (Join-Path $PSScriptRoot "validate_workspace_surface_pc_graph.ps1")
     . (Join-Path $PSScriptRoot "validate_workspace_surface_backend_dispatch.ps1")
-    . (Join-Path $PSScriptRoot "validate_workspace_surface_buildup_gpu.ps1")
+    . (Join-Path $PSScriptRoot "validate_workspace_surface_buildup.ps1")
 }

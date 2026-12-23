@@ -104,9 +104,6 @@ let completedRootOnlyPrewarm = false;
 let loadedWasm: ClearraWasmModule | null = null;
 let dedicatedManagerWorker: Worker | null = null;
 let lastExecutionUsedDedicatedManager = false;
-let gpuWarmup: Promise<void> | null = null;
-let gpuWarmupGeneration = 0;
-let gpuWarmupCompleted = false;
 let tablebaseRequested = false;
 let deferredTablebaseRequested = false;
 let tablebaseWarmup: Promise<void> | null = null;
@@ -259,8 +256,7 @@ async function runCommandText(
   let failureCode = 'E_WASM_MODULE_LOAD_FAILED';
   let wasm: ClearraWasmModule | null = null;
   try {
-    // Entry warmup is opportunistic. A slow optional worker or GPU adapter
-    // must never become a correctness barrier for a foreground command.
+    // Start the foreground command without waiting for speculative workers.
     interruptIncompleteRuntimePrewarm();
     wasm = loadedWasm ?? (await loadClearraWasmModule(
       undefined,
@@ -541,7 +537,7 @@ function startRuntimePrewarm(
   requestedWarmupPolicy: RuntimeWarmupPolicy = warmupPolicy
 ) {
   // The retained manager already owns the reusable verifier pool. UI prewarm
-  // requests may still prepare root/GPU/TB state, but must not create a second
+  // requests may still prepare root/TB state, but must not create a second
   // speculative compute pool in this source realm.
   const normalizedWarmupPolicy = normalizeRuntimeWarmupPolicy(dedicatedManagerWorker
     ? { ...requestedWarmupPolicy, verifierWarmup: false }
@@ -565,11 +561,7 @@ function startRuntimePrewarm(
     return;
   }
   setTablebaseRequested(requestedTablebase);
-  if (
-    !normalizedWarmupPolicy.cpuWarmup &&
-    !normalizedWarmupPolicy.gpuWarmup &&
-    !requestedTablebase
-  ) {
+  if (!normalizedWarmupPolicy.cpuWarmup && !requestedTablebase) {
     postRuntimePrewarmPhase('finished', 0);
     return;
   }
@@ -585,10 +577,7 @@ function startRuntimePrewarm(
     return;
   }
   if (prewarmCompleted) {
-    if (loadedWasm) {
-      if (normalizedWarmupPolicy.gpuWarmup) void startGpuWarmupAfterWasm(loadedWasm);
-      void startTablebaseWarmupAfterWasm(loadedWasm);
-    }
+    if (loadedWasm) void startTablebaseWarmupAfterWasm(loadedWasm);
     return;
   }
   const generation = ++runtimePrewarmGeneration;
@@ -604,7 +593,6 @@ function startRuntimePrewarm(
       loadedWasm = wasm;
       rootWarmupCompleted = true;
       completedRootOnlyPrewarm = true;
-      if (normalizedWarmupPolicy.gpuWarmup) void startGpuWarmupAfterWasm(wasm);
       void startTablebaseWarmupAfterWasm(wasm);
       if (
         normalizedWarmupPolicy.cpuWarmup &&
@@ -652,36 +640,7 @@ function startRuntimePrewarm(
     });
 }
 
-function startGpuWarmupAfterWasm(wasm: ClearraWasmModule): Promise<void> {
-  if (gpuWarmupCompleted) return Promise.resolve();
-  if (gpuWarmup) return gpuWarmup;
-  const generation = ++gpuWarmupGeneration;
-  gpuWarmup = wasm.prewarm_gpu(null)
-    .then(() => {
-      if (generation === gpuWarmupGeneration) gpuWarmupCompleted = true;
-    })
-    .catch((error) => {
-      if (generation === gpuWarmupGeneration) {
-        console.warn('Clearra GPU warmup was unavailable', error);
-      }
-    })
-    .finally(() => {
-      if (generation === gpuWarmupGeneration) gpuWarmup = null;
-    });
-  return gpuWarmup;
-}
-
 function interruptIncompleteRuntimePrewarm() {
-  if (gpuWarmup) {
-    gpuWarmupGeneration += 1;
-    gpuWarmup = null;
-    gpuWarmupCompleted = false;
-    const wasm = loadedWasm;
-    if (!wasm) {
-      throw new Error('GPU warmup is active without an owned WASM runtime');
-    }
-    wasm.cancel_gpu_warmup();
-  }
   if (!runtimePrewarm) return;
   runtimePrewarmGeneration += 1;
   runtimePrewarm = null;
@@ -735,7 +694,6 @@ function updateRuntimeAuthority(
         message.hostCapabilitySnapshot.reportedLogicalProcessors,
       reportedDeviceMemoryGiB:
         message.hostCapabilitySnapshot.reportedDeviceMemoryGiB,
-      webGpuAvailable: message.hostCapabilitySnapshot.webGpuAvailable,
       crossOriginIsolated: message.hostCapabilitySnapshot.crossOriginIsolated
     });
   }
@@ -762,7 +720,7 @@ function wasmHostCapabilities(
     logicalProcessorCount: snapshot.reportedLogicalProcessors,
     transferByteCap: snapshot.wasmTransferByteCap,
     productRetentionByteCap: wasmProductRetentionByteCap(snapshot),
-    webGpuAvailable: snapshot.webGpuAvailable,
+    webGpuAvailable: false,
     crossOriginIsolated: snapshot.crossOriginIsolated
   };
 }
@@ -844,14 +802,6 @@ function disposeRuntime() {
   pendingRuntimePrewarm = null;
   completedPrewarmWorkerCount = 0;
   completedRootOnlyPrewarm = false;
-  gpuWarmupGeneration++;
-  gpuWarmup = null;
-  gpuWarmupCompleted = false;
-  try {
-    loadedWasm?.cancel_gpu_warmup();
-  } catch {
-    // Closing the worker releases a trapped GPU warmup state.
-  }
   tablebaseRequested = false;
   deferredTablebaseRequested = false;
   tablebaseWarmupGeneration += 1;
@@ -926,14 +876,6 @@ function closeFailClosedWorker() {
   pendingRuntimePrewarm = null;
   completedPrewarmWorkerCount = 0;
   completedRootOnlyPrewarm = false;
-  gpuWarmupGeneration++;
-  gpuWarmup = null;
-  gpuWarmupCompleted = false;
-  try {
-    loadedWasm?.cancel_gpu_warmup();
-  } catch {
-    // Worker termination is the final fail-closed release boundary.
-  }
   deferredTablebaseRequested = false;
   tablebaseWarmupGeneration += 1;
   tablebaseWarmup = null;

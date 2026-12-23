@@ -70,7 +70,7 @@ fn collect(search: &mut GeometrySearch, catalog: &GeometryCatalog) -> Vec<(Recor
 
 fn full_negative(catalog: &GeometryCatalog, record: &Record) -> bool {
     let candidate = GeometryCandidate::from_rows(catalog, record.1, &record.3).unwrap();
-    RealizationFeasibilityWorkspace::relaxed_ilc_order_is_impossible(catalog, &candidate)
+    RealizationFeasibilityWorkspace::reference_relaxed_ilc_order_is_impossible(catalog, &candidate)
         || prefix_pruning::selected_first_clear_stalls(catalog, candidate.row_ids())
 }
 
@@ -136,8 +136,15 @@ fn physical_prefix_modes_preserve_raw_order_digest_and_original_ordinals() {
         // physical witness (covered by separate product-result tests).
         for (row, _) in &raw_rows {
             let candidate = GeometryCandidate::from_rows(&catalog, row.1, &row.3).unwrap();
-            let full_stalls = RealizationFeasibilityWorkspace::relaxed_ilc_order_is_impossible(
-                &catalog, &candidate,
+            let full_stalls =
+                RealizationFeasibilityWorkspace::reference_relaxed_ilc_order_is_impossible(
+                    &catalog, &candidate,
+                );
+            assert_eq!(
+                RealizationFeasibilityWorkspace::relaxed_ilc_order_is_impossible(
+                    &catalog, &candidate
+                ),
+                full_stalls,
             );
             for subset in 1..1_usize << row.3.len() {
                 let selected = row

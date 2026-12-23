@@ -76,9 +76,6 @@ function Assert-ClearraRequestedTaskSurfaces(
         "ProductE2EBuilt",
         "WorkerAcceptance",
         "WorkerRelease",
-        "GpuWorkerAcceptance",
-        "GpuWorkerNative",
-        "GpuWorkerRelease",
         "Mvp2Acceptance",
         "Mvp3Acceptance",
         "SecurityFull"

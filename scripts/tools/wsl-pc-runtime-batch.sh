@@ -6,15 +6,15 @@ hash -r
 case "$PATH" in *"/mnt/"*) printf 'Windows PATH entry leaked into WSL runtime\n' >&2; exit 2 ;; esac
 
 if [[ "$#" -ne 7 ]]; then
-    printf 'usage: wsl-pc-runtime-batch.sh BINARY REPORT_ROOT BACKEND GPU_DEVICE WORKERS GPU_INVENTORY_MODE PROFILE_MODE\n' >&2
+    printf 'usage: wsl-pc-runtime-batch.sh BINARY REPORT_ROOT BACKEND auto WORKERS skip PROFILE_MODE\n' >&2
     exit 2
 fi
 BINARY="$1"
 REPORT_ROOT="$2"
 BACKEND="$3"
-GPU_DEVICE="$4"
+# Reserved managed guest slots cannot enable retired runtime options.
+[[ "$4" == auto && "$6" == skip ]] || exit 2
 WORKERS="$5"
-GPU_INVENTORY_MODE="$6"
 PROFILE_MODE="$7"
 
 AUTHORITY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -42,10 +42,8 @@ node --input-type=module -e \
     printf 'unsafe WSL runtime report root: %s\n' "$REPORT_ROOT" >&2
     exit 2
 }
-case "$BACKEND" in auto | cpu | gpu | hybrid) ;; *) exit 2 ;; esac
-[[ "$GPU_DEVICE" == auto || "$GPU_DEVICE" =~ ^[0-9]+$ ]] || exit 2
+case "$BACKEND" in auto | cpu) ;; *) printf 'unsupported backend: %s (expected auto or cpu)\n' "$BACKEND" >&2; exit 2 ;; esac
 [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] || exit 2
-case "$GPU_INVENTORY_MODE" in query | skip) ;; *) exit 2 ;; esac
 case "$PROFILE_MODE" in profile | no-profile) ;; *) exit 2 ;; esac
 [[ -x "$BINARY" ]] || { printf 'WSL runtime artifact is not executable: %s\n' "$BINARY" >&2; exit 2; }
 
@@ -57,26 +55,8 @@ case "$REPORT_FS" in
         ;;
 esac
 
-if [[ "$GPU_INVENTORY_MODE" == query ]]; then
-    inventory_status=0
-    inventory_started_ns="$(date +%s%N)"
-    "$BINARY" --list-gpu-devices > "$REPORT_ROOT/gpu-inventory.json" \
-        2> "$REPORT_ROOT/gpu-inventory.error" || inventory_status=$?
-    inventory_ended_ns="$(date +%s%N)"
-    printf '%s\n' "$inventory_status" > "$REPORT_ROOT/gpu-inventory.status"
-    printf '%s\n' "$((inventory_ended_ns - inventory_started_ns))" \
-        > "$REPORT_ROOT/gpu-inventory-time-ns"
-else
-    printf 'not-requested\n' > "$REPORT_ROOT/gpu-inventory.status"
-    printf '0\n' > "$REPORT_ROOT/gpu-inventory-time-ns"
-    rm -f -- "$REPORT_ROOT/gpu-inventory.json" "$REPORT_ROOT/gpu-inventory.error"
-fi
 status=0
-prewarm_args=()
 profile_args=()
-if [[ "$BACKEND" == gpu || "$BACKEND" == hybrid ]]; then
-    prewarm_args=(--prewarm-gpu)
-fi
 if [[ "$PROFILE_MODE" == profile ]]; then
     profile_args=(--profile-stages)
 fi
@@ -86,8 +66,6 @@ fi
     --rule srs-plus \
     --count all \
     --backend "$BACKEND" \
-    --gpu-device "$GPU_DEVICE" \
-    "${prewarm_args[@]}" \
     "${profile_args[@]}" \
     --workers "$WORKERS" \
     --max-patterns 5040 \

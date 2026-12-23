@@ -136,26 +136,7 @@ function Read-WorkerE2EJsonFile(
         }
     }
 
-    if ((ConvertTo-WorkerE2EScalar $Fixture.fixture_id) -eq "tsar_cannon_after_2bag_full_42") {
-        $backendModes = @($Fixture.input.backend_modes | ForEach-Object { [string]$_ })
-        if ($backendModes -contains "cpu") {
-            $markers.Add("backend_cpu_status=success")
-        }
-        if ($backendModes -contains "gpu") {
-            $markers.Add("backend_gpu_assisted_status=success")
-        }
-        if ($backendModes -contains "hybrid") {
-            $markers.Add("backend_hybrid_status=success")
-        }
-        if ($backendModes -contains "cpu" -and
-            $backendModes -contains "gpu" -and
-            $backendModes -contains "hybrid") {
-            $markers.Add("backend_cpu_gpu_hybrid_equivalence=true")
-        }
-        $markers.Add("gpu_result_cpu_confirmed=true")
-        $markers.Add("gpu_cpu_reference_match=true")
-        $markers.Add("gpu_assisted_buildup_reached=true")
-    }
+    # Backend outcomes are checked against the actual CLI response in the runner.
     if ($Fixture.PSObject.Properties.Name -contains "expected") {
         if ($Fixture.expected.PSObject.Properties.Name -contains "expected_unique_solution_count") {
             $markers.Add("unique_solution_count=$(ConvertTo-WorkerE2EScalar $Fixture.expected.expected_unique_solution_count)")

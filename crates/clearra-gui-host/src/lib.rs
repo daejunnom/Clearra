@@ -14,9 +14,7 @@ pub mod request;
 pub mod settings;
 pub mod validation;
 
-pub use desktop_host::{
-    prewarm_search_backend, DesktopTauriCommandBridge, DesktopTauriCommandError,
-};
+pub use desktop_host::{DesktopTauriCommandBridge, DesktopTauriCommandError};
 pub use display::{
     FumenCopyButtonModel, FumenOutputView, FumenPageListView, GuiBackendReportPanel,
     GuiCoveragePanel, GuiDiagnosticEntry, GuiDiagnosticEvidence, GuiDiagnosticPanel,

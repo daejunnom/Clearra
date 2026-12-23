@@ -1,24 +1,22 @@
 # Memory Lifecycle
 
-Clearra uses scoped memory ownership for native and future GPU-assisted work.
-Search, batch, worker, and GPU-transfer buffers must belong to an explicit
-scope. Release can be immediate only when the owning scope and all dependent
-epochs are safe.
+Search, batch, and worker allocations belong to explicit scopes. A scope can
+release memory immediately only when all dependent epochs are safe.
 
-## GPU Worker v0.1
+## C reference worker lifetime
 
-The native GPU worker ABI is a lifetime contract. The default product build
-reports that backend as unavailable; CPU test models are not registered or
-reported as GPU execution. Its memory contract is intentionally strict:
+The C reference harness retains the disabled worker ABI in `clr_gpu_worker.h`.
+Its scheduler bridge uses a transfer scope to test memory ownership even
+though the worker returns `CLEARRA_GPU_WORKER_UNAVAILABLE`. This harness never
+executes a product search on a GPU.
 
-- every `GpuWorkerRequest` carries a `GpuMemoryTicket`;
-- every `GpuWorkerResult` is created from a `GpuMemoryTicket`;
-- ticket id, scope epoch, and byte budget must be nonzero;
-- every C worker request and result carries `request_id`, `memory_ticket_id`,
-  `fence_epoch`, `cpu_confirm_required`, `scope_epoch`, and `byte_budget`;
-- GPU buffer release before the fence epoch is deferred through the release
-  queue;
-- release queue draining happens only after the relevant fence epoch is safe.
+- `ClearraGpuWorkerRequest` and `ClearraGpuWorkerResult` carry `request_id`,
+  `memory_ticket_id`, `fence_epoch`, `cpu_confirm_required`, `scope_epoch`,
+  and `byte_budget`.
+- The scheduler bridge supplies a nonzero ticket ID, fence epoch, scope epoch,
+  and byte budget. The unavailable result preserves those values and cannot
+  supply exact probability.
+- The release queue defers buffer release until the fence epoch is safe.
 
 ## Scopes
 
@@ -94,8 +92,8 @@ Required C memory/GPU lifetime contract tests include
 
 ## Forbidden
 
-- GPU worker result without a memory ticket;
-- GPU buffer release without a fence epoch;
-- CPU fallback hidden as a successful GPU result;
-- exact probability sourced from `GpuComputedUnconfirmed`;
-- borrowed native views escaping the scope that owns their buffer.
+- C scheduler bridge results without a memory ticket.
+- C transfer buffer release without a fence epoch.
+- CPU fallback hidden as a successful GPU result.
+- Exact probability sourced from an unconfirmed C worker result.
+- Access to borrowed native views escaping the scope that owns their buffer.

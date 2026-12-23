@@ -61,8 +61,6 @@ foreach ($requiredMarker in @(
             "gpu_tests_EXTRA_SOURCES",
             "gpu_descriptor_tests.c",
             "gpu_backend_adapter_tests.c",
-            "gpu_expander_tests.c",
-            "gpu_kernel_tests.c",
             "gpu_reference_tests.c",
             "gpu_worker_tests.c",
             "scheduler_tests_EXTRA_SOURCES",

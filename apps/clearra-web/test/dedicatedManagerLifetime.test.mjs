@@ -21,14 +21,14 @@ function section(begin, end) {
 }
 const compiled = (await transform([
   section('function createSourceManager(', '\nconst ACCELERATOR_PROFILES'),
-  section('function startRuntimePrewarm(', '\nfunction startGpuWarmupAfterWasm(')
+  section('function startRuntimePrewarm(', '\nfunction interruptIncompleteRuntimePrewarm(')
 ].join('\n'), {
   loader: 'ts', target: 'es2022', define: { 'import.meta.url': JSON.stringify(workerUrl.href) }
 })).code;
 
 function fixture() {
   const created = [];
-  const calls = { pools: [], gpu: 0, tablebase: 0, retiredSourcePools: 0 };
+  const calls = { pools: [], loads: 0, tablebase: 0, retiredSourcePools: 0 };
   const wasm = { compiled_module: () => ({}) };
   class ManagerWorker {
     terminated = 0;
@@ -54,10 +54,9 @@ function fixture() {
     loadedWasm: null, tablebaseRequested: false,
     MAX_EAGER_PREWARM_TOTAL_WORKERS: 9, RUNTIME_PREWARM_TIMEOUT_MS: 15_000,
     disposeDistributedWorkers: () => { calls.retiredSourcePools += 1; },
-    loadClearraWasmModule: async () => wasm,
+    loadClearraWasmModule: async () => { calls.loads += 1; return wasm; },
     wasmHostCapabilities: () => ({}),
     prewarmDistributedWorkers: async count => { calls.pools.push(count); },
-    startGpuWarmupAfterWasm: async () => { calls.gpu += 1; },
     startTablebaseWarmupAfterWasm: async () => { calls.tablebase += 1; },
     postRuntimePrewarmPhase: () => {}, withTimeout: promise => promise,
     setTablebaseRequested: requested => { context.tablebaseRequested = requested; }
@@ -65,6 +64,15 @@ function fixture() {
   vm.runInContext(compiled, context);
   return { api: context, calls, created };
 }
+
+test('legacy GPU-only warmup leaves the CPU runtime idle', () => {
+  const { api, calls } = fixture();
+  api.startRuntimePrewarm(6, false, { backend: 'gpu', cpuWarmup: false, gpuWarmup: true });
+  assert.equal(api.runtimePrewarm, null);
+  assert.equal(calls.loads, 0);
+  assert.deepEqual(calls.pools, []);
+  assert.equal(calls.tablebase, 0);
+});
 
 test('idle manager cache suppresses duplicate verifier warmup without reducing the requested workers', async () => {
   const { api, calls } = fixture();
@@ -79,7 +87,7 @@ test('idle manager cache suppresses duplicate verifier warmup without reducing t
   assert.equal(api.requestedPrewarmWorkerCount, 6);
   assert.equal(api.completedRootOnlyPrewarm, true);
   assert.equal(api.tablebaseRequested, true, 'online preparation remains available');
-  assert.equal(calls.gpu, 1);
+  assert.equal(calls.loads, 1);
   assert.equal(calls.tablebase, 1);
 
   api.startRuntimePrewarm(6, true, policy);

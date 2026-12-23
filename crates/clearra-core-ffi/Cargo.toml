@@ -10,7 +10,6 @@ default = []
 native-memory-binding = []
 native-c-core = ["native-memory-binding"]
 search-stage-profiling = ["native-c-core"]
-experimental-native-gpu = []
 # Checkpoint/oracle adapters used by downstream test targets. Product features
 # never enable this surface.
 test-support = []

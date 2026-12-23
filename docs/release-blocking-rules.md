@@ -6,8 +6,7 @@ is:
 
 `ReleaseAcceptance -> NoProductDebt -> AdversarialCorrectness -> C sanitizer -> Rust exact tests -> ProductE2E -> WASM build/test -> Desktop build/test -> render golden`.
 
-`GpuWorkerRelease` and `WorkerRelease` also include the release path and add
-their stricter GPU/worker checks. Static checks own dependency/API/ABI/unsafe,
+WorkerRelease also includes the release path and adds worker checks. Static checks own dependency/API/ABI/unsafe,
 unsupported-capability, and product-debt surfaces. Runtime correctness is owned
 by executed adversarial and product evidence; marker presence alone cannot make
 a release pass.

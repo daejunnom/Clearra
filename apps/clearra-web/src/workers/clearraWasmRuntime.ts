@@ -1,5 +1,3 @@
-import { BrowserGpuAvailability, type BrowserGpuProbe } from './BrowserGpuAvailability';
-
 import type {
   ClearraHostAppResponse,
   ClearraProductPageWorkerPayload,
@@ -115,8 +113,6 @@ export type ClearraWasmModule = {
   distributed_verifier_continue: () => ClearraDistributedVerifierConsume;
   distributed_verifier_progress: () => ClearraDistributedVerifierProgress;
   distributed_verifier_finish: () => ArrayBuffer;
-  prewarm_gpu: (deviceIndex: number | null) => Promise<'connected' | 'unavailable'>;
-  cancel_gpu_warmup: () => void;
   profile_start?: () => void;
   profile_finish?: () => unknown;
   linear_memory_bytes: () => number;
@@ -129,11 +125,11 @@ export type ClearraWasmFailureDiagnostics = {
 };
 
 export type ClearraDistributedPlan = {
-  mode: 'serial' | 'cpu-multi' | 'gpu-multi' | 'ready';
+  mode: 'serial' | 'cpu-multi' | 'ready';
   workerCount: number;
   completionWorkerCount?: number;
   requestedBackend: 'auto' | 'cpu' | 'gpu' | 'hybrid';
-  selectedBackend: 'wasm-cpu' | 'webgpu';
+  selectedBackend: 'wasm-cpu';
   fallbackUsed: boolean;
   fallbackReason: string | null;
   workerInitialization: ArrayBuffer | null;
@@ -211,7 +207,6 @@ export type ClearraWasmHostCapabilities = {
   productRetentionByteCap?: number;
 };
 
-const browserGpuAvailability = new BrowserGpuAvailability();
 let wasmModulePromise: Promise<ClearraWasmModule> | null = null;
 const CONSERVATIVE_HOST_CAPABILITIES: ClearraWasmHostCapabilities = Object.freeze({
   logicalProcessorCount: 1,
@@ -344,9 +339,6 @@ type ClearraRawWasmExports = {
   clearra_wasm_distributed_verifier_progress_coverage_checks: () => number;
   clearra_wasm_distributed_verifier_progress_coverage_checks_exact: () => number;
   clearra_wasm_distributed_verifier_finish: () => number;
-  clearra_wasm_gpu_warmup_start: (deviceIndex: number) => number;
-  clearra_wasm_gpu_warmup_advance: () => number;
-  clearra_wasm_gpu_warmup_cancel: () => number;
   clearra_wasm_start_job: () => number;
   clearra_wasm_advance_job: (jobId: number, workBudget: number) => number;
   clearra_wasm_cancel_job: (jobId: number) => number;
@@ -572,10 +564,7 @@ export async function loadClearraWasmModule(
   }
   const attempt = wasmModulePromise;
   try {
-    const [module] = await Promise.all([
-      attempt,
-      browserGpuAvailability.qualify(hostCapabilities.webGpuAvailable, (self.navigator as unknown as { gpu?: BrowserGpuProbe } | undefined)?.gpu)
-    ]);
+    const module = await attempt;
     module.configure_host(hostCapabilities);
     return module;
   } catch (error) {
@@ -1055,7 +1044,6 @@ function wrapRawModule(
     const ptr = raw.clearra_wasm_input_ptr() >>> 0;
     new Uint8Array(raw.memory.buffer, ptr, bytes.byteLength).set(bytes);
   };
-  let gpuWarmupGeneration = 0;
 
   const module: ClearraWasmModule = {
     ...(raw.clearra_wasm_accelerator_catalog && raw.clearra_wasm_accelerator_request_policy &&
@@ -1149,9 +1137,8 @@ function wrapRawModule(
       };
     },
     configure_host(capabilities) {
-      const flags =
-        (capabilities.webGpuAvailable && browserGpuAvailability.available ? 1 : 0) |
-        (capabilities.crossOriginIsolated ? 2 : 0);
+      // ABI bit 0 is reserved for the retired GPU backend.
+      const flags = capabilities.crossOriginIsolated ? 2 : 0;
       requireOk(
         raw.clearra_wasm_configure_host(
           Math.max(1, Math.floor(capabilities.logicalProcessorCount)),
@@ -1200,7 +1187,14 @@ function wrapRawModule(
       setCommand(commandText);
       const mode = raw.clearra_wasm_distributed_prepare();
       requireOk(mode);
-      const labels = ['serial', 'cpu-multi', 'gpu-multi', 'ready'] as const;
+      // ABI mode 3 is an already prepared response, including App diagnostics.
+      if (mode === 2) {
+        throw new ClearraWasmRuntimeError(
+          'E_WASM_GPU_UNAVAILABLE',
+          'WebGPU search is no longer supported'
+        );
+      }
+      const labels = ['serial', 'cpu-multi', undefined, 'ready'] as const;
       const requestedLabels = ['auto', 'cpu', 'gpu', 'hybrid'] as const;
       const fallbackReasonCode = raw.clearra_wasm_distributed_preparation_fallback_reason();
       const fallbackReasonLabels = {
@@ -1228,7 +1222,7 @@ function wrapRawModule(
           raw.clearra_wasm_distributed_worker_count()),
         requestedBackend:
           requestedLabels[raw.clearra_wasm_distributed_requested_backend()] ?? 'auto',
-        selectedBackend: selectedMode === 'gpu-multi' ? 'webgpu' : 'wasm-cpu',
+        selectedBackend: 'wasm-cpu',
         fallbackUsed: fallbackReasonCode !== 0,
         fallbackReason:
           fallbackReasonLabels[fallbackReasonCode as keyof typeof fallbackReasonLabels] ?? null,
@@ -1625,35 +1619,6 @@ function wrapRawModule(
     distributed_verifier_finish() {
       requireOk(raw.clearra_wasm_distributed_verifier_finish());
       return outputBytes();
-    },
-    async prewarm_gpu(deviceIndex) {
-      if (!browserGpuAvailability.available) return 'unavailable';
-      const generation = ++gpuWarmupGeneration;
-      requireOk(raw.clearra_wasm_gpu_warmup_start(deviceIndex ?? -1));
-      for (;;) {
-        if (generation !== gpuWarmupGeneration) {
-          throw new ClearraWasmRuntimeError(
-            'E_WASM_GPU_WARMUP_CANCELLED',
-            'GPU warmup ownership was transferred to a foreground command'
-          );
-        }
-        const status = raw.clearra_wasm_gpu_warmup_advance();
-        requireOk(status);
-        if (status === 1) {
-          raw.clearra_wasm_output_release();
-          return 'connected';
-        }
-        if (status === 2) {
-          raw.clearra_wasm_output_release();
-          return 'unavailable';
-        }
-        if (status !== 0) throw new Error(`invalid GPU warmup status: ${status}`);
-        await yieldToRuntimeHost();
-      }
-    },
-    cancel_gpu_warmup() {
-      gpuWarmupGeneration += 1;
-      requireOk(raw.clearra_wasm_gpu_warmup_cancel());
     }
   };
   if (raw.clearra_wasm_profile_start && raw.clearra_wasm_profile_finish) {
@@ -1664,23 +1629,6 @@ function wrapRawModule(
     };
   }
   return module;
-}
-
-const yieldToRuntimeHost = createRuntimeHostYield();
-
-function createRuntimeHostYield(): () => Promise<void> {
-  const channel = new MessageChannel();
-  const nodePort1 = channel.port1 as MessagePort & { unref?: () => void };
-  const nodePort2 = channel.port2 as MessagePort & { unref?: () => void };
-  const pending: Array<() => void> = [];
-  channel.port1.onmessage = () => pending.shift()?.();
-  nodePort1.unref?.();
-  nodePort2.unref?.();
-  return () =>
-    new Promise<void>((resolve) => {
-      pending.push(resolve);
-      channel.port2.postMessage(undefined);
-    });
 }
 
 function readCandidateFamilyCount(raw: ClearraRawWasmExports): string | null {

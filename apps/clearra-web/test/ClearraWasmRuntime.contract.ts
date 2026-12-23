@@ -256,7 +256,7 @@ const distributedPrepareAdapter = runtimeSource.slice(
 );
 assert.match(
   distributedPrepareAdapter,
-  /\['serial', 'cpu-multi', 'gpu-multi', 'ready'\]/u,
+  /\['serial', 'cpu-multi', undefined, 'ready'\]/u,
   'the browser adapter recognizes App-terminal distributed preparation'
 );
 assert.match(

@@ -2,7 +2,7 @@ const params = new URLSearchParams(location.search);
 const commandText = params.get('command');
 const status = document.querySelector<HTMLPreElement>('#status');
 const prewarmWorkerCount = parseOptionalPositiveInteger(params.get('prewarmWorkers'));
-const prewarmGpu = params.get('prewarmGpu') === 'true';
+if (params.get('prewarmGpu') === 'true') throw new Error('GPU warmup has been retired');
 const runtimePrewarmWorkerCount = parseOptionalPositiveInteger(
   params.get('runtimePrewarmWorkers')
 );
@@ -113,7 +113,7 @@ if (prewarmWorkerCount === null) {
     });
   }
 } else {
-  worker.postMessage({ workerCount: prewarmWorkerCount, gpuWarmup: prewarmGpu });
+  worker.postMessage({ workerCount: prewarmWorkerCount });
 }
 
 async function complete(result: Record<string, unknown>) {
@@ -222,7 +222,6 @@ function compactTerminalEvent(event: Record<string, unknown>) {
 function browserCapabilities() {
   return {
     hardware_concurrency: navigator.hardwareConcurrency,
-    webgpu: 'gpu' in navigator,
     cross_origin_isolated: crossOriginIsolated,
     user_agent: navigator.userAgent
   };

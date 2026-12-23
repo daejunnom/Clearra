@@ -52,7 +52,7 @@ foreach ($requiredMarker in @(
     '"deterministic"',
     '"device_selected"',
     '"device_label"',
-    '"wgpu"',
+    "pc_backend_gpu_contract",
     "search_result_model",
     "backend_selection_reason",
     "user-requested",

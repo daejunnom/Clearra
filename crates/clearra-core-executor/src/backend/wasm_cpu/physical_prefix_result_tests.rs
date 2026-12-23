@@ -143,6 +143,91 @@ fn assert_result_parity(reference: &CoreExecutionResult, pruned: &CoreExecutionR
 }
 
 #[test]
+fn crossed_o_rows_keep_raw_tilings_but_have_no_executable_order() {
+    use clearra_core_domain::{
+        piece::piece_kind::PieceKind,
+        solution::{PiecePlacementMask, StandardBoard64TilingIdentity},
+    };
+    use clearra_problem::{
+        BuildProbabilityAggregation, BuildProbabilityField, BuildProbabilityFinesseRequest,
+    };
+    use clearra_supply::queue::fixed_sequence::FixedSequence;
+
+    let _guard = session_test_guard();
+    // Each two-column gap fixes exactly one O. In the first case the upper
+    // O can clear rows 3/4 before the lower O drops. In the second, rows
+    // 1/3 need row 2 first, and rows 2/4 need row 3 first.
+    for (cells, buildable) in [
+        ([3 | (3 << 10), (12 << 20) | (12 << 30)], true),
+        ([3 | (3 << 20), (12 << 10) | (12 << 30)], false),
+    ] {
+        let required = cells[0] | cells[1];
+        let initial = ((1_u64 << 40) - 1) & !required;
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(4, initial),
+            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::O; 2])),
+            PieceWindow::new(2),
+        )
+        .with_allow_hold(false)
+        .with_exact_pieces(Some(2))
+        .with_count_policy(PcCountPolicy::CountUnique)
+        .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
+        .with_execution_policy(execution_policy());
+        let expected = StandardBoard64TilingIdentity::from_placements(
+            initial,
+            cells.map(|mask| PiecePlacementMask::new(PieceKind::O, mask)),
+        )
+        .unwrap();
+        let physical = compile(&query, SearchOutputPolicy::Trace);
+        let raw = ProblemCompiler::compile_scenario_pc_tiling(
+            &query.with_objective(ObjectivePolicy::tiling()),
+        )
+        .unwrap();
+        let control = ExecutionControl::default();
+        let tiling = crate::WasmCpuSearchBackend::execute_with_control(&raw, &control).unwrap();
+        let store = tiling.tiling_solution_page_store().unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.page_identities(0, 1).unwrap(), [expected]);
+        assert_eq!(tiling.bool_field("buildability_verified"), Some(false));
+
+        let reference = with_pc_placement_dependency_reference(|| {
+            serial(&physical, PhysicalPrefixMode::Disabled)
+        });
+        let marked = serial(&physical, PhysicalPrefixMode::MarkCandidates);
+        assert_result_parity(&reference, &marked);
+        assert_eq!(marked.usize_field("packing_candidate_count"), Some(1));
+        assert_eq!(marked.solution_found(), buildable);
+        assert_eq!(
+            marked.usize_field("normalized_unique_solution_count"),
+            Some(usize::from(buildable))
+        );
+
+        // The GUI's Build --tiling-only aggregation has a separate ingress.
+        let field =
+            BuildProbabilityField::from_words(4, [initial, 0, 0, 0], [required, 0, 0, 0]).unwrap();
+        for (aggregation, count) in [
+            (BuildProbabilityAggregation::TilingOnly, 1),
+            (
+                BuildProbabilityAggregation::Buildability,
+                usize::from(buildable),
+            ),
+        ] {
+            let result = crate::WasmBuildProbabilityBackend::execute_with_control(
+                &physical,
+                field,
+                aggregation,
+                BuildProbabilityFinesseRequest::Off,
+                &control,
+            )
+            .unwrap();
+            assert_eq!(result.bool_field("objective_search_complete"), Some(true));
+            assert_eq!(result.usize_field("packing_candidate_count"), Some(1));
+            assert_eq!(result.usize_field("unique_solution_count"), Some(count));
+        }
+    }
+}
+
+#[test]
 fn physical_prefix_serial_mark_preserves_exact_pc_results_and_raw_digest() {
     let _guard = session_test_guard();
     let mut certified = 0;

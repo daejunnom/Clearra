@@ -1,7 +1,6 @@
 # This file is dot-sourced by scripts/lib/architecture-validation.ps1.
-# Native GPU availability depends on both the runtime device and the connected
-# kernel implementation. Product equivalence therefore accepts either explicit
-# unavailable reason while still requiring CPU parity and no-fallback rejection.
+# Compatibility requests must match CPU results and disclose unavailable GPU execution.
+# Explicit GPU requests with fallback disabled must fail.
 
 function Invoke-GpuProductEquivalenceContractValidation() {
     $e2e = @(
@@ -9,6 +8,7 @@ function Invoke-GpuProductEquivalenceContractValidation() {
         Read-Text 'scripts/lib/product-e2e-run.ps1'
         Read-Text 'scripts/lib/product-e2e-typed-assertions.ps1'
         Read-Text 'crates/clearra-cli/tests/product_contract_e2e.rs'
+        Read-Text 'crates/clearra-cli/tests/product_backend_capability_assert.rs'
         Read-Text 'crates/clearra-cli/tests/product_contract_e2e/support.rs'
     ) -join "`n"
     foreach ($required in @(
@@ -17,15 +17,9 @@ function Invoke-GpuProductEquivalenceContractValidation() {
         'product_gpu_no_fallback_returns_error_when_unavailable',
         'product_gpu_allow_fallback_reports_reason',
         'backend_fallback_used',
-        'Assert-ProductE2EJsonFieldGpuUnavailableReason',
-        'Assert-ProductE2EJsonFieldHybridUnavailableReason',
-        'Assert-ProductE2EJsonFieldNoFallbackReason',
-        'Assert-ProductE2EJsonFieldUniqueEquals',
+        'assert_unavailable_gpu_fallback', 'assert_cpu_selected_hybrid',
         'Assert-ProductE2EGpuCpuFallbackReport',
-        'Assert-ProductE2EHybridCpuSelectionReport',
-        'ReuseExactReadOnlyProbe', 'exact read-only probes',
-        'gpu_backend_not_connected', 'gpu_device_not_found', 'gpu_kernel_unavailable',
-        'cpu-selected', 'reported inconsistent values'
+        'gpu_kernel_unavailable', 'cpu-selected'
     )) {
         if ($e2e -notlike "*$required*") {
             Add-ArchitectureError "GPU unavailable/fallback ProductE2E is missing '$required'"

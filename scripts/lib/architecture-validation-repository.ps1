@@ -313,8 +313,6 @@ function Get-JsonContractValidationSurface() {
         (Read-Text "core-c/tests/gpu_test_support.c"),
         (Read-Text "core-c/tests/gpu_descriptor_tests.c"),
         (Read-Text "core-c/tests/gpu_backend_adapter_tests.c"),
-        (Read-Text "core-c/tests/gpu_expander_tests.c"),
-        (Read-Text "core-c/tests/gpu_kernel_tests.c"),
         (Read-Text "core-c/tests/gpu_reference_tests.c"),
         (Read-Text "core-c/tests/gpu_worker_tests.c")
     ) -join "`n"

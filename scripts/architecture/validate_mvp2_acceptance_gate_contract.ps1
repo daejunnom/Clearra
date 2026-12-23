@@ -10,7 +10,6 @@ foreach ($requiredFile in @(
             "scripts/spin-target-contract-check.ps1",
             "scripts/setup-raw-metrics-v2-check.ps1",
             "scripts/fumen-render-product-check.ps1",
-            "scripts/gpu-packing-strengthening-check.ps1",
             "scripts/gui-editor-schema-v2-check.ps1",
             "scripts/clearra.ps1",
             "scripts/start-tests.ps1",
@@ -39,8 +38,6 @@ foreach ($requiredMarker in @(
             "scripts/setup-raw-metrics-v2-check.ps1",
             "Render/Fumen transform tests",
             "scripts/fumen-render-product-check.ps1",
-            "GPU portable/reference tests",
-            "scripts/gpu-packing-strengthening-check.ps1",
             "GUI schema tests",
             "scripts/gui-editor-schema-v2-check.ps1",
             "Architecture validation",
@@ -65,7 +62,6 @@ if ($productIndex -lt 0) {
                 "scripts/spin-target-contract-check.ps1",
                 "scripts/setup-raw-metrics-v2-check.ps1",
                 "scripts/fumen-render-product-check.ps1",
-                "scripts/gpu-packing-strengthening-check.ps1",
                 "scripts/gui-editor-schema-v2-check.ps1",
                 "scripts/validate_architecture.ps1"
             )) {

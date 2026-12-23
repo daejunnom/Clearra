@@ -188,20 +188,3 @@ function abortError(signal: AbortSignal): Error {
   error.name = 'AbortError';
   return error;
 }
-
-export type ClearraGpuWarmupReport = {
-  state: 'connected' | 'unavailable';
-  device_index: number | null;
-  device_name: string | null;
-  unavailable_reason: string | null;
-  session_cached: boolean;
-  session_reused: boolean;
-  initialization_elapsed_ns: number;
-};
-
-export async function prewarmSearchBackend(
-  gpuDevice: number | null = null
-): Promise<ClearraGpuWarmupReport> {
-  const response = await invoke<string>('prewarm_search_backend', { gpuDevice });
-  return JSON.parse(response) as ClearraGpuWarmupReport;
-}

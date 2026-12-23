@@ -48,14 +48,8 @@ Connected post-processing accepts owned `CandidateExecutionAggregate` values,
 each containing candidate identity and real `ReplayTrace` executions. It
 materializes a `ScoreMatrix` from those traces and the selected score profile;
 field-average scoring is complete only when that matrix and its pattern weights
-are complete. Optional PostProcess GPU work is isolated behind the
-`webgpu-postprocess` feature and currently performs PatternBitSet union only.
-`PostGpuCapabilityState` reports `Connected`, `Unavailable`, or
-`RejectedMismatch`; a connected result must be `TrustedDeterministic` or
-`TrustedCpuSampleConfirmed` before it is exact. Fallback stays attached to an
-unavailable PostProcess GPU outcome with its reason. The search and postprocess
-backend reports remain separate, and postprocess does not change PC coverage
-probability. Count-only replay/evidence/spin batch constructors are not product
+are complete. CPU search owns the coverage bitset union. Postprocessing leaves
+PC coverage probability unchanged. Count-only replay/evidence/spin batch constructors are not product
 APIs.
 
 Internal field data is occupancy-only. Rust uses `OccupancyField { width, height, mask }`
@@ -73,7 +67,7 @@ supply lowers to `PieceSource`, and BuildUp verifies order through
 `HoldAutomatonState`. The ABI mirrors are `clr_piece_source_descriptor` and
 `clr_hold_automaton_state`, and the BuildUp memo key includes piece source id,
 cursor, hold piece/empty state, bag epoch, bag remainder key, and provenance.
-GPU packing descriptors carry only PieceSource/pattern identity and a piece
+Reference C packing descriptors carry only PieceSource/pattern identity and a piece
 multiset window; no ordered queue preview is present in the product ABI.
 
 Geometry, family, and BuildOrder scratch uses fixed-size, non-moving chunks.
@@ -341,8 +335,7 @@ identity, and collision-safe exact reduction.
 `NativeCandidateReducer` receives only candidates materialized from
 BuildUp-accepted catalog row sets. It uses compact bucket heads and next indices
 for lookup, then calls `exact_candidate_matches` before dropping a duplicate.
-Canonical IDs are assigned after exact reduction, so producer order from CPU or
-WebGPU cannot become solution identity.
+Canonical IDs are assigned after exact reduction, so CPU worker completion order cannot become solution identity.
 
 The reducer's memory belongs to the host worker and is included in the resource
 report. Candidate or memory budget exhaustion is incomplete execution, never a
@@ -581,8 +574,6 @@ The following boundaries are release-blocking:
 - `clearra-wasm` must not import native path, filesystem, or process APIs.
   Browser command compatibility is typed-request based and must not inherit
   native process semantics.
-- `clearra-webgpu` must not expose user-provided shader loading. WebGPU uses
-  reviewed embedded shader contracts with hash/version reporting.
 - `clearra-scoring` must not depend on a search implementation crate or direct
   C FFI bindings. Scoring is replay post-processing and cannot be part of the
   core search path.
@@ -716,7 +707,7 @@ T4 closure markers: `json_contract_stable`,
 
 Security fixes are release blockers, not TODO-only documentation. T5 keeps the
 specific regression tests that cover the current memory, FFI, GPU, render, GUI,
-WASM, and WebGPU boundary risks:
+WASM, and backend compatibility risks:
 
 - `memory_context_double_release_does_not_deref_freed_memory`
 - `ffi_kick_evidence_count_exceeded_rejected_before_pointer_read`
@@ -1045,40 +1036,16 @@ adopt the semantics of identically named Sfinder commands.
 
 ## M19 Backend Policy and Fallback
 
-M19 gives users an explicit compute backend policy without letting CLI own
-solver selection. User-facing backend choices are `auto|cpu|gpu|hybrid`.
-`auto` is the default. `cpu` is the confirmed baseline. `gpu` and `hybrid` may
-fall back only when fallback is explicitly allowed or implied by `auto`; any
-fallback must leave a reason in diagnostics and output.
+The product accepts `--backend auto|cpu` and runs CPU search. Backend selection
+and fallback reporting belong to `clearra-core-executor`. The options
+`--max-candidates N` and `--max-patterns N` bound the search. Legacy requests and
+diagnostic fields follow the [compatibility rules](gpu-pipeline.md).
 
-The CLI only parses and assembles execution policy fields:
-`--backend auto|cpu|gpu|hybrid`, `--gpu-device auto|N`,
-`--allow-backend-fallback`, `--no-backend-fallback`, `--max-candidates N`,
-`--max-patterns N`, and `--max-memory-mib N`. Validation checks whether the
-requested backend and budgets are supported before execution. Backend selection
-and fallback reporting belong to `clearra-core-executor`.
-
-Every PC executor result that can reach output must include the M19 backend
-contract fields: `backend_requested`, `backend_selected`,
-`backend_fallback_reason`, `gpu_confirmed`, `cpu_confirmed`,
-`candidate_backend`, and `buildup_backend`. `backend_selected` reports the
-actual compute surface. CPU uses serial or partitioned Bitset Algorithm X over
-the immutable geometry catalog. GPU uses the layered executor for the same
-canonical exact-cover state graph. A connected WebGPU execution is reported as
-`gpu`; `hybrid` means GPU-only when an explicitly prepared GPU session exists
-and CPU-only otherwise. It never means running two complete searches and
-merging their results. When the
-adapter, kernel, or requested device is unavailable, an explicitly authorized
-CPU fallback reports the exact failure reason; without fallback permission the
-request fails.
-
-`candidate_backend` and `buildup_backend` are separated because packing
-candidate generation and BuildUp verification may run on different compute
-paths. GPU confirmation must therefore be explicit instead of inferred from a
-requested backend string. A non-native local build returns
-`E_NATIVE_CORE_UNAVAILABLE`, `backend_selected=none`, and no solver result. A
-native build that actually executes C CPU hot paths reports `candidate_backend=cpu-packing`,
-`buildup_backend=cpu-buildup`, and `native_c_core_executed=true`.
+The executor keeps `backend_requested`, `backend_selected`,
+`backend_fallback_reason`, `cpu_confirmed`, `gpu_confirmed`,
+`candidate_backend`, and `buildup_backend` distinct. Only a successful
+CPU execution can provide CPU confirmation. The reference C build records
+`native_c_core_executed=true` only after actually entering the C hot path.
 
 ## M20 Setup Finder Product Path
 
@@ -1468,7 +1435,7 @@ G8 completion markers: `custom_rule_editor_schema_validates`,
 ## G9 MVP3 Generic GPU
 
 Generic/custom GPU execution is `Unsupported` in the default product. The
-default C ABI, Rust FFI, and WebGPU crate do not expose a generic descriptor or
+default C ABI and Rust FFI do not expose a generic descriptor or
 a GPU BuildUp subset. `GenericGpuDescriptor` remains only a capability id with
 the reason `generic_gpu_descriptor_not_connected`.
 
@@ -1563,7 +1530,7 @@ T7 marker summary: generic_cache_key_includes_piece_definition_id.
 ## T Guarded Expansion Surface
 
 Custom board, custom piece, custom bag, custom rule, exact scoring,
-advanced render, WebGPU, and generic MVP2/MVP3 surfaces use one visible
+advanced render and generic MVP2/MVP3 surfaces use one visible
 `CapabilityState` vocabulary in UI schemas:
 `Unsupported`, `ConnectedApproximate`, and `ConnectedExact`.
 Only connected states may execute runtime work, and only `ConnectedExact` may
@@ -1594,8 +1561,7 @@ T8 defines the conditions that must block release before an artifact is treated
 as releasable. `ReleaseAcceptance` runs `NoProductDebt`, adversarial
 correctness, C sanitizer, Rust exact tests, Product E2E, WASM build/test,
 DesktopHost, and renderer goldens in that order. `NoProductDebt` executes the
-current architecture validation set first. `GpuWorkerRelease` and
-`WorkerRelease` include the same release path plus stricter GPU/worker gates.
+current architecture validation set first. WorkerRelease adds worker checks to the same release path.
 This is the `release_blocking_rules_gate_release_acceptance` contract.
 
 The release block list is intentionally explicit. Release is blocked when any
@@ -1674,89 +1640,10 @@ The supply provenance and piece source pattern identity are part of the cache ke
 `piece_window_len` are mixed into the C cache identity before packing,
 candidate, reachability, or BuildUp memo caches may be reused.
 
-## M24 GPU Packing Backend
+## Retired GPU experiments
 
-The stable Windows search GPU is the reviewed WebGPU geometry exact-cover
-executor. It consumes the same immutable `GeometryCatalog` masks, piece kinds,
-and support CSR as CPU Algorithm X. Its hot state contains only occupied cells,
-packed used-piece counts, exact desired family counts, and depth. Queue, hold,
-replay, spin, score, and Fumen state are forbidden.
-
-Every dispatch is exact-reduced on the host with full state comparison after a
-hash bucket hit. Deterministic first/middle/last parent samples are independently
-expanded by the CPU reference at every dispatch boundary. Missing, duplicate,
-or malformed children produce `RejectedTrustMismatch`; an unconfirmed graph is
-never sent to BuildUp or probability. The reference samples validate trust and
-do not duplicate the complete search.
-
-The C native GPU ABI remains unavailable unless an independently implemented
-native kernel is connected. No CUDA/OpenCL placeholder or CPU-as-GPU adapter is
-registered. Fallback runs the CPU exact-cover executor as a fresh result and
-preserves the original failure class and reason.
-
-Explicit GPU warmup retains adapter, device, queue, and the reviewed compute
-pipeline. When a concrete search accompanies the request, it also uploads the
-immutable geometry catalog before the first dispatch. Dynamic frontier and
-readback scratch are sized from the dispatch instead of being pessimistically
-preallocated. Payload buffers that are completely overwritten before any read
-are not host-zero-filled; read-modify-write counters are reset from a retained
-zero template, and readback copies only the counter-confirmed retained prefix.
-Reports distinguish warmup requested/performed from reuse of an earlier GPU
-session.
-
-## X2 MVP2 GPU Strengthening
-
-X2 strengthens exact-cover execution without adding a second geometry
-algorithm. GPU frontier buffers are segmented and their allocations transfer
-directly into the immutable predecessor graph; reducer completion does not copy
-the complete frontier or trace edge set. `gpu_result_deterministic` and the
-runtime CPU sample confirmation represented by `gpu_result_cpu_confirmed` must
-both hold before the result is trusted. `gpu_cpu_reference_match` records the
-deterministic sampled transition match. Fallback and
-`gpu_packing_unavailable_reason` remain visible.
-
-X2 contract markers: GPU result deterministic; GPU result CPU-confirmed; CPU reference and GPU result match; fallback reason visible.
-
-## M25 Hybrid Scheduler
-
-M25 separates device preparation from execution. Explicit prewarm may retain a
-device, queue, reviewed pipeline, and immutable catalog upload. Without prewarm,
-catalog compilation and GPU connection may overlap. Once execution starts, one
-geometry executor owns the request: prepared GPU for hybrid, otherwise CPU.
-The same complete search is never run concurrently on both devices.
-
-After geometry, immutable row-id paths are partitioned among CPU BuildUp
-workers. Each worker owns only BuildUp scratch; all workers borrow the catalog,
-PieceSource, and family graph. Backpressure counts graph traversal, BuildUp
-workspaces, reducer memory, GPU readback, and result retention without copying a
-candidate batch between stages.
-
-Hybrid scratch buffers use `ClearraHybridScratch` allocated from a caller-owned
-`ClrScope` via `clearra_hybrid_scratch_create`. Scheduler hot paths must not
-use raw `malloc`, `calloc`, `realloc`, or `free`; CPU reference tables
-and BuildUp variant buffers are scope-owned and released through the memory
-epoch model.
-
-M25 verification requires CPU-only result == hybrid result, GPU-only packing +
-CPU BuildUp result == CPU reference, backend metrics reported, fallback reason
-reported, and memory leak report clean. Executor output must expose
-`hybrid_scheduler`, `hybrid_gpu_large_packing_batch`,
-`hybrid_cpu_small_irregular_buildup`,
-`hybrid_gpu_readback_cpu_buildup_overlap`, `hybrid_batch_buffer_reuse`,
-`hybrid_memory_epoch_managed`, `hybrid_backend_metrics_reported`,
-`hybrid_fallback_reason`, and `hybrid_memory_leak_report_clean`.
-
-U2 Hybrid Scheduler Contract names the report surface explicitly:
-`candidate_queue_len`, `candidate_queue_capacity`, `cpu_worker_backlog`,
-`gpu_readback_backlog`, `gpu_batch_in_flight`, `backpressure_active`,
-`deferred_batch_count`, `truncated_batch_count`, `memory_pressure_level`, and
-`throttle_reason`. GPU owns only packing batch, readback, dominance prefilter,
-and candidate hash work. CPU owns host reducer, exact confirm, BuildUp, coverage
-row creation, and diagnostics. Memory pressure reduces batch size and emits
-visible partial-result evidence; backpressure must not silently drop candidates.
-
-M25 contract markers: CPU receives small/irregular BuildUp; batch buffer reuse;
-GPU-only packing + CPU BuildUp result == CPU reference; fallback reason reported.
+The product ships the CPU executor. See [legacy backend compatibility](gpu-pipeline.md)
+for the retired M24, X2, M25 and X9 experiments and retained wire fields.
 
 ## M26 Percent / Path Product Slice
 
@@ -1904,54 +1791,6 @@ X8 marker summary: renderer capability.
 X8 marker summary: skin manifest validity.
 X8 marker summary: unsupported reason.
 X8 marker summary: GUI label and JSON key separation.
-
-## X9 GPU Packing Strengthening
-
-X9 strengthens GPU packing as a performance backend while preserving the same
-correctness contract used by CPU packing and hybrid scheduling. It introduces a
-larger batch planner, dominance prefilter, GPU candidate hash, readback
-compression, CPU exact confirm optimization, coverage bitset OR helper,
-backend autotune, and memory pressure handling as explicit backend
-components.
-
-The larger batch planner may increase GPU batch size only when readback, CPU
-confirm backlog, coverage buffer pressure, and memory pressure are below the
-configured thresholds. Backend autotune and memory pressure handling may
-throttle or shrink the batch, but they must never silently drop coverage rows
-or present a partial result as complete.
-
-The dominance prefilter may deduplicate exact optional candidate duplicates,
-but it must preserve every required candidate. GPU candidate hash is an
-acceleration index only. CPU exact confirm remains mandatory: a candidate hash
-match must be followed by exact identity comparison of shape, tiling, operation
-set, final board, and coverage bits before a GPU result can become
-CPU-confirmed.
-
-Readback compression is allowed only when decompression preserves the candidate
-set exactly. The coverage bitset OR helper consumes only CPU-confirmed GPU
-candidate evidence or deterministic reference evidence. Unconfirmed GPU
-coverage never sources probability, exact score, exact spin, or BuildVariant
-acceptance.
-
-Fallback reason visible is required whenever GPU strengthening cannot run or
-the backend falls back. The report exposes `gpu_result_deterministic`,
-`gpu_result_cpu_confirmed`, `cpu_reference_and_gpu_result_match`,
-`readback_compression_preserves_candidates`,
-`dominance_prefilter_does_not_drop_required_candidate`, and
-`fallback_reason` so product output can distinguish performance acceleration
-from trusted exactness.
-
-X9 marker summary: larger batch planner.
-X9 marker summary: dominance prefilter.
-X9 marker summary: GPU candidate hash.
-X9 marker summary: readback compression.
-X9 marker summary: CPU exact confirm optimization.
-X9 marker summary: coverage bitset OR helper.
-X9 marker summary: backend autotune.
-X9 marker summary: memory pressure handling.
-X9 marker summary: fallback reason visible.
-X9 marker summary: CPU exact confirm remains mandatory.
-X9 marker summary: unconfirmed GPU coverage never sources probability.
 
 ## X10 MVP2 Acceptance Gate
 
@@ -2320,7 +2159,7 @@ The one desktop product lives under `apps/clearra-desktop`. Its SvelteKit UI
 calls the Tauri command surface, Tauri delegates only to `clearra-gui-host`, and
 the host builds a typed request and calls `clearra-app`:
 
-`SvelteKit -> Tauri -> clearra-gui-host -> clearra-app -> validation -> clearra-problem -> exact WASM CPU / WebGPU backend`.
+`SvelteKit -> Tauri -> clearra-gui-host -> clearra-app -> validation -> clearra-problem -> exact WASM CPU backend`.
 
 There is no CMake GUI product, shell-preview executable, CLI subprocess bridge,
 or fixture final response. The desktop host preserves the language preference
@@ -2366,8 +2205,7 @@ uses a CPU fallback only when fallback is allowed, and records one canonical GPU
 unavailable reason. A `hybrid` request with no usable GPU selects CPU normally:
 `fallback_used=false`, `backend_fallback_reason=null`, and
 `hybrid_status=cpu-selected`; `hybrid_disabled_reason` retains the unavailable
-capability detail. Only a failure after GPU execution has begun is a true hybrid
-fallback. Native, WASM serial, and WASM distributed paths share this contract.
+capability detail. Native, WASM serial, and WASM distributed paths share this contract.
 
 Invalid C result buffers are rejected before coverage/objective reduction.
 Coverage row views must check word counts, input length, tail bits outside the
@@ -2499,7 +2337,7 @@ PatternBitSet union and incomplete resource-cap output; spin/score tests pin
 special spin cases and score/attack separation; PostProcess GPU tests pin trust
 state and search/post backend separation; field/Fumen/replay tests pin adapter
 boundaries and lock-frame replay; security tests pin C memory, FFI pointer/count,
-GPU ticket/fence, raw SVG, GUI subprocess, and WebGPU shader guards.
+GPU ticket/fence, raw SVG, GUI subprocess, and backend compatibility guards.
 
 U release blockers include `MITM PC backend marker found`,
 `PackingBfsState owns queue/hold/full trace`,

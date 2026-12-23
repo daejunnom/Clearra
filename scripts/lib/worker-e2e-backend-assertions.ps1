@@ -38,39 +38,6 @@ function Assert-WorkerE2EMetadataOnlyFixture(
         throw "WorkerE2E metadata fixture '$FixturePath' must not use a disabled correctness gate"
     }
 }
-function Assert-WorkerE2EGpuUnavailableReason([object]$Json) {
-    $values = New-Object System.Collections.Generic.List[object]
-    Add-WorkerE2EJsonFieldValues $Json "backend_fallback_reason" $values
-    if ($values.Count -eq 0) {
-        throw "WorkerE2E expected backend_fallback_reason to exist"
-    }
-    $actualReasons = @(
-        $values.ToArray() |
-            ForEach-Object { ConvertTo-WorkerE2EScalar $_ } |
-            Sort-Object -Unique
-    )
-    $invalidReasons = @($actualReasons | Where-Object {
-        $_ -notin @("gpu_device_not_found", "gpu_kernel_unavailable", "gpu_binding_unavailable", "gpu_backend_not_connected")
-    })
-    if ($invalidReasons.Count -gt 0) {
-        throw "WorkerE2E backend reported unsupported GPU unavailable reason '$($invalidReasons -join ', ')'"
-    }
-    if ($actualReasons.Count -ne 1) {
-        throw "WorkerE2E backend reported inconsistent GPU unavailable reasons '$($actualReasons -join ', ')'"
-    }
-}
-function Assert-WorkerE2EHybridUnavailableReason([object]$Json) {
-    $gpuReason = Get-WorkerE2EJsonFieldScalar $Json "gpu_disabled_reason"
-    $hybridReason = Get-WorkerE2EJsonFieldScalar $Json "hybrid_disabled_reason"
-    foreach ($reason in @($gpuReason, $hybridReason)) {
-        if ($reason -notin @("gpu_backend_not_connected", "gpu_device_not_found", "gpu_kernel_unavailable", "gpu_binding_unavailable")) {
-            throw "WorkerE2E backend reported unsupported hybrid unavailable reason '$reason'"
-        }
-    }
-    if ($gpuReason -ne $hybridReason) {
-        throw "WorkerE2E hybrid GPU disabled reasons must match"
-    }
-}
 function Assert-WorkerE2ENoFallbackReason([object]$Json) {
     $values = New-Object System.Collections.Generic.List[object]
     Add-WorkerE2EJsonFieldValues $Json "backend_fallback_reason" $values
@@ -85,34 +52,6 @@ function Assert-WorkerE2ENoFallbackReason([object]$Json) {
     )
     if ($unexpected.Count -gt 0) {
         throw "WorkerE2E no-fallback result reported reason '$($unexpected -join ', ')'"
-    }
-}
-function Assert-WorkerE2ERustCpuFallback([object]$Json) {
-    if ((Get-WorkerE2EJsonFieldScalar $Json "fallback_backend") -ne "wasm-cpu" -or
-        (Get-WorkerE2EJsonFieldScalar $Json "gpu_trust_state") -ne "fallback-used") {
-        throw "WorkerE2E fallback must identify the Rust CPU result, not a GPU result"
-    }
-    $reason = Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_reason"
-    $class = Get-WorkerE2EJsonFieldScalar $Json "gpu_failure_class"
-    $incomplete = Get-WorkerE2EJsonFieldScalar $Json "gpu_original_result_incomplete"
-    switch ($reason) {
-        "gpu_resource_incomplete" {
-            if ($class -ne "resource-incomplete" -or $incomplete -ne "true" -or
-                (Get-WorkerE2EJsonFieldScalar $Json "discarded_partial_gpu_result") -ne "true") {
-                throw "WorkerE2E rerun must discard the incomplete GPU result"
-            }
-        }
-        "gpu_transient_before_commit" {
-            if ($class -ne "transient-before-commit" -or $incomplete -ne "false") {
-                throw "WorkerE2E transient fallback must occur before GPU commit"
-            }
-        }
-        default {
-            Assert-WorkerE2EGpuUnavailableReason $Json
-            if ($class -ne "unavailable" -or $incomplete -ne "false") {
-                throw "WorkerE2E unavailable GPU must not produce an incomplete result"
-            }
-        }
     }
 }
 function Assert-WorkerE2EBackendOutput(
@@ -137,57 +76,38 @@ function Assert-WorkerE2EBackendOutput(
     Assert-WorkerE2EJsonFieldEquals $Json "missing_solution_keys" "none"
     Assert-WorkerE2EJsonFieldEquals $Json "unexpected_solution_keys" "none"
 
-    switch ($Backend) {
-        "cpu" {
-            if ((Get-WorkerE2EJsonFieldScalar $Json "backend_selected") -ne "wasm-cpu") {
-                throw "CPU backend must select the Rust CPU solver"
-            }
-            if ((Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_used") -ne "false") {
-                throw "CPU backend must not report fallback"
-            }
-            Assert-WorkerE2ENoFallbackReason $Json
+    if ((Get-WorkerE2EJsonFieldScalar $Json "backend_selected") -cne "wasm-cpu" -or
+        (Get-WorkerE2EJsonFieldScalar $Json "gpu_available") -cne "false") {
+        throw "WorkerE2E requires CPU execution with GPU unavailable"
+    }
+    $fallback = Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_used"
+    $fallbackBackend = Get-WorkerE2EJsonFieldScalar $Json "fallback_backend"
+    $disabledReason = Get-WorkerE2EJsonFieldScalar $Json "gpu_disabled_reason"
+    if ($Backend -eq "gpu") {
+        if ($fallback -cne "true" -or $fallbackBackend -cne "wasm-cpu" -or
+            $disabledReason -cne "gpu_kernel_unavailable" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_reason") -cne $disabledReason -or
+            (Get-WorkerE2EJsonFieldScalar $Json "gpu_trust_state") -cne "fallback-used" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "gpu_failure_class") -cne "unavailable" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "gpu_failure_stage") -cne "capability-query" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "discarded_partial_gpu_result") -cne "false" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "gpu_original_result_incomplete") -cne "false") {
+            throw "WorkerE2E GPU request must identify the unavailable kernel and explicit CPU fallback"
         }
-        "gpu" {
-            $selected = Get-WorkerE2EJsonFieldScalar $Json "backend_selected"
-            $fallback = Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_used"
-            if ($selected -eq "webgpu") {
-                Assert-WorkerE2EJsonFieldEquals $Json "backend_fallback_used" "false"
-                if ((Get-WorkerE2EJsonFieldScalar $Json "fallback_backend") -ne "none") {
-                    throw "GPU execution must not report a fallback backend"
-                }
-                Assert-WorkerE2ENoFallbackReason $Json
-                Assert-WorkerE2EJsonFieldEquals $Json "gpu_trust_state" "gpu-computed-cpu-confirmed"
-            } elseif ($selected -eq "wasm-cpu" -and $fallback -eq "true") {
-                Assert-WorkerE2ERustCpuFallback $Json
-            } else {
-                throw "GPU backend must either select gpu or report explicit fallback"
-            }
+        return
+    }
+    Assert-WorkerE2ENoFallbackReason $Json
+    if ($fallback -cne "false" -or $fallbackBackend -cne "none") {
+        throw "WorkerE2E $Backend request must select CPU without fallback"
+    }
+    if ($Backend -eq "hybrid") {
+        if ($disabledReason -cne "gpu_kernel_unavailable" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "hybrid_status") -cne "cpu-selected" -or
+            (Get-WorkerE2EJsonFieldScalar $Json "hybrid_disabled_reason") -cne $disabledReason) {
+            throw "WorkerE2E hybrid request must disclose CPU selection and the unavailable GPU kernel"
         }
-        "hybrid" {
-            $selected = Get-WorkerE2EJsonFieldScalar $Json "backend_selected"
-            $fallback = Get-WorkerE2EJsonFieldScalar $Json "backend_fallback_used"
-            if ($selected -eq "webgpu") {
-                Assert-WorkerE2EJsonFieldEquals $Json "backend_fallback_used" "false"
-                if ((Get-WorkerE2EJsonFieldScalar $Json "fallback_backend") -ne "none") {
-                    throw "Hybrid execution must not report a fallback backend"
-                }
-                Assert-WorkerE2ENoFallbackReason $Json
-                Assert-WorkerE2EJsonFieldEquals $Json "gpu_trust_state" "gpu-computed-cpu-confirmed"
-                Assert-WorkerE2EJsonFieldEquals $Json "hybrid_status" "gpu-ready"
-            } elseif ($selected -eq "wasm-cpu" -and $fallback -eq "false") {
-                Assert-WorkerE2ENoFallbackReason $Json
-                if ((Get-WorkerE2EJsonFieldScalar $Json "fallback_backend") -ne "none") {
-                    throw "Hybrid CPU selection must not report a fallback backend"
-                }
-                Assert-WorkerE2EJsonFieldEquals $Json "hybrid_status" "cpu-selected"
-                Assert-WorkerE2EHybridUnavailableReason $Json
-            } elseif ($selected -eq "wasm-cpu" -and $fallback -eq "true") {
-                Assert-WorkerE2EJsonFieldEquals $Json "hybrid_status" "cpu-selected"
-                Assert-WorkerE2ERustCpuFallback $Json
-            } else {
-                throw "Hybrid backend must select hybrid/gpu, select CPU normally, or report an execution fallback"
-            }
-        }
+    } elseif ($Backend -ne "cpu" -or $disabledReason -cne "not_requested") {
+        throw "Unexpected CPU selection for backend request '$Backend'"
     }
 }function Assert-WorkerE2EBackendEquivalence(
     [object]$CpuJson,

@@ -39,7 +39,10 @@ pub fn read_workspace_directory(path: &str) -> String {
 fn dependency_boundary_contract_documents_product_pipeline() {
     let text = read_workspace_file("docs/dependency-boundary.md");
 
-    assert_contains(&text, "CLI / GUI / WASM Command Runtime -> AppRequest");
+    assert_contains(
+        &text,
+        "CLI / GUI / WASM Command Runtime / Discord adapter -> AppRequest",
+    );
     assert_contains(&text, "C Geometry Skeleton Exact Cover");
     assert_contains(&text, "C BuildUp BFS");
     assert_contains(&text, "architecture_validation_rejects_cli_to_core_ffi");
@@ -52,7 +55,7 @@ fn dependency_boundary_contract_documents_product_pipeline() {
         &text,
         "architecture_validation_rejects_core_executor_runtime_scoring",
     );
-    assert_contains(&text, "clearra-postprocess-gpu -> clearra-postprocess");
+    assert_contains(&text, "clearra-app -> clearra-postprocess");
 }
 
 #[test]
@@ -111,8 +114,11 @@ fn search_postprocess_boundary_keeps_adapters_out_of_search() {
         &text,
         "CandidateExecutionAggregate -> ReplayTrace -> ScoreMatrix",
     );
-    assert_contains(&text, "PostProcessCoverageUnion -> WebGPU bitset union");
-    assert_contains(&text, "PostGpuTrustState");
+    assert_contains(&text, "postprocess_does_not_change_pc_probability");
+    let workspace = read_workspace_file("Cargo.toml");
+    for retired in ["clearra-webgpu", "clearra-postprocess-gpu", "wgpu-hal"] {
+        assert!(!workspace.contains(retired), "retired dependency {retired}");
+    }
 }
 
 #[test]

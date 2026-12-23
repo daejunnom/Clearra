@@ -53,9 +53,9 @@ $script:Scope = New-ClearraProgressScope `
 Push-Location $Root
 try {
     Invoke-CheckedCommand `
-        -Label "cargo check default GPU surfaces" `
+        -Label "cargo check C ABI compatibility surface" `
         -FileName $CargoPath `
-        -Arguments @("check", "-p", "clearra-core-ffi", "-p", "clearra-webgpu")
+        -Arguments @("check", "--locked", "-p", "clearra-core-ffi")
 
     Invoke-CheckedCommand `
         -Label "core-c COnlySplit" `
@@ -68,12 +68,12 @@ try {
         )
 
     Invoke-CheckedCommand `
-        -Label "architecture G9 Generic GPU Unsupported" `
+        -Label "architecture Unsupported Capability Architecture" `
         -FileName "powershell" `
         -Arguments @(
             "-NoProfile",
             "-File", "scripts/validate_architecture.ps1",
-            "-TaskName", "G9 Generic GPU Unsupported"
+            "-TaskName", "Unsupported Capability Architecture"
         )
 
     Complete-ClearraProgressLine $script:Scope

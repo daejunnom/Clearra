@@ -12,8 +12,6 @@ use clearra_pc_graph::request::GpuDeviceSelection;
 mod accelerator_exports;
 mod accelerator_peer_exports;
 mod online_pc4_exports;
-#[cfg(all(feature = "webgpu-search", target_arch = "wasm32"))]
-use clearra_wasm::prewarm_gpu_search_async;
 #[cfg(feature = "stage-profiling")]
 use clearra_wasm::ExecutorSearchProfileSession;
 use clearra_wasm::{
@@ -1006,21 +1004,8 @@ pub extern "C" fn clearra_wasm_gpu_warmup_advance() -> i32 {
     })
 }
 
-#[cfg(all(feature = "webgpu-search", target_arch = "wasm32"))]
-fn start_gpu_warmup(device: GpuDeviceSelection, generation: u64) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let report = prewarm_gpu_search_async(device).await;
-        ABI_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.complete_gpu_warmup(generation, report);
-        });
-    });
-}
-
-#[cfg(any(not(feature = "webgpu-search"), not(target_arch = "wasm32")))]
 fn start_gpu_warmup(device: GpuDeviceSelection, generation: u64) {
     // CPU builds retain the stable exports and Core's unavailable report.
-    // Explicit native GPU builds keep the synchronous warmup path.
     let report = clearra_core_executor::backend::prewarm_gpu_search(device);
     ABI_STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -4895,7 +4880,6 @@ mod tests {
         panic!("legacy worker job did not complete within the bounded advance loop");
     }
 
-    #[cfg(not(feature = "webgpu-search"))]
     #[test]
     fn cpu_artifact_gpu_warmup_reports_unavailable_and_preserves_output_ownership() {
         reset_abi_state_for_test();

@@ -15,7 +15,7 @@ function Invoke-GpuRealKernelContractValidation() {
 
     $surface = @(
         Read-Text 'core-c/include/clr_gpu.h'
-        Read-Text 'core-c/src/gpu/gpu_backend.c'
+        Read-Text 'core-c/tests/oracle/gpu_backend.c'
         Read-Text 'core-c/src/gpu/gpu_worker_unavailable.c'
     ) -join "`n"
     foreach ($required in @(

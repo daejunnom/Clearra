@@ -37,7 +37,6 @@ $buildCoverageDoc = Read-Text "docs/build-coverage.md"
 $rulesAndKicksDocForSpin = Read-Text "docs/rules-and-kicks.md"
 $buildupDocForSpin = Read-Text "docs/buildup.md"
 $algorithmsDocForSpin = Read-Text "docs/algorithms.md"
-$gpuPipelineDocForSpin = Read-Text "docs/gpu-pipeline.md"
 $outputFormatsDocForSpin = Read-Text "docs/output-formats.md"
 $diagnosticsDocForSpin = Read-Text "docs/diagnostics.md"
 $mvpScopeDocForSpin = Read-Text "docs/mvp-scope.md"
@@ -183,17 +182,6 @@ foreach ($requiredMarker in @(
 )) {
     if ($algorithmsDocForSpin -notlike "*$requiredMarker*") {
         Add-ArchitectureError "docs/algorithms.md must document memory/FFI algorithm marker '$requiredMarker'"
-    }
-}
-foreach ($requiredMarker in @(
-    "GpuComputedUnconfirmed",
-    "CLR_SCORE_MATRIX_CAPACITY_EXCEEDED",
-    "E_SCORE_MATRIX_CAPACITY_EXCEEDED",
-    "throttled_backend",
-    "score matrix capacity overflow without a diagnostic"
-)) {
-    if ($gpuPipelineDocForSpin -notlike "*$requiredMarker*") {
-        Add-ArchitectureError "docs/gpu-pipeline.md must document GPU trust/budget marker '$requiredMarker'"
     }
 }
 foreach ($requiredMarker in @(

@@ -13,99 +13,80 @@ use super::{
 const MAX_HEIGHT: usize = 24;
 const MAX_OPERATIONS: usize = 60;
 
-#[derive(Clone, Copy)]
-enum PrefixCatalog<'a> {
-    Compact(&'a GeometryCatalog),
-    FullHeight(&'a ExtendedInverseCatalog),
-}
-
-impl PrefixCatalog<'_> {
-    fn dimensions(self) -> (u8, u8, usize) {
-        match self {
-            Self::Compact(catalog) => (catalog.width(), catalog.height(), MAX_BOARD64_PIECES),
-            Self::FullHeight(catalog) => (catalog.width(), catalog.height(), MAX_OPERATIONS),
-        }
-    }
-
-    fn occupied_rows(self, row_id: u32) -> Option<u32> {
-        match self {
-            Self::Compact(catalog) => {
-                catalog.try_skeleton(row_id)?;
-                Some(u32::from(catalog.skeleton_occupied_rows(row_id)))
-            }
-            Self::FullHeight(catalog) => {
-                catalog.skeletons().get(row_id as usize)?;
-                Some(catalog.skeleton_occupied_rows(row_id))
-            }
-        }
-    }
-
-    fn completed_rows(self, width: u8, height: u8) -> u32 {
-        let row_mask = u64::MAX >> (64 - width);
-        let mut completed = 0_u32;
-        match self {
-            Self::Compact(catalog) => {
-                let target = catalog.initial_board() | catalog.required_cells();
-                for row in 0..height {
-                    if (target >> (u32::from(row) * u32::from(width))) & row_mask == row_mask {
-                        completed |= 1 << row;
-                    }
-                }
-            }
-            Self::FullHeight(catalog) => {
-                let target = catalog.initial_board().union(catalog.required_cells());
-                for row in 0..height {
-                    if u64::from(target.row_bits(width, row)) == row_mask {
-                        completed |= 1 << row;
-                    }
-                }
-            }
-        }
-        completed
-    }
-
-    fn requirement_is_satisfied(self, row_id: u32, deleted_rows: u32) -> bool {
-        match self {
-            Self::Compact(catalog) => {
-                catalog.realization_requirement_is_satisfied(row_id, deleted_rows as u16)
-            }
-            Self::FullHeight(catalog) => {
-                catalog.realization_requirement_is_satisfied(row_id, deleted_rows)
-            }
-        }
-    }
-}
-
 pub(super) fn selected_compact_prefix_stalls(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
-    selected_prefix_stalls(PrefixCatalog::Compact(catalog), rows)
+    // GeometryCatalog validates the compact dimensions when compiled.
+    let width = catalog.width();
+    let target = catalog.initial_board() | catalog.required_cells();
+    let row_mask = u64::MAX >> (64 - width);
+    let mut completed = 0_u16;
+    for row in 0..catalog.height() {
+        if (target >> (u32::from(row) * u32::from(width))) & row_mask == row_mask {
+            completed |= 1 << row;
+        }
+    }
+    compact_dependency_stalls(catalog, rows, Some(completed))
+}
+
+/// A complete candidate has no future contributors. Keep the original
+/// candidate relaxation: only rows touched by its operations can disappear.
+/// A prefix instead gives every unselected cell to the optimistic board.
+pub(super) fn complete_compact_candidate_stalls(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
+    compact_dependency_stalls(catalog, rows, None)
+}
+
+fn compact_dependency_stalls(
+    catalog: &GeometryCatalog,
+    rows: &[u32],
+    completed_target_rows: Option<u16>,
+) -> bool {
+    if rows.is_empty() || rows.len() > MAX_BOARD64_PIECES {
+        return false;
+    }
+    let mut contributors = [0_u16; 16];
+    let mut touched = 0_u16;
+    for (operation, &row_id) in rows.iter().enumerate() {
+        if catalog.try_skeleton(row_id).is_none() {
+            return false;
+        }
+        let mut occupied = catalog.skeleton_occupied_rows(row_id);
+        touched |= occupied;
+        while occupied != 0 {
+            let row = occupied.trailing_zeros() as usize;
+            occupied &= occupied - 1;
+            contributors[row] |= 1_u16 << operation;
+        }
+    }
+    dependency_closure_stalls(
+        &contributors[..usize::from(catalog.height())],
+        u32::from(completed_target_rows.unwrap_or(touched)),
+        rows.len(),
+        |operation, deleted| {
+            catalog.realization_requirement_is_satisfied(rows[operation], deleted as u16)
+        },
+    )
 }
 
 pub(super) fn selected_full_height_prefix_stalls(
     catalog: &ExtendedInverseCatalog,
     rows: &[u32],
 ) -> bool {
-    selected_prefix_stalls(PrefixCatalog::FullHeight(catalog), rows)
-}
-
-fn selected_prefix_stalls(catalog: PrefixCatalog<'_>, rows: &[u32]) -> bool {
-    let (width, height, operation_limit) = catalog.dimensions();
+    let width = catalog.width();
+    let height = catalog.height();
     if rows.is_empty()
-        || rows.len() > operation_limit
+        || rows.len() > MAX_OPERATIONS
         || height == 0
         || usize::from(height) > MAX_HEIGHT
         || width == 0
-        || width > 64
-        || matches!(catalog, PrefixCatalog::FullHeight(_)) && width > 10
-        || matches!(catalog, PrefixCatalog::Compact(_))
-            && (height > 16 || u16::from(width) * u16::from(height) > 64)
+        || width > 10
     {
         return false;
     }
     let mut contributors = [0_u64; MAX_HEIGHT];
     for (operation, &row_id) in rows.iter().enumerate() {
-        let Some(mut occupied) = catalog.occupied_rows(row_id) else {
+        if catalog.skeletons().get(row_id as usize).is_none() {
             return false;
-        };
+        }
+        let mut occupied = catalog.skeleton_occupied_rows(row_id);
         while occupied != 0 {
             let row = occupied.trailing_zeros() as usize;
             occupied &= occupied - 1;
@@ -115,16 +96,26 @@ fn selected_prefix_stalls(catalog: PrefixCatalog<'_>, rows: &[u32]) -> bool {
             *contributors |= 1_u64 << operation;
         }
     }
+    let target = catalog.initial_board().union(catalog.required_cells());
+    let row_mask = u64::MAX >> (64 - width);
+    let mut completed = 0_u32;
+    for row in 0..height {
+        if u64::from(target.row_bits(width, row)) == row_mask {
+            completed |= 1 << row;
+        }
+    }
     dependency_closure_stalls(
         &contributors[..usize::from(height)],
-        catalog.completed_rows(width, height),
+        completed,
         rows.len(),
-        |operation, deleted| catalog.requirement_is_satisfied(rows[operation], deleted),
+        |operation, deleted| catalog.realization_requirement_is_satisfied(rows[operation], deleted),
     )
 }
 
+// Use one fixed point for both row domains and both board representations.
+// Compact callers keep their 16-bit contributor table on the stack.
 fn dependency_closure_stalls(
-    contributors: &[u64],
+    contributors: &[impl Copy + Into<u64>],
     completed_rows: u32,
     operation_count: usize,
     mut requirement_is_satisfied: impl FnMut(usize, u32) -> bool,
@@ -134,7 +125,7 @@ fn dependency_closure_stalls(
     while placed != all {
         let mut deleted = 0_u32;
         for (row, contributors) in contributors.iter().copied().enumerate() {
-            if completed_rows & (1 << row) != 0 && contributors & !placed == 0 {
+            if completed_rows & (1 << row) != 0 && contributors.into() & !placed == 0 {
                 deleted |= 1 << row;
             }
         }
@@ -171,6 +162,29 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn compact_completion_and_prefix_keep_distinct_partial_row_domains() {
+        // The unrestricted graph catalog permits a gapped O and an ordinary
+        // O contributing to its gap. The old whole-candidate relaxation
+        // considers touched rows. A prefix checks actual target completion.
+        let cells = [3 | (3 << 20), (12 << 10) | (12 << 20)];
+        let required = cells[0] | cells[1];
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 4, 0, required).unwrap();
+        let rows = cells.map(|mask| catalog.skeleton_id(PieceKind::O, mask).unwrap());
+        assert!(!complete_compact_candidate_stalls(&catalog, &rows));
+        assert!(selected_compact_prefix_stalls(&catalog, &rows));
+        // Giving the unselected operation to the optimistic board can
+        // satisfy a full target row only in the prefix case.
+        let initial = ((1_u64 << 40) - 1) & !required;
+        let full =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 4, initial, required)
+                .unwrap();
+        let gapped = full.skeleton_id(PieceKind::O, cells[0]).unwrap();
+        assert!(!selected_compact_prefix_stalls(&full, &[gapped]));
+        assert!(complete_compact_candidate_stalls(&full, &[gapped]));
     }
 
     #[test]

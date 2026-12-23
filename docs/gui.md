@@ -11,12 +11,12 @@ apps/clearra-desktop
 ```
 
 The desktop frontend is the SvelteKit application in
-`apps/clearra-desktop`. Its Tauri crate is
-`apps/clearra-desktop/src-tauri`; it exposes only `run_request`,
-`validate_request`, `start_job`, `cancel_job`, `get_job_events`, and
-`prewarm_search_backend`.
-Those commands delegate to `DesktopTauriCommandBridge` and do not import
-`clearra-app`, `clearra-core-ffi`, or C ABI symbols directly.
+`apps/clearra-desktop`. Its Tauri crate in `apps/clearra-desktop/src-tauri`
+exposes `run_request`, `validate_request`, `start_job`, `cancel_job`, and
+`get_job_events` for search and job control. These commands delegate to
+`DesktopTauriCommandBridge` and do not import `clearra-app`, `clearra-core-ffi`,
+or C ABI symbols directly. Separate commands manage result pages and
+accelerator assets.
 
 ## Product Boundary
 
@@ -34,9 +34,9 @@ change. Setup solution-path expansion uses the same typed setup request with
 explicit setup and condition identifiers.
 
 The product build does not contain a native C GUI shell, shell-preview desktop
-binary, or fixture response generator. It executes the exact WASM CPU backend
-and connected WebGPU adapter through `clearra-app`. Backend unavailability is
-reported explicitly and never replaced with a synthetic solution.
+binary, or fixture response generator. It executes CPU searches through
+`clearra-app` and reports backend unavailability explicitly. Starting a search
+requires no GPU initialization.
 
 ## Jobs
 
@@ -46,8 +46,8 @@ completed event carries the real host `AppResponse` and the structured search
 report used by the browser result components; progress and cancellation events
 never expose raw pointers. `get_job_events` returns every queued event in order.
 A terminal event joins the worker and releases the queue slot before another job
-may start. Cancellation uses a shared token that reaches WASM CPU search loops;
-it does not use a process kill shortcut.
+may start. Cancellation uses a shared token that reaches the CPU search loops
+without terminating the process.
 
 Search result state is cleared when an idle or terminal workspace is left, and
 tool navigation is disabled while a job or setup path-detail request is active.

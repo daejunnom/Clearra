@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 const MEMORY_BOUNDED_INDEX_LIMIT: usize = u32::MAX as usize - 1;
 
-use clearra_pc_graph::request::{GpuDeviceSelection, RequestedSearchBackend};
+use clearra_pc_graph::request::{RequestedSearchBackend, WorkerPolicy};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArtifactRule {
@@ -78,16 +78,12 @@ impl ArtifactCountMode {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactArgs {
-    pub list_gpu_devices: bool,
-    pub probe_gpu_warmup: bool,
-    pub prewarm_gpu: bool,
     pub profile_stages: bool,
     pub scenario: ArtifactScenario,
     pub scenarios: Vec<ArtifactScenario>,
     pub rule: ArtifactRule,
     pub count_mode: Option<ArtifactCountMode>,
     pub backend: RequestedSearchBackend,
-    pub gpu_device: GpuDeviceSelection,
     pub workers: usize,
     pub use_all_logical_processors: bool,
     pub cpu_warmup: bool,
@@ -103,17 +99,11 @@ pub struct ArtifactArgs {
 impl ArtifactArgs {
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut scenarios = Vec::new();
-        let mut list_gpu_devices = false;
-        let mut probe_gpu_warmup = false;
-        let mut prewarm_gpu = false;
         let mut profile_stages = false;
         let mut rule = ArtifactRule::SrsPlus;
         let mut count_mode = None;
         let mut backend = RequestedSearchBackend::Auto;
-        let mut gpu_device = GpuDeviceSelection::Auto;
-        let logical_processors = std::thread::available_parallelism().map_or(1, usize::from);
-        let mut workers = logical_processors.saturating_sub(1).max(1);
-        let mut workers_explicit = false;
+        let mut workers = None;
         let mut use_all_logical_processors = false;
         let mut cpu_warmup = false;
         let mut max_patterns = None;
@@ -127,9 +117,6 @@ impl ArtifactArgs {
 
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
-                "--list-gpu-devices" => list_gpu_devices = true,
-                "--probe-gpu-warmup" => probe_gpu_warmup = true,
-                "--prewarm-gpu" => prewarm_gpu = true,
                 "--profile-stages" => profile_stages = true,
                 "--scenario" => {
                     let value = required_value(&mut arguments, "--scenario")?;
@@ -153,19 +140,21 @@ impl ArtifactArgs {
                 "--backend" => {
                     let value = required_value(&mut arguments, "--backend")?;
                     backend = RequestedSearchBackend::parse(&value)
-                        .ok_or_else(|| format!("unsupported backend: {value}"))?;
-                }
-                "--gpu-device" => {
-                    let value = required_value(&mut arguments, "--gpu-device")?;
-                    gpu_device = GpuDeviceSelection::parse(&value)
-                        .ok_or_else(|| format!("unsupported GPU device selection: {value}"))?;
+                        .filter(|backend| {
+                            matches!(
+                                backend,
+                                RequestedSearchBackend::Cpu | RequestedSearchBackend::Auto
+                            )
+                        })
+                        .ok_or_else(|| {
+                            format!("unsupported backend: {value} (expected auto or cpu)")
+                        })?;
                 }
                 "--workers" => {
-                    workers = parse_positive_usize(
+                    workers = Some(parse_positive_usize(
                         &required_value(&mut arguments, "--workers")?,
                         "--workers",
-                    )?;
-                    workers_explicit = true;
+                    )?);
                 }
                 "--use-all-cpu-threads" => use_all_logical_processors = true,
                 "--cpu-warmup" => cpu_warmup = true,
@@ -206,11 +195,6 @@ impl ArtifactArgs {
             }
         }
 
-        if list_gpu_devices && probe_gpu_warmup {
-            return Err(
-                "--list-gpu-devices and --probe-gpu-warmup are mutually exclusive".to_owned(),
-            );
-        }
         if scenarios.is_empty() {
             scenarios.push(ArtifactScenario::Pco6p);
         }
@@ -218,39 +202,33 @@ impl ArtifactArgs {
             return Err("--sfinder-html is available only for a single scenario".to_owned());
         }
         let scenario = scenarios[0];
-        if use_all_logical_processors && !workers_explicit {
-            workers = logical_processors;
-        }
+        let logical_processors = WorkerPolicy::hardware_worker_limit();
+        let default_worker_limit =
+            WorkerPolicy::default_worker_limit_for_hardware(logical_processors);
+        let workers = workers.unwrap_or(if use_all_logical_processors {
+            logical_processors
+        } else {
+            default_worker_limit
+        });
         if workers > logical_processors {
             return Err(format!(
                 "--workers {workers} exceeds the hard logical processor limit {logical_processors}"
             ));
         }
-        let default_worker_limit = logical_processors.saturating_sub(1).max(1);
         if workers > default_worker_limit && !use_all_logical_processors {
             return Err(format!(
                 "--workers {workers} uses the reserved logical processor; pass --use-all-cpu-threads to opt in"
             ));
         }
-        let diagnostic_only = list_gpu_devices || probe_gpu_warmup;
-        let output_directory = match (diagnostic_only, output_directory) {
-            (true, None) => PathBuf::new(),
-            (_, Some(path)) => path,
-            (false, None) => {
-                return Err(format!("--output-dir is required\n{}", usage()));
-            }
-        };
+        let output_directory =
+            output_directory.ok_or_else(|| format!("--output-dir is required\n{}", usage()))?;
         Ok(Self {
-            list_gpu_devices,
-            probe_gpu_warmup,
-            prewarm_gpu,
             profile_stages,
             scenario,
             scenarios,
             rule,
             count_mode,
             backend,
-            gpu_device,
             workers,
             use_all_logical_processors,
             cpu_warmup,
@@ -285,5 +263,69 @@ fn parse_positive_usize(value: &str, option: &str) -> Result<usize, String> {
 }
 
 fn usage() -> &'static str {
-    "usage: clearra-pc-artifact --list-gpu-devices\n       clearra-pc-artifact --probe-gpu-warmup [--gpu-device auto|N]\n       clearra-pc-artifact --output-dir PATH [--scenario pco-6p|tsar-cannon|empty-4l]... [--rule srs-plus|srs] [--count all|unique] [--backend auto|cpu|gpu|hybrid] [--gpu-device auto|N] [--prewarm-gpu] [--profile-stages] [--workers N] [--use-all-cpu-threads] [--cpu-warmup] [--max-patterns N] [--max-candidates N] [--max-frontier-states N] [--sfinder-html PATH] [--skip-fumen] [--no-fallback]"
+    "usage: clearra-pc-artifact --output-dir PATH [--scenario pco-6p|tsar-cannon|empty-4l]... [--rule srs-plus|srs] [--count all|unique] [--backend auto|cpu] [--profile-stages] [--workers N] [--use-all-cpu-threads] [--cpu-warmup] [--max-patterns N] [--max-candidates N] [--max-frontier-states N] [--sfinder-html PATH] [--skip-fumen] [--no-fallback]"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_exporters_reject_removed_backends_even_when_fallback_is_enabled() {
+        for backend in ["gpu", "Hybrid"] {
+            let error = ArtifactArgs::parse(
+                ["--backend", backend, "--output-dir", "out"].map(String::from),
+            )
+            .expect_err("an unsupported backend must not silently select CPU");
+            assert!(error.contains(&format!("unsupported backend: {backend}")));
+        }
+        for option in [
+            "--gpu-device",
+            "--list-gpu-devices",
+            "--probe-gpu-warmup",
+            "--prewarm-gpu",
+        ] {
+            let error = ArtifactArgs::parse([option, "--output-dir", "out"].map(String::from))
+                .expect_err("retired options must not bypass normal export");
+            assert!(error.starts_with("unknown argument:"));
+        }
+    }
+
+    #[test]
+    fn cpu_export_keeps_worker_limits_and_opt_in() {
+        let parse = |backend: &str| {
+            ArtifactArgs::parse(
+                [
+                    "--backend",
+                    backend,
+                    "--output-dir",
+                    "out",
+                    "--use-all-cpu-threads",
+                    "--cpu-warmup",
+                ]
+                .map(String::from),
+            )
+        };
+        for backend in ["auto", "cpu"] {
+            let args = parse(backend).expect("supported backend");
+            assert_eq!(args.backend.as_str(), backend);
+            assert!(args.use_all_logical_processors && args.cpu_warmup);
+            assert_eq!(args.workers, WorkerPolicy::hardware_worker_limit());
+        }
+        let args = ArtifactArgs::parse(["--output-dir", "out"].map(String::from)).unwrap();
+        assert_eq!(args.workers, WorkerPolicy::default_worker_limit());
+        let excessive = (WorkerPolicy::hardware_worker_limit() + 1).to_string();
+        let error = ArtifactArgs::parse(
+            [
+                "--output-dir",
+                "out",
+                "--workers",
+                &excessive,
+                "--use-all-cpu-threads",
+            ]
+            .map(String::from),
+        )
+        .expect_err("opt-in must still enforce the hardware limit");
+        assert!(error.contains("hard logical processor limit"));
+    }
 }
