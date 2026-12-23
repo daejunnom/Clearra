@@ -1068,7 +1068,6 @@ fn validate_pc_score_queue_contract(
             if expression.source().len() <= PC_SCORE_MAX_PATTERN_BYTES
                 && !expression.source().contains(';')
                 && expression.sequence_len() <= max_source_pieces
-                && expression.pattern_count() <= PC_SCORE_MAX_PATTERNS
                 && expression
                     .checked_retained_capacity_bytes()
                     .is_some_and(|bytes| bytes <= PC_SCORE_MAX_QUERY_QUEUE_RETAINED_BYTES)

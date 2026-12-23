@@ -22,7 +22,7 @@ use super::{
     pc_score_summary_result::ValidatedPcScoreExecutionEvidence, CoveragePortfolioAlternativeSet,
     PcScoreIngressOrigin, PcScorePatternWinnerV1, PcScoreProblemPreset, PcScoreQuerySnapshot,
     PcScoreSolutionIdentity, PcScoreSummaryV2Result, PortfolioAlternativeSetIdentity,
-    PC_SCORE_CANONICAL_SELECTION, PC_SCORE_MAX_PATTERNS,
+    PC_SCORE_CANONICAL_SELECTION,
 };
 
 pub const PC_SCORE_PORTFOLIO_RESULT_CONTRACT: &str = "pc-score-portfolio.v2";
@@ -733,7 +733,6 @@ fn validate_summary_completeness(
     }
     let pattern_count = summary.materialized_pattern_count();
     if pattern_count == 0
-        || pattern_count > PC_SCORE_MAX_PATTERNS
         || summary.total_pattern_count() != pattern_count as u128
         || !completeness.count_complete()
     {

@@ -5375,9 +5375,17 @@ mod pc_allspin_projection_tests {
         target_x: u8,
         objective: ObjectivePolicy,
     ) -> BuildProbabilityQuery {
+        one_piece_build_for(PieceKind::I, target_x, objective)
+    }
+
+    fn one_piece_build_for(
+        piece: PieceKind,
+        target_x: u8,
+        objective: ObjectivePolicy,
+    ) -> BuildProbabilityQuery {
         let core = PcScenarioQuery::new(
             PcScenarioBoard::standard_10(4, 0),
-            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
+            PcQueueInput::fixed_sequence(FixedSequence::new(vec![piece])),
             PieceWindow::new(1),
         )
         .with_exact_pieces(Some(1))
@@ -5668,17 +5676,12 @@ mod pc_allspin_projection_tests {
     fn cooperative_complete_replay_preserves_an_exact_empty_terminal_family() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();
-        let core = PcScenarioQuery::new(
-            PcScenarioBoard::standard_10(4, 0),
-            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::O])),
-            PieceWindow::new(1),
-        )
-        .with_exact_pieces(Some(1))
-        .with_objective(ObjectivePolicy::all().with_score_summary());
-        let field = BuildProbabilityField::from_words_preserving_height(4, [0; 4], [0xf, 0, 0, 0])
-            .expect("compact one-piece target");
+        // An O cannot fill the horizontal I target. Use the same serial
+        // direct reference as the other cooperative and distributed fixtures.
+        let query =
+            one_piece_build_for(PieceKind::O, 0, ObjectivePolicy::all().with_score_summary());
         let request = AppRequest::new(AppCommand::BuildProbability(
-            BuildProbabilityAppCommand::new(BuildProbabilityQuery::new(core.clone(), field))
+            BuildProbabilityAppCommand::new(query.clone())
                 .with_result_mode(BuildProbabilityResultMode::CompleteReplayPaths),
         ));
         let context = AppContext::new(
@@ -5706,7 +5709,7 @@ mod pc_allspin_projection_tests {
 
         let distributed = complete_distributed_build(
             &context,
-            BuildProbabilityQuery::new(core, field),
+            query,
             BuildProbabilityResultMode::CompleteReplayPaths,
             100,
         );

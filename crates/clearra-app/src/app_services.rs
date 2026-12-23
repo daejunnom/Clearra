@@ -216,18 +216,11 @@ impl AppCoreExecutorService {
 }
 
 fn append_materialized_replays(
+    budget: CompleteReplayWholeLiveBudget,
     target: &mut Vec<CorePostProcessExecution>,
     materialized: ExactScoringExecutionMaterialization,
 ) -> Result<(), CoreExecutionError> {
-    let additional = materialized
-        .aggregates()
-        .iter()
-        .try_fold(0_usize, |count, aggregate| {
-            count.checked_add(aggregate.executions().len())
-        })
-        .ok_or(CoreExecutionError::RuntimeUnavailable {
-            component: "complete_replay_execution_count_overflow",
-        })?;
+    let additional = budget.checked_append_count(target, target.capacity(), &materialized)?;
     target
         .try_reserve_exact(additional)
         .map_err(|_| CoreExecutionError::RuntimeUnavailable {
@@ -240,7 +233,7 @@ fn append_materialized_replays(
             CorePostProcessExecution::new(candidate_id, pattern_id, trace_identity, replay_trace)
         }));
     }
-    Ok(())
+    budget.enforce_output(target, target.capacity())
 }
 
 fn try_clone_replay_pattern_weights(source: &[String]) -> Result<Vec<String>, CoreExecutionError> {
@@ -397,13 +390,13 @@ impl CompleteReplayWholeLiveBudget {
 
     /// Check the future flat Core vector before allocating it. Replay owners
     /// move out of the aggregates; their strings and traces are never cloned.
-    fn enforce_append(
+    fn checked_append_count(
         self,
         executions: &[CorePostProcessExecution],
         capacity: usize,
         materialized: &ExactScoringExecutionMaterialization,
-    ) -> Result<(), CoreExecutionError> {
-        let projected = || -> Option<u128> {
+    ) -> Result<usize, CoreExecutionError> {
+        let projected = || -> Option<(u128, usize)> {
             let mut count = executions.len();
             let mut nested = executions.iter().try_fold(0_u128, |bytes, execution| {
                 bytes.checked_add(execution.checked_nested_retained_bytes()?)
@@ -414,11 +407,12 @@ impl CompleteReplayWholeLiveBudget {
                     nested = nested.checked_add(execution.checked_nested_retained_bytes()?)?;
                 }
             }
-            (capacity.max(count) as u128)
+            let bytes = (capacity.max(count) as u128)
                 .checked_mul(core::mem::size_of::<CorePostProcessExecution>() as u128)?
-                .checked_add(nested)
+                .checked_add(nested)?;
+            Some((bytes, count - executions.len()))
         };
-        let required = projected().ok_or(CoreExecutionError::RuntimeUnavailable {
+        let (required, additional) = projected().ok_or(CoreExecutionError::RuntimeUnavailable {
             component: "complete_replay_memory_projection_overflow",
         })?;
         if required > self.checked_output_allowance()? {
@@ -426,7 +420,7 @@ impl CompleteReplayWholeLiveBudget {
                 component: "complete_replay_whole_live_limit_exceeded",
             });
         }
-        Ok(())
+        Ok(additional)
     }
 
     fn enforce_output(
@@ -474,19 +468,6 @@ fn remaining_complete_replay_limits(
         COMPLETE_REPLAY_MAX_PATH_STEPS,
         remaining_bytes,
     ))
-}
-
-fn enforce_complete_replay_output_limits(
-    budget: CompleteReplayWholeLiveBudget,
-    executions: &[CorePostProcessExecution],
-    capacity: usize,
-) -> Result<(), CoreExecutionError> {
-    if executions.len() > COMPLETE_REPLAY_MAX_EXECUTIONS {
-        return Err(CoreExecutionError::RuntimeUnavailable {
-            component: "complete_replay_execution_limit_exceeded",
-        });
-    }
-    budget.enforce_output(executions, capacity)
 }
 
 fn sort_materialized_replays(executions: &mut [CorePostProcessExecution]) {
@@ -695,17 +676,7 @@ impl AppCoreExecutorService {
                 .map_err(core_error_from_complete_replay_materialization)?
             };
             complete &= materialized.complete();
-            complete_replay_budget.enforce_append(
-                &executions,
-                executions.capacity(),
-                &materialized,
-            )?;
-            append_materialized_replays(&mut executions, materialized)?;
-            enforce_complete_replay_output_limits(
-                complete_replay_budget,
-                &executions,
-                executions.capacity(),
-            )?;
+            append_materialized_replays(complete_replay_budget, &mut executions, materialized)?;
         }
         sort_materialized_replays(&mut executions);
         if complete_path_requested {
@@ -756,17 +727,7 @@ impl AppCoreExecutorService {
                 )
                 .map_err(core_error_from_complete_replay_materialization)?;
             complete &= materialized.complete();
-            complete_replay_budget.enforce_append(
-                &executions,
-                executions.capacity(),
-                &materialized,
-            )?;
-            append_materialized_replays(&mut executions, materialized)?;
-            enforce_complete_replay_output_limits(
-                complete_replay_budget,
-                &executions,
-                executions.capacity(),
-            )?;
+            append_materialized_replays(complete_replay_budget, &mut executions, materialized)?;
         }
         sort_materialized_replays(&mut executions);
         executions.dedup_by(|left, right| {
