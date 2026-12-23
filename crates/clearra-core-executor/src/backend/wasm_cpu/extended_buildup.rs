@@ -80,12 +80,34 @@ impl ExtendedTilingKey {
     }
 
     pub fn digest(&self) -> u64 {
-        let mut digest = 0_u64;
-        for placement in &self.placements {
-            digest = mix_digest(digest, piece_index(placement.piece) as u64);
-            for word in placement.cells.words() {
-                digest = mix_digest(digest, word);
-            }
+        self.placements.iter().fold(0, |digest, placement| {
+            Self::fold_placement(digest, placement.piece, placement.cells)
+        })
+    }
+
+    pub fn discarded_digest(
+        catalog: &ExtendedInverseCatalog,
+        mut candidate: ExtendedGeometryCandidate,
+    ) -> u64 {
+        candidate
+            .sorted_ids_for_digest()
+            .iter()
+            .fold(0, |digest, &id| {
+                let row = &catalog.skeletons()[id as usize];
+                Self::fold_placement(digest, row.piece, row.cells)
+            })
+    }
+
+    fn fold_placement(mut digest: u64, piece: PieceKind, cells: ExtendedBoard) -> u64 {
+        digest = mix_digest(digest, piece_index(piece) as u64);
+        for word in cells.words() {
+            // Eight zero input bytes are eight FNV multiplications. Preserve
+            // mix_digest's special initialization for a zero accumulator.
+            digest = if word == 0 && digest != 0 {
+                digest.wrapping_mul(0x0000_0100_0000_01b3_u64.wrapping_pow(8))
+            } else {
+                mix_digest(digest, word)
+            };
         }
         digest
     }
@@ -207,7 +229,54 @@ impl ExtendedBuildOrderWorkspace {
         });
     }
 
+    fn ensure_children_allocation(
+        &mut self,
+        graph_live: u128,
+        future: u128,
+        boolean_search: bool,
+    ) -> Result<(), WasmExactSearchError> {
+        if boolean_search {
+            if let Some(bytes) = self.reachability.take_shared_lock_request() {
+                // Keep this optional table below 1/64 of remaining private
+                // headroom. The aggregate owner still admits the real bytes
+                // atomically alongside the mandatory graph reservation.
+                let room = self.resource_boundary.as_ref().is_none_or(|boundary| {
+                    boundary
+                        .memory
+                        .cap_bytes()
+                        .saturating_sub(boundary.external_private_bytes)
+                        .saturating_sub(self.retained_bytes() as u128)
+                        .saturating_sub(graph_live)
+                        .saturating_sub(future)
+                        / 64
+                        >= bytes
+                });
+                if room
+                    && future.checked_add(bytes).is_some_and(|with_locks| {
+                        self.try_graph_allocation(graph_live, with_locks).is_ok()
+                    })
+                    && self.reachability.try_allocate_shared_locks()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.ensure_graph_allocation(graph_live, future)
+    }
+
     fn ensure_graph_allocation(
+        &mut self,
+        transient_bytes: u128,
+        future_bytes: u128,
+    ) -> Result<(), WasmExactSearchError> {
+        let result = self.try_graph_allocation(transient_bytes, future_bytes);
+        if result.is_err() && self.reachability.release_shared_locks() {
+            return self.try_graph_allocation(transient_bytes, future_bytes);
+        }
+        result
+    }
+
+    fn try_graph_allocation(
         &self,
         transient_bytes: u128,
         future_bytes: u128,
@@ -480,7 +549,11 @@ impl ExtendedRelationAdapter<'_> {
                     .ok_or_else(build_memory_projection_error)?;
             }
         }
-        self.workspace.ensure_graph_allocation(graph_live, future)?;
+        self.workspace.ensure_children_allocation(
+            graph_live,
+            future,
+            !self.geometric_only && !self.capture_lock_evidence,
+        )?;
         reserve_graph_vec(self.specs, remaining)?;
         reserve_graph_vec(&mut self.workspace.subset_queue, remaining)?;
         self.workspace.edge_scratch.clear();
@@ -1695,6 +1768,49 @@ mod finesse_tests {
         assert!(workspace.subset_nodes.is_empty());
         assert!(workspace.subset_queue.is_empty());
         assert!(workspace.edge_scratch.is_empty());
+    }
+
+    #[test]
+    fn shared_lock_table_yields_to_mandatory_graph_storage() {
+        let mut workspace =
+            ExtendedBuildOrderWorkspace::new(10, 24, problem().kick_profile().profile_id());
+        let _ = workspace.reachability.reachable_locks_with_scoring(
+            ExtendedBoard::EMPTY,
+            PieceKind::I,
+            false,
+        );
+        let before = workspace.retained_bytes();
+        workspace.set_resource_boundary(
+            ExecutionMemoryBound::for_test_cap(before as u128 + 64),
+            0,
+            None,
+            None,
+        );
+        workspace.ensure_children_allocation(16, 48, true).unwrap();
+        assert_eq!(workspace.retained_bytes(), before);
+        assert!(workspace.ensure_graph_allocation(16, 49).is_err());
+
+        // Simulate a previous candidate admitting the optional table, then
+        // the next graph needing every byte of that reservation.
+        workspace.set_resource_boundary(
+            ExecutionMemoryBound::for_test_cap(u128::MAX),
+            0,
+            None,
+            None,
+        );
+        assert!(workspace.reachability.try_allocate_shared_locks());
+        let retained = workspace.retained_bytes();
+        assert!(retained > before);
+        workspace.set_resource_boundary(
+            ExecutionMemoryBound::for_test_cap(retained as u128),
+            0,
+            None,
+            None,
+        );
+        workspace
+            .ensure_graph_allocation(0, (retained - before) as u128)
+            .unwrap();
+        assert_eq!(workspace.retained_bytes(), before);
     }
 
     #[test]

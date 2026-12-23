@@ -268,6 +268,7 @@ fn append_branch(
             tasks,
             rows: seed.rows,
             target_depth: enumerator.target_depth,
+            prefix: ExtendedFamilyEnumerator::initial_prefix(),
             task_memory_limit: None,
             refused_task_bytes: None,
         },

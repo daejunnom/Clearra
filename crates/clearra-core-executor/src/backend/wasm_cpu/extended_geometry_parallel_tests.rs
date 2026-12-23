@@ -50,15 +50,30 @@ fn uncompiled_fixture(
         let column = 5 + (y - tail_start) / 4;
         holes = holes.union(Board256Mask::singleton(y * 10 + column).unwrap());
     }
+    fixed_fixture(height, holes, 0)
+}
+
+fn fixed_fixture(
+    height: u8,
+    holes: Board256Mask,
+    o_count: usize,
+) -> (
+    SearchProblem,
+    ExtendedInverseCatalog,
+    ExtendedGeometrySearch,
+) {
     let pieces = holes.count_ones() as usize / 4;
     let initial = Board256Mask::all_cells(u16::from(height) * 10)
         .unwrap()
         .without(holes);
+    let mut queue = vec![PieceKind::I; pieces];
+    queue[..o_count].fill(PieceKind::O);
     let query = PcScenarioQuery::new(
         PcScenarioBoard::standard_10_from_words(u16::from(height), initial.words()).unwrap(),
-        PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I; pieces])),
+        PcQueueInput::fixed_sequence(FixedSequence::new(queue)),
         PieceWindow::new(pieces),
     )
+    .with_rule(clearra_rules::profile::builtin_rules::srs_plus())
     .with_exact_pieces(Some(pieces))
     .with_allow_hold(false)
     .with_min_remaining_queue(0)
@@ -78,6 +93,19 @@ fn uncompiled_fixture(
     );
     let geometry = ExtendedGeometrySearch::new(universe, &family, &catalog).unwrap();
     (problem, catalog, geometry)
+}
+
+fn replay(source: &ExtendedFamilyEnumerator) -> ExtendedFamilyEnumerator {
+    ExtendedFamilyEnumerator {
+        targets: Arc::clone(&source.targets),
+        family: Arc::clone(&source.family),
+        tasks: source.tasks.clone(),
+        rows: source.rows,
+        target_depth: source.target_depth,
+        prefix: Some(Default::default()),
+        task_memory_limit: None,
+        refused_task_bytes: None,
+    }
 }
 
 fn rows(
@@ -195,18 +223,7 @@ fn extended_parallel_real_family_preserves_disjoint_ordered_intervals_and_shared
         for partitions in [1, 2, 11] {
             let (problem, catalog, mut geometry) = fixture(height);
             let enumerator = geometry.enumerator.as_ref().unwrap();
-            let serial = rows(
-                ExtendedFamilyEnumerator {
-                    targets: Arc::clone(&enumerator.targets),
-                    family: Arc::clone(&enumerator.family),
-                    tasks: enumerator.tasks.clone(),
-                    rows: enumerator.rows,
-                    target_depth: enumerator.target_depth,
-                    task_memory_limit: None,
-                    refused_task_bytes: None,
-                },
-                &catalog,
-            );
+            let serial = rows(replay(enumerator), &catalog);
             assert_eq!(serial.len(), 2);
             let bound = ExecutionMemoryBound::unbounded_for_problem(&problem).unwrap();
             let live = geometry.retained_bytes() as u128 + catalog.retained_bytes() as u128;
@@ -284,18 +301,7 @@ fn sixty_row_product_fixture() -> (
 fn extended_parallel_product_splits_preserve_sixty_row_prefix_and_continuations() {
     let (problem, catalog, mut geometry, prefix_id) = sixty_row_product_fixture();
     let enumerator = geometry.enumerator.as_ref().unwrap();
-    let serial = rows(
-        ExtendedFamilyEnumerator {
-            targets: Arc::clone(&enumerator.targets),
-            family: Arc::clone(&enumerator.family),
-            tasks: enumerator.tasks.clone(),
-            rows: enumerator.rows,
-            target_depth: 60,
-            task_memory_limit: None,
-            refused_task_bytes: None,
-        },
-        &catalog,
-    );
+    let serial = rows(replay(enumerator), &catalog);
     assert_eq!(serial.len(), 16);
     let bound = ExecutionMemoryBound::unbounded_for_problem(&problem).unwrap();
     let mut plan = geometry.take_parallel_plan(11, bound, 0).unwrap().unwrap();
@@ -460,4 +466,132 @@ fn extended_parallel_plan_refuses_a_consumed_root_and_private_traversal_overcomm
         plan.branches[0].next_candidate(&catalog, tiny, 0),
         Err(WasmExactSearchError::ResourceAdmission(_))
     ));
+}
+
+#[test]
+fn split_prefix_stalls_match_leaf_closure_and_sorted_digest() {
+    use crate::backend::wasm_cpu::{
+        extended_buildup::ExtendedTilingKey, prefix_dependency::selected_full_height_prefix_stalls,
+    };
+    // Two O pieces have three pairings of four rows. The isolated column
+    // has 35 partitions into two I pieces, including interleaved cycles.
+    let mut holes = Board256Mask::EMPTY;
+    for y in 0..8 {
+        holes = holes.union(Board256Mask::singleton(y * 10 + 8).unwrap());
+        if y < 4 {
+            for x in 1..=2 {
+                holes = holes.union(Board256Mask::singleton(y * 10 + x).unwrap());
+            }
+        }
+    }
+    let (problem, catalog, mut geometry) = fixed_fixture(8, holes, 2);
+    while geometry.is_compiling() {
+        assert!(matches!(
+            geometry.advance(&catalog),
+            ExtendedGeometryAdvance::Pending
+        ));
+    }
+    let bound = ExecutionMemoryBound::unbounded_for_problem(&problem).unwrap();
+    let plan = geometry.take_parallel_plan(11, bound, 0).unwrap().unwrap();
+    let mut accepted = 0;
+    let mut count = 0;
+    for mut branch in plan.branches {
+        let mut expected = Vec::new();
+        let mut projected = replay(&branch.enumerator);
+        branch.enumerator.prefix = Some(Default::default());
+        while let Some(candidate) = branch.next_candidate(&catalog, bound, 0).unwrap() {
+            let stalled = selected_full_height_prefix_stalls(&catalog, candidate.row_ids());
+            assert_eq!(candidate.dependency_stall, Some(stalled));
+            if !stalled {
+                expected.push(candidate.row_ids().to_vec());
+                accepted += 1;
+            }
+            let key = ExtendedTilingKey::from_candidate(&catalog, &candidate);
+            assert_eq!(
+                ExtendedTilingKey::discarded_digest(&catalog, candidate),
+                key.digest()
+            );
+            count += 1;
+        }
+        let mut actual = Vec::new();
+        while let Some(candidate) = projected.traverse::<true>(&catalog, |_| Ok(())).unwrap() {
+            actual.push(candidate.row_ids().to_vec());
+        }
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(count, 105);
+    assert!(accepted > 0 && accepted < count);
+}
+
+// Kept out of normal test builds. Run the optimized test executable under
+// benchmark-search. This projection intentionally has no raw digest or
+// probability reducer. With only I and Hold off every live graph satisfies
+// the fixed supply. Its live count is not a general-purpose PC result.
+#[cfg(feature = "local-search-ab")]
+#[test]
+#[ignore = "supervised physical projection benchmark"]
+fn extended_all_i_physical_projection() {
+    use crate::backend::wasm_cpu::extended_buildup::{
+        build_extended_order_graph, ExtendedBuildOrderResult, ExtendedBuildOrderWorkspace,
+    };
+    use clearra_core_domain::execution_cancellation::ExecutionControl;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    for (pieces, raw, expected, expected_live) in [
+        (14_u16, 1401_u128, 773, 130),
+        (15, 55_569_886, 2478, 152),
+        (16, 2_252_420_384_901, 11491, 349),
+    ] {
+        let height = pieces.div_ceil(2);
+        let mut holes = Board256Mask::EMPTY;
+        for y in 0..height {
+            for x in 2..10 {
+                if pieces != 15 || y != height - 1 || x >= 6 {
+                    holes = holes.union(Board256Mask::singleton(y * 10 + x).unwrap());
+                }
+            }
+        }
+        let begin = Instant::now();
+        let (problem, catalog, mut search) = fixed_fixture(height as u8, holes, 0);
+        while search.is_compiling() {
+            assert!(start.elapsed() < Duration::from_secs(90));
+            assert!(matches!(
+                search.advance(&catalog),
+                ExtendedGeometryAdvance::Pending
+            ));
+        }
+        assert_eq!(search.candidate_family_count(), Some(raw));
+        let mut enumerator = search.enumerator.take().unwrap();
+        assert!(enumerator.prefix.is_some());
+        let mut workspace =
+            ExtendedBuildOrderWorkspace::new(10, height as u8, problem.kick_profile().profile_id());
+        let control = ExecutionControl::default();
+        let (mut survivors, mut live, mut nodes, mut visited) = (0, 0, 0, 0);
+        let mut build = Duration::ZERO;
+        while let Some(candidate) = enumerator.traverse::<true>(&catalog, |_| Ok(())).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(90));
+            assert_eq!(candidate.dependency_stall, Some(false));
+            survivors += 1;
+            let before = Instant::now();
+            let ExtendedBuildOrderResult::Complete {
+                graph,
+                searched_nodes,
+                reachability_states,
+                ..
+            } = build_extended_order_graph(&catalog, &candidate, &mut workspace, 0, None, &control)
+                .unwrap()
+            else {
+                panic!("incomplete graph")
+            };
+            live += usize::from(graph.is_live());
+            nodes += searched_nodes;
+            visited += reachability_states;
+            drop(graph);
+            build += before.elapsed();
+        }
+        let all = begin.elapsed();
+        eprintln!("I{pieces} raw={raw} survivors={survivors} live={live} nodes={nodes} visited={visited} graph={build:?} rest={:?} total={all:?}", all-build);
+        assert_eq!(survivors, expected);
+        assert_eq!(live, expected_live);
+    }
 }

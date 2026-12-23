@@ -43,6 +43,85 @@ fn compact_dependency_stalls(
     )
 }
 
+/// Reversible row dependencies for one depth-first traversal. An operation
+/// touching rows O and requiring gaps G adds every edge O -> G. A prefix
+/// stalls iff it needs a non-completable row or the graph has a cycle.
+/// Keep only positions with edges. The enumerator already owns the row IDs.
+#[derive(Default)]
+pub(super) struct ExtendedPrefix {
+    active: u64,
+    depth: u8,
+    stalled_at: Option<u8>,
+}
+
+impl ExtendedPrefix {
+    pub fn stalled(&self) -> bool {
+        self.stalled_at.is_some()
+    }
+
+    /// A split branch may start partway through a prefix. Replay that seed
+    /// once. All later task pops only undo a suffix of the same DFS path.
+    pub fn restore(&mut self, catalog: &ExtendedInverseCatalog, rows: &[u32], depth: u8) {
+        if self.depth > depth {
+            self.active &= (1_u64 << depth) - 1;
+            self.stalled_at = self.stalled_at.filter(|&at| at <= depth);
+            self.depth = depth;
+        }
+        while self.depth < depth {
+            self.append(catalog, rows);
+        }
+    }
+
+    pub fn append(&mut self, catalog: &ExtendedInverseCatalog, rows: &[u32]) {
+        let position = self.depth;
+        self.depth += 1;
+        if self.stalled() {
+            return;
+        }
+        let (occupied, gaps) = catalog.deletion_edges(rows[usize::from(position)]);
+        if gaps == 0 {
+            return;
+        }
+        if gaps & !catalog.completed_rows() != 0 || self.reaches(catalog, rows, gaps, occupied) {
+            self.stalled_at = Some(self.depth);
+        } else {
+            self.active |= 1_u64 << position;
+        }
+    }
+
+    // A previously acyclic prefix can only become cyclic if a new gap
+    // already depends (possibly transitively) on a new occupied row.
+    fn reaches(
+        &self,
+        catalog: &ExtendedInverseCatalog,
+        rows: &[u32],
+        mut needed: u32,
+        target: u32,
+    ) -> bool {
+        let mut remaining = self.active;
+        while remaining != 0 {
+            let before = needed;
+            let mut pending = remaining;
+            while pending != 0 {
+                let position = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let (occupied, gaps) = catalog.deletion_edges(rows[position]);
+                if needed & occupied != 0 {
+                    needed |= gaps;
+                    if needed & target != 0 {
+                        return true;
+                    }
+                    remaining &= !(1_u64 << position);
+                }
+            }
+            if needed == before {
+                break;
+            }
+        }
+        false
+    }
+}
+
 pub(super) fn selected_full_height_prefix_stalls(
     catalog: &ExtendedInverseCatalog,
     rows: &[u32],
@@ -184,6 +263,11 @@ mod tests {
                         .map(|&index| full_rows[index])
                         .collect::<Vec<_>>();
                     let expected = cyclic && selected.len() == 2;
+                    let mut prefix = ExtendedPrefix::default();
+                    prefix.restore(&full, &full_rows, full_rows.len() as u8);
+                    assert_eq!(prefix.stalled(), expected);
+                    prefix.restore(&full, &full_rows, 0);
+                    assert!(!prefix.stalled());
                     assert_eq!(
                         selected_compact_prefix_stalls(&compact, &compact_rows),
                         expected

@@ -42,12 +42,22 @@ const UNION_LEVEL_COUNT: usize = 32;
 pub(super) struct ExtendedGeometryCandidate {
     rows: [u32; MAX_EXTENDED_PIECES],
     row_count: u8,
+    // External candidates do not carry proof from a trusted traversal.
+    pub dependency_stall: Option<bool>,
     // Boolean standard-bag evaluation uses the exact piece-order language
     // directly; only the materialized product needs position bitplanes.
     pub pattern_index: Option<Arc<PatternPiecePositionIndex>>,
 }
 
 impl ExtendedGeometryCandidate {
+    // Catalog IDs are assigned in (piece, cells) order. Sorting the private
+    // IDs of a discarded candidate avoids building a second placement vector.
+    pub(super) fn sorted_ids_for_digest(&mut self) -> &[u32] {
+        let ids = &mut self.rows[..usize::from(self.row_count)];
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn row_ids(&self) -> &[u32] {
         &self.rows[..usize::from(self.row_count)]
     }
@@ -538,11 +548,20 @@ struct ExtendedFamilyEnumerator {
     tasks: Vec<TraversalTask>,
     rows: [u32; MAX_EXTENDED_PIECES],
     target_depth: u8,
+    prefix: Option<super::prefix_dependency::ExtendedPrefix>,
     task_memory_limit: Option<u128>,
     refused_task_bytes: Option<u128>,
 }
 
 impl ExtendedFamilyEnumerator {
+    fn initial_prefix() -> Option<super::prefix_dependency::ExtendedPrefix> {
+        #[cfg(feature = "local-search-ab")]
+        if std::env::var_os("CLEARRA_AB_LEAF_ILC").is_some() {
+            return None;
+        }
+        Some(Default::default())
+    }
+
     fn new(
         targets: Vec<GeometryTarget>,
         family: GeometrySolutionFamily,
@@ -564,6 +583,7 @@ impl ExtendedFamilyEnumerator {
             tasks,
             rows: [0; MAX_EXTENDED_PIECES],
             target_depth,
+            prefix: Self::initial_prefix(),
             task_memory_limit: None,
             refused_task_bytes: None,
         }
@@ -579,9 +599,25 @@ impl ExtendedFamilyEnumerator {
     fn next_candidate_with_allocation_guard(
         &mut self,
         catalog: &ExtendedInverseCatalog,
+        guard: impl FnMut(u128) -> Result<(), ()>,
+    ) -> Result<Option<ExtendedGeometryCandidate>, ()> {
+        self.traverse::<false>(catalog, guard)
+    }
+
+    // Only the explicit physical-projection experiment may omit raw
+    // ordinals. Every product caller above retains the full inventory.
+    fn traverse<const PHYSICAL_ONLY: bool>(
+        &mut self,
+        catalog: &ExtendedInverseCatalog,
         mut guard: impl FnMut(u128) -> Result<(), ()>,
     ) -> Result<Option<ExtendedGeometryCandidate>, ()> {
         while let Some(mut task) = self.tasks.pop() {
+            if let Some(prefix) = &mut self.prefix {
+                prefix.restore(catalog, &self.rows, task.depth);
+                if PHYSICAL_ONLY && prefix.stalled() {
+                    continue;
+                }
+            }
             loop {
                 if task.family == FAMILY_INVALID {
                     break;
@@ -606,6 +642,12 @@ impl ExtendedFamilyEnumerator {
                             return Err(());
                         }
                         self.rows[usize::from(task.depth)] = node.row_id;
+                        if let Some(prefix) = &mut self.prefix {
+                            prefix.append(catalog, &self.rows);
+                            if PHYSICAL_ONLY && prefix.stalled() {
+                                break;
+                            }
+                        }
                         task.depth += 1;
                         task.family = node.left;
                     }
@@ -635,26 +677,18 @@ impl ExtendedFamilyEnumerator {
         task: TraversalTask,
         guard: &mut impl FnMut(u128) -> Result<(), ()>,
     ) -> Result<(), ()> {
-        let future_capacity = if self.tasks.len() == self.tasks.capacity() {
-            self.tasks.len().saturating_add(1).saturating_mul(2).max(4)
-        } else {
-            self.tasks.capacity()
-        };
-        let future_bytes = future_capacity as u128 * core::mem::size_of::<TraversalTask>() as u128;
-        guard(future_bytes)?;
-        if let Some(limit) = self.task_memory_limit {
-            let future_capacity = if self.tasks.len() == self.tasks.capacity() {
-                self.tasks.len().saturating_add(1).saturating_mul(2).max(4)
-            } else {
-                self.tasks.capacity()
-            };
-            let bytes = future_capacity as u128 * core::mem::size_of::<TraversalTask>() as u128;
-            if bytes > limit {
+        // Existing slots stay charged to the branch. Only capacity growth
+        // changes its reservation or needs the shared owner lock.
+        if self.tasks.len() == self.tasks.capacity() {
+            let capacity = self.tasks.len().saturating_add(1).saturating_mul(2).max(4);
+            let bytes = capacity as u128 * core::mem::size_of::<TraversalTask>() as u128;
+            guard(bytes)?;
+            if self.task_memory_limit.is_some_and(|limit| bytes > limit) {
                 self.refused_task_bytes = Some(bytes);
                 return Err(());
             }
+            self.tasks.try_reserve(1).map_err(|_| ())?;
         }
-        self.tasks.try_reserve(1).map_err(|_| ())?;
         self.tasks.push(task);
         Ok(())
     }
@@ -676,6 +710,7 @@ impl ExtendedFamilyEnumerator {
         Some(ExtendedGeometryCandidate {
             rows: self.rows,
             row_count,
+            dependency_stall: self.prefix.as_ref().map(|prefix| prefix.stalled()),
             pattern_index: target.pattern_index.clone(),
         })
     }
@@ -1294,6 +1329,7 @@ impl ExtendedGeometrySearch {
         Some(ExtendedGeometryCandidate {
             rows,
             row_count: row_ids.len() as u8,
+            dependency_stall: None,
             pattern_index: target.pattern_index.clone(),
         })
     }

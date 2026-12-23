@@ -267,6 +267,7 @@ impl WorkerResult {
         let memory_owner = self.memory_owner()?;
         let geometry =
             SearchStageSpan::begin_scaled(ExecutorSearchStage::WasmGeometryAdvance, scale);
+        let before_stack = branch.private_retained_bytes();
         let candidate = branch.next_candidate_with_owner(&self.engine.catalog, memory_owner, owned);
         geometry.finish(1);
         let Some(candidate) = candidate? else {
@@ -277,32 +278,64 @@ impl WorkerResult {
             .checked_add(self.digests[digest_index].values.len() as u128)
             .and_then(|ordinal| u64::try_from(ordinal).ok())
             .ok_or_else(projection_error)?;
-        let digest_future = (candidate.row_ids().len() as u128)
-            .checked_mul(64)
-            .and_then(|bytes| bytes.checked_add(128))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    self.digests[digest_index]
-                        .values
-                        .checked_next_growth_bytes()?,
-                )
-            })
+        // Cooperative row transfer still needs its exact lookup probe.
+        let discard = !RETAIN_ROWS && self.engine.digest_only(&candidate);
+        let values = &mut self.digests[digest_index].values;
+        let growth = values
+            .checked_next_growth_bytes()
             .ok_or_else(projection_error)?;
-        self.memory_owner()?
-            .ensure(
-                owned
-                    .checked_add(branch.private_retained_bytes() as u128)
-                    .and_then(|bytes| bytes.checked_add(digest_future))
-                    .ok_or_else(projection_error)?,
-            )
-            .map_err(WasmExactSearchError::resource_admission)?;
-        self.digests[digest_index]
-            .values
-            .try_reserve_next()
-            .map_err(|_| storage_error())?;
-        let tiling = super::ExtendedTilingKey::from_candidate(&self.engine.catalog, &candidate);
-        let digest = tiling.digest();
-        let row_probe = RETAIN_ROWS.then_some(tiling);
+        let stack = branch.private_retained_bytes();
+        // A rejected leaf that fits in the charged stack and page has no
+        // allocation and changes no owner credit. Avoid two request-wide
+        // mutex acquisitions per such leaf.
+        if !discard || growth != 0 {
+            let probe = if discard {
+                0
+            } else {
+                candidate.row_ids().len() as u128 * 64 + 128
+            };
+            let peak = owned
+                .checked_add(stack as u128)
+                .and_then(|bytes| bytes.checked_add(probe))
+                .and_then(|bytes| bytes.checked_add(growth))
+                .ok_or_else(projection_error)?;
+            self.engine
+                .private_memory_owner
+                .as_ref()
+                .ok_or_else(contract_error)?
+                .ensure(peak)
+                .map_err(WasmExactSearchError::resource_admission)?;
+            values.try_reserve_next().map_err(|_| storage_error())?;
+        }
+        if discard {
+            let verify = SearchStageSpan::begin_scaled(
+                ExecutorSearchStage::ExtendedPcCandidateVerifyAndReduce,
+                scale,
+            );
+            let digest = self.engine.record_discarded(candidate, control)?;
+            values.push_reserved(digest).map_err(|_| contract_error())?;
+            verify.finish(0);
+            if growth != 0 || stack != before_stack {
+                let retained = self
+                    .checked_retained_bytes::<false>()
+                    .and_then(|bytes| bytes.checked_add(stack as u128))
+                    .ok_or_else(projection_error)?;
+                self.memory_owner()?
+                    .ensure(retained)
+                    .map_err(WasmExactSearchError::resource_admission)?;
+                self.private_peak_bytes = self.private_peak_bytes.max(retained);
+            }
+            // Preserve the per-candidate heartbeat for observers that may
+            // request cancellation even during a long run of rejections.
+            if control.progress_sink.is_some() {
+                control.report_progress("buildup", progress.load(Ordering::Relaxed) as u64, None);
+            }
+            return Ok(true);
+        }
+        // Only bounded row transfer needs a separate exact lookup key.
+        // The ordinary worker gets its ordered digest from the verifier.
+        let row_probe = RETAIN_ROWS
+            .then(|| super::ExtendedTilingKey::from_candidate(&self.engine.catalog, &candidate));
         let before_nodes = self.engine.searched_build_nodes;
         let auxiliary = self
             .checked_auxiliary_retained_bytes::<RETAIN_ROWS>()
@@ -321,15 +354,15 @@ impl WorkerResult {
             ExecutorSearchStage::ExtendedPcCandidateVerifyAndReduce,
             scale,
         );
-        let verified = self
-            .engine
-            .process_candidate(candidate, Some(ordinal), control);
+        let verified =
+            self.engine
+                .process_candidate(candidate, Some(ordinal), row_probe.as_ref(), control);
         let added = self
             .engine
             .searched_build_nodes
             .saturating_sub(before_nodes);
         verify.finish(added as u64);
-        verified?;
+        let digest = verified?;
         if let Some(reason) = self.engine.truncated_reason {
             return Err(self.engine.pc_resource_stop_error(reason));
         }

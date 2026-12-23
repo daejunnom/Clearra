@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -1175,7 +1176,11 @@ impl ExtendedBuildProbabilitySession {
                 ExtendedGeometryAdvance::Pending => work += 1,
                 ExtendedGeometryAdvance::Candidate(candidate) => {
                     let ordinal = self.geometry.candidate_count().saturating_sub(1) as u64;
-                    self.process_candidate(candidate, Some(ordinal), control)?;
+                    if self.digest_only(&candidate) {
+                        self.record_discarded(candidate, control)?;
+                    } else {
+                        self.process_candidate(candidate, Some(ordinal), None, control)?;
+                    }
                     work += 1;
                     if self.truncated_reason.is_some() {
                         return self.complete_with_control(control);
@@ -1191,12 +1196,50 @@ impl ExtendedBuildProbabilitySession {
         Ok(BuildProbabilityAdvance::Pending)
     }
 
+    // No physical graph or solution row can be emitted for a stalled
+    // prefix. Raw tilings and full-draw validation still need the verifier.
+    fn digest_only(&self, candidate: &super::extended_geometry::ExtendedGeometryCandidate) -> bool {
+        if candidate.dependency_stall != Some(true)
+            || self.aggregation.is_tiling_only()
+            || self.full_draw_required_piece_counts.is_some()
+        {
+            return false;
+        }
+        #[cfg(feature = "local-search-ab")]
+        {
+            static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DISABLED.get_or_init(|| std::env::var_os("CLEARRA_AB_NO_DIGEST_ONLY").is_some()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_discarded(
+        &mut self,
+        candidate: super::extended_geometry::ExtendedGeometryCandidate,
+        control: &ExecutionControl,
+    ) -> Result<u64, WasmExactSearchError> {
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        let digest = ExtendedTilingKey::discarded_digest(&self.catalog, candidate);
+        self.record_identity(digest);
+        Ok(digest)
+    }
+
+    fn record_identity(&mut self, digest: u64) {
+        self.processed_candidate_count = self.processed_candidate_count.saturating_add(1);
+        self.candidate_digest = mix_digest(self.candidate_digest, digest);
+    }
+
     fn process_candidate(
         &mut self,
         candidate: super::extended_geometry::ExtendedGeometryCandidate,
         external_ordinal: Option<u64>,
+        row_probe: Option<&ExtendedTilingKey>,
         control: &ExecutionControl,
-    ) -> Result<(), WasmExactSearchError> {
+    ) -> Result<u64, WasmExactSearchError> {
         // Candidate identities and their optional score/spin string clones
         // coexist with the graph builder. Keep their bounded credit present
         // until the complete candidate has transferred or dropped them.
@@ -1214,22 +1257,33 @@ impl ExtendedBuildProbabilitySession {
                 .ok_or(WasmExactSearchError::InvalidProblem(
                     "extended_pc_memory_projection_unavailable",
                 ))?;
-        let result =
-            self.process_candidate_with_identity_credit(candidate, external_ordinal, control);
+        // Cooperative workers already own this candidate's exact probe.
+        // Borrow it through verification and copy it only for retained rows.
+        let tiling = match row_probe {
+            Some(key) => Cow::Borrowed(key),
+            None => Cow::Owned(ExtendedTilingKey::from_candidate(&self.catalog, &candidate)),
+        };
+        let digest = tiling.digest();
+        let result = self.process_candidate_with_identity_credit(
+            candidate,
+            external_ordinal,
+            tiling,
+            digest,
+            control,
+        );
         self.coexisting_retained_bytes = original_coexisting;
-        result
+        result.map(|()| digest)
     }
 
     fn process_candidate_with_identity_credit(
         &mut self,
         candidate: super::extended_geometry::ExtendedGeometryCandidate,
         external_ordinal: Option<u64>,
+        tiling: Cow<'_, ExtendedTilingKey>,
+        tiling_digest: u64,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        self.processed_candidate_count = self.processed_candidate_count.saturating_add(1);
-        let tiling = ExtendedTilingKey::from_candidate(&self.catalog, &candidate);
-        let tiling_digest = tiling.digest();
-        self.candidate_digest = mix_digest(self.candidate_digest, tiling_digest);
+        self.record_identity(tiling_digest);
         if let Some(required) = self.full_draw_required_piece_counts {
             if candidate.row_ids().len() != self.field.target_piece_count() {
                 return Err(WasmExactSearchError::InvalidProblem(
@@ -1271,18 +1325,20 @@ impl ExtendedBuildProbabilitySession {
                 )
             })?;
             if !self.finesse_requested {
-                return self.insert_admitted_tiling(tiling);
+                return self.insert_admitted_tiling(tiling.into_owned());
             }
-            self.insert_admitted_tiling(tiling.clone())?;
+            self.insert_admitted_tiling(tiling.as_ref().clone())?;
         }
         // Apply the same negative-only ILC closure as compact physical-prefix
         // pruning before allocating a full candidate order graph. Keep the
         // complete geometry inventory, original ordinal and ordered digest;
         // successful closure is never treated as movement or supply evidence.
-        if super::prefix_dependency::selected_full_height_prefix_stalls(
-            &self.catalog,
-            candidate.row_ids(),
-        ) {
+        if candidate.dependency_stall.unwrap_or_else(|| {
+            super::prefix_dependency::selected_full_height_prefix_stalls(
+                &self.catalog,
+                candidate.row_ids(),
+            )
+        }) {
             if control.is_cancelled() {
                 return Err(WasmExactSearchError::Cancelled);
             }
@@ -1371,7 +1427,7 @@ impl ExtendedBuildProbabilitySession {
     fn apply_build_order_result(
         &mut self,
         candidate: &super::extended_geometry::ExtendedGeometryCandidate,
-        tiling: ExtendedTilingKey,
+        tiling: Cow<'_, ExtendedTilingKey>,
         candidate_key: Option<String>,
         external_ordinal: Option<u64>,
         build_order: ExtendedBuildOrderResult,
@@ -1578,7 +1634,7 @@ impl ExtendedBuildProbabilitySession {
                         language,
                     ));
                 }
-                self.retain_buildable_tiling(tiling)?;
+                self.retain_buildable_tiling(tiling.into_owned())?;
                 if let Some(spin_graph) = spin_graph.filter(|_| {
                     self.aggregation.requests_spin_coverage()
                         || !self.build_constraints_materialized()
@@ -1612,7 +1668,7 @@ impl ExtendedBuildProbabilitySession {
     fn apply_symbolic_build_order(
         &mut self,
         candidate: &super::extended_geometry::ExtendedGeometryCandidate,
-        tiling: ExtendedTilingKey,
+        tiling: Cow<'_, ExtendedTilingKey>,
         candidate_key: Option<&str>,
         external_ordinal: Option<u64>,
         graph: &BuildOrderGraph,
@@ -1698,7 +1754,7 @@ impl ExtendedBuildProbabilitySession {
                 .as_mut()
                 .expect("symbolic owner")
                 .merge_global(product.root)?;
-            self.retain_buildable_tiling(tiling)?;
+            self.retain_buildable_tiling(tiling.into_owned())?;
         }
         // This is an exact cache policy: commit every accepted original ID
         // before reusing either numeric arena. It never limits candidates,
@@ -2062,7 +2118,7 @@ impl ExtendedBuildProbabilitySession {
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "wasm_extended_distributed_candidate_invalid",
             ))?;
-        self.process_candidate(geometry, Some(candidate.ordinal()), control)?;
+        self.process_candidate(geometry, Some(candidate.ordinal()), None, control)?;
         self.ensure_memory_bound(0)
     }
 
@@ -3041,7 +3097,7 @@ impl ExtendedBuildProbabilitySession {
                 }?;
                 self.apply_build_order_result(
                     &candidate,
-                    tiling,
+                    Cow::Owned(tiling),
                     Some(solution_key),
                     Some(ordinal as u64),
                     build,
@@ -4699,21 +4755,17 @@ impl ExtendedBuildProbabilitySession {
     }
 
     pub(super) fn checked_retained_bytes(&self) -> Option<u128> {
-        let problem_bytes = match self.purpose {
-            ExtendedFamilyPurpose::Build => {
-                super::build_probability::checked_build_probability_problem_nested_retained_bytes(
-                    &self.problem,
-                )
-            }
-            ExtendedFamilyPurpose::Pc => {
-                super::extended_pc_search::checked_pc_family_problem_nested_retained_bytes(
-                    &self.problem,
-                )
-            }
-        }?;
         let owned_problem_bytes = if self.shared_immutable_owners {
             0
         } else {
+            let problem_bytes = match self.purpose {
+                ExtendedFamilyPurpose::Build => {
+                    super::build_probability::checked_build_probability_problem_nested_retained_bytes(&self.problem)
+                }
+                ExtendedFamilyPurpose::Pc => {
+                    super::extended_pc_search::checked_pc_family_problem_nested_retained_bytes(&self.problem)
+                }
+            }?;
             problem_bytes.checked_add(core::mem::size_of::<SearchProblem>() as u128 + 32)?
         };
         owned_problem_bytes.checked_add(self.checked_non_problem_retained_bytes()?)
@@ -5968,7 +6020,7 @@ mod tests {
         let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
         let bound = ExecutionMemoryBound::unbounded_for_problem(&problem).unwrap();
         let control = ExecutionControl::default();
-        let make_terminal_source = || {
+        let make_terminal_source = |borrow_probe: bool| {
             let mut session =
                 ExtendedBuildProbabilitySession::new_pc_family(&problem, field, bound, 0).unwrap();
             for _ in 0..10_000 {
@@ -5976,9 +6028,12 @@ mod tests {
                     ExtendedGeometryAdvance::Pending => {}
                     ExtendedGeometryAdvance::Candidate(candidate) => {
                         let ordinal = session.geometry.candidate_count().saturating_sub(1) as u64;
-                        session
-                            .process_candidate(candidate, Some(ordinal), &control)
+                        let probe = ExtendedTilingKey::from_candidate(&session.catalog, &candidate);
+                        let row_probe = borrow_probe.then_some(&probe);
+                        let digest = session
+                            .process_candidate(candidate, Some(ordinal), row_probe, &control)
                             .unwrap();
+                        assert_eq!(digest, probe.digest());
                     }
                     ExtendedGeometryAdvance::Complete => return session,
                     ExtendedGeometryAdvance::ResourceIncomplete(reason) => {
@@ -5988,7 +6043,7 @@ mod tests {
             }
             panic!("small fixture exceeded its work limit")
         };
-        let BuildProbabilityAdvance::Completed(direct) = make_terminal_source()
+        let BuildProbabilityAdvance::Completed(direct) = make_terminal_source(false)
             .complete_with_control(&control)
             .unwrap()
         else {
@@ -6010,9 +6065,19 @@ mod tests {
             }
         };
 
-        let mut sealed = make_terminal_source();
+        let mut sealed = make_terminal_source(true);
         // The cooperative reducer moves these away before final assembly.
-        drop(sealed.take_buildable_tilings());
+        let retained = sealed.take_buildable_tilings();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained
+                .iter()
+                .next()
+                .unwrap()
+                .canonical_key(sealed.catalog.initial_board(), height),
+            direct.normalized_solution_keys()[0]
+        );
+        drop(retained);
         let shared_bytes = sealed.checked_retained_bytes().unwrap();
         let probe = SharedExecutionMemoryBudget::new(bound, shared_bytes, 1).unwrap();
         let candidate = family();

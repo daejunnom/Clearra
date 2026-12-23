@@ -75,7 +75,7 @@ mod run {
 
     const MAX_CANCEL_MS: u64 = 20_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18] [--cancel-after-ms 1..20000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16] [--cancel-after-ms 1..20000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -86,10 +86,13 @@ mod run {
         H8I15,
         H8I16,
         H9I18,
+        StepsI14,
+        StepsI15,
+        StepsI16,
     }
 
     impl Fixture {
-        const ALL: [Self; 7] = [
+        const ALL: [Self; 10] = [
             Self::H5I10,
             Self::H6I11,
             Self::H6I12,
@@ -97,6 +100,9 @@ mod run {
             Self::H8I15,
             Self::H8I16,
             Self::H9I18,
+            Self::StepsI14,
+            Self::StepsI15,
+            Self::StepsI16,
         ];
 
         fn name(self) -> &'static str {
@@ -108,6 +114,9 @@ mod run {
                 Self::H8I15 => "h8-i15",
                 Self::H8I16 => "h8-i16",
                 Self::H9I18 => "h9-i18",
+                Self::StepsI14 => "steps-i14",
+                Self::StepsI15 => "steps-i15",
+                Self::StepsI16 => "steps-i16",
             }
         }
 
@@ -123,7 +132,7 @@ mod run {
                 Self::H5I10 => 5,
                 Self::H6I11 | Self::H6I12 => 6,
                 Self::H7I14 => 7,
-                Self::H8I15 | Self::H8I16 => 8,
+                Self::H8I15 | Self::H8I16 | Self::StepsI14 | Self::StepsI15 | Self::StepsI16 => 8,
                 Self::H9I18 => 9,
             }
         }
@@ -133,11 +142,15 @@ mod run {
                 Self::H5I10 => 10,
                 Self::H6I11 => 11,
                 Self::H6I12 => 12,
-                Self::H7I14 => 14,
-                Self::H8I15 => 15,
-                Self::H8I16 => 16,
+                Self::H7I14 | Self::StepsI14 => 14,
+                Self::H8I15 | Self::StepsI15 => 15,
+                Self::H8I16 | Self::StepsI16 => 16,
                 Self::H9I18 => 18,
             }
+        }
+
+        fn stepped(self) -> bool {
+            matches!(self, Self::StepsI14 | Self::StepsI15 | Self::StepsI16)
         }
 
         fn top_extra(self) -> bool {
@@ -150,10 +163,16 @@ mod run {
             for row in 0..usize::from(self.height()) {
                 for x in 0..10 {
                     let cell = row * 10 + x;
-                    let occupied = x < 2
-                        || (self.top_extra()
-                            && row + 1 == usize::from(self.height())
-                            && (2..6).contains(&x));
+                    let occupied = if self.stepped() {
+                        // Three full columns retain the 35-way split. Raising the open
+                        // middle four columns one row at a time adds exactly one I.
+                        (x >= 7 && row < 4) || ((3..7).contains(&x) && row < 17 - self.pieces())
+                    } else {
+                        x < 2
+                            || (self.top_extra()
+                                && row + 1 == usize::from(self.height())
+                                && (2..6).contains(&x))
+                    };
                     let words = if occupied {
                         &mut initial
                     } else {
@@ -204,7 +223,7 @@ mod run {
                 "initial_words_hex_lsw_first": initial.map(|w| format!("{w:016x}")),
                 "required_words_hex_lsw_first": required.map(|w| format!("{w:016x}")),
                 "cell_index": "y * 10 + x; y=0 is bottom; x=0 is left",
-                "initial_layout": "x=0,1 in every row; optionally x=2,3,4,5 in the top row",
+                "initial_layout": if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
                 "top_row_extra_initial_cells": self.top_extra(),
                 "goal": "clear-to-empty", "rule": "srs+", "hold": false,
                 "queue": "I".repeat(self.pieces()), "queue_count": 1,
@@ -304,6 +323,9 @@ mod run {
             );
         }
         for key in [
+            "CLEARRA_AB_LEAF_ILC",
+            "CLEARRA_AB_NO_DIGEST_ONLY",
+            "CLEARRA_AB_NO_SHARED_LOCKS",
             "CLEARRA_STANDARD_BAG_MEMO",
             "CLEARRA_STANDARD_BAG_UNION_MEMO",
             "CLEARRA_EXTENDED_STANDARD_BAG_COVERAGE",
@@ -792,6 +814,9 @@ mod run {
                 (8, 15, 20),
                 (8, 16, 16),
                 (9, 18, 18),
+                (8, 14, 24),
+                (8, 15, 20),
+                (8, 16, 16),
             ];
             for (fixture, (height, pieces, initial_count)) in Fixture::ALL.into_iter().zip(expected)
             {
@@ -812,7 +837,15 @@ mod run {
                 );
                 // Independently specify each row rather than reusing masks().
                 for row in 0..usize::from(height) {
-                    let expected_row = if matches!(fixture, Fixture::H6I11 | Fixture::H8I15)
+                    let expected_row = if fixture.stepped() {
+                        match row {
+                            0 => 0x3f8,
+                            1 if pieces <= 15 => 0x3f8,
+                            2 if pieces == 14 => 0x3f8,
+                            1..=3 => 0x380,
+                            _ => 0,
+                        }
+                    } else if matches!(fixture, Fixture::H6I11 | Fixture::H8I15)
                         && row + 1 == usize::from(height)
                     {
                         0b11_1111
