@@ -107,3 +107,19 @@ fn is_superset_rejects_different_pattern_universes() {
         Err(PatternBitSetError::PatternUniverseMismatch { left: 2, right: 3 })
     );
 }
+
+#[test]
+fn contiguous_range_detects_holes_across_words_and_sparse_ids() {
+    for count in [195, 100_000] {
+        for (ids, expected) in [
+            (vec![], Some(0..0)),
+            (vec![99], Some(99..100)),
+            ((61..195).collect(), Some(61..195)),
+            (vec![63, 65], None),
+            (vec![31, 32, 33, 194], None),
+        ] {
+            let set = super::PatternBitSet::from_pattern_indices(count, ids).unwrap();
+            assert_eq!(set.contiguous_range(), expected);
+        }
+    }
+}

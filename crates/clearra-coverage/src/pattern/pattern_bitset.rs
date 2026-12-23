@@ -825,6 +825,27 @@ impl PatternBitSet {
         }
     }
 
+    /// Exact half-open interval of original IDs, if the selection has no
+    /// gaps. Does not materialize words for sparse sets or allocate IDs.
+    pub fn contiguous_range(&self) -> Option<core::ops::Range<usize>> {
+        let Some(first) = self.first_pattern() else {
+            return Some(0..0);
+        };
+        let start = first.index();
+        let end = start.checked_add(self.count_ones() as usize)?;
+        // The popcount saturates at u32::MAX. Even then, an extra set bit
+        // must appear in this tail and prevents a false positive.
+        if end > self.pattern_count
+            || self
+                .covered_patterns_in_range(end, self.pattern_count)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        Some(start..end)
+    }
+
     pub fn first_pattern(&self) -> Option<PatternId> {
         match &self.storage {
             PatternBitStorage::Sparse(storage) => storage

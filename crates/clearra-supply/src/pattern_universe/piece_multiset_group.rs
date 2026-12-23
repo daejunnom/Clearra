@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clearra_core_domain::piece::piece_kind::PieceKind;
 use clearra_coverage::pattern::{
-    pattern_bitset::{PatternBitSet, PatternBitSetAllocationError},
+    pattern_bitset::{PatternBitSet, PatternBitSetAllocationError, PatternBitSetStorageLayout},
     pattern_id::PatternId,
 };
 
@@ -15,7 +15,7 @@ use super::bag_multiset_reachability::{
 };
 use super::hold_multiset_reachability::ReachableMultisetWorkspace;
 use super::materialized_pattern_universe::{
-    MaterializedPatternUniverse, MaterializedPatternUniverseStructure,
+    MaterializedPatternUniverse, MaterializedPatternUniverseStructure, UniformCompactPatternSource,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -220,6 +220,37 @@ impl PackingMultisetGroup {
 }
 
 impl MaterializedPatternUniverse {
+    /// Mixed-radix ranks vary the last atom fastest. A complete permutation
+    /// contributes the same inventory in every order, so one representative
+    /// suffices for each prefix when all draws are placed. Terminal release
+    /// already reduces to the hold-disabled source projection below.
+    fn multiset_rank_stride(
+        &self,
+        placed: usize,
+        initial_hold: HoldAutomatonState,
+        hold_enabled: bool,
+    ) -> usize {
+        if hold_enabled || initial_hold.hold_piece().is_some() || initial_hold.cursor() != 0 {
+            return 1;
+        }
+        let Some(UniformCompactPatternSource::FactorizedExpression(shape)) =
+            self.uniform_compact_source()
+        else {
+            return 1;
+        };
+        if shape.visible_sequence_len() != placed || shape.full_sequence_len() != placed {
+            return 1;
+        }
+        // The complete product was checked when this expression was parsed.
+        shape.atoms().fold(1, |stride, atom| {
+            if atom.draw_count() == atom.choices().len() {
+                stride * atom.variant_count()
+            } else {
+                1
+            }
+        })
+    }
+
     /// Derives an allocation-free upper bound from the actual record, group,
     /// worker-stack, and private PatternBitSet layouts used by family
     /// construction. The projection is intentionally about construction peak;
@@ -232,16 +263,15 @@ impl MaterializedPatternUniverse {
         hold_projection: PackingHoldProjection,
         requested_workers: usize,
     ) -> Option<PackingMultisetFamilyBuildProjection> {
-        let (source_piece_count, source_hold_enabled, empty) = match hold_projection {
+        let (source_piece_count, source_hold, source_hold_enabled, empty) = match hold_projection {
             PackingHoldProjection::PreserveFinalHoldLanguage => {
-                (placed_piece_count, hold_enabled, false)
+                (placed_piece_count, initial_hold, hold_enabled, false)
             }
-            PackingHoldProjection::ReleaseHeldAtTerminal if hold_enabled => (
-                placed_piece_count.checked_sub(usize::from(initial_hold.hold_piece().is_some()))?,
-                false,
-                false,
-            ),
-            PackingHoldProjection::ReleaseHeldAtTerminal => (0, false, true),
+            PackingHoldProjection::ReleaseHeldAtTerminal if hold_enabled => {
+                let (count, source) = terminal_source(placed_piece_count, initial_hold)?;
+                (count, source, false, false)
+            }
+            PackingHoldProjection::ReleaseHeldAtTerminal => (0, initial_hold, false, true),
         };
         if empty {
             return Some(PackingMultisetFamilyBuildProjection {
@@ -263,7 +293,7 @@ impl MaterializedPatternUniverse {
             MaterializedPatternUniverseStructure::Standard7BagLexicographic { .. }
         );
         let pattern_count = self.pattern_count();
-        if !symbolic && pattern_count as u128 > u32::MAX as u128 + 1 {
+        if !symbolic && !materialized_ids_fit(pattern_count) {
             return None;
         }
         let max_key_count = checked_multiset_key_count(source_piece_count)?;
@@ -276,10 +306,13 @@ impl MaterializedPatternUniverse {
                 1
             })?
         };
+        let stride =
+            self.multiset_rank_stride(source_piece_count, source_hold, source_hold_enabled);
+        let max_record_count = membership_count / stride as u128;
         let max_group_count = if symbolic {
             max_key_count
         } else {
-            max_key_count.min(membership_count)
+            max_key_count.min(max_record_count)
         };
         usize::try_from(max_group_count).ok()?;
         usize::try_from(membership_count).ok()?;
@@ -287,7 +320,7 @@ impl MaterializedPatternUniverse {
         let group_storage_bytes =
             max_group_count.checked_mul(core::mem::size_of::<PackingMultisetGroup>() as u128)?;
         let record_storage_bytes =
-            membership_count.checked_mul(core::mem::size_of::<PatternMultisetRecord>() as u128)?;
+            max_record_count.checked_mul(core::mem::size_of::<PatternMultisetRecord>() as u128)?;
         if symbolic {
             let bitset = PatternBitSet::checked_all_projection(pattern_count)?;
             let symbolic_frontier_bytes =
@@ -311,8 +344,9 @@ impl MaterializedPatternUniverse {
             });
         }
 
-        let worker_count = effective_multiset_worker_count(requested_workers, pattern_count);
-        let parallel = worker_count > 1 && pattern_count >= 256;
+        let block_count = pattern_count / stride;
+        let worker_count = effective_multiset_worker_count(requested_workers, block_count);
+        let parallel = worker_count > 1 && block_count >= 256;
         let active_workers = if parallel { worker_count } else { 1 };
         let worker_stack_bytes = if parallel {
             (active_workers as u128).checked_mul(MULTISET_WORKER_STACK_BYTES as u128)?
@@ -354,24 +388,38 @@ impl MaterializedPatternUniverse {
         } else {
             record_storage_bytes
         };
-        let pattern_bitset_storage_bytes = PatternBitSet::checked_shared_storage_upper_bound(
-            pattern_count,
-            max_group_count,
-            membership_count,
-        )?;
-        let pattern_bitset_construction_bytes =
-            PatternBitSet::checked_shared_construction_upper_bound(
-                pattern_count,
-                max_group_count,
-                membership_count,
-            )?;
+        // If even one block is dense, every group writes words directly.
+        let (pattern_bitset_storage_bytes, pattern_bitset_construction_bytes) = if stride > 1
+            && PatternBitSet::checked_allocation_projection(pattern_count, stride, stride)?.layout
+                == PatternBitSetStorageLayout::Dense
+        {
+            let dense = PatternBitSet::checked_all_projection(pattern_count)?;
+            let stored = max_group_count.checked_mul(dense.shared_retained_bytes)?;
+            let transient = dense
+                .constructor_peak_bytes
+                .checked_sub(dense.shared_retained_bytes)?;
+            (stored, stored.checked_add(transient)?)
+        } else {
+            (
+                PatternBitSet::checked_shared_storage_upper_bound(
+                    pattern_count,
+                    max_group_count,
+                    membership_count,
+                )?,
+                PatternBitSet::checked_shared_construction_upper_bound(
+                    pattern_count,
+                    max_group_count,
+                    membership_count,
+                )?,
+            )
+        };
         let finalization_phase = record_storage_bytes
             .checked_add(group_storage_bytes)?
             .checked_add(pattern_bitset_construction_bytes)?;
         Some(PackingMultisetFamilyBuildProjection {
             worker_count: active_workers,
             max_group_count,
-            max_record_count: membership_count,
+            max_record_count,
             record_storage_bytes,
             group_storage_bytes,
             pattern_bitset_storage_bytes,
@@ -571,23 +619,14 @@ impl MaterializedPatternUniverse {
         placed_piece_count: usize,
         initial_hold: HoldAutomatonState,
     ) -> PackingMultisetFamily {
-        let Some(source_piece_count) =
-            placed_piece_count.checked_sub(usize::from(initial_hold.hold_piece().is_some()))
+        let Some((source_piece_count, source_only)) =
+            terminal_source(placed_piece_count, initial_hold)
         else {
             return empty_multiset_family();
         };
-        let initial_piece = initial_hold.hold_piece();
-        let source_only = HoldAutomatonState::new(
-            initial_hold.piece_source_id(),
-            initial_hold.cursor(),
-            None,
-            initial_hold.bag_epoch(),
-            initial_hold.bag_remainder_key(),
-            initial_hold.provenance(),
-        );
         append_initial_hold_piece(
             self.packing_multiset_family(source_piece_count, source_only, false),
-            initial_piece,
+            initial_hold.hold_piece(),
         )
     }
 
@@ -598,20 +637,11 @@ impl MaterializedPatternUniverse {
         requested_workers: usize,
         memory_limit: Option<FamilyMemoryLimit>,
     ) -> Result<PackingMultisetFamily, PackingMultisetBuildError> {
-        let Some(source_piece_count) =
-            placed_piece_count.checked_sub(usize::from(initial_hold.hold_piece().is_some()))
+        let Some((source_piece_count, source_only)) =
+            terminal_source(placed_piece_count, initial_hold)
         else {
             return Ok(empty_multiset_family());
         };
-        let initial_piece = initial_hold.hold_piece();
-        let source_only = HoldAutomatonState::new(
-            initial_hold.piece_source_id(),
-            initial_hold.cursor(),
-            None,
-            initial_hold.bag_epoch(),
-            initial_hold.bag_remainder_key(),
-            initial_hold.provenance(),
-        );
         self.packing_multiset_family_with_workers_bounded(
             source_piece_count,
             source_only,
@@ -619,7 +649,7 @@ impl MaterializedPatternUniverse {
             requested_workers,
             memory_limit,
         )
-        .map(|family| append_initial_hold_piece(family, initial_piece))
+        .map(|family| append_initial_hold_piece(family, initial_hold.hold_piece()))
     }
 
     fn symbolic_standard_bag_family(
@@ -721,6 +751,17 @@ impl MaterializedPatternUniverse {
         initial_hold: HoldAutomatonState,
         hold_enabled: bool,
     ) -> Vec<PackingMultisetGroup> {
+        if self.multiset_rank_stride(placed_piece_count, initial_hold, hold_enabled) > 1 {
+            return self
+                .packing_multiset_groups_with_workers(
+                    placed_piece_count,
+                    initial_hold,
+                    hold_enabled,
+                    1,
+                    None,
+                )
+                .expect("materialized permutation blocks fit the pattern universe");
+        }
         let mut grouped = MultisetGroupAccumulator::new(self.pattern_count());
         let mut workspace = ReachableMultisetWorkspace::new(placed_piece_count);
         let mut sequence = Vec::new();
@@ -748,15 +789,20 @@ impl MaterializedPatternUniverse {
         memory_limit: Option<FamilyMemoryLimit>,
     ) -> Result<Vec<PackingMultisetGroup>, PackingMultisetBuildError> {
         const PARALLEL_PATTERN_THRESHOLD: usize = 256;
-        let worker_count = effective_multiset_worker_count(requested_workers, self.pattern_count());
+        // Direct word construction must enforce the same ID width as sparse records.
+        if !materialized_ids_fit(self.pattern_count()) {
+            return Err(PackingMultisetBuildError::ProjectionOverflow);
+        }
+        let stride = self.multiset_rank_stride(placed_piece_count, initial_hold, hold_enabled);
+        let block_count = self.pattern_count() / stride;
+        let worker_count = effective_multiset_worker_count(requested_workers, block_count);
         let max_sequence_len = self
             .max_sequence_len_for_projection()
             .ok_or(PackingMultisetBuildError::ProjectionOverflow)?;
-        if worker_count == 1 || self.pattern_count() < PARALLEL_PATTERN_THRESHOLD {
+        if worker_count == 1 || block_count < PARALLEL_PATTERN_THRESHOLD {
             let mut records = collect_pattern_multiset_records(
                 self,
-                0,
-                self.pattern_count(),
+                (0..self.pattern_count()).step_by(stride),
                 placed_piece_count,
                 initial_hold,
                 hold_enabled,
@@ -764,7 +810,7 @@ impl MaterializedPatternUniverse {
             )?;
             records.sort_unstable();
             records.dedup();
-            return groups_from_sorted_records(records, self.pattern_count(), memory_limit);
+            return groups_from_sorted_records(records, self.pattern_count(), stride, memory_limit);
         }
 
         let shards = std::thread::scope(|scope| {
@@ -781,17 +827,21 @@ impl MaterializedPatternUniverse {
                     ),
                 }
             })?;
+            // Divide before multiplying so every boundary fits even on wasm32.
+            let boundary = |worker: usize| {
+                (block_count / worker_count * worker + worker.min(block_count % worker_count))
+                    * stride
+            };
             for worker_index in 0..worker_count {
-                let begin = self.pattern_count() * worker_index / worker_count;
-                let end = self.pattern_count() * (worker_index + 1) / worker_count;
+                let begin = boundary(worker_index);
+                let end = boundary(worker_index + 1);
                 handles.push(
                     std::thread::Builder::new()
                         .stack_size(MULTISET_WORKER_STACK_BYTES)
                         .spawn_scoped(scope, move || {
                             collect_pattern_multiset_records(
                                 self,
-                                begin,
-                                end,
+                                (begin..end).step_by(stride),
                                 placed_piece_count,
                                 initial_hold,
                                 hold_enabled,
@@ -835,7 +885,7 @@ impl MaterializedPatternUniverse {
         }
         records.sort_unstable();
         records.dedup();
-        groups_from_sorted_records(records, self.pattern_count(), memory_limit)
+        groups_from_sorted_records(records, self.pattern_count(), stride, memory_limit)
     }
 
     fn max_sequence_len_for_projection(&self) -> Option<usize> {
@@ -854,6 +904,10 @@ impl MaterializedPatternUniverse {
                 }),
         }
     }
+}
+
+fn materialized_ids_fit(pattern_count: usize) -> bool {
+    u32::try_from(pattern_count.saturating_sub(1)).is_ok()
 }
 
 fn effective_multiset_worker_count(requested_workers: usize, pattern_count: usize) -> usize {
@@ -876,8 +930,7 @@ fn checked_multiset_key_count(total_piece_count: usize) -> Option<u128> {
 
 fn collect_pattern_multiset_records(
     universe: &MaterializedPatternUniverse,
-    begin: usize,
-    end: usize,
+    ranks: std::iter::StepBy<std::ops::Range<usize>>,
     placed_piece_count: usize,
     initial_hold: HoldAutomatonState,
     hold_enabled: bool,
@@ -889,9 +942,9 @@ fn collect_pattern_multiset_records(
     } else {
         1
     };
-    let max_records = end
-        .checked_sub(begin)
-        .and_then(|patterns| patterns.checked_mul(max_memberships))
+    let max_records = ranks
+        .len()
+        .checked_mul(max_memberships)
         .ok_or(PackingMultisetBuildError::ProjectionOverflow)?;
     let required_record_bytes = (max_records as u128)
         .checked_mul(core::mem::size_of::<PatternMultisetRecord>() as u128)
@@ -910,7 +963,7 @@ fn collect_pattern_multiset_records(
                 .saturating_mul(core::mem::size_of::<PieceKind>() as u128),
         }
     })?;
-    for pattern_index in begin..end {
+    for pattern_index in ranks {
         universe.write_sequence_at(pattern_index, &mut sequence);
         for &key in
             workspace.reachable_multisets(&sequence, placed_piece_count, initial_hold, hold_enabled)
@@ -924,6 +977,7 @@ fn collect_pattern_multiset_records(
 fn groups_from_sorted_records(
     records: Vec<PatternMultisetRecord>,
     pattern_count: usize,
+    stride: usize,
     memory_limit: Option<FamilyMemoryLimit>,
 ) -> Result<Vec<PackingMultisetGroup>, PackingMultisetBuildError> {
     let group_count = usize::from(!records.is_empty())
@@ -958,10 +1012,19 @@ fn groups_from_sorted_records(
         while end < records.len() && records[end].key == key {
             end += 1;
         }
-        let id_count = end - begin;
+        let id_count = (end - begin)
+            .checked_mul(stride)
+            .ok_or(PackingMultisetBuildError::ProjectionOverflow)?;
         let projection =
             PatternBitSet::checked_allocation_projection(pattern_count, id_count, id_count)
                 .ok_or(PackingMultisetBuildError::ProjectionOverflow)?;
+        let dense_blocks = stride > 1 && projection.layout == PatternBitSetStorageLayout::Dense;
+        let projection = if dense_blocks {
+            PatternBitSet::checked_all_projection(pattern_count)
+                .ok_or(PackingMultisetBuildError::ProjectionOverflow)?
+        } else {
+            projection
+        };
         let construction_base = fixed_live_bytes
             .checked_add(shared_bitset_bytes)
             .ok_or(PackingMultisetBuildError::ProjectionOverflow)?;
@@ -970,33 +1033,58 @@ fn groups_from_sorted_records(
             construction_base,
             projection.constructor_peak_bytes,
         )?;
-        let mut pattern_ids = Vec::new();
-        pattern_ids.try_reserve_exact(id_count).map_err(|_| {
-            PackingMultisetBuildError::AllocationFailed {
-                required_memory_bytes: construction_base
-                    .saturating_add(projection.constructor_peak_bytes),
+        let allocation_error = |_| PackingMultisetBuildError::AllocationFailed {
+            required_memory_bytes: construction_base
+                .saturating_add(projection.constructor_peak_bytes),
+        };
+        let pattern_bits = if dense_blocks {
+            let mut words = Vec::new();
+            let word_count = pattern_count.div_ceil(64);
+            words
+                .try_reserve_exact(word_count)
+                .map_err(allocation_error)?;
+            words.resize(word_count, 0_u64);
+            for record in &records[begin..end] {
+                let mut rank = record.pattern_index;
+                let stop = rank + stride;
+                while rank < stop {
+                    let offset = rank % 64;
+                    let bits = (stop - rank).min(64 - offset);
+                    words[rank / 64] |= (u64::MAX >> (64 - bits)) << offset;
+                    rank += bits;
+                }
             }
-        })?;
-        for record in &records[begin..end] {
-            pattern_ids.push(
-                u32::try_from(record.pattern_index)
-                    .map_err(|_| PackingMultisetBuildError::ProjectionOverflow)?,
-            );
-        }
-        let pattern_bits = match memory_limit {
-            Some(limit) => PatternBitSet::from_pattern_indices_with_memory_limit(
-                pattern_count,
-                pattern_ids,
-                limit
-                    .already_retained_bytes
-                    .checked_add(construction_base)
-                    .ok_or(PackingMultisetBuildError::ProjectionOverflow)?,
-                limit.max_memory_bytes,
-            )
-            .map_err(PackingMultisetBuildError::PatternBitSet)?,
-            None => PatternBitSet::from_pattern_indices(pattern_count, pattern_ids)
+            PatternBitSet::from_words(pattern_count, words)
                 .map_err(PatternBitSetAllocationError::InvalidPattern)
+                .map_err(PackingMultisetBuildError::PatternBitSet)?
+        } else {
+            let mut pattern_ids = Vec::new();
+            pattern_ids
+                .try_reserve_exact(id_count)
+                .map_err(allocation_error)?;
+            for record in &records[begin..end] {
+                for rank in record.pattern_index..record.pattern_index + stride {
+                    pattern_ids.push(
+                        u32::try_from(rank)
+                            .map_err(|_| PackingMultisetBuildError::ProjectionOverflow)?,
+                    );
+                }
+            }
+            match memory_limit {
+                Some(limit) => PatternBitSet::from_pattern_indices_with_memory_limit(
+                    pattern_count,
+                    pattern_ids,
+                    limit
+                        .already_retained_bytes
+                        .checked_add(construction_base)
+                        .ok_or(PackingMultisetBuildError::ProjectionOverflow)?,
+                    limit.max_memory_bytes,
+                )
                 .map_err(PackingMultisetBuildError::PatternBitSet)?,
+                None => PatternBitSet::from_pattern_indices(pattern_count, pattern_ids)
+                    .map_err(PatternBitSetAllocationError::InvalidPattern)
+                    .map_err(PackingMultisetBuildError::PatternBitSet)?,
+            }
         };
         shared_bitset_bytes = shared_bitset_bytes
             .checked_add(
@@ -1065,6 +1153,24 @@ fn empty_multiset_family() -> PackingMultisetFamily {
         groups: Vec::new(),
         membership_kind: PackingPatternMembershipKind::ExactMaterialized,
     }
+}
+
+// Admission and execution must use the same source-only inventory. The
+// initial hold is restored exactly once, after all source groups are built.
+fn terminal_source(
+    placed: usize,
+    initial: HoldAutomatonState,
+) -> Option<(usize, HoldAutomatonState)> {
+    let draws = placed.checked_sub(usize::from(initial.hold_piece().is_some()))?;
+    let source = HoldAutomatonState::new(
+        initial.piece_source_id(),
+        initial.cursor(),
+        None,
+        initial.bag_epoch(),
+        initial.bag_remainder_key(),
+        initial.provenance(),
+    );
+    Some((draws, source))
 }
 
 fn append_initial_hold_piece(
@@ -1235,10 +1341,133 @@ mod tests {
 
     use crate::{
         hold_automaton::SupplyProvenanceId, pattern_universe::PatternUniverseMaterializer,
-        piece_source::PieceSourceId,
+        piece_source::PieceSourceId, queue::queue_pattern_expression::QueuePatternExpression,
     };
 
     use super::*;
+
+    #[test]
+    fn full_permutation_blocks_match_every_original_rank_and_bounded_projection() {
+        let hold =
+            HoldAutomatonState::new(PieceSourceId::new(1), 0, None, 0, 0, SupplyProvenanceId(1));
+        // Non-word-aligned, repeated keys, sparse parallel shards, and a
+        // suffix with two different complete permutations.
+        for (source, stride) in [("P1P7", 5040), ("P4[IJLO]!", 24), ("P1[IOT]![STZJL]!", 720)] {
+            let expression = QueuePatternExpression::parse(source, 0).unwrap();
+            let universe =
+                PatternUniverseMaterializer::queue_pattern_expression(&expression, 1).unwrap();
+            let placed = expression.sequence_len();
+            let count = universe.pattern_count();
+            let mut slow = MultisetGroupAccumulator::new(count);
+            let mut sequence = Vec::new();
+            for rank in 0..count {
+                universe.write_sequence_at(rank, &mut sequence);
+                slow.record(
+                    PieceMultisetKey::from_pieces(sequence.iter().copied()),
+                    PatternId::new(rank),
+                );
+            }
+            let serial = universe.packing_multiset_family(placed, hold, false);
+            assert_eq!(serial.groups(), slow.finish(), "{source}");
+            assert_eq!(
+                serial.membership_kind(),
+                PackingPatternMembershipKind::ExactMaterialized
+            );
+            let release = PackingHoldProjection::ReleaseHeldAtTerminal;
+            let projection = universe
+                .checked_packing_multiset_family_build_projection(placed, hold, true, release, 4)
+                .unwrap();
+            assert_eq!(projection.max_record_count, (count / stride) as u128);
+            let bounded = |cap| {
+                universe.packing_multiset_family_for_execution_with_workers_and_memory_limit(
+                    placed, hold, true, release, 4, 13, cap,
+                )
+            };
+            let cap = projection.required_peak_bytes + 13;
+            assert_eq!(bounded(cap).unwrap(), serial);
+            assert!(matches!(
+                bounded(cap - 1),
+                Err(PackingMultisetBuildError::MemoryCapacityExceeded { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn occupied_terminal_hold_uses_the_same_source_blocks_and_memory_limit() {
+        let expression = QueuePatternExpression::parse("P1P7", 0).unwrap();
+        let universe =
+            PatternUniverseMaterializer::queue_pattern_expression(&expression, 1).unwrap();
+        let state = |piece| {
+            HoldAutomatonState::new(PieceSourceId::new(1), 0, piece, 0, 0, SupplyProvenanceId(1))
+        };
+        let occupied = state(Some(PieceKind::T));
+        let release = PackingHoldProjection::ReleaseHeldAtTerminal;
+        let projection = universe
+            .checked_packing_multiset_family_build_projection(8, state(None), true, release, 1)
+            .unwrap();
+        assert_eq!(
+            universe
+                .checked_packing_multiset_family_build_projection(9, occupied, true, release, 1),
+            Some(projection)
+        );
+        let family = universe
+            .packing_multiset_family_for_execution_with_workers_and_memory_limit(
+                9,
+                occupied,
+                true,
+                release,
+                1,
+                0,
+                projection.required_peak_bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            family,
+            universe.packing_multiset_family_for_execution(9, occupied, true, release)
+        );
+        for source in universe.packing_multiset_groups(8, state(None), false) {
+            let mut expected = source.key();
+            expected.push(PieceKind::T);
+            assert_eq!(family.pattern_bits(expected), Some(source.pattern_bits()));
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn materialized_ids_allow_the_last_u32_rank_but_no_larger_rank() {
+        assert!(materialized_ids_fit(u32::MAX as usize + 1));
+        assert!(!materialized_ids_fit(u32::MAX as usize + 2));
+    }
+
+    #[test]
+    fn multiset_blocks_require_the_full_visible_suffix_and_fresh_source() {
+        let hold = |cursor, piece| {
+            HoldAutomatonState::new(
+                PieceSourceId::new(1),
+                cursor,
+                piece,
+                0,
+                0,
+                SupplyProvenanceId(1),
+            )
+        };
+        let expression = QueuePatternExpression::parse("P1P7P7", 0).unwrap();
+        let universe =
+            PatternUniverseMaterializer::queue_pattern_expression(&expression, 1).unwrap();
+        let empty = hold(0, None);
+        assert_eq!(universe.multiset_rank_stride(15, empty, false), 5040 * 5040);
+        assert_eq!(universe.multiset_rank_stride(14, empty, false), 1);
+        assert_eq!(universe.multiset_rank_stride(15, empty, true), 1);
+        assert_eq!(universe.multiset_rank_stride(15, hold(1, None), false), 1);
+        assert_eq!(
+            universe.multiset_rank_stride(15, hold(0, Some(PieceKind::I)), false),
+            1
+        );
+        let prefix =
+            PatternUniverseMaterializer::queue_pattern_expression(&expression.prefix(14), 1)
+                .unwrap();
+        assert_eq!(prefix.multiset_rank_stride(14, empty, false), 1);
+    }
 
     #[test]
     fn retained_family_measurement_counts_shared_pattern_storage_once() {

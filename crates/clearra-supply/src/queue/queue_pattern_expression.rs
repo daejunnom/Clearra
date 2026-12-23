@@ -76,6 +76,16 @@ impl<'a> FactorizedPatternAtomShape<'a> {
     pub fn variant_count(self) -> usize {
         self.atom.variant_count
     }
+
+    pub(crate) fn write_variant_prefix(
+        self,
+        rank: usize,
+        draws: usize,
+        output: &mut Vec<PieceKind>,
+    ) {
+        output.clear();
+        self.atom.append_variant(rank, draws, output);
+    }
 }
 
 impl QueuePatternExpression {
@@ -519,9 +529,11 @@ impl FactorizedQueuePatternSpace {
             suffix_count /= atom.variant_count;
             let variant = remaining_index / suffix_count;
             remaining_index %= suffix_count;
-            atom.append_variant(variant, output);
-            if output.len() >= self.visible_sequence_len {
-                output.truncate(self.visible_sequence_len);
+            let draws = atom
+                .draw_count
+                .min(self.visible_sequence_len - output.len());
+            atom.append_variant(variant, draws, output);
+            if output.len() == self.visible_sequence_len {
                 break;
             }
         }
@@ -552,11 +564,12 @@ impl FactorizedPatternAtom {
         })
     }
 
-    fn append_variant(&self, mut rank: usize, output: &mut Vec<PieceKind>) {
+    fn append_variant(&self, mut rank: usize, draws: usize, output: &mut Vec<PieceKind>) {
+        debug_assert!(rank < self.variant_count && draws <= self.draw_count);
         let mut available = [PieceKind::I; PieceKind::STANDARD_TETROMINOES.len()];
         available[..self.choices.len()].copy_from_slice(&self.choices);
         let mut available_len = self.choices.len();
-        for position in 0..self.draw_count {
+        for position in 0..draws {
             let remaining = self.draw_count - position - 1;
             let branch_size = falling_factorial_checked(available_len - 1, remaining)
                 .expect("validated atom variant count fits usize");
