@@ -941,9 +941,9 @@ fn physical_pc_prefix_mode(
         || catalog.initial_board() & catalog.required_cells() != 0
         || required == 0
         || required % 4 != 0
-        // This candidate-local port does not activate the separate 15-lock
-        // full-draw/6L family experiments from the historical branch.
-        || required / 4 > 11
+        // These two negative proofs only use compact masks. The separate
+        // packed placement graph still has its own, narrower depth limit.
+        || required / 4 > MAX_BOARD64_PIECES
         || problem.exact_pieces() != Some(required / 4)
         || problem.objective() != ObjectivePolicy::unique()
         || problem.count_policy() != PcCountPolicy::CountUnique

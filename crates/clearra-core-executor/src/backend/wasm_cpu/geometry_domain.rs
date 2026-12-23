@@ -190,17 +190,111 @@ impl DomainSupportSnapshot {
     }
 }
 
+// The first cell in a skeleton owns its four incidences. Visiting owners
+// in increasing order finalizes each cell before the pivot comparison, so
+// ties and the first empty cell agree with the catalog's per-cell scan.
+#[derive(Debug)]
+struct AnchoredRow {
+    mask: u64,
+    cells: [u8; 4],
+    piece: u8,
+}
+
 /// Exact full-parent cell summaries along one geometry compiler's DFS, over
 /// the same immutable catalog as its residual memo. These snapshots are
 /// optional scratch: allocation failure just leaves us using fresh sums.
 #[derive(Debug, Default)]
 pub(super) struct DomainSupportCache {
     ancestors: Vec<DomainSupportSnapshot>,
+    anchors: Vec<AnchoredRow>,
+    offsets: Vec<usize>,
     #[cfg(any(feature = "local-search-ab", test))]
     reused_support_cells: u32,
 }
 
 impl DomainSupportCache {
+    fn prepare_anchors(&mut self, catalog: &GeometryCatalog) -> bool {
+        if !self.offsets.is_empty() {
+            return true;
+        }
+        let n = usize::from(catalog.width()) * usize::from(catalog.height());
+        if self.offsets.try_reserve_exact(n + 1).is_err()
+            || self
+                .anchors
+                .try_reserve_exact(catalog.skeleton_count())
+                .is_err()
+        {
+            return false;
+        }
+        self.offsets.push(0);
+        for cell in 0..n {
+            for &id in catalog.support(cell as u8) {
+                let row = catalog.skeleton(id);
+                if row.cells.trailing_zeros() as usize != cell {
+                    continue;
+                }
+                let mut rest = row.cells;
+                let cells = std::array::from_fn(|_| {
+                    let index = rest.trailing_zeros() as u8;
+                    rest &= rest - 1;
+                    index
+                });
+                self.anchors.push(AnchoredRow {
+                    mask: row.cells,
+                    cells,
+                    piece: 1 << piece_index(row.piece),
+                });
+            }
+            self.offsets.push(self.anchors.len());
+        }
+        true
+    }
+
+    pub fn minimum(
+        &mut self,
+        catalog: &GeometryCatalog,
+        remaining: u64,
+        allowed: u8,
+        bounded: bool,
+    ) -> (DomainStatus, DomainPropagation) {
+        #[cfg(feature = "local-search-ab")]
+        let bounded = bounded || {
+            static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *REFERENCE.get_or_init(|| std::env::var_os("CLEARRA_AB_SCAN_INCIDENCES").is_some())
+        };
+        if bounded || !self.prepare_anchors(catalog) {
+            return DomainPropagation::compile_minimum(catalog, remaining, allowed);
+        }
+        let mut result = DomainPropagation::empty();
+        result.pivot_support_count = usize::MAX;
+        let mut counts = [0usize; 64];
+        let mut pieces = [0u8; 64];
+        let mut pending = remaining;
+        while pending != 0 {
+            let cell = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            for row in &self.anchors[self.offsets[cell]..self.offsets[cell + 1]] {
+                if row.mask & !remaining != 0 || row.piece & allowed == 0 {
+                    continue;
+                }
+                for &index in &row.cells {
+                    counts[usize::from(index)] += 1;
+                    pieces[usize::from(index)] |= row.piece;
+                }
+            }
+            if counts[cell] < result.pivot_support_count {
+                result.pivot_cell = cell as u8;
+                result.pivot_required_cells = 1u64 << cell;
+                result.pivot_support_count = counts[cell];
+                if counts[cell] == 0 {
+                    return (DomainStatus::Empty, result);
+                }
+                result.pivot_piece_mask = pieces[cell];
+            }
+        }
+        result.with_bumper(catalog, remaining, allowed)
+    }
+
     pub fn compile(
         &mut self,
         catalog: &GeometryCatalog,
@@ -253,6 +347,8 @@ impl DomainSupportCache {
 
     pub fn retained_bytes(&self) -> usize {
         self.ancestors.capacity() * core::mem::size_of::<DomainSupportSnapshot>()
+            + self.anchors.capacity() * core::mem::size_of::<AnchoredRow>()
+            + self.offsets.capacity() * core::mem::size_of::<usize>()
     }
 
     #[cfg(any(feature = "local-search-ab", test))]
@@ -549,9 +645,7 @@ impl DomainPropagation {
         remaining: u64,
         feasible_piece_mask: u8,
     ) -> (DomainStatus, Self) {
-        // Keep the full scan as the product default. The exact cutoff remains
-        // available for explicit experiments, but end-to-end measurements do
-        // not justify enabling it by default.
+        // Allocation-free reference for bounded requests and fallback.
         let (status, propagation, _) =
             Self::compile_minimum_support::<false, false>(catalog, remaining, feasible_piece_mask);
         (status, propagation)
@@ -653,25 +747,35 @@ impl DomainPropagation {
                 result.pivot_piece_mask = piece_mask;
             }
         }
+        let (status, result) = result.with_bumper(catalog, remaining, feasible_piece_mask);
+        (status, result, work)
+    }
+
+    fn with_bumper(
+        mut self,
+        catalog: &GeometryCatalog,
+        remaining: u64,
+        feasible_piece_mask: u8,
+    ) -> (DomainStatus, Self) {
         if let Some((cell, count, piece_mask)) = bumper_domain(
             catalog,
             remaining,
             feasible_piece_mask,
-            result.pivot_support_count,
+            self.pivot_support_count,
         ) {
             if count == 0 {
-                result.pivot_cell = cell;
-                result.pivot_required_cells = 1_u64 << cell;
-                result.pivot_support_count = 0;
-                return (DomainStatus::Empty, result, work);
+                self.pivot_cell = cell;
+                self.pivot_required_cells = 1_u64 << cell;
+                self.pivot_support_count = 0;
+                return (DomainStatus::Empty, self);
             }
-            result.pivot_cell = cell;
-            result.pivot_required_cells = 1_u64 << cell;
-            result.pivot_support_count = count;
-            result.pivot_piece_mask = piece_mask;
-            result.bumper_cell = cell;
+            self.pivot_cell = cell;
+            self.pivot_required_cells = 1_u64 << cell;
+            self.pivot_support_count = count;
+            self.pivot_piece_mask = piece_mask;
+            self.bumper_cell = cell;
         }
-        (DomainStatus::Supported, result, work)
+        (DomainStatus::Supported, self)
     }
 
     pub fn row_allowed(
@@ -1207,9 +1311,14 @@ mod tests {
     fn minimum_domain_cutoff_matches_full_selection_for_all_piece_masks() {
         let full = 0xfffff;
         let catalog = GeometryCatalog::compile_build_stage(2, 0, full).unwrap();
+        let mut cache = DomainSupportCache::default();
         for remaining in [full, full & !LEFT_O, full & !(LEFT_O | RIGHT_O), LEFT_O, 0] {
             for piece_mask in 0..=ALL_STANDARD_PIECES {
                 let reference = exhaustive_minimum_on_empty_board(&catalog, remaining, piece_mask);
+                assert_eq!(
+                    cache.minimum(&catalog, remaining, piece_mask, false),
+                    reference
+                );
                 let (status, pivot, _) = DomainPropagation::compile_minimum_profiled(
                     &catalog, remaining, piece_mask, true,
                 );
@@ -1267,6 +1376,7 @@ mod tests {
                 .unwrap();
                 let right_o = (0b11_u64 << (width - 2)) | (0b11_u64 << (2 * width - 2));
                 let top_rows = full & !((1_u64 << (2 * width)) - 1);
+                let mut cache = DomainSupportCache::default();
                 for remaining in [
                     required,
                     required & !right_o,
@@ -1292,8 +1402,7 @@ mod tests {
                         let reference = DomainPropagation::compile_minimum_reference(
                             &catalog, remaining, piece_mask,
                         );
-                        let product =
-                            DomainPropagation::compile_minimum(&catalog, remaining, piece_mask);
+                        let product = cache.minimum(&catalog, remaining, piece_mask, false);
                         let cutoff = DomainPropagation::compile_minimum_cutoff(
                             &catalog, remaining, piece_mask,
                         );

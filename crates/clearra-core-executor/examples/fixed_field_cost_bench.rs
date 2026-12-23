@@ -1,7 +1,7 @@
 //! Bounded diagnostics for fixed-field PC route and representation boundaries.
 //! Build with parallel,local-search-ab,wasm-stage-profiling, then run under the
 //! repository's benchmark-search supervisor. Each process executes one fixed
-//! all-I queue, with Hold off, and requests cooperative cancellation after at
+//! queue source, and requests cooperative cancellation after at
 //! most 20 seconds. The supervisor remains the hard time and memory boundary.
 //! Preparation, execution and cleanup share one budgeted compute owner; the
 //! requesting thread only admits the request, waits and prints its JSON.
@@ -75,7 +75,7 @@ mod run {
 
     const MAX_CANCEL_MS: u64 = 20_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16] [--cancel-after-ms 1..20000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7] [--cancel-after-ms 1..20000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -89,10 +89,11 @@ mod run {
         StepsI14,
         StepsI15,
         StepsI16,
+        P1P7P7,
     }
 
     impl Fixture {
-        const ALL: [Self; 10] = [
+        const ALL: [Self; 11] = [
             Self::H5I10,
             Self::H6I11,
             Self::H6I12,
@@ -103,6 +104,7 @@ mod run {
             Self::StepsI14,
             Self::StepsI15,
             Self::StepsI16,
+            Self::P1P7P7,
         ];
 
         fn name(self) -> &'static str {
@@ -117,6 +119,7 @@ mod run {
                 Self::StepsI14 => "steps-i14",
                 Self::StepsI15 => "steps-i15",
                 Self::StepsI16 => "steps-i16",
+                Self::P1P7P7 => "p1p7p7",
             }
         }
 
@@ -130,7 +133,7 @@ mod run {
         fn height(self) -> u16 {
             match self {
                 Self::H5I10 => 5,
-                Self::H6I11 | Self::H6I12 => 6,
+                Self::H6I11 | Self::H6I12 | Self::P1P7P7 => 6,
                 Self::H7I14 => 7,
                 Self::H8I15 | Self::H8I16 | Self::StepsI14 | Self::StepsI15 | Self::StepsI16 => 8,
                 Self::H9I18 => 9,
@@ -143,7 +146,7 @@ mod run {
                 Self::H6I11 => 11,
                 Self::H6I12 => 12,
                 Self::H7I14 | Self::StepsI14 => 14,
-                Self::H8I15 | Self::StepsI15 => 15,
+                Self::H8I15 | Self::StepsI15 | Self::P1P7P7 => 15,
                 Self::H8I16 | Self::StepsI16 => 16,
                 Self::H9I18 => 18,
             }
@@ -163,7 +166,9 @@ mod run {
             for row in 0..usize::from(self.height()) {
                 for x in 0..10 {
                     let cell = row * 10 + x;
-                    let occupied = if self.stepped() {
+                    let occupied = if self == Self::P1P7P7 {
+                        false
+                    } else if self.stepped() {
                         // Three full columns retain the 35-way split. Raising the open
                         // middle four columns one row at a time adds exactly one I.
                         (x >= 7 && row < 4) || ((3..7).contains(&x) && row < 17 - self.pieces())
@@ -193,7 +198,7 @@ mod run {
                 .sum::<usize>()
                 != self.pieces() * 4
             {
-                return Err("fixture target area differs from exact all-I queue".into());
+                return Err("fixture target area differs from exact piece count".into());
             }
             for cell in 0..256 {
                 let bit = 1_u64 << (cell % 64);
@@ -214,6 +219,14 @@ mod run {
             Ok(())
         }
 
+        fn patterns(self) -> usize {
+            if self == Self::P1P7P7 {
+                7 * 5040 * 5040
+            } else {
+                1
+            }
+        }
+
         fn report(self) -> Value {
             let (initial, required) = self.masks();
             json!({
@@ -223,10 +236,10 @@ mod run {
                 "initial_words_hex_lsw_first": initial.map(|w| format!("{w:016x}")),
                 "required_words_hex_lsw_first": required.map(|w| format!("{w:016x}")),
                 "cell_index": "y * 10 + x; y=0 is bottom; x=0 is left",
-                "initial_layout": if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
+                "initial_layout": if self == Self::P1P7P7 { "empty" } else if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
                 "top_row_extra_initial_cells": self.top_extra(),
-                "goal": "clear-to-empty", "rule": "srs+", "hold": false,
-                "queue": "I".repeat(self.pieces()), "queue_count": 1,
+                "goal": "clear-to-empty", "rule": if self == Self::P1P7P7 { "jstris180" } else { "srs+" }, "hold": self == Self::P1P7P7,
+                "queue": if self == Self::P1P7P7 { "P1P7P7".to_owned() } else { "I".repeat(self.pieces()) }, "queue_count": self.patterns(),
                 "exact_pieces": self.pieces(), "count_policy": "unique",
                 "output_policy": "summary", "solution_probability_policy": "omit",
                 "retained_trace_limit": 0,
@@ -489,18 +502,27 @@ mod run {
             .with_exact_legal_board_enabled(false)
             .with_conditioned_reachability_enabled(false)
             .with_tablebase_requested(false);
-        let query = PcScenarioQuery::new(
-            board,
-            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I; fixture.pieces()])),
-            PieceWindow::new(fixture.pieces()),
-        )
-        .with_rule(srs_plus())
-        .with_allow_hold(false)
-        .with_exact_pieces(Some(fixture.pieces()))
-        .with_count_policy(PcCountPolicy::CountUnique)
-        .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
-        .with_retained_trace_limit(0)
-        .with_execution_policy(policy);
+        let mixed = fixture == Fixture::P1P7P7;
+        let queue = if mixed {
+            use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+            let expression = QueuePatternExpression::parse("P1P7P7", fixture.patterns())
+                .map_err(|err| format!("{err:?}"))?;
+            PcQueueInput::pattern_expression(expression)
+        } else {
+            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I; fixture.pieces()]))
+        };
+        let query = PcScenarioQuery::new(board, queue, PieceWindow::new(fixture.pieces()))
+            .with_rule(if mixed {
+                clearra_rules::profile::builtin_rules::jstris_180()
+            } else {
+                srs_plus()
+            })
+            .with_allow_hold(mixed)
+            .with_exact_pieces(Some(fixture.pieces()))
+            .with_count_policy(PcCountPolicy::CountUnique)
+            .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
+            .with_retained_trace_limit(0)
+            .with_execution_policy(policy);
         let compiled = ProblemCompiler::compile_scenario_pc(&query);
         report["timing_ms"]["problem_compile"] = json!(millis(compile_started.elapsed()));
         let problem = compiled
@@ -510,9 +532,9 @@ mod run {
             .piece_source()
             .materialized_universe()
             .map(|universe| universe.pattern_count());
-        if patterns != Some(1) {
+        if patterns != Some(fixture.patterns()) {
             return Err(format!(
-                "fixed all-I fixture did not compile to exactly one queue: {patterns:?}"
+                "compiled queue count differs from fixture: {patterns:?}"
             ));
         }
         report["cpu"]["compiled_requested_workers"] = json!(problem.backend_policy().workers());
@@ -817,6 +839,7 @@ mod run {
                 (8, 14, 24),
                 (8, 15, 20),
                 (8, 16, 16),
+                (6, 15, 0),
             ];
             for (fixture, (height, pieces, initial_count)) in Fixture::ALL.into_iter().zip(expected)
             {
@@ -837,7 +860,9 @@ mod run {
                 );
                 // Independently specify each row rather than reusing masks().
                 for row in 0..usize::from(height) {
-                    let expected_row = if fixture.stepped() {
+                    let expected_row = if fixture == Fixture::P1P7P7 {
+                        0
+                    } else if fixture.stepped() {
                         match row {
                             0 => 0x3f8,
                             1 if pieces <= 15 => 0x3f8,

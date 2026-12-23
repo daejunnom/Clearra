@@ -99,6 +99,10 @@ pub(crate) enum ExecutorSearchStage {
     WasmSessionGeometryPrepare,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     WasmParallelPlan,
+    #[cfg(feature = "parallel")]
+    WasmParallelTargetIndex,
+    #[cfg(feature = "parallel")]
+    WasmParallelFamilyCompile,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     WasmParallelInitialize,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -220,6 +224,10 @@ impl ExecutorSearchStage {
         Self::WasmSessionSupplyCompile,
         Self::WasmSessionGeometryPrepare,
         Self::WasmParallelPlan,
+        #[cfg(feature = "parallel")]
+        Self::WasmParallelTargetIndex,
+        #[cfg(feature = "parallel")]
+        Self::WasmParallelFamilyCompile,
         Self::WasmParallelInitialize,
         Self::WasmParallelWorkAndWait,
         Self::WasmParallelMerge,
@@ -329,6 +337,10 @@ impl ExecutorSearchStage {
             Self::WasmSessionSupplyCompile => "wasm.session.supply_compile",
             Self::WasmSessionGeometryPrepare => "wasm.session.geometry_prepare",
             Self::WasmParallelPlan => "wasm.parallel.plan",
+            #[cfg(feature = "parallel")]
+            Self::WasmParallelTargetIndex => "wasm.parallel.plan.target_index",
+            #[cfg(feature = "parallel")]
+            Self::WasmParallelFamilyCompile => "wasm.parallel.plan.family_compile",
             Self::WasmParallelInitialize => "wasm.parallel.initialize",
             Self::WasmParallelWorkAndWait => "wasm.parallel.work_and_wait",
             Self::WasmParallelMerge => "wasm.parallel.merge",

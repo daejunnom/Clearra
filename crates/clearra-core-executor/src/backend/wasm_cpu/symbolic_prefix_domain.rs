@@ -100,12 +100,13 @@ impl PrefixDomain {
     ///
     /// If every exact edge is contained in the upper relation, every edge of
     /// every complete exact path survives this restriction. The result does
-    /// not certify that any remaining edge is exact.
+    /// not certify that any remaining edge is exact. The returned prefixes
+    /// remain exact if every retained edge is subsequently proved.
     pub(super) fn potentially_live_edges(
         &self,
         upper: &OperationParents,
         composition_words: &mut usize,
-    ) -> OperationParents {
+    ) -> (OperationParents, PrefixWords) {
         let parents = self.sanitized_parents(upper);
         let live = self.live_from_legal_parents(&parents, composition_words);
         let mut result = [[0; MAX_PREFIX_WORDS]; MAX_OPERATIONS];
@@ -118,7 +119,7 @@ impl PrefixDomain {
                 },
             );
         }
-        result
+        (result, live)
     }
 
     fn sanitized_parents(&self, permitted: &OperationParents) -> OperationParents {
@@ -378,7 +379,7 @@ mod tests {
                 work = 0;
                 assert_eq!(
                     domain.potentially_live_edges(&permitted, &mut work),
-                    scalar_live_edges(operations, &permitted),
+                    (scalar_live_edges(operations, &permitted), actual),
                     "edge restriction: operations={operations} trial={trial}",
                 );
                 assert!(work <= (2 * operations + 1) * operations * domain.word_count());
@@ -454,13 +455,19 @@ mod tests {
         // prefix, and an edge into live 67 from an unreachable prefix.
         with_bit(&mut upper[6], 0);
         with_bit(&mut upper[6], 3);
-        assert_eq!(domain.potentially_live_edges(&upper, &mut 0), exact);
+        assert_eq!(
+            domain.potentially_live_edges(&upper, &mut 0),
+            (exact, scalar_live(7, &exact)),
+        );
         assert_eq!(scalar_live_edges(7, &upper), exact);
 
         upper[6][0] &= !(1 << 1);
         assert_eq!(
             domain.potentially_live_edges(&upper, &mut 0),
-            [[0; MAX_PREFIX_WORDS]; MAX_OPERATIONS],
+            (
+                [[0; MAX_PREFIX_WORDS]; MAX_OPERATIONS],
+                [0; MAX_PREFIX_WORDS]
+            ),
         );
     }
 }

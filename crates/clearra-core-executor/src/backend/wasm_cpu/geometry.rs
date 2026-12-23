@@ -33,7 +33,7 @@ const TARGET_PATTERN_SCAN_WORK_BUDGET: usize = 8_192;
 mod prefix_pruning;
 #[cfg(test)]
 #[path = "geometry_prefix_pruning_tests.rs"]
-mod prefix_pruning_tests;
+pub(super) mod prefix_pruning_tests;
 
 const PHYSICAL_PREFIX_WORK_QUANTUM: usize = 4_096;
 const PREFIX_DEPENDENCY_VERIFIED: u8 = 1;
@@ -96,6 +96,7 @@ impl PhysicalPrefixStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhysicalPrefixSummary {
+    dependencies: super::prefix_dependency::PrefixDependencies,
     mode: PhysicalPrefixMode,
     stats: PhysicalPrefixStats,
     raw_candidates: usize,
@@ -1366,12 +1367,21 @@ impl FamilyCompiler {
                             feasible_piece_mask,
                         )
                     } else {
-                        DomainPropagation::compile_minimum(catalog, remaining, feasible_piece_mask)
+                        self.domain_support_cache.minimum(
+                            catalog,
+                            remaining,
+                            feasible_piece_mask,
+                            self.resource_authoritative,
+                        )
                     }
                 };
                 #[cfg(not(any(feature = "local-search-ab", test)))]
-                let (status, propagation) =
-                    DomainPropagation::compile_minimum(catalog, remaining, feasible_piece_mask);
+                let (status, propagation) = self.domain_support_cache.minimum(
+                    catalog,
+                    remaining,
+                    feasible_piece_mask,
+                    self.resource_authoritative,
+                );
                 (status, propagation, [0; 64])
             };
             if domain_status == DomainStatus::Empty {
@@ -2558,6 +2568,11 @@ impl FamilyEnumerator {
         } else {
             self.tasks.pop()
         } {
+            if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
+                self.prefix
+                    .dependencies
+                    .restore(catalog, &self.rows, task.depth);
+            }
             loop {
                 if YIELD {
                     if work >= work_budget.max(1) {
@@ -2590,10 +2605,7 @@ impl FamilyEnumerator {
                 if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
                     if task.physical_prefix_state & PREFIX_DEPENDENCY_VERIFIED == 0 {
                         self.prefix.stats.dependency_checks += 1;
-                        if prefix_pruning::selected_prefix_stalls(
-                            catalog,
-                            &self.rows[..usize::from(task.depth)],
-                        ) {
+                        if self.prefix.dependencies.stalled() {
                             task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
                             self.prefix.stats.negative_prefixes += 1;
                         }
@@ -2673,11 +2685,8 @@ impl FamilyEnumerator {
                         task.family = node.left;
                         if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
                             task.physical_prefix_state &= !PREFIX_FIRST_CLEAR_VERIFIED;
-                            // A zero-requirement row can be placed first in
-                            // the relaxed closure, preserving its old proof.
-                            if !catalog.realization_requirement_is_satisfied(node.row_id, 0) {
-                                task.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
-                            }
+                            self.prefix.dependencies.append(catalog, &self.rows);
+                            task.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
                         }
                     }
                     FamilyNodeKind::Union => {
@@ -3557,9 +3566,31 @@ impl TargetGroupCompileSession {
                         self.next_target += 1;
                         return Ok(TargetGroupCompileAdvance::Pending);
                     }
-                    let member_count = self.targets[self.next_target]
-                        .possible_patterns
-                        .count_ones() as usize;
+                    let patterns = &self.targets[self.next_target].possible_patterns;
+                    if matches!(
+                        self.universe.structure(),
+                        MaterializedPatternUniverseStructure::FactorizedQueueExpression { .. }
+                    ) {
+                        if let Some(range) = patterns.contiguous_range() {
+                            let session =
+                                PatternPiecePositionIndexCompileSession::new_for_pattern_range(
+                                    &self.universe,
+                                    range.start,
+                                    range.len(),
+                                )
+                                .map_err(|_| {
+                                    WasmExactSearchError::InvalidProblem(
+                                        "wasm_pattern_index_compile_failed",
+                                    )
+                                })?;
+                            self.stage = TargetGroupIndexStage::Compile {
+                                target_index: self.next_target,
+                                session,
+                            };
+                            return Ok(TargetGroupCompileAdvance::Pending);
+                        }
+                    }
+                    let member_count = patterns.count_ones() as usize;
                     let mut pattern_ids = Vec::new();
                     pattern_ids.try_reserve_exact(member_count).map_err(|_| {
                         WasmExactSearchError::InvalidProblem(
@@ -3832,8 +3863,26 @@ pub(super) fn checked_target_group_build_peak_additional_bytes(
         if already_compiled {
             continue;
         }
-        let member_count = usize::try_from(membership.count_ones()).ok()?;
         let sequence_len = max_covered_sequence_len(universe, membership);
+        max_sequence_scratch_bytes =
+            max_sequence_scratch_bytes.max((sequence_len as u128).checked_mul(
+                core::mem::size_of::<clearra_core_domain::piece::piece_kind::PieceKind>() as u128,
+            )?);
+        bytes = bytes.checked_add(core::mem::size_of::<PatternPiecePositionIndex>() as u128)?;
+        if matches!(
+            universe.structure(),
+            MaterializedPatternUniverseStructure::FactorizedQueueExpression { .. }
+        ) {
+            if let Some(range) = membership.contiguous_range() {
+                bytes = bytes.checked_add(PatternPiecePositionIndex::range_payload_upper_bound(
+                    universe,
+                    range.start,
+                    range.len(),
+                )?)?;
+                continue;
+            }
+        }
+        let member_count = usize::try_from(membership.count_ones()).ok()?;
         let word_count = member_count.div_ceil(u64::BITS as usize);
         let local_id_bytes =
             (member_count as u128).checked_mul(core::mem::size_of::<u32>() as u128)?;
@@ -3842,13 +3891,8 @@ pub(super) fn checked_target_group_build_peak_additional_bytes(
             .checked_mul(word_count as u128)?
             .checked_mul(core::mem::size_of::<u64>() as u128)?;
         bytes = bytes
-            .checked_add(core::mem::size_of::<PatternPiecePositionIndex>() as u128)?
             .checked_add(local_id_bytes)?
             .checked_add(position_word_bytes)?;
-        max_sequence_scratch_bytes =
-            max_sequence_scratch_bytes.max((sequence_len as u128).checked_mul(
-                core::mem::size_of::<clearra_core_domain::piece::piece_kind::PieceKind>() as u128,
-            )?);
     }
     bytes.checked_add(max_sequence_scratch_bytes)
 }
@@ -3993,6 +4037,52 @@ mod target_group_memory_admission_tests {
         let words = shared.words();
         let after = super::checked_target_nested_retained_bytes(&mixed).unwrap();
         assert_eq!(after - before, core::mem::size_of_val(words) as u128);
+    }
+
+    #[test]
+    fn factorized_target_indexes_preserve_ranges_and_memory_admission() {
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+        let expression = QueuePatternExpression::parse("P1P7", 0).unwrap();
+        let universe =
+            PatternUniverseMaterializer::queue_pattern_expression(&expression, 93).unwrap();
+        let hold = HoldAutomatonState::new(
+            PieceSourceId::new(93),
+            0,
+            None,
+            0,
+            0,
+            SupplyProvenanceId(93),
+        );
+        let family = universe.packing_multiset_family_for_execution(
+            8,
+            hold,
+            true,
+            PackingHoldProjection::ReleaseHeldAtTerminal,
+        );
+        let peak =
+            checked_target_group_build_peak_additional_bytes(&universe, &family, true).unwrap();
+        assert!(
+            compile_target_groups_with_memory_limit(&universe, &family, true, 0, peak - 1).is_err()
+        );
+        let (eager, bytes) =
+            compile_target_groups_with_memory_limit(&universe, &family, true, 0, peak).unwrap();
+        let mut session =
+            TargetGroupCompileSession::new(&universe, &family, peak as usize).unwrap();
+        let deferred = loop {
+            if let TargetGroupCompileAdvance::Complete(groups) = session.advance().unwrap() {
+                break groups;
+            }
+        };
+        assert_eq!(deferred.group_pattern_index_bytes, bytes);
+        assert_eq!(deferred.targets.len(), 7);
+        for (a, b) in eager.iter().zip(deferred.targets.iter()) {
+            assert_eq!(a.pattern_index, b.pattern_index);
+            let interval = a.possible_patterns.contiguous_range().unwrap();
+            let index = a.pattern_index.as_ref().unwrap();
+            assert_eq!(index.local_pattern_count(), 5040);
+            assert_eq!(index.global_pattern_index(0), Some(interval.start));
+            assert_eq!(index.global_pattern_index(5039), Some(interval.end - 1));
+        }
     }
 
     #[test]
@@ -4643,7 +4733,18 @@ impl GeometrySearch {
         requested_workers: usize,
         balance_workers: impl FnOnce(u128, usize) -> usize,
     ) -> Result<ParallelGeometryPreparation, WasmExactSearchError> {
+        use crate::performance::{ExecutorSearchStage, SearchStageSpan};
         let needed_compile = self.target_preparation.is_some() || self.compiler.is_some();
+        // Children of the plan span. Report actual DFS work even if the
+        // caller cancels before the family is ready to split.
+        let mut index_span = self
+            .target_preparation
+            .as_ref()
+            .map(|_| SearchStageSpan::begin(ExecutorSearchStage::WasmParallelTargetIndex));
+        let mut family_span = self
+            .compiler
+            .as_ref()
+            .map(|_| SearchStageSpan::begin(ExecutorSearchStage::WasmParallelFamilyCompile));
         let mut path_counts = None;
         #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
         let memory_probe = super::parallel_memory_peak::current();
@@ -4651,6 +4752,9 @@ impl GeometrySearch {
         let mut diagnostic_ticks = 0usize;
         while self.target_preparation.is_some() || self.compiler.is_some() {
             if control.is_cancelled() {
+                if let Some(span) = family_span {
+                    span.finish(self.expanded_nodes as u64);
+                }
                 return Err(WasmExactSearchError::Cancelled);
             }
             #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
@@ -4671,6 +4775,17 @@ impl GeometrySearch {
                     ));
                 }
             }
+            if self.target_preparation.is_none() {
+                if let Some(span) = index_span.take() {
+                    span.finish(1);
+                    family_span = self.compiler.as_ref().map(|_| {
+                        SearchStageSpan::begin(ExecutorSearchStage::WasmParallelFamilyCompile)
+                    });
+                }
+            }
+        }
+        if let Some(span) = family_span {
+            span.finish(self.expanded_nodes as u64);
         }
         let balanced_workers = self
             .candidate_family_count

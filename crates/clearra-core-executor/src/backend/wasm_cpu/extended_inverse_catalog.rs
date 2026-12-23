@@ -418,16 +418,6 @@ impl ExtendedInverseCatalog {
         self.skeletons[row_id as usize].occupied_rows
     }
 
-    // Every tetromino is connected, so its distinct local rows are consecutive.
-    // Regardless of rotation, all and only the missing rows between the two
-    // extremes of this skeleton must have disappeared before placement.
-    pub(super) fn deletion_edges(&self, row_id: u32) -> (u32, u32) {
-        let occupied = self.skeleton_occupied_rows(row_id);
-        let through_top = u32::MAX >> occupied.leading_zeros();
-        let gaps = through_top & !(occupied - 1) & !occupied;
-        (occupied, gaps)
-    }
-
     pub fn realization_requirement_is_satisfied(&self, row_id: u32, deleted_rows: u32) -> bool {
         let row = self.skeleton(row_id);
         let start = row.realization_start as usize;

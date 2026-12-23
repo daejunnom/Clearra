@@ -223,6 +223,7 @@ mod experiment_modes {
                 target_reverse: USE_TARGET_REVERSE.with(Cell::get),
                 upper_bound: USE_UPPER_BOUND.with(Cell::get),
                 packed_upper: PACK_UPPER_LANES.with(Cell::get),
+                reuse_upper: super::upper_reuse_enabled(),
                 frame_owner: !LEGACY_UPPER.with(Cell::get),
                 catalog_static_guards: table.as_deref(),
                 experiment_subsumption: true,
@@ -256,10 +257,21 @@ struct PrefixCompileOptions<'a> {
     target_reverse: bool,
     upper_bound: bool,
     packed_upper: bool,
+    reuse_upper: bool,
     frame_owner: bool,
     catalog_static_guards: Option<&'a CatalogStaticGuards>,
     experiment_subsumption: bool,
     source_constraint: Option<SourcePrefixConstraint>,
+}
+
+fn upper_reuse_enabled() -> bool {
+    #[cfg(feature = "local-search-ab")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("CLEARRA_AB_NO_UPPER_REUSE").is_none())
+    }
+    #[cfg(not(feature = "local-search-ab"))]
+    true
 }
 
 #[cfg(feature = "placement-dependency-pc")]
@@ -426,6 +438,7 @@ impl SymbolicPrefixOrders {
                 target_reverse: true,
                 upper_bound: true,
                 packed_upper: true,
+                reuse_upper: upper_reuse_enabled(),
                 frame_owner: true,
                 catalog_static_guards: None,
                 experiment_subsumption: false,
@@ -596,27 +609,34 @@ impl SymbolicPrefixOrders {
                 }
             }
         }
+        let mut exact_active = None;
         if bound {
             // The missing edges are not physical negatives. They cannot
             // participate in a complete word even with optimistic movement.
             // Use this only when the caller wants the complete language.
-            let possible_live =
+            let (possible_live, upper_active) =
                 domain.potentially_live_edges(&possible_parents, &mut work.upper_composition_words);
             let mut surviving_by_operation = [[0_u64; MAX_PREFIX_WORDS]; MAX_OPERATIONS];
+            let mut has_unknown = false;
             for word in 0..domain.word_count() {
                 if control.is_cancelled() {
                     return Err(Cancelled);
                 }
-                for (operation, retained) in surviving_by_operation.iter_mut().enumerate() {
+                for (operation, retained) in surviving_by_operation[..operation_count]
+                    .iter_mut()
+                    .enumerate()
+                {
                     let previously_unknown =
                         possible_parents[operation][word] & !permitted_parents[operation][word];
                     retained[word] = previously_unknown & possible_live[operation][word];
+                    has_unknown |= retained[word] != 0;
                     work.upper_pruned_unknown_edges +=
                         u64::from((previously_unknown & !retained[word]).count_ones());
                     work.upper_remaining_unknown_edges += u64::from(retained[word].count_ones());
                     permitted_parents[operation][word] &= possible_live[operation][word];
                 }
             }
+            let mut reuse_upper = options.reuse_upper;
             if options.experiment_subsumption && subsumption_enabled()? {
                 let removed = super::symbolic_prefix_subsumption::elide_covered_suffix_edges(
                     geometry.pieces(),
@@ -629,14 +649,20 @@ impl SymbolicPrefixOrders {
                     .checked_sub(removed)
                     .ok_or(InconsistentProjection)?;
                 work.subsumed_lanes += removed;
+                // Language subsumption need not preserve individual prefixes.
+                reuse_upper &= removed == 0;
             }
             upper_span.finish(1);
             let reverse_span = SearchStageSpan::begin_scaled(
                 ExecutorSearchStage::StrictPrefixReverse,
                 profile_scale,
             );
-            if options.packed_upper {
-                PackedFrameQueries {
+            if reuse_upper && !has_unknown {
+                // Includes the empty upper relation. No exact edge outside
+                // the upper live set can participate in a complete word.
+                exact_active = Some(upper_active);
+            } else if options.packed_upper {
+                let proved_all = PackedFrameQueries {
                     catalog,
                     candidate,
                     geometry: &geometry,
@@ -645,6 +671,9 @@ impl SymbolicPrefixOrders {
                     frames_by_word: &frames_by_word,
                 }
                 .resolve(&mut permitted_parents, workspace, control, work)?;
+                if reuse_upper && proved_all {
+                    exact_active = Some(upper_active);
+                }
             } else {
                 for word in 0..domain.word_count() {
                     if control.is_cancelled() {
@@ -720,8 +749,11 @@ impl SymbolicPrefixOrders {
         }
         let closure_span =
             SearchStageSpan::begin_scaled(ExecutorSearchStage::StrictPrefixLanguage, profile_scale);
-        let active_prefixes =
-            domain.live_from_start(&permitted_parents, &mut work.composition_words);
+        // One failed edge can invalidate ancestors or descendants. Close the
+        // exact relation again whenever the upper witness was not complete.
+        let active_prefixes = exact_active.unwrap_or_else(|| {
+            domain.live_from_start(&permitted_parents, &mut work.composition_words)
+        });
         closure_span.finish(1);
         Ok(Self {
             relation: ExactPrefixRelation {
@@ -1258,11 +1290,13 @@ impl PackedFrameQueries<'_> {
         workspace: &mut ReachabilityWorkspace,
         control: &ExecutionControl,
         work: &mut SymbolicPrefixWork,
-    ) -> Result<(), SymbolicPrefixRefusal> {
+    ) -> Result<bool, SymbolicPrefixRefusal> {
         use SymbolicPrefixRefusal::{Cancelled, InconsistentProjection, RelationLimit};
         // Intersect each original frame partition with live unknown edges.
         // Different original row masks never share a pose proof.
         let mut live_frames = 0_u64;
+        let mut words_by_frame = [0_u64; MAX_FRAMES];
+        let mut proved_all = true;
         for (word, frames) in self.frames_by_word[..self.domain.word_count()]
             .iter()
             .enumerate()
@@ -1270,16 +1304,16 @@ impl PackedFrameQueries<'_> {
             if control.is_cancelled() {
                 return Err(Cancelled);
             }
-            let affected = self
-                .surviving
+            let affected = self.surviving[..self.candidate.row_ids().len()]
                 .iter()
                 .fold(0, |lanes, operation| lanes | operation[word]);
             if affected == 0 {
                 continue;
             }
-            for (frame, &lanes) in frames.iter().enumerate() {
+            for (frame, &lanes) in frames[..1 << self.catalog.height()].iter().enumerate() {
                 if lanes & affected != 0 {
                     live_frames |= 1_u64 << frame;
+                    words_by_frame[frame] |= 1_u64 << word;
                     work.upper_replayed_frames += 1;
                 }
             }
@@ -1293,18 +1327,37 @@ impl PackedFrameQueries<'_> {
             work.packed_frame_projections += 1;
             let (initial, placements) = self.geometry.symbolic_frame(deleted as u16);
             for (operation, &row) in self.candidate.row_ids().iter().enumerate() {
-                let mut selected: [u64; MAX_PREFIX_WORDS] = core::array::from_fn(|word| {
-                    self.surviving[operation][word] & self.frames_by_word[word][deleted]
-                });
-                if selected.iter().all(|&lanes| lanes == 0) {
+                let mut selected = [0; MAX_PREFIX_WORDS];
+                let mut any = false;
+                for word in set_bit_indices(words_by_frame[deleted]) {
+                    selected[word] =
+                        self.surviving[operation][word] & self.frames_by_word[word][deleted];
+                    any |= selected[word] != 0;
+                }
+                if !any {
                     continue;
                 }
                 work.upper_reloaded_placements += 1;
-                let locks: Vec<_> = self.catalog.instantiations(row, deleted as u16).collect();
+                // The eager catalog already owns this exact ordered slice.
+                // Raw and lazy catalogs still use their canonical iterator.
+                let fallback;
+                let locks = match self.catalog.instantiated_realizations(row, deleted as u16) {
+                    Some(locks) => locks,
+                    None => {
+                        fallback = self
+                            .catalog
+                            .instantiations(row, deleted as u16)
+                            .collect::<Vec<_>>();
+                        fallback.as_slice()
+                    }
+                };
                 if locks.is_empty() {
                     return Err(InconsistentProjection);
                 }
-                while selected.iter().any(|&lanes| lanes != 0) {
+                while selected[..self.domain.word_count()]
+                    .iter()
+                    .any(|&lanes| lanes != 0)
+                {
                     let batch = PrefixLaneBatch::gather(&mut selected, self.domain)
                         .ok_or(InconsistentProjection)?;
                     work.packed_segments += batch.segment_count();
@@ -1323,19 +1376,20 @@ impl PackedFrameQueries<'_> {
                             self.geometry.pieces()[operation],
                             &occupied,
                             lanes,
-                            &locks,
+                            locks,
                             control,
                             &mut work.pose,
                         )
                         .map_err(map_relation_error)?
                         .ok_or(RelationLimit)?;
+                    proved_all &= proved == lanes;
                     if !batch.scatter(proved, &mut permitted[operation]) {
                         return Err(InconsistentProjection);
                     }
                 }
             }
         }
-        Ok(())
+        Ok(proved_all)
     }
 }
 
@@ -1506,6 +1560,73 @@ mod tests {
     use clearra_core_domain::piece::rotation::RotationState;
 
     use super::*;
+
+    #[test]
+    fn upper_reuse_matches_exact_closure_for_live_partial_and_empty_relations() {
+        use PieceKind::{O, T, Z};
+        let low = 3_u64 | 3 << 10;
+        let high = low << 20;
+        for (placements, expected_live) in [
+            // A straight stack has exactly one order, both hard drops.
+            ([(O, low), (O, high)], 3),
+            // The left O is sealed until the right O clears the top two
+            // rows. The upper graph admits both orders, only one is real.
+            ([(O, low), (O, high << 8)], 3),
+            // Each split operation requires a row owned by the other.
+            ([(T, (7 << 12) | (1 << 33)), (Z, (3 << 23) | (3 << 4))], 0),
+        ] {
+            let required = placements[0].1 | placements[1].1;
+            let initial = ((1_u64 << 40) - 1) & !required;
+            let catalog =
+                GeometryCatalog::compile_for_required_cells_on_dimensions(10, 4, initial, required)
+                    .unwrap();
+            let rows = placements.map(|(piece, cells)| catalog.skeleton_id(piece, cells).unwrap());
+            let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
+            let run = |reuse_upper| {
+                let mut work = SymbolicPrefixWork::default();
+                let orders = SymbolicPrefixOrders::compile_with_options(
+                    &catalog,
+                    &candidate,
+                    KickTableProfileId::Srs90,
+                    &ExecutionControl::default(),
+                    &mut ReachabilityWorkspace::default(),
+                    &mut work,
+                    0,
+                    PrefixCompileOptions {
+                        target_reverse: true,
+                        upper_bound: true,
+                        packed_upper: true,
+                        reuse_upper,
+                        frame_owner: true,
+                        catalog_static_guards: None,
+                        experiment_subsumption: false,
+                        source_constraint: None,
+                    },
+                    0,
+                )
+                .unwrap();
+                (orders.relation, work)
+            };
+            let (reference, baseline) = run(false);
+            let (actual, work) = run(true);
+            assert!(actual == reference);
+            assert_eq!(actual.active_prefixes[0].count_ones(), expected_live);
+            assert_eq!(
+                work.upper_remaining_unknown_edges,
+                baseline.upper_remaining_unknown_edges
+            );
+            assert_eq!(
+                work.pose.completed_relations,
+                baseline.pose.completed_relations
+            );
+            if placements[1] == (O, high << 8) {
+                assert!(work.pose.completed_relations > 0);
+                assert!(work.composition_words > 0);
+            } else {
+                assert_eq!(work.composition_words, 0);
+            }
+        }
+    }
 
     #[test]
     fn catalog_static_guard_keeps_missing_locks_and_invalid_footprints_distinct() {

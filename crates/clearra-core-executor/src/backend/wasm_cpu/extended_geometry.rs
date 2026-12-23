@@ -548,13 +548,13 @@ struct ExtendedFamilyEnumerator {
     tasks: Vec<TraversalTask>,
     rows: [u32; MAX_EXTENDED_PIECES],
     target_depth: u8,
-    prefix: Option<super::prefix_dependency::ExtendedPrefix>,
+    prefix: Option<super::prefix_dependency::PrefixDependencies>,
     task_memory_limit: Option<u128>,
     refused_task_bytes: Option<u128>,
 }
 
 impl ExtendedFamilyEnumerator {
-    fn initial_prefix() -> Option<super::prefix_dependency::ExtendedPrefix> {
+    fn initial_prefix() -> Option<super::prefix_dependency::PrefixDependencies> {
         #[cfg(feature = "local-search-ab")]
         if std::env::var_os("CLEARRA_AB_LEAF_ILC").is_some() {
             return None;

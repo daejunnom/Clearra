@@ -385,6 +385,21 @@ fn physical_prefix_native_parallel_preserves_exact_outputs_and_raw_ordinals() {
 }
 
 #[test]
+fn compact_negative_proofs_support_a_full_fifteen_lock_window() {
+    let problem = super::super::geometry::prefix_pruning_tests::p1p7p7_problem();
+    let catalog = GeometryCatalog::compile(&problem).unwrap();
+    assert_eq!(
+        physical_pc_prefix_mode(&problem, &catalog),
+        PhysicalPrefixMode::MarkCandidates
+    );
+    let coverage = problem.with_output_policy(SearchOutputPolicy::CoverageSummary);
+    assert_eq!(
+        physical_pc_prefix_mode(&coverage, &catalog),
+        PhysicalPrefixMode::SkipSubtrees
+    );
+}
+
+#[test]
 fn physical_prefix_gate_preserves_richer_options_and_budget_boundaries() {
     let query = mixed_query(0x90_747d_83e5);
     let base = compile(&query, SearchOutputPolicy::Summary);

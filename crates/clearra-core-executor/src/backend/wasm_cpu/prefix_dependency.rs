@@ -12,6 +12,7 @@ use super::{
 
 const MAX_OPERATIONS: usize = 60;
 
+#[cfg(test)]
 pub(super) fn selected_compact_prefix_stalls(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
     compact_dependency_stalls(catalog, rows, Some(catalog.completed_rows()))
 }
@@ -43,25 +44,58 @@ fn compact_dependency_stalls(
     )
 }
 
+pub(super) trait DependencyCatalog {
+    fn occupied(&self, id: u32) -> u32;
+    fn completable(&self) -> u32;
+
+    // Connected tetrominoes have consecutive local rows. Every rotation of
+    // one skeleton needs exactly the gaps between its two extreme rows.
+    fn deletion_edges(&self, id: u32) -> (u32, u32) {
+        let occupied = self.occupied(id);
+        let through_top = u32::MAX >> occupied.leading_zeros();
+        (occupied, through_top & !(occupied - 1) & !occupied)
+    }
+}
+
+impl DependencyCatalog for GeometryCatalog {
+    fn occupied(&self, id: u32) -> u32 {
+        u32::from(self.skeleton_occupied_rows(id))
+    }
+
+    fn completable(&self) -> u32 {
+        self.completed_rows()
+    }
+}
+
+impl DependencyCatalog for ExtendedInverseCatalog {
+    fn occupied(&self, id: u32) -> u32 {
+        self.skeleton_occupied_rows(id)
+    }
+
+    fn completable(&self) -> u32 {
+        self.completed_rows()
+    }
+}
+
 /// Reversible row dependencies for one depth-first traversal. An operation
 /// touching rows O and requiring gaps G adds every edge O -> G. A prefix
 /// stalls iff it needs a non-completable row or the graph has a cycle.
 /// Keep only positions with edges. The enumerator already owns the row IDs.
-#[derive(Default)]
-pub(super) struct ExtendedPrefix {
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PrefixDependencies {
     active: u64,
     depth: u8,
     stalled_at: Option<u8>,
 }
 
-impl ExtendedPrefix {
+impl PrefixDependencies {
     pub fn stalled(&self) -> bool {
         self.stalled_at.is_some()
     }
 
     /// A split branch may start partway through a prefix. Replay that seed
     /// once. All later task pops only undo a suffix of the same DFS path.
-    pub fn restore(&mut self, catalog: &ExtendedInverseCatalog, rows: &[u32], depth: u8) {
+    pub fn restore(&mut self, catalog: &impl DependencyCatalog, rows: &[u32], depth: u8) {
         if self.depth > depth {
             self.active &= (1_u64 << depth) - 1;
             self.stalled_at = self.stalled_at.filter(|&at| at <= depth);
@@ -72,7 +106,7 @@ impl ExtendedPrefix {
         }
     }
 
-    pub fn append(&mut self, catalog: &ExtendedInverseCatalog, rows: &[u32]) {
+    pub fn append(&mut self, catalog: &impl DependencyCatalog, rows: &[u32]) {
         let position = self.depth;
         self.depth += 1;
         if self.stalled() {
@@ -82,7 +116,7 @@ impl ExtendedPrefix {
         if gaps == 0 {
             return;
         }
-        if gaps & !catalog.completed_rows() != 0 || self.reaches(catalog, rows, gaps, occupied) {
+        if gaps & !catalog.completable() != 0 || self.reaches(catalog, rows, gaps, occupied) {
             self.stalled_at = Some(self.depth);
         } else {
             self.active |= 1_u64 << position;
@@ -93,7 +127,7 @@ impl ExtendedPrefix {
     // already depends (possibly transitively) on a new occupied row.
     fn reaches(
         &self,
-        catalog: &ExtendedInverseCatalog,
+        catalog: &impl DependencyCatalog,
         rows: &[u32],
         mut needed: u32,
         target: u32,
@@ -263,7 +297,7 @@ mod tests {
                         .map(|&index| full_rows[index])
                         .collect::<Vec<_>>();
                     let expected = cyclic && selected.len() == 2;
-                    let mut prefix = ExtendedPrefix::default();
+                    let mut prefix = PrefixDependencies::default();
                     prefix.restore(&full, &full_rows, full_rows.len() as u8);
                     assert_eq!(prefix.stalled(), expected);
                     prefix.restore(&full, &full_rows, 0);

@@ -369,3 +369,265 @@ fn physical_prefix_parallel_seeds_preserve_ordinals_and_release_shared_counts() 
             .checked_add(search.candidate_family_count()?))
     );
 }
+
+pub(in super::super) fn p1p7p7_problem() -> clearra_problem::SearchProblem {
+    use clearra_pc_graph::request::{
+        PcExecutionPolicy, PcSolutionProbabilityPolicy, RequestedSearchBackend,
+    };
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let queue = QueuePatternExpression::parse("P1P7P7", 7 * 5040 * 5040).unwrap();
+    let query = PcScenarioQuery::new(
+        PcScenarioBoard::standard_10(6, 0),
+        PcQueueInput::pattern_expression(queue),
+        PieceWindow::new(15),
+    )
+    .with_rule(clearra_rules::profile::builtin_rules::jstris_180())
+    .with_allow_hold(true)
+    .with_exact_pieces(Some(15))
+    .with_count_policy(PcCountPolicy::CountUnique)
+    .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
+    .with_execution_policy(
+        PcExecutionPolicy::mvp_default()
+            .with_requested_backend(RequestedSearchBackend::Cpu)
+            .with_tablebase_requested(false)
+            .with_precompute_build_dependencies(false),
+    );
+    ProblemCompiler::compile_scenario_pc(&query)
+        .unwrap()
+        .with_output_policy(clearra_problem::SearchOutputPolicy::Summary)
+}
+
+/// Opt-in geometry diagnostic. Run this test alone with --ignored --nocapture.
+/// Only completed children of the stopped DFS are included. Their union is a
+/// local sample, never a result or an estimate of the remaining search.
+#[cfg(feature = "local-search-ab")]
+#[test]
+#[ignore = "bounded full-height P1P7P7 geometry diagnostic"]
+fn p1p7p7_completed_subtree_diagnostic() {
+    use std::time::Instant;
+
+    let setting = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| {
+            value
+                .parse::<usize>()
+                .unwrap_or_else(|_| panic!("invalid {name}"))
+        })
+    };
+    let budget = setting("CLEARRA_P1P7P7_EXPANDED_NODES", 200_000);
+    let compare_limit = setting("CLEARRA_P1P7P7_COMPARE_LEAVES", 1_000_000);
+    assert!(budget > 0);
+    let start = Instant::now();
+    use super::super::{
+        buildup::{verify_candidate, BuildUpWorkspace, CandidateWitnessMode},
+        coverage_product::CoverageProductEvaluator,
+        packing_hold_projection,
+    };
+    let verify = setting("CLEARRA_P1P7P7_VERIFY", 0);
+    let problem = p1p7p7_problem();
+    let catalog = GeometryCatalog::compile(&problem).unwrap();
+    let universe = problem.piece_source().materialized_universe().unwrap();
+    let family = universe.packing_multiset_family_for_execution(
+        15,
+        problem.initial_hold(),
+        true,
+        packing_hold_projection(&problem),
+    );
+    let (targets, bytes) = compile_target_groups(universe, &family, true).unwrap();
+    assert_eq!(targets.len(), 7);
+    let mut compiler = FamilyCompiler::new(catalog.required_cells(), targets.into());
+    let depth = compiler.target_depth;
+    assert_eq!(depth, 15);
+    let setup = start.elapsed();
+    let compiling = Instant::now();
+    while compiler.expanded_nodes < budget {
+        match compiler.advance(&catalog) {
+            CompileAdvance::Pending => {}
+            CompileAdvance::Complete => break,
+            CompileAdvance::ResourceIncomplete => panic!("geometry resource refusal"),
+        }
+    }
+    let compile = compiling.elapsed();
+    let open_frames = compiler.stack.len();
+    let sealing = Instant::now();
+    // Fold only returned branches. Do not advance support/component cursors,
+    // memoize partial suffixes, or publish a completed-root telemetry event.
+    while compiler.stack.len() > 1 {
+        let suffix = compiler.finalize_union(compiler.stack.len() - 1).unwrap();
+        assert!(matches!(
+            compiler.finish_top(&catalog, suffix, false),
+            CompileAdvance::Pending
+        ));
+    }
+    let root = if compiler.stack.is_empty() {
+        compiler.root_family
+    } else {
+        compiler.finalize_union(0).unwrap()
+    };
+    let mut counts = None;
+    let (mut marked, weight) = FamilyEnumerator::from_completed_family(
+        compiler.targets,
+        compiler.family,
+        root,
+        depth,
+        Some(&mut counts),
+    );
+    let raw = usize::try_from(weight.expect("exact sample subtree weight")).unwrap();
+    let compare = if compare_limit == 0 {
+        raw
+    } else {
+        raw.min(compare_limit)
+    };
+    marked.prefix.mode = PhysicalPrefixMode::MarkCandidates;
+    let mut skipped = FamilyEnumerator {
+        targets: Arc::clone(&marked.targets),
+        family: Arc::clone(&marked.family),
+        tasks: marked.tasks.clone(),
+        active_task: None,
+        rows: marked.rows,
+        target_depth: depth,
+        retained_limit_bytes: None,
+        prefix: PhysicalPrefixSummary {
+            mode: PhysicalPrefixMode::SkipSubtrees,
+            ..Default::default()
+        },
+        prefix_counts: Some(Arc::new(counts.unwrap())),
+        candidate_window: None,
+        #[cfg(feature = "parallel")]
+        candidate_count: weight,
+    };
+    let seal = sealing.elapsed();
+    let mut workspace = BuildUpWorkspace::default();
+    let mut evaluator = CoverageProductEvaluator::default();
+    let control = ExecutionControl::default();
+    let mut verification = std::time::Duration::ZERO;
+    let mut checked = 0;
+    let mut found = 0;
+    let mut graph_nodes = 0;
+    let mut product_words = 0;
+    let checking = Instant::now();
+    let mut rejects = [0_usize; 2];
+    let mut rejected_leaves = [0_usize; 2];
+    let mut largest_rejection = [0_usize; 2];
+    let mut compared_survivors = 0;
+    loop {
+        // A single task step exposes exactly which production check rejected
+        // the current subtree and how many original leaves it represented.
+        let before = skipped.prefix.stats;
+        let step = skipped
+            .next_candidate_impl::<true, true, true>(&catalog, 1)
+            .unwrap();
+        let after = skipped.prefix.stats;
+        let rejected = after.skipped_candidates - before.skipped_candidates;
+        if rejected != 0 {
+            assert_eq!(after.negative_prefixes, before.negative_prefixes + 1);
+            let reason = usize::from(after.first_clear_checks != before.first_clear_checks);
+            rejects[reason] += 1;
+            rejected_leaves[reason] += rejected;
+            largest_rejection[reason] = largest_rejection[reason].max(rejected);
+        }
+        if let FamilyEnumerationAdvance::Candidate(candidate) = &step {
+            if checked < verify {
+                let timer = Instant::now();
+                let target = &marked.targets[candidate.target_index as usize];
+                let result = verify_candidate(
+                    &problem,
+                    &catalog,
+                    candidate,
+                    target,
+                    &mut workspace,
+                    &mut evaluator,
+                    CandidateWitnessMode::Disabled,
+                    false,
+                    0,
+                    &control,
+                )
+                .unwrap();
+                verification += timer.elapsed();
+                checked += 1;
+                found += usize::from(result.buildable);
+                graph_nodes += result.graph_nodes;
+                product_words += result.coverage_product_words;
+            }
+        }
+        // Compare the same raw ordinal window, including a possible partial
+        // final rejected subtree. Keep neither a leaf vector nor a digest.
+        while marked.prefix.raw_candidates < skipped.prefix.raw_candidates.min(compare) {
+            let FamilyEnumerationAdvance::Candidate(left) =
+                marked.next_physical_candidate(&catalog).unwrap()
+            else {
+                panic!("MarkCandidates ended before the sampled ordinal")
+            };
+            if let FamilyEnumerationAdvance::Candidate(right) = &step {
+                assert!(!left.physical_prefix_impossible());
+                assert!(!right.physical_prefix_impossible());
+                assert_eq!(
+                    marked.prefix.last_original_ordinal,
+                    skipped.prefix.last_original_ordinal
+                );
+                assert_eq!(left.target_index, right.target_index);
+                assert_eq!(left.identity, right.identity);
+                assert_eq!(left.row_ids(), right.row_ids());
+                compared_survivors += 1;
+            } else {
+                assert!(left.physical_prefix_impossible());
+            }
+        }
+        if matches!(step, FamilyEnumerationAdvance::Complete) {
+            break;
+        }
+    }
+    let check = checking.elapsed() - verification;
+    let stats = skipped.prefix.stats;
+    assert_eq!(skipped.prefix.raw_candidates, raw);
+    assert_eq!(stats.skipped_candidates + stats.emitted_candidates, raw);
+    assert_eq!(rejects.iter().sum::<usize>(), stats.negative_prefixes);
+    assert_eq!(
+        rejected_leaves.iter().sum::<usize>(),
+        stats.skipped_candidates
+    );
+    assert_eq!(marked.prefix.raw_candidates, compare);
+    assert_eq!(
+        compared_survivors + marked.prefix.stats.certified_candidates,
+        compare
+    );
+    if compare == raw {
+        assert_eq!(compared_survivors, stats.emitted_candidates);
+        assert!(matches!(
+            marked.next_physical_candidate(&catalog).unwrap(),
+            FamilyEnumerationAdvance::Complete
+        ));
+    }
+    eprintln!(
+        "p1p7p7_completed_subtree_diagnostic {}",
+        serde_json::json!({
+            "expanded_node_budget": budget,
+            "expanded_nodes": compiler.expanded_nodes,
+            "open_frames_at_stop": open_frames,
+            "compiler_complete": open_frames == 0,
+            "family_nodes": marked.family.node_count(),
+            "memo_entries": compiler.residual_memo.entry_count,
+            "component_compositions": compiler.component_compositions,
+            "setup_ms": setup.as_secs_f64() * 1000.0,
+            "compile_ms": compile.as_secs_f64() * 1000.0,
+            "seal_and_count_ms": seal.as_secs_f64() * 1000.0,
+            "instrumented_stream_check_ms": check.as_secs_f64() * 1000.0,
+            "target_nested_bytes": bytes,
+            "sample_raw_leaves": raw,
+            "verification": {
+                "first_survivors":checked, "buildable":found, "elapsed_ms":verification.as_secs_f64()*1000.0,
+                "graph_nodes":graph_nodes,"coverage_product_words":product_words
+            },
+            "dependency": {
+                "checks": stats.dependency_checks, "rejected_subtrees": rejects[0],
+                "rejected_leaves": rejected_leaves[0], "largest_weight": largest_rejection[0]
+            },
+            "first_clear_after_dependency": {
+                "checks": stats.first_clear_checks, "rejected_subtrees": rejects[1],
+                "rejected_leaves": rejected_leaves[1], "largest_weight": largest_rejection[1]
+            },
+            "surviving_leaves": stats.emitted_candidates,
+            "compared_raw_leaves": compare,
+            "ordered_survivors_compared": compared_survivors
+        })
+    );
+}
