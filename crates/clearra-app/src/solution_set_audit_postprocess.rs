@@ -17,9 +17,11 @@ use clearra_core_executor::{
 };
 use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 
+// Each host supplies its own admission callback. Borrow it dynamically so
+// the audit and its exact-cover analysis are compiled once across hosts.
 pub(crate) fn attach_solution_set_audit_with_memory_guard(
     result: CoreExecutionResult,
-    memory_guard: &mut impl FnMut(
+    memory_guard: &mut dyn FnMut(
         &CoreExecutionResult,
         u128,
     ) -> Result<(), clearra_core_executor::CoreExecutionError>,
@@ -116,7 +118,7 @@ pub(crate) fn attach_solution_set_audit_with_memory_guard(
 fn attach_redacted_solution_set_audit_fields(
     result: CoreExecutionResult,
     product_family: SolutionProductFamily,
-    memory_guard: &mut impl FnMut(
+    memory_guard: &mut dyn FnMut(
         &CoreExecutionResult,
         u128,
     ) -> Result<(), clearra_core_executor::CoreExecutionError>,
@@ -221,7 +223,7 @@ fn try_replace_audit_fields(
     result: CoreExecutionResult,
     fields: Vec<(String, String)>,
     additional_live_bytes: u128,
-    memory_guard: &mut impl FnMut(
+    memory_guard: &mut dyn FnMut(
         &CoreExecutionResult,
         u128,
     ) -> Result<(), clearra_core_executor::CoreExecutionError>,

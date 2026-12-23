@@ -838,14 +838,13 @@ impl CoveragePortfolioAlternativeSetPreparation {
     /// peak, not a growth delta. Exact-proof/canonical allocations retain the
     /// surrounding immutable candidate owner. Its bytes are computed once
     /// per advance, never by rescanning all candidates at each solver node.
+    /// Borrow both callbacks as trait objects to share the compiled proof
+    /// and enumeration code across PC, score and build requests.
     pub(crate) fn advance_with_memory_guard(
         &mut self,
         maximum_work_steps: u64,
-        memory_guard: &mut impl FnMut(
-            u128,
-        )
-            -> Result<(), clearra_coverage::cover::ExactMinimumCoverError>,
-        cancelled: &mut impl FnMut() -> bool,
+        memory_guard: &mut dyn FnMut(u128) -> Result<(), ExactMinimumCoverError>,
+        mut cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<CoveragePortfolioAlternativeSetPreparationAdvance, PortfolioAlternativeError> {
         if cancelled() {
             self.state = CoveragePortfolioAlternativeSetPreparationState::Finished;
@@ -896,7 +895,7 @@ impl CoveragePortfolioAlternativeSetPreparation {
                         .advance_with_memory_guard_and_control(
                             remaining,
                             &mut exact_memory_guard,
-                            cancelled,
+                            &mut cancelled,
                         )
                         .map_err(PortfolioAlternativeError::Enumeration)?
                     {
@@ -983,7 +982,7 @@ impl CoveragePortfolioAlternativeSetPreparation {
                             1,
                             remaining,
                             &mut exact_memory_guard,
-                            cancelled,
+                            &mut cancelled,
                         )
                         .map_err(PortfolioAlternativeError::Enumeration)?;
                     consumed = consumed.saturating_add(page.work_steps());

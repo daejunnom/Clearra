@@ -57,7 +57,7 @@ type CoverageTable = Vec<(String, PatternBitSet)>;
 pub(crate) fn apply_execution_constraints_with_memory_guard(
     result: CoreExecutionResult,
     control: &ExecutionControl,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<CoreExecutionResult, CoreExecutionError> {
     if result.field("execution_constraint_preserve_b2b") != Some("true") {
         memory_guard(&result, 0)?;
@@ -83,7 +83,7 @@ pub(crate) fn apply_build_execution_constraints_with_memory_guard(
     result: CoreExecutionResult,
     expected_policy: BuildSolutionProbabilityPolicy,
     control: &ExecutionControl,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<CoreExecutionResult, CoreExecutionError> {
     if result.field("execution_constraint_preserve_b2b") != Some("true") {
         memory_guard(&result, 0)?;
@@ -103,7 +103,7 @@ pub(crate) fn apply_build_worker_execution_constraints_with_memory_guard(
     result: CoreExecutionResult,
     expected_policy: BuildSolutionProbabilityPolicy,
     control: &ExecutionControl,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<CoreExecutionResult, CoreExecutionError> {
     if result.field("execution_constraint_preserve_b2b") != Some("true") {
         memory_guard(&result, 0)?;
@@ -155,11 +155,13 @@ fn apply_build_worker_execution_constraints(
     )
 }
 
+// Erase the caller's guard type here so all request paths share one compiled
+// constraint pass, including its exact minimum-cover solver.
 fn apply_execution_constraints_inner(
     result: CoreExecutionResult,
     build_authority: Option<BuildExecutionConstraintInputAuthority>,
     control: &ExecutionControl,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<CoreExecutionResult, CoreExecutionError> {
     memory_guard(&result, 0)?;
     if result.field("execution_constraint_preserve_b2b") != Some("true") {
@@ -1916,7 +1918,7 @@ fn coverage_union<'a>(
 fn authoritative_solution_coverages(
     result: &CoreExecutionResult,
     pattern_count: usize,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<CoverageTable, CoreExecutionError> {
     let projection = checked_authoritative_coverage_projection(result, pattern_count).ok_or(
         CoreExecutionError::RuntimeUnavailable {
@@ -2164,7 +2166,7 @@ fn merge_authoritative_coverage(
     coverage: &PatternBitSet,
     pattern_count: usize,
     union_future: u128,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<(), CoreExecutionError> {
     if coverage.pattern_count() != pattern_count {
         return Err(CoreExecutionError::RuntimeUnavailable {
@@ -2251,7 +2253,7 @@ fn merge_candidate_coverages_with_memory_guard(
     pattern_count: usize,
     filtered_live_bytes: u128,
     materialized_retained_bytes: u128,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<PassConstraintResult, CoreExecutionError> {
     let accepted_before_bytes = checked_coverage_table_retained_bytes(accepted).ok_or(
         CoreExecutionError::RuntimeUnavailable {
@@ -2732,7 +2734,7 @@ fn try_owned_string_with_memory_guard(
     result: &CoreExecutionResult,
     already_retained_future: u128,
     value: &str,
-    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    memory_guard: &mut dyn FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
 ) -> Result<String, CoreExecutionError> {
     let requested_future = already_retained_future
         .checked_add(value.len() as u128)
