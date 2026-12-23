@@ -25,17 +25,22 @@ use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState}
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_rules::kicks::{KickTableProfile, KickTableProfileId};
 
+use super::{builtin_kick_profile, normalized_kick_delta};
+
+#[cfg(any(test, feature = "local-search-ab"))]
 use crate::conditioned_local_relation::LocalRelationRowFrame;
 
+#[cfg(any(test, feature = "local-search-ab"))]
 use super::{
-    builtin_kick_profile, grounded_index, normalized_kick_delta, piece_index,
-    reverse_rotation_is_first_success, state_from_index, state_index, KickWitnessGuard,
-    KickWitnessOrder, ReachabilityTemplate, State, INVALID_STATE_INDEX, INVALID_STATE_MASK,
+    grounded_index, piece_index, reverse_rotation_is_first_success, state_from_index, state_index,
+    KickWitnessGuard, KickWitnessOrder, ReachabilityTemplate, State, INVALID_STATE_INDEX,
+    INVALID_STATE_MASK,
 };
 
 /// A positive-only proof attempt using no rotations. Failure means Unknown for
 /// the full movement system, including NoKick, which still permits rotations.
 /// This is deliberately not an exact Boolean lock result like `MonotoneOResult`.
+#[cfg(any(test, feature = "local-search-ab"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TranslationIntervalAttempt {
     pub proven: bool,
@@ -46,6 +51,7 @@ pub(super) struct TranslationIntervalAttempt {
 /// Validated normalized cells for one immutable standard shape/orientation.
 /// Only these small shape-derived operands are shared; no candidate, board,
 /// line-clear frame, pose graph, or movement result is retained here.
+#[cfg(any(test, feature = "local-search-ab"))]
 #[derive(Clone, Copy, Debug)]
 struct TranslationShape {
     cells: [(u8, u8); 4],
@@ -53,12 +59,14 @@ struct TranslationShape {
     height: u8,
 }
 
+#[cfg(any(test, feature = "local-search-ab"))]
 #[derive(Clone, Copy, Debug)]
 struct TranslationPathAttempt {
     exists: bool,
     row_steps: u8,
 }
 
+#[cfg(any(test, feature = "local-search-ab"))]
 impl TranslationShape {
     fn for_piece(piece: PieceKind, rotation: RotationState) -> Option<&'static Self> {
         static SHAPES: [OnceLock<Option<TranslationShape>>; 28] = [const { OnceLock::new() }; 28];
@@ -187,6 +195,7 @@ impl TranslationShape {
 /// use ordinary Boolean lock feasibility, not finesse, spin, finite-lock-delay
 /// or arbitrary-entry semantics. Bounds and target must use the same physical
 /// frame. This preserves LocalRelationRowFrame's current width-10 admission.
+#[cfg(any(test, feature = "local-search-ab"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn proves_translation_lock_interval(
     piece: PieceKind,
@@ -246,6 +255,7 @@ pub(super) fn proves_translation_lock_interval(
 /// Forbid exactly the selected descent and final-pose footprints. These
 /// sufficient conditions give an interval wider than the observed boards
 /// without assuming the ordered-kick system itself is monotone.
+#[cfg(any(test, feature = "local-search-ab"))]
 pub(super) fn last_kick_lock_interval<const RETAIN_GUARD: bool>(
     template: &ReachabilityTemplate,
     minimum: u64,
@@ -325,6 +335,7 @@ pub(super) fn last_kick_lock_interval<const RETAIN_GUARD: bool>(
     None
 }
 
+#[cfg(any(test, feature = "local-search-ab"))]
 fn one_set_bit(nonzero: u64) -> u64 {
     nonzero & nonzero.wrapping_neg()
 }
@@ -338,6 +349,7 @@ fn has_straight_descent_from_sky(
     straight_descent_clear_mask::<false>(template, maximum, source).is_some()
 }
 
+#[cfg(any(test, feature = "local-search-ab"))]
 fn straight_descent_clear_mask<const RETAIN_GUARD: bool>(
     template: &ReachabilityTemplate,
     maximum: u64,
@@ -393,6 +405,7 @@ pub(super) struct MonotoneOResult {
 /// Positive-only interval admission. `proven == false` is Unknown and must
 /// return to another proof or the ordinary exact producer; it is not a claim
 /// that any board in the interval is unreachable.
+#[cfg(any(test, feature = "local-search-ab"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct MonotoneOIntervalAttempt {
     pub proven: bool,
@@ -561,6 +574,7 @@ impl MonotoneOCapability {
     /// candidate-specific contributor conditions. The current shared
     /// `LocalRelationRowFrame` contract supports ten columns only; unlike the
     /// single-board primitive, this interval API preserves that restriction.
+    #[cfg(any(test, feature = "local-search-ab"))]
     #[allow(clippy::too_many_arguments)]
     pub fn proves_lock_interval(
         &self,

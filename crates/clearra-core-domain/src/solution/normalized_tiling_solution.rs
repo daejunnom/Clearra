@@ -362,22 +362,16 @@ impl StandardBoard64TilingIdentity {
     /// their own memory authority while this domain type remains the sole
     /// owner of the canonical key format.
     pub fn write_canonical(self, output: &mut impl fmt::Write) -> fmt::Result {
-        write!(
-            output,
-            "ctk1|initial={:016x}|placements=",
-            self.initial_board_mask
-        )?;
+        output.write_str("ctk1|initial=")?;
+        write_mask(output, self.initial_board_mask)?;
+        output.write_str("|placements=")?;
         for index in 0..self.placement_count() {
             if index != 0 {
                 output.write_char(',')?;
             }
-            let piece = piece_from_sort_key(self.piece_code(index));
-            write!(
-                output,
-                "{}:{:016x}",
-                piece.as_ascii(),
-                self.placement_masks[index]
-            )?;
+            output.write_char(piece_from_sort_key(self.piece_code(index)).as_ascii())?;
+            output.write_char(':')?;
+            write_mask(output, self.placement_masks[index])?;
         }
         Ok(())
     }
@@ -590,14 +584,27 @@ impl NormalizedTilingSolutionSetHasher {
     }
 }
 
+// Keep the byte spelling shared between incremental hashing and CTK1
+// output. A full PC result otherwise invokes the general integer formatter
+// for every placement of every solution.
+fn write_mask(output: &mut impl fmt::Write, value: u64) -> fmt::Result {
+    let bytes = hex_u64(value);
+    output.write_str(std::str::from_utf8(&bytes).expect("lowercase ASCII hex"))
+}
+
 fn write_hex_u64(hasher: &mut StableFnv64, value: u64) {
+    hasher.write(&hex_u64(value));
+}
+
+#[inline]
+fn hex_u64(value: u64) -> [u8; 16] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0_u8; 16];
     for (index, output) in bytes.iter_mut().enumerate() {
         let shift = (15 - index) * 4;
         *output = HEX[((value >> shift) & 0xf) as usize];
     }
-    hasher.write(&bytes);
+    bytes
 }
 
 pub fn normalized_tiling_solution_key_set_hash_from_sorted_strings(keys: &[String]) -> String {
@@ -683,6 +690,17 @@ mod incremental_hasher_tests {
             .expect("all placement areas are four and disjoint");
             let key = NormalizedTilingSolutionKey::from_standard_board64_identity(identity);
             assert_eq!(key.as_str().len(), expected_len);
+            let placements = (0..count)
+                .map(|i| {
+                    let p = identity.placement(i).unwrap();
+                    format!("{}:{:016x}", p.piece().as_ascii(), p.cells_mask())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(
+                key.as_str(),
+                format!("ctk1|initial={initial:016x}|placements={placements}")
+            );
             let buffer = key.as_str().as_ptr();
             let encoded = key.into_string();
             assert_eq!(encoded.as_ptr(), buffer);

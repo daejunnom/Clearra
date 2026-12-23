@@ -520,8 +520,14 @@ impl PackedWorkerRows {
     }
 }
 
+#[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+#[path = "parallel_archive.rs"]
+pub(super) mod archive;
+
 #[derive(Default)]
 pub(super) struct WorkerAggregate {
+    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+    pub(super) archive: Option<archive::Runs>,
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
     // All workers use the same immutable catalog. Keep only its original
     // row numbers until the family and the private search arenas are gone.
@@ -556,6 +562,10 @@ pub(super) struct WorkerAggregate {
 
 impl WorkerAggregate {
     fn identity_bytes(&self) -> usize {
+        #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+        if let Some(runs) = &self.archive {
+            return runs.bytes().0;
+        }
         self.buildable_identities.capacity() * core::mem::size_of::<StandardBoard64TilingIdentity>()
             + self
                 .packed_identities
@@ -565,6 +575,9 @@ impl WorkerAggregate {
 
     #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
     fn used_identity_bytes(&self) -> usize {
+        if let Some(runs) = &self.archive {
+            return runs.bytes().1;
+        }
         self.buildable_identities.len() * core::mem::size_of::<StandardBoard64TilingIdentity>()
             + self
                 .packed_identities
@@ -945,6 +958,12 @@ fn run_branch_worker_inner(
         count_complete: true,
         ..WorkerAggregate::default()
     };
+    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+    if problem.output_policy() == clearra_problem::SearchOutputPolicy::CoverageSummary
+        && archive::enabled()
+    {
+        aggregate.archive = Some(archive::Runs::new(catalog)?);
+    }
     let mut outcomes = Vec::new();
     let mut worker_candidate_count = 0usize;
 
@@ -999,6 +1018,10 @@ fn run_branch_worker_inner(
         }
     }
 
+    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+    if let Some(mut runs) = aggregate.archive.take() {
+        runs.flush()?;
+    }
     let publish_union = problem.objective().kind() != ObjectiveKind::Tiling;
     // This flush only updates the global bitset. Candidate evidence and
     // representative selection are owned separately by the aggregate.
@@ -1227,7 +1250,16 @@ fn run_branch(
     let shared_saturation_scope =
         BuildUpWorkspace::shared_saturation_request_eligible(problem, exact_candidate_coverage);
     #[cfg(feature = "placement-dependency-pc")]
-    let coverage_only_count = if !queue.streaming
+    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+    let archive = aggregate.archive.is_some();
+    #[cfg(all(
+        feature = "placement-dependency-pc",
+        not(all(feature = "local-search-ab", not(target_family = "wasm")))
+    ))]
+    let archive = false;
+    #[cfg(feature = "placement-dependency-pc")]
+    let coverage_only_count = if !archive
+        && !queue.streaming
         && workspace.coverage_only_request_eligible(problem, exact_candidate_coverage, control)
     {
         search
@@ -1436,6 +1468,12 @@ fn run_branch(
                             local_ordinal,
                             coverage,
                         )?;
+                    }
+                }
+                #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+                if result.buildable {
+                    if let Some(runs) = aggregate.archive.as_mut() {
+                        runs.push(&candidate)?;
                     }
                 }
                 let retain_identity = retains_buildable_identity_evidence(problem);

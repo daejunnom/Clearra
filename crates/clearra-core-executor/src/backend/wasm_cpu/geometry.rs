@@ -103,7 +103,7 @@ impl PhysicalPrefixStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhysicalPrefixSummary {
-    dependencies: super::prefix_dependency::PrefixDependencies,
+    dependencies: prefix_pruning::Dependencies,
     mode: PhysicalPrefixMode,
     stats: PhysicalPrefixStats,
     raw_candidates: usize,
@@ -5055,7 +5055,19 @@ impl GeometrySearch {
         if self.target_preparation.is_some() || self.compiler.is_some() {
             return Err(self);
         }
-        let desired_partition_count = requested_workers.saturating_mul(8).max(2);
+        // For a full native archive the final few seeds held most workers
+        // idle. Keep the public partition and representative order unchanged.
+        #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+        let partitions_per_worker = if super::parallel_worker::archive::enabled() {
+            128
+        } else {
+            8
+        };
+        #[cfg(not(all(feature = "local-search-ab", not(target_family = "wasm"))))]
+        let partitions_per_worker = 8;
+        let desired_partition_count = requested_workers
+            .saturating_mul(partitions_per_worker)
+            .max(2);
         let mut searches = Vec::new();
         if searches.try_reserve_exact(desired_partition_count).is_err() {
             return Err(self);

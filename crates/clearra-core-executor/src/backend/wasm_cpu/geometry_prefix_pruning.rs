@@ -3,10 +3,107 @@
 //! Future rows are relaxed, not solved. A pass never certifies a physical
 //! order, a kick, a queue, coverage, or execution multiplicity.
 
+use super::super::prefix_dependency::{DependencyCatalog, PrefixDependencies};
 use super::{GeometryCatalog, MAX_BOARD64_PIECES};
 
 #[cfg(test)]
 pub(super) use super::super::prefix_dependency::selected_compact_prefix_stalls as selected_prefix_stalls;
+
+/// The same acyclic row relation as PrefixDependencies. For up to seven
+/// rows each byte can hold one row's reflexive transitive closure and a
+/// spare high bit. Keep a word per depth on this DFS path, so removing a
+/// suffix never needs to reconstruct paths through earlier placements.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Dependencies {
+    closure: [u64; MAX_BOARD64_PIECES + 1],
+    depth: usize,
+    general: PrefixDependencies,
+}
+
+impl Default for Dependencies {
+    fn default() -> Self {
+        Self {
+            closure: [0x0040_2010_0804_0201; MAX_BOARD64_PIECES + 1],
+            depth: 0,
+            general: PrefixDependencies::default(),
+        }
+    }
+}
+
+impl Dependencies {
+    #[inline]
+    fn packed(catalog: &GeometryCatalog) -> bool {
+        #[cfg(feature = "local-search-ab")]
+        {
+            static RESCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *RESCAN.get_or_init(|| std::env::var_os("CLEARRA_AB_RESCAN_PREFIX").is_some()) {
+                return false;
+            }
+        }
+        catalog.height() <= 7
+    }
+
+    #[inline]
+    pub fn restore(&mut self, catalog: &GeometryCatalog, rows: &[u32], depth: u8) {
+        if !Self::packed(catalog) {
+            self.general.restore(catalog, rows, depth);
+            return;
+        }
+        self.depth = self.depth.min(usize::from(depth));
+        while self.depth < usize::from(depth) {
+            self.append_packed(catalog, rows);
+        }
+    }
+
+    #[inline]
+    pub fn append(&mut self, catalog: &GeometryCatalog, rows: &[u32]) {
+        if Self::packed(catalog) {
+            self.append_packed(catalog, rows);
+        } else {
+            self.general.append(catalog, rows);
+        }
+    }
+
+    #[inline]
+    pub fn stalled(&self) -> bool {
+        self.closure[self.depth] == u64::MAX || self.general.stalled()
+    }
+
+    #[inline]
+    fn append_packed(&mut self, catalog: &GeometryCatalog, rows: &[u32]) {
+        let current = self.closure[self.depth];
+        let (occupied, gaps) = catalog.deletion_edges(rows[self.depth]);
+        self.depth += 1;
+        self.closure[self.depth] = if gaps == 0 || current == u64::MAX {
+            current
+        } else if gaps & !catalog.completed_rows() != 0 {
+            u64::MAX
+        } else {
+            Self::extend(current, u64::from(occupied), gaps)
+        };
+    }
+
+    #[inline]
+    fn extend(current: u64, occupied: u64, mut gaps: u32) -> u64 {
+        // Every new edge goes from an occupied row to every gap. A cycle
+        // exists iff some gap already reaches an occupied row. Otherwise
+        // every new path uses exactly one new edge.
+        let mut destinations = 0;
+        while gaps != 0 {
+            destinations |= (current >> (8 * gaps.trailing_zeros())) & 0xff;
+            if destinations & occupied != 0 {
+                return u64::MAX;
+            }
+            gaps &= gaps - 1;
+        }
+        // In each lane 0..127 + 127 sets the high bit iff the intersection
+        // is nonempty. No carry into the neighboring byte is possible.
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let hits = current & (occupied * ONES);
+        let sources = ((hits + 0x7f7f_7f7f_7f7f_7f7f) >> 7) & ONES;
+        current | (sources * destinations)
+    }
+}
 
 /// The split seed may start inside a prefix. Cache only this enumerator's
 /// current path, never a copy per pending task or per solution. Entries
@@ -15,10 +112,13 @@ pub(super) use super::super::prefix_dependency::selected_compact_prefix_stalls a
 struct Level {
     selected: u64,
     support: u64,
+    grounded: u64,
     occupied: u16,
     required: u16,
     touched: u16,
     gapped: u16,
+    pending: u16,
+    passed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -49,8 +149,6 @@ impl Grounding {
     /// every unselected cell to the board and retain even the cells of
     /// deleted rows. This only overestimates what any real order can use.
     fn grounded_closure_stalls(&mut self, catalog: &GeometryCatalog, rows: &[u32]) -> bool {
-        use super::super::prefix_dependency::DependencyCatalog;
-
         let width = u32::from(catalog.width());
         let height = u32::from(catalog.height());
         let completed = catalog.completed_rows() as u16;
@@ -65,6 +163,13 @@ impl Grounding {
             return false;
         }
         let floor = (1_u64 << width) - 1;
+        #[cfg(feature = "local-search-ab")]
+        let reuse = {
+            static REGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            !*REGROUND.get_or_init(|| std::env::var_os("CLEARRA_AB_REGROUND_PREFIX").is_some())
+        };
+        #[cfg(not(feature = "local-search-ab"))]
+        let reuse = true;
         while self.depth < rows.len() {
             let previous = self.levels[self.depth];
             let id = rows[self.depth];
@@ -77,13 +182,39 @@ impl Grounding {
                 return false;
             }
             let (touches, mut gaps) = catalog.deletion_edges(id);
+            // Within this relaxation locks never remove their supporters.
+            // A gapless lock on the floor or supported by a proven chain
+            // can be placed before the remaining locks in every descendant.
+            // An unselected cell is a valid supporter for this step only.
+            let support = row.cells >> width;
+            let fixed = previous.grounded | catalog.initial_board();
+            let selected = previous.selected | row.cells;
+            let anchored = reuse && gaps == 0 && (row.cells & floor != 0 || support & fixed != 0);
+            // Placing the new lock first restores the exact optimistic
+            // board used by the previous witness. A split seed may have
+            // skipped this witness, in which case run the closure below.
+            let passed = reuse
+                && previous.passed
+                && gaps == 0
+                && (anchored || support & (catalog.required_cells() & !selected) != 0);
             let mut level = Level {
-                selected: previous.selected | row.cells,
-                support: row.cells >> width,
+                selected,
+                support,
+                grounded: if anchored { fixed | row.cells } else { fixed },
                 occupied: touches as u16,
                 required: gaps as u16,
-                touched: previous.touched | touches as u16,
+                touched: if anchored {
+                    previous.touched
+                } else {
+                    previous.touched | touches as u16
+                },
                 gapped: previous.gapped,
+                pending: if anchored {
+                    previous.pending
+                } else {
+                    previous.pending | (1 << self.depth)
+                },
+                passed,
             };
             if gaps != 0 {
                 level.gapped |= 1 << self.depth;
@@ -102,15 +233,18 @@ impl Grounding {
         }
 
         let top = self.levels[rows.len()];
-        let mut board = catalog.initial_board() | (catalog.required_cells() & !top.selected);
+        if top.passed {
+            return false;
+        }
+        let mut board = top.grounded | (catalog.required_cells() & !top.selected);
         let mut blocked = !completed | top.touched;
         let rectangular = completed == (u16::MAX >> (16 - height));
-        let mut pending = u16::MAX >> (16 - rows.len());
+        let mut pending = top.pending;
         while pending != 0 {
             // Once no pending lock has gaps in a full rectangle, a lowest
             // unfilled cell always provides a grounded next lock.
             if rectangular && pending & top.gapped == 0 {
-                return false;
+                break;
             }
             let mut scan = pending;
             let mut next = 0_u16;
@@ -133,6 +267,7 @@ impl Grounding {
             pending = next;
             blocked = unavailable;
         }
+        self.levels[rows.len()].passed = true;
         false
     }
 }
@@ -224,6 +359,68 @@ fn first_clear_only(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
 mod tests {
     use super::*;
     use clearra_core_domain::piece::piece_kind::PieceKind::{I, O};
+
+    #[test]
+    fn packed_closure_matches_rescans_after_seed_replay_and_branch_changes() {
+        // Include every possible occupied-row mask at height seven. The
+        // geometry of a lock is otherwise irrelevant to the row relation.
+        struct Masks;
+        impl DependencyCatalog for Masks {
+            fn occupied(&self, id: u32) -> u32 {
+                id
+            }
+            fn completable(&self) -> u32 {
+                127
+            }
+        }
+        for a in 1..=127 {
+            for b in 1..=127 {
+                let mut old = PrefixDependencies::default();
+                let mut packed = Dependencies::default().closure[0];
+                let rows = [a, b, 0b010_1000, 0b001_0010, 0b100_0001];
+                for &row in &rows {
+                    old.append(&Masks, &rows);
+                    let (_, gaps) = Masks.deletion_edges(row);
+                    packed = Dependencies::extend(packed, u64::from(row), gaps);
+                    assert_eq!(old.stalled(), packed == u64::MAX, "{a}, {b}");
+                    if old.stalled() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for height in [7, 8] {
+            let full = (1_u64 << (4 * height)) - 1;
+            let catalog =
+                GeometryCatalog::compile_for_required_cells_on_dimensions(4, height, 0, full)
+                    .unwrap();
+            let rows = [0x0303, 0xc0c0, 0x00cc].map(|cells| catalog.skeleton_id(O, cells).unwrap());
+            let mut path = Dependencies::default();
+            path.restore(&catalog, &rows, 2);
+            assert!(path.stalled());
+            path.restore(&catalog, &rows, 1);
+            assert!(!path.stalled());
+            path.append(&catalog, &[rows[0], rows[2]]);
+            assert!(!path.stalled());
+        }
+    }
+
+    #[test]
+    fn optimistic_support_is_not_reused_after_the_supporter_is_selected() {
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(4, 4, 0, 0xffff).unwrap();
+        let rows = [(I, 0x000f), (I, 0x0f00), (O, 0x3030), (O, 0xc0c0)]
+            .map(|(kind, cells)| catalog.skeleton_id(kind, cells).unwrap());
+        let mut path = Grounding::default();
+        for depth in 1..=3 {
+            assert!(!path.grounded_closure_stalls(&catalog, &rows[..depth]));
+        }
+        assert!(path.grounded_closure_stalls(&catalog, &rows));
+        path.truncate(2);
+        let valid = [rows[0], rows[1], catalog.skeleton_id(I, 0x00f0).unwrap()];
+        assert!(!path.grounded_closure_stalls(&catalog, &valid));
+    }
 
     #[test]
     fn grounded_closure_catches_a_stall_after_a_free_first_clear() {

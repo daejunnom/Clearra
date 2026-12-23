@@ -74,9 +74,9 @@ mod run {
     use serde_json::{json, Map, Value};
     use sha2::{Digest, Sha256};
 
-    const MAX_CANCEL_MS: u64 = 600_000;
+    const MAX_CANCEL_MS: u64 = 1_800_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7|op7p7|held-o-p7p7] [--cancel-after-ms 1..600000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7|op7p7|held-o-p7p7] [--cancel-after-ms 1..1800000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -356,6 +356,7 @@ mod run {
             );
         }
         for key in [
+            "CLEARRA_AB_ARCHIVE_RUNS",
             "CLEARRA_AB_SUFFIX_FIRST",
             "CLEARRA_AB_FAMILY_INDEX",
             "CLEARRA_AB_LEAF_ILC",
@@ -455,12 +456,32 @@ mod run {
     ) -> Result<(Value, Result<(), String>), String> {
         options.fixture.validate()?;
         let configuration = product_configuration()?;
+        let archive = archive_runs();
+        if archive {
+            if options.fixture != Fixture::OP7P7
+                || std::env::var("CLEARRA_AB_COVERAGE_ONLY").as_deref() == Ok("1")
+            {
+                return Err("archive runs require OP7P7 without early retirement".into());
+            }
+            let run = std::env::var("CLEARRA_RUNTIME_RUN_ID").map_err(|e| e.to_string())?;
+            if run.is_empty()
+                || !run
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return Err("invalid run identifier".into());
+            }
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../build/research")
+                .join(format!("op7p7-{run}"));
+            std::fs::create_dir(dir).map_err(|e| e.to_string())?;
+        }
         let binary = std::env::current_exe().map_err(|error| error.to_string())?;
         let binary_sha = file_sha(&binary)?;
         let owner = thread::current();
         let mut report = json!({
             "schema": "clearra.fixed-field-cost-diagnostic.v1",
-            "diagnostic_only": true, "search_result_validated": false,
+            "diagnostic_only": true, "archive_all_buildable_runs":archive, "search_result_validated": false,
             "solution_parity_checked": false, "timing_adoption_authority": false,
             "search_status": "not-started", "execution_error": null,
             "case": options.fixture.name(), "fixture": options.fixture.report(),
@@ -559,7 +580,8 @@ mod run {
         let problem = compiled
             .map_err(|error| format!("problem compilation failed: {error:?}"))?
             .with_output_policy(
-                if std::env::var("CLEARRA_AB_COVERAGE_ONLY").as_deref() == Ok("1") {
+                if archive_runs() || std::env::var("CLEARRA_AB_COVERAGE_ONLY").as_deref() == Ok("1")
+                {
                     SearchOutputPolicy::CoverageSummary
                 } else {
                     SearchOutputPolicy::Summary
@@ -682,6 +704,10 @@ mod run {
         }
     }
 
+    fn archive_runs() -> bool {
+        std::env::var("CLEARRA_AB_ARCHIVE_RUNS").as_deref() == Ok("1")
+    }
+
     fn summary_fields(result: &CoreExecutionResult) -> Value {
         let mut fields = Map::new();
         for key in [
@@ -745,6 +771,7 @@ mod run {
             "objective_search_complete",
             "unique_solution_count",
             "normalized_unique_solution_count",
+            "normalized_solution_set_hash",
             "materialized_pattern_count",
             "coverage_probability",
             "covered_pattern_count",
@@ -966,11 +993,11 @@ mod run {
         #[test]
         fn cancellation_deadline_is_always_finite_and_strictly_parsed() {
             assert_eq!(parse_cancel_ms("1"), Ok(1));
-            assert_eq!(parse_cancel_ms("600000"), Ok(600_000));
+            assert_eq!(parse_cancel_ms("1800000"), Ok(1_800_000));
             for value in [
                 "",
                 "0",
-                "600001",
+                "1800001",
                 "-1",
                 "+1",
                 "1.0",

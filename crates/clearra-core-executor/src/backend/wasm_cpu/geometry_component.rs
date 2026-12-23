@@ -320,7 +320,7 @@ fn decompose(
 fn component_analysis_should_run(catalog: &GeometryCatalog, remaining: u64, depth: u8) -> bool {
     (depth == 0 && catalog.initial_board() != 0)
         || (remaining.count_ones() <= COMPONENT_MAX_CELLS
-            && spatial_component_count(catalog, remaining) > 1)
+            && spatially_disconnected(catalog.width(), remaining))
 }
 
 fn compile_separator_join(
@@ -458,37 +458,44 @@ fn combined_signature_is_target(
     targets.iter().any(|target| target.key.counts() == counts)
 }
 
-fn spatial_component_count(catalog: &GeometryCatalog, remaining: u64) -> usize {
-    let mut unseen = remaining;
-    let mut count = 0;
-    while unseen != 0 {
-        count += 1;
-        let start = unseen.isolate_lowest_one();
-        let mut frontier = start;
-        unseen &= !start;
-        while frontier != 0 {
-            let cell = frontier.trailing_zeros() as u8;
-            frontier &= frontier - 1;
-            let x = cell % catalog.width();
-            let y = cell / catalog.width();
-            for neighbor in [
-                (x > 0).then(|| cell - 1),
-                (x + 1 < catalog.width()).then(|| cell + 1),
-                (y > 0).then(|| cell - catalog.width()),
-                (y + 1 < catalog.height()).then(|| cell + catalog.width()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let bit = 1_u64 << neighbor;
-                if unseen & bit != 0 {
-                    unseen &= !bit;
-                    frontier |= bit;
-                }
+// This gate needs only the first spatial component. The subsequent
+// hypergraph flood still decides actual connectivity across row gaps.
+fn spatially_disconnected(width: u8, remaining: u64) -> bool {
+    let left = if width == 64 {
+        1
+    } else {
+        // One bit in column zero of each complete row.
+        (u64::MAX / ((1_u64 << width) - 1)) >> (64 % width)
+    };
+    let mut connected = remaining.isolate_lowest_one();
+    while connected != remaining {
+        let horizontal = ((connected & !left) >> 1) | ((connected << 1) & !left);
+        // At width 64 these shifts wrap to the same single row, which
+        // adds no new cells.
+        let vertical = connected.wrapping_shl(width.into()) | connected.wrapping_shr(width.into());
+        let next = connected | ((horizontal | vertical) & remaining);
+        if next == connected {
+            return true;
+        }
+        connected = next;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_gate_keeps_row_edges_separate_and_vertical_neighbours_connected() {
+    for width in 1..=64 {
+        for cell in 0..64 / width * width - 1 {
+            let row_edge = (cell + 1) % width == 0;
+            let separated = row_edge && width != 1;
+            assert_eq!(spatially_disconnected(width, 3 << cell), separated);
+            if cell + width < 64 / width * width {
+                let column = (1_u64 << cell) | (1_u64 << (cell + width));
+                assert!(!spatially_disconnected(width, column));
             }
         }
     }
-    count
 }
 
 #[cfg(test)]

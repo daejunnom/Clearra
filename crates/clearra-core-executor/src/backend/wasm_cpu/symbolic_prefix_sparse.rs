@@ -4,6 +4,7 @@
 //! unresolved edges into 64-lane reverse pose queries.
 use super::super::{
     grounded_cut::{original_row_support, Inventory},
+    prefix_dependency::DependencyCatalog,
     MAX_BOARD64_PIECES,
 };
 use super::{
@@ -102,6 +103,67 @@ impl Frame {
     }
 }
 
+/// Only rows strictly between the lowest and highest occupied rows
+/// can be gaps. In the six-row domain that leaves rows 1 through 4.
+/// An unplaced skeleton still owns at least one empty cell on each of
+/// its occupied rows, so none of them has been deleted. Connected
+/// normalized tetrominoes have consecutive local rows: deleting all
+/// gaps restores their exact shape, with any deletions below acting
+/// only as a vertical translation. No movement is certified here.
+struct GapBlocks([u16; 16]);
+
+impl GapBlocks {
+    fn new(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> Self {
+        let mut requiring = [0_u16; 4];
+        for (op, &id) in candidate.row_ids().iter().enumerate() {
+            let (_, gaps) = catalog.deletion_edges(id);
+            debug_assert_eq!(gaps & !0b011110, 0);
+            let mut rows = gaps >> 1;
+            while rows != 0 {
+                requiring[rows.trailing_zeros() as usize] |= 1 << op;
+                rows &= rows - 1;
+            }
+        }
+        let mut blocked = [0; 16];
+        for live in 1_usize..16 {
+            blocked[live] = blocked[live & (live - 1)] | requiring[live.trailing_zeros() as usize];
+        }
+        Self(blocked)
+    }
+
+    #[inline]
+    fn blocked(&self, deleted: u16) -> u16 {
+        self.0[usize::from((!deleted >> 1) & 15)]
+    }
+}
+
+// The prefix already owns the union in original coordinates. Add one
+// independently in the low nine bits of each 10-cell row and test for
+// a carry into an occupied tenth bit. The six isolated high bits at
+// positions 9 + 10*y move to 54 + y by shifts 45 - 9*y. Other products
+// fall outside this six-bit window and no pair lands on the same bit.
+#[inline]
+fn full_rows_10(board: u64) -> u16 {
+    const STARTS: u64 = 1 | (1 << 10) | (1 << 20) | (1 << 30) | (1 << 40) | (1 << 50);
+    const ENDS: u64 = STARTS << 9;
+    const PACK: u64 = 1 | (1 << 9) | (1 << 18) | (1 << 27) | (1 << 36) | (1 << 45);
+    let full = ((board & !ENDS) + STARTS) & board & ENDS;
+    ((full.wrapping_mul(PACK) >> 54) & 63) as u16
+}
+
+// Remove full original rows from top to bottom. Deleting a higher row
+// leaves every lower index unchanged, including adjacent clears.
+#[inline]
+fn compact_board(mut board: u64, mut deleted: u16, width: u32) -> u64 {
+    while deleted != 0 {
+        let row = 15 - deleted.leading_zeros();
+        deleted ^= 1 << row;
+        let below = (1_u64 << (width * row)) - 1;
+        board = (board & below) | ((board >> width) & !below);
+    }
+    board
+}
+
 /// The same edge relation as the bulk compiler, consumed existentially.
 /// A visited set that has failed all its successors stays dead regardless of
 /// the order used to reach it. A live suffix needs a separate legal entry
@@ -115,8 +177,7 @@ struct Membership<'a> {
     workspace: &'a mut ReachabilityWorkspace,
     work: &'a mut SymbolicPrefixWork,
     cells: &'a [u64; MAX_BOARD64_PIECES],
-    known: [u16; MAX_FRAMES],
-    available: [u16; MAX_FRAMES],
+    gaps: GapBlocks,
     live: [u64; (1 << MAX_BOARD64_PIECES) / 64],
     suffix_first: bool,
     dead: [u64; (1 << MAX_BOARD64_PIECES) / 64],
@@ -148,8 +209,7 @@ pub(super) fn has_order(
         workspace,
         work,
         cells: geometry.original_cells(),
-        known: [0; MAX_FRAMES],
-        available: [0; MAX_FRAMES],
+        gaps: GapBlocks::new(catalog, candidate),
         live: [0; (1 << MAX_BOARD64_PIECES) / 64],
         suffix_first,
         dead: [0; (1 << MAX_BOARD64_PIECES) / 64],
@@ -172,9 +232,13 @@ impl Membership<'_> {
             return Err(Cancelled);
         }
         self.work.represented_prefixes += 1;
-        let deleted = self.geometry.symbolic_deleted_rows(subset);
-        let frame = usize::from(deleted);
         let width = u32::from(self.catalog.width());
+        let deleted = if width == 10 {
+            full_rows_10(board)
+        } else {
+            self.geometry.symbolic_deleted_rows(subset)
+        };
+        debug_assert_eq!(deleted, self.geometry.symbolic_deleted_rows(subset));
         let (support, mut shadow) = original_row_support(board, deleted, width);
         // Compacting the live rows preserves strict vertical order. Spread
         // each live cell down its original column, skipping no intervening
@@ -190,6 +254,7 @@ impl Membership<'_> {
             self.inventory.as_ref().map_or(self.full & !subset, |i| i
                 .permitted(subset, self.full & !subset))
         );
+        pending &= !self.gaps.blocked(deleted);
         let mut obstructed = 0;
         while pending != 0 {
             let op = pending.trailing_zeros() as usize;
@@ -205,20 +270,11 @@ impl Membership<'_> {
             if self.dead[usize::from(child >> 6)] & (1_u64 << (child & 63)) != 0 {
                 continue;
             }
-            // Only query exposed operations. The catalog admits exactly
-            // those poses projecting onto this skeleton in this clear frame.
-            if self.known[frame] & bit == 0 {
-                self.work.frame_count += usize::from(self.known[frame] == 0);
-                self.known[frame] |= bit;
-                let id = self.candidate.row_ids()[op];
-                if self.catalog.instantiations(id, deleted).next().is_some() {
-                    self.available[frame] |= bit;
-                    self.work.projected_locks += 1;
-                }
-            }
-            if self.available[frame] & bit == 0 {
-                continue;
-            }
+            debug_assert!(self
+                .catalog
+                .instantiations(self.candidate.row_ids()[op], deleted)
+                .next()
+                .is_some());
             if shadow & cells != 0 {
                 obstructed |= bit;
                 continue;
@@ -237,10 +293,10 @@ impl Membership<'_> {
             // eliminates *all* approaches to this child. A successful
             // completion alone never authorizes the obstructed move.
             if self.suffix_first {
-                if self.suffix(child, next, op, blocked)? && self.can_enter(subset, deleted, op)? {
+                if self.suffix(child, next, op, blocked)? && self.can_enter(board, deleted, op)? {
                     return Ok(true);
                 }
-            } else if self.can_enter(subset, deleted, op)?
+            } else if self.can_enter(board, deleted, op)?
                 && self.suffix(child, next, op, blocked)?
             {
                 return Ok(true);
@@ -279,17 +335,27 @@ impl Membership<'_> {
 
     fn can_enter(
         &mut self,
-        subset: u16,
+        board: u64,
         deleted: u16,
         op: usize,
     ) -> Result<bool, SymbolicPrefixRefusal> {
         let locks = super::target_locks(self.catalog, self.candidate.row_ids()[op], deleted)?;
-        let board = self.geometry.symbolic_physical_board(subset, deleted);
+        let board = compact_board(board, deleted, u32::from(self.catalog.width()));
         self.work.target_operations += 1;
+        self.work.projected_locks += 1;
+        let piece = self.geometry.pieces()[op];
+        if piece == PieceKind::O {
+            if let Some(reached) = self
+                .workspace
+                .sparse_o_entry(self.catalog, board, &locks[0])
+            {
+                return Ok(reached);
+            }
+        }
         self.workspace
             .compile_prefix_target_board(
                 self.catalog,
-                self.geometry.pieces()[op],
+                piece,
                 board,
                 &locks,
                 self.control,
@@ -576,6 +642,96 @@ mod tests {
     use super::*;
     use crate::backend::wasm_cpu::symbolic_prefix_orders::SymbolicPrefixOrders;
     use clearra_rules::kicks::KickTableProfileId;
+
+    #[test]
+    fn sparse_original_board_matches_every_clear_frame_and_missing_column() {
+        // A hole in the tenth column leaves the lower nine bits set.
+        // A hole in any other column leaves the tenth bit set.
+        for deleted in 0..64_u16 {
+            for hole in 0..10 {
+                let mut board = 0_u64;
+                let mut physical = 0_u64;
+                for row in (0..6).rev() {
+                    let mut cells = 0x3ff_u64;
+                    if deleted & (1 << row) == 0 {
+                        cells ^= 1 << ((hole + row) % 10);
+                        physical = (physical << 10) | cells;
+                    }
+                    board = (board << 10) | cells;
+                }
+                assert_eq!(full_rows_10(board), deleted);
+                assert_eq!(compact_board(board, deleted, 10), physical);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_gap_blocks_match_every_unplaced_skeleton_and_clear_frame() {
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 6, 0, (1_u64 << 60) - 1)
+                .unwrap();
+        for id in 0..catalog.skeleton_count() as u32 {
+            let candidate = GeometryCandidate::from_rows(&catalog, 0, &[id]).unwrap();
+            let gaps = GapBlocks::new(&catalog, &candidate);
+            for deleted in 0..64_u16 {
+                if deleted & catalog.skeleton_occupied_rows(id) == 0 {
+                    assert_eq!(
+                        gaps.blocked(deleted) == 0,
+                        catalog.instantiations(id, deleted).next().is_some(),
+                        "row={id}, deleted={deleted}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_o_slide_and_closed_pocket_match_ordered_reverse() {
+        let required = 3 | (3 << 10);
+        // At x=0 the roof blocks a direct drop. An O can slide from
+        // x=1 at floor height until the cell at x=2 also becomes occupied.
+        for (initial, expected) in [(1 << 20, true), ((1 << 20) | 4, false)] {
+            let catalog =
+                GeometryCatalog::compile_for_required_cells_on_dimensions(10, 3, initial, required)
+                    .unwrap();
+            let id = catalog.skeleton_id(PieceKind::O, required).unwrap();
+            let candidate = GeometryCandidate::from_rows(&catalog, 0, &[id]).unwrap();
+            let geometry = CandidateGeometry::for_symbolic_prefix_completion(
+                &catalog,
+                &candidate,
+                initial | required,
+            )
+            .unwrap();
+            let mut workspace = ReachabilityWorkspace::default();
+            workspace.configure_kick_profile(KickTableProfileId::Jstris180, false);
+            let control = ExecutionControl::default();
+            let mut work = SymbolicPrefixWork::default();
+            let exists = has_order(
+                &catalog,
+                &candidate,
+                &geometry,
+                None,
+                &mut workspace,
+                &control,
+                &mut work,
+            )
+            .unwrap();
+            assert_eq!(exists, expected);
+            assert_eq!(work.target_operations, 1);
+            let locks = super::super::target_locks(&catalog, id, 0).unwrap();
+            let reference = workspace
+                .compile_prefix_target_board(
+                    &catalog,
+                    PieceKind::O,
+                    initial,
+                    &locks,
+                    &control,
+                    &mut work.pose,
+                )
+                .unwrap();
+            assert_eq!(reference, Some(exists));
+        }
+    }
 
     #[test]
     fn sparse_dependency_matches_packed_language_with_a_late_t_kick() {

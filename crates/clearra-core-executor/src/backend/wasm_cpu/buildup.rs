@@ -1858,6 +1858,14 @@ impl BuildUpWorkspace {
 
         match problem.output_policy() {
             SearchOutputPolicy::Summary => true,
+            // Archiving requests a Boolean answer for every remaining
+            // candidate even after the original queue union is complete.
+            #[cfg(all(
+                feature = "local-search-ab",
+                feature = "parallel",
+                not(target_family = "wasm")
+            ))]
+            SearchOutputPolicy::CoverageSummary => super::parallel_worker::archive::enabled(),
             // Imported profiles can suppress replay generation even for a
             // representative. Keep the original ordinal in that case.
             SearchOutputPolicy::Trace => {

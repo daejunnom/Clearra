@@ -11,7 +11,7 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_replay::{RotationRequest, ScoringLockEvidence};
-#[cfg(any(test, feature = "local-search-ab"))]
+#[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
 use clearra_rules::kicks::normalized_kick_delta;
 #[cfg(test)]
 use clearra_rules::kicks::KickTableProfile;
@@ -40,7 +40,7 @@ mod no_entry_components;
 #[path = "reachability_reverse_dependency.rs"]
 mod reverse_dependency;
 
-#[cfg(any(test, feature = "local-search-ab"))]
+#[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
 #[path = "monotone_reachability.rs"]
 mod monotone_reachability;
 #[path = "reachability_static_influence.rs"]
@@ -1978,6 +1978,42 @@ impl ReachabilityWorkspace {
         symbolic_target::compile_prefix_target::<true>(
             template, occupied, lanes, locks, control, work, scratch,
         )
+    }
+
+    /// The sparse Boolean relation has already grounded this O target.
+    /// Its realizations share one footprint. Only the verified built-in
+    /// profiles where every O rotation preserves that footprint can
+    /// replace the ordered reverse search with horizontal row closure.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn sparse_o_entry(
+        &self,
+        catalog: &GeometryCatalog,
+        board: u64,
+        lock: &InstantiatedRealization,
+    ) -> Option<bool> {
+        if self.has_local_import() {
+            return None;
+        }
+        #[cfg(feature = "local-search-ab")]
+        {
+            static ENABLED: OnceLock<bool> = OnceLock::new();
+            if !*ENABLED
+                .get_or_init(|| std::env::var("CLEARRA_AB_MONOTONE_O").as_deref() != Ok("0"))
+            {
+                return None;
+            }
+        }
+        let capability =
+            monotone_reachability::MonotoneOCapability::for_profile(self.kick_profile_id)?;
+        let result = capability.lock_reachable(
+            catalog.width(),
+            catalog.height(),
+            board,
+            lock.rotation,
+            lock.x,
+            lock.lock_y,
+        )?;
+        Some(result.reachable)
     }
 
     /// One obstructed target under the same guard as the packed query.

@@ -22,11 +22,26 @@ const CANCEL_INTERVAL: usize = 64;
 // A sparse membership query already has one compact board. Keep the
 // reverse traversal and its kick priority identical for both layouts.
 pub(super) trait Occupancy {
+    const SINGLE: bool = false;
+    fn vertical_shadow(&self, _width: u8) -> u64 {
+        0
+    }
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool;
     fn free_lanes(&self, cells: u64, lanes: u64, work: &mut PrefixPoseWork) -> u64;
 }
 
 impl Occupancy for u64 {
+    const SINGLE: bool = true;
+
+    fn vertical_shadow(&self, width: u8) -> u64 {
+        // Valid compact targets have at most six rows. Project each
+        // occupied cell onto every lower cell of its column once.
+        let mut shadow = *self;
+        for shift in [width, 2 * width, 4 * width] {
+            shadow |= shadow >> shift;
+        }
+        shadow
+    }
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool {
         work.plane_validation_terms += 1;
         lanes == 1 && *self >> area == 0
@@ -73,7 +88,9 @@ struct Pose {
 /// Worker-owned storage. No board, rule, or result is reused between queries.
 #[derive(Default)]
 pub(super) struct ReverseScratch {
-    computed_free: Vec<u64>,
+    // Lanes cache free masks. For one board the collision test itself
+    // is cheaper and the same bitmap records only visited poses.
+    pose_bits: Vec<u64>,
     poses: Vec<Pose>,
     queue: VecDeque<u16>,
 }
@@ -93,7 +110,7 @@ impl ReverseScratch {
     pub(super) fn retained_bytes(&self) -> usize {
         self.poses.capacity() * core::mem::size_of::<Pose>()
             + self.queue.capacity() * core::mem::size_of::<u16>()
-            + self.computed_free.capacity() * core::mem::size_of::<u64>()
+            + self.pose_bits.capacity() * core::mem::size_of::<u64>()
     }
 
     fn start<'a, B: Occupancy>(
@@ -101,20 +118,21 @@ impl ReverseScratch {
         occupied: &'a B,
         lanes: u64,
         state_count: usize,
+        width: u8,
         work: &mut PrefixPoseWork,
     ) -> Option<ReverseRelation<'a, B>> {
         // A witnessed, refused, or cancelled query may have left queued
         // states. Reset its entire frontier and visibility before reuse.
         self.queue.clear();
         let word_count = state_count.div_ceil(WORD_BITS);
-        if word_count > self.computed_free.len() {
-            self.computed_free
-                .try_reserve_exact(word_count - self.computed_free.len())
+        if word_count > self.pose_bits.len() {
+            self.pose_bits
+                .try_reserve_exact(word_count - self.pose_bits.len())
                 .ok()?;
-            self.computed_free.resize(word_count, 0);
+            self.pose_bits.resize(word_count, 0);
         }
-        self.computed_free.fill(0);
-        if state_count > self.poses.len() {
+        self.pose_bits.fill(0);
+        if !B::SINGLE && state_count > self.poses.len() {
             self.poses
                 .try_reserve_exact(state_count - self.poses.len())
                 .ok()?;
@@ -129,6 +147,7 @@ impl ReverseScratch {
         );
         Some(ReverseRelation {
             scratch: self,
+            shadow: occupied.vertical_shadow(width),
             occupied,
             lanes,
         })
@@ -137,18 +156,38 @@ impl ReverseScratch {
 
 struct ReverseRelation<'a, B> {
     scratch: &'a mut ReverseScratch,
+    shadow: u64,
     occupied: &'a B,
     lanes: u64,
 }
 
 impl<B: Occupancy> ReverseRelation<'_, B> {
+    #[inline]
+    fn visited(&self, index: usize) -> u64 {
+        if B::SINGLE {
+            (self.scratch.pose_bits[index / WORD_BITS] >> (index % WORD_BITS)) & 1
+        } else {
+            self.scratch.poses[index].visited
+        }
+    }
+
+    #[inline]
     fn free(
         &mut self,
         template: &ReachabilityTemplate,
         index: usize,
         work: &mut PrefixPoseWork,
     ) -> u64 {
-        let known = &mut self.scratch.computed_free[index / WORD_BITS];
+        if B::SINGLE {
+            let cells = template.state_masks[index];
+            work.pose_domains += 1;
+            return if cells == INVALID_STATE_MASK {
+                0
+            } else {
+                self.occupied.free_lanes(cells, 1, work)
+            };
+        }
+        let known = &mut self.scratch.pose_bits[index / WORD_BITS];
         let bit = 1_u64 << (index % WORD_BITS);
         if *known & bit == 0 {
             let cells = template.state_masks[index];
@@ -169,10 +208,21 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
     }
 
     fn enqueue(&mut self, index: usize, lanes: u64, priority: bool) {
+        if B::SINGLE {
+            if lanes != 0 && self.visited(index) == 0 {
+                self.scratch.pose_bits[index / WORD_BITS] |= 1_u64 << (index % WORD_BITS);
+                if priority {
+                    self.scratch.queue.push_front(index as u16);
+                } else {
+                    self.scratch.queue.push_back(index as u16);
+                }
+            }
+            return;
+        }
         // Every seed, translation and rotation computes the source's free
         // lanes first, so it cannot enqueue a pose with stale visitation.
         debug_assert_ne!(
-            self.scratch.computed_free[index / WORD_BITS] & (1_u64 << (index % WORD_BITS)),
+            self.scratch.pose_bits[index / WORD_BITS] & (1_u64 << (index % WORD_BITS)),
             0
         );
         let pose = &mut self.scratch.poses[index];
@@ -208,13 +258,21 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
             self.enqueue(index, lanes, false);
             return 0;
         }
-        let unseen = lanes & !self.scratch.poses[index].visited;
+        let unseen = lanes & !self.visited(index);
         if unseen == 0 {
             return 0;
         }
         let mut vertical = unseen;
         let mut pose = index;
-        while vertical != 0 && !template.is_sky_seed(pose) {
+        // Every valid pose has the same horizontal footprint as its
+        // vertical translations. The compact template admits every pose
+        // above the field as a sky seed. Keep blocked poses in the queue
+        // so every intermediate-height slide and kick remains reachable.
+        if B::SINGLE {
+            work.translation_terms += 1;
+            vertical = u64::from(template.state_masks[index] & self.shadow == 0);
+        }
+        while !B::SINGLE && vertical != 0 && !template.is_sky_seed(pose) {
             // Translation slot zero reverses an ordinary downward step.
             let next = template.reverse_translation_sources[pose][0];
             if next == INVALID_STATE_INDEX {
@@ -234,7 +292,7 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
             // existing pose. Airborne predecessors stay in the same search.
             let priority = GROUND_FIRST
                 && !self.scratch.queue.is_empty()
-                && self.scratch.poses[index].pending == 0
+                && (B::SINGLE || self.scratch.poses[index].pending == 0)
                 && {
                     let down = template.translation_targets[index][0];
                     if down == INVALID_STATE_INDEX {
@@ -251,7 +309,11 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
 
     fn pop(&mut self) -> Option<(usize, u64)> {
         let current = usize::from(self.scratch.queue.pop_front()?);
-        let pending = core::mem::take(&mut self.scratch.poses[current].pending);
+        let pending = if B::SINGLE {
+            1
+        } else {
+            core::mem::take(&mut self.scratch.poses[current].pending)
+        };
         Some((current, pending))
     }
 }
@@ -369,7 +431,8 @@ fn reverse_target<const SONIC: bool, const GROUND_FIRST: bool, const BLOCKED: bo
         debug_assert_eq!(clear, 0, "unobstructed lane in blocked target batch");
     }
     work.lane_boards += u64::from(lanes.count_ones());
-    let Some(mut relation) = scratch.start(occupied, lanes, state_count, work) else {
+    let Some(mut relation) = scratch.start(occupied, lanes, state_count, template.width, work)
+    else {
         check()?;
         return Ok(None);
     };
@@ -484,9 +547,8 @@ fn reverse_target<const SONIC: bool, const GROUND_FIRST: bool, const BLOCKED: bo
             let source = usize::from(rotation.source);
             // Each visited source already has a path to this operation
             // on that lane. Its kick priority cannot add a new path here.
-            let mut added = delta
-                & relation.free(template, source, work)
-                & !relation.scratch.poses[source].visited;
+            let mut added =
+                delta & relation.free(template, source, work) & !relation.visited(source);
             if added == 0 {
                 continue;
             }
@@ -660,6 +722,74 @@ mod tests {
             }
         }
         assert!(observed_witness && observed_miss && observed_realization_union);
+    }
+
+    #[test]
+    fn single_board_matches_forward_locks_across_six_rows_with_mixed_scratch() {
+        // Reuse one scratch across both representations and shapes.
+        // The board words include low roofs, overhangs and open sky.
+        let boards = [
+            (0, 0x0030_0000_4002_u64),
+            (8, 0x0400_00f8_0240_0d80),
+            (63, 0x05ff_0002_0048_0020),
+        ];
+        let (occupied, lanes) = planes(&boards);
+        let control = ExecutionControl::default();
+        let mut scratch = ReverseScratch::default();
+        let profile = KickTableProfileId::Jstris180;
+        for piece in PieceKind::STANDARD_TETROMINOES {
+            let template = ReachabilityTemplate::compile(10, 6, piece, profile);
+            let reference = boards.map(|(lane, board)| {
+                (
+                    lane,
+                    board,
+                    reachability_reference::reference_spawn_lock_anchors(
+                        10, 6, board, piece, profile,
+                    )
+                    .unwrap(),
+                )
+            });
+            for (index, &mask) in template.state_masks.iter().enumerate() {
+                if mask.count_ones() != 4 {
+                    continue;
+                }
+                let state = super::super::state_from_index(10, template.ceiling, index);
+                let lock = InstantiatedRealization {
+                    lock_mask: mask,
+                    rotation: state.rotation,
+                    x: state.x,
+                    lock_y: state.y,
+                };
+                let packed = compile_prefix_target::<false>(
+                    &template,
+                    &occupied,
+                    lanes,
+                    &[lock],
+                    &control,
+                    &mut PrefixPoseWork::default(),
+                    &mut scratch,
+                )
+                .unwrap()
+                .unwrap();
+                for (lane, board, anchors) in reference {
+                    let expected = (anchors[state.rotation.quarter_turns() as usize]
+                        >> (state.y * 10 + state.x))
+                        & 1;
+                    let single = compile_prefix_target::<false>(
+                        &template,
+                        &board,
+                        1,
+                        &[lock],
+                        &control,
+                        &mut PrefixPoseWork::default(),
+                        &mut scratch,
+                    )
+                    .unwrap();
+                    assert_eq!((packed >> lane) & 1, expected);
+                    assert_eq!(single, Some(expected), "{piece:?} {lock:?} {board:#x}");
+                }
+            }
+        }
     }
 
     #[test]
