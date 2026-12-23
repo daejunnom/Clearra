@@ -43,6 +43,7 @@ pub(super) struct WorkerStorage {
     pub other_buildup_bytes: usize,
     pub evaluator_bytes: usize,
     pub solution_identity_bytes: usize,
+    pub used_identity_bytes: usize,
     pub branch_and_digest_bytes: usize,
 }
 
@@ -57,6 +58,7 @@ impl WorkerStorage {
         self.other_buildup_bytes += other.other_buildup_bytes;
         self.evaluator_bytes += other.evaluator_bytes;
         self.solution_identity_bytes += other.solution_identity_bytes;
+        self.used_identity_bytes += other.used_identity_bytes;
         self.branch_and_digest_bytes += other.branch_and_digest_bytes;
     }
 
@@ -71,6 +73,7 @@ impl WorkerStorage {
             "private_other_buildup_bytes": self.other_buildup_bytes,
             "private_evaluator_bytes": self.evaluator_bytes,
             "returned_or_pending_solution_identities_bytes": self.solution_identity_bytes,
+            "used_solution_identity_payload_subset_bytes": self.used_identity_bytes,
             "returned_or_pending_branch_slots_and_digest_bytes": self.branch_and_digest_bytes,
         })
     }

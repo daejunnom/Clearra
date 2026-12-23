@@ -3,8 +3,8 @@ pub(super) const FAMILY_EMPTY: u32 = 1;
 
 const FAMILY_NODE_CHUNK_CAPACITY: usize = 4096;
 const FAMILY_INTERN_MIN_CAPACITY: usize = 4096;
-const FAMILY_INTERN_LOAD_NUMERATOR: usize = 7;
-const FAMILY_INTERN_LOAD_DENOMINATOR: usize = 10;
+const FAMILY_INTERN_LOAD_NUMERATOR: u64 = 7;
+const FAMILY_INTERN_LOAD_DENOMINATOR: u64 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -63,7 +63,6 @@ pub(super) struct GeometrySolutionFamily {
     chunks: Vec<Vec<StoredNode>>,
     node_count: u32,
     intern_slots: Vec<u32>,
-    intern_count: usize,
     interning_disabled: bool,
     retained_limit_bytes: Option<u128>,
     refused_retained_bytes: Option<u128>,
@@ -87,7 +86,6 @@ impl GeometrySolutionFamily {
             chunks: Vec::new(),
             node_count: 0,
             intern_slots,
-            intern_count: 0,
             interning_disabled,
             retained_limit_bytes: None,
             refused_retained_bytes: None,
@@ -268,7 +266,6 @@ impl GeometrySolutionFamily {
             chunks,
             node_count: self.node_count,
             intern_slots: Vec::new(),
-            intern_count: 0,
             interning_disabled: true,
             retained_limit_bytes: None,
             refused_retained_bytes: None,
@@ -297,30 +294,40 @@ impl GeometrySolutionFamily {
             return;
         }
         self.intern_slots.fill(FAMILY_INVALID);
-        self.intern_count = 0;
-        for reference in 2..self.node_count + 2 {
-            let Some(node) = self.stored(reference) else {
-                self.disable_interning();
-                return;
-            };
-            self.insert_interned(reference, node_hash(node));
-        }
+        self.index_nodes();
     }
 
     fn intern(&mut self, node: StoredNode) -> Option<u32> {
+        if self.interning_disabled {
+            return self.push_node(node);
+        }
         let hash = node_hash(node);
-        if !self.interning_disabled {
-            if let Some(reference) = self.find_interned(node, hash) {
+        let mask = self.intern_slots.len() - 1;
+        let tag = intern_tag(hash, mask);
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry = self.intern_slots[slot];
+            if entry == FAMILY_INVALID {
+                break;
+            }
+            // Only a matching tag warrants loading a distant DAG chunk.
+            // Interning always requires equality of both operands and kind.
+            let reference = entry & mask as u32;
+            if entry & !(mask as u32) == tag && self.stored(reference) == Some(node) {
                 return Some(reference);
             }
+            slot = (slot + 1) & mask;
         }
 
         let reference = self.push_node(node)?;
-        if !self.interning_disabled {
-            self.ensure_intern_capacity();
-            if !self.interning_disabled {
-                self.insert_interned(reference, hash);
-            }
+        if u64::from(self.node_count) * FAMILY_INTERN_LOAD_DENOMINATOR
+            >= self.intern_slots.len() as u64 * FAMILY_INTERN_LOAD_NUMERATOR
+        {
+            // The new node is already in the arena. Growth indexes it too.
+            self.grow_index();
+        } else {
+            debug_assert_eq!(reference & !(mask as u32), 0);
+            self.intern_slots[slot] = reference | tag;
         }
         Some(reference)
     }
@@ -404,31 +411,7 @@ impl GeometrySolutionFamily {
         Some(reference)
     }
 
-    fn find_interned(&self, node: StoredNode, hash: u64) -> Option<u32> {
-        if self.intern_slots.is_empty() {
-            return None;
-        }
-        let mask = self.intern_slots.len() - 1;
-        let mut slot = hash as usize & mask;
-        for _ in 0..self.intern_slots.len() {
-            let reference = self.intern_slots[slot];
-            if reference == FAMILY_INVALID {
-                return None;
-            }
-            if self.stored(reference) == Some(node) {
-                return Some(reference);
-            }
-            slot = (slot + 1) & mask;
-        }
-        None
-    }
-
-    fn ensure_intern_capacity(&mut self) {
-        if (self.intern_count + 1) * FAMILY_INTERN_LOAD_DENOMINATOR
-            < self.intern_slots.len() * FAMILY_INTERN_LOAD_NUMERATOR
-        {
-            return;
-        }
+    fn grow_index(&mut self) {
         let Some(next_capacity) = self.intern_slots.len().checked_mul(2) else {
             self.disable_interning();
             return;
@@ -464,38 +447,37 @@ impl GeometrySolutionFamily {
             return;
         }
         replacement.resize(next_capacity, FAMILY_INVALID);
-        let old = core::mem::replace(&mut self.intern_slots, replacement);
-        self.intern_count = 0;
-        for reference in old
-            .into_iter()
-            .filter(|reference| *reference != FAMILY_INVALID)
-        {
-            let Some(node) = self.stored(reference) else {
-                self.disable_interning();
-                return;
-            };
-            self.insert_interned(reference, node_hash(node));
-        }
+        self.intern_slots = replacement;
+        self.index_nodes();
     }
 
-    fn insert_interned(&mut self, reference: u32, hash: u64) {
+    // Every node is indexed exactly once while interning remains enabled.
+    // Scan the contiguous arena in reference order on growth or rewind.
+    fn index_nodes(&mut self) {
         let mask = self.intern_slots.len() - 1;
-        let mut slot = hash as usize & mask;
-        loop {
-            if self.intern_slots[slot] == FAMILY_INVALID {
-                self.intern_slots[slot] = reference;
-                self.intern_count += 1;
-                return;
+        for (index, &node) in self.chunks.iter().flatten().enumerate() {
+            let hash = node_hash(node);
+            let mut slot = hash as usize & mask;
+            while self.intern_slots[slot] != FAMILY_INVALID {
+                slot = (slot + 1) & mask;
             }
-            slot = (slot + 1) & mask;
+            let reference = index as u32 + 2;
+            debug_assert_eq!(reference & !(mask as u32), 0);
+            self.intern_slots[slot] = reference | intern_tag(hash, mask);
         }
     }
 
     pub(super) fn disable_interning(&mut self) {
         self.intern_slots = Vec::new();
-        self.intern_count = 0;
         self.interning_disabled = true;
     }
+}
+
+// The index grows at 70% occupancy and starts with 4096 slots. Even with
+// both reserved IDs the largest reference fits below the power-of-two
+// capacity. Larger tables naturally use fewer tag bits, down to zero.
+fn intern_tag(hash: u64, mask: usize) -> u32 {
+    (hash >> 32) as u32 & !(mask as u32)
 }
 
 fn node_hash(node: StoredNode) -> u64 {
@@ -514,6 +496,31 @@ fn node_hash(node: StoredNode) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID};
+
+    #[test]
+    fn intern_growth_and_rewind_preserve_references_across_chunk_boundaries() {
+        let mut family = GeometrySolutionFamily::new();
+        let first_slots = family.intern_slots.len();
+        let end = super::FAMILY_NODE_CHUNK_CAPACITY as u32 + 3;
+        for row in 0..end {
+            assert_eq!(family.append(row, FAMILY_EMPTY), Some(row + 2));
+        }
+        let checkpoint = family.checkpoint();
+        for row in end..2 * end {
+            assert_eq!(family.append(row, FAMILY_EMPTY), Some(row + 2));
+        }
+        assert!(family.intern_slots.len() > first_slots);
+        for row in (0..2 * end).rev() {
+            assert_eq!(family.append(row, FAMILY_EMPTY), Some(row + 2));
+        }
+        family.rewind(checkpoint);
+        for row in 0..end {
+            assert_eq!(family.append(row, FAMILY_EMPTY), Some(row + 2));
+        }
+        // Reuse the first discarded ID for a different node.
+        assert_eq!(family.append(u32::MAX, FAMILY_EMPTY), Some(end + 2));
+        assert_eq!(family.append(end, FAMILY_EMPTY), Some(end + 3));
+    }
 
     #[test]
     fn family_root_count_preserves_append_union_and_product_multiplicity() {

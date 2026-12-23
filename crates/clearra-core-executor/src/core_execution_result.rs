@@ -171,6 +171,100 @@ impl PartialEq for ResultCoverage {
 }
 impl Eq for ResultCoverage {}
 
+// The complete CTK1 dictionary remains part of ordinary PC outputs. Keep
+// its numeric identities in catalog order codes until a slice is requested.
+// This is independent of pc.tiling publication and its admission evidence.
+#[derive(Clone, Debug)]
+enum ResultIdentities {
+    Owned(Vec<StandardBoard64TilingIdentity>),
+    #[cfg(feature = "parallel")]
+    Packed(Arc<PackedPcIdentities>),
+}
+
+#[cfg(feature = "parallel")]
+#[derive(Debug)]
+struct PackedPcIdentities {
+    rows: Arc<TilingSolutionPageStore>,
+    slice: std::sync::OnceLock<Vec<StandardBoard64TilingIdentity>>,
+}
+
+impl Default for ResultIdentities {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl ResultIdentities {
+    fn as_slice(&self) -> &[StandardBoard64TilingIdentity] {
+        match self {
+            Self::Owned(ids) => ids,
+            #[cfg(feature = "parallel")]
+            Self::Packed(p) => p.slice.get_or_init(|| {
+                // All rows have already been read and validated by key generation.
+                p.rows
+                    .page_identities(0, p.rows.len())
+                    .expect("validated PC identity storage")
+            }),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(ids) => ids.len(),
+            #[cfg(feature = "parallel")]
+            Self::Packed(p) => p.rows.len(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(ids) => ids.capacity(),
+            #[cfg(feature = "parallel")]
+            Self::Packed(p) => p.slice.get().map_or(0, Vec::capacity),
+        }
+    }
+
+    fn checked_bytes(&self) -> Option<u128> {
+        let bytes = (self.capacity() as u128)
+            .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)?;
+        #[cfg(feature = "parallel")]
+        if let Self::Packed(p) = self {
+            return bytes
+                .checked_add(core::mem::size_of::<PackedPcIdentities>() as u128)?
+                .checked_add(p.rows.checked_owned_graph_retained_bytes()?);
+        }
+        Some(bytes)
+    }
+}
+
+impl PartialEq for ResultIdentities {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Owned(a), Self::Owned(b)) => a == b,
+            #[cfg(feature = "parallel")]
+            (Self::Packed(a), Self::Packed(b)) => {
+                Arc::ptr_eq(a, b)
+                    || a.rows == b.rows
+                    || (a.rows.len() == b.rows.len()
+                        && (0..a.rows.len()).all(|i| {
+                            a.rows
+                                .identity_at(i)
+                                .is_ok_and(|id| b.rows.identity_at(i) == Ok(id))
+                        }))
+            }
+            #[cfg(feature = "parallel")]
+            (Self::Owned(ids), Self::Packed(p)) | (Self::Packed(p), Self::Owned(ids)) => {
+                ids.len() == p.rows.len()
+                    && ids
+                        .iter()
+                        .enumerate()
+                        .all(|(i, id)| p.rows.identity_at(i) == Ok(*id))
+            }
+        }
+    }
+}
+impl Eq for ResultIdentities {}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CoreExecutionResult {
     fields: Vec<(String, String)>,
@@ -181,7 +275,7 @@ pub struct CoreExecutionResult {
     postprocess_pattern_weights: Vec<String>,
     packing_candidate_keys: Vec<String>,
     normalized_solution_keys: Vec<String>,
-    normalized_solution_identities: Vec<StandardBoard64TilingIdentity>,
+    normalized_solution_identities: ResultIdentities,
     representative_solution_identity: Option<StandardBoard64TilingIdentity>,
     coverage_pattern_words: ResultCoverage,
     pc_chance_coverage_evidence: Option<PcChanceCoverageEvidence>,
@@ -279,7 +373,7 @@ impl CoreExecutionResult {
             postprocess_pattern_weights: Vec::new(),
             packing_candidate_keys: Vec::new(),
             normalized_solution_keys: Vec::new(),
-            normalized_solution_identities: Vec::new(),
+            normalized_solution_identities: ResultIdentities::default(),
             representative_solution_identity: None,
             coverage_pattern_words: ResultCoverage::default(),
             pc_chance_coverage_evidence: None,
@@ -390,7 +484,18 @@ impl CoreExecutionResult {
         mut self,
         identities: Vec<StandardBoard64TilingIdentity>,
     ) -> Self {
-        self.normalized_solution_identities = identities;
+        self.normalized_solution_identities = ResultIdentities::Owned(identities);
+        self
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn with_packed_pc_identities(mut self, rows: Arc<TilingSolutionPageStore>) -> Self {
+        debug_assert_eq!(rows.len(), self.normalized_solution_keys.len());
+        self.normalized_solution_identities =
+            ResultIdentities::Packed(Arc::new(PackedPcIdentities {
+                rows,
+                slice: Default::default(),
+            }));
         self
     }
 
@@ -721,7 +826,7 @@ impl CoreExecutionResult {
         self.postprocess_pattern_weights = Vec::new();
         self.packing_candidate_keys = Vec::new();
         self.normalized_solution_keys = Vec::new();
-        self.normalized_solution_identities = Vec::new();
+        self.normalized_solution_identities = ResultIdentities::default();
         self.representative_solution_identity = None;
         self.pc_chance_coverage_evidence = None;
         self.distributed_pc_chance_coverage_rows = None;
@@ -1335,10 +1440,7 @@ impl CoreExecutionResult {
         bytes = bytes.checked_add(checked_string_vec_storage_bytes(
             &self.normalized_solution_keys,
         )?)?;
-        bytes = bytes.checked_add(
-            (self.normalized_solution_identities.capacity() as u128)
-                .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)?,
-        )?;
+        bytes = bytes.checked_add(self.normalized_solution_identities.checked_bytes()?)?;
         bytes = bytes.checked_add(self.coverage_pattern_words.checked_bytes()?)?;
         if let Some(evidence) = &self.pc_chance_coverage_evidence {
             bytes = bytes.checked_add(evidence.checked_non_pattern_storage_retained_bytes()?)?;
@@ -1728,8 +1830,44 @@ impl CoreExecutionResult {
         self.solution_set_audit_report.as_ref()
     }
 
+    /// Returns a contiguous slice for compatibility. The first call on a
+    /// packed native PC result expands and retains all identities. Prefer
+    /// for_each_normalized_identity or normalized_identity_count for reads
+    /// that do not require the entire slice.
     pub fn normalized_solution_identities(&self) -> &[StandardBoard64TilingIdentity] {
-        &self.normalized_solution_identities
+        self.normalized_solution_identities.as_slice()
+    }
+
+    /// Visits a bounded range in exactly the same order as the full slice.
+    /// Does not expand the full identity array, even on the first call.
+    pub fn for_each_normalized_identity(
+        &self,
+        offset: usize,
+        limit: usize,
+        mut visit: impl FnMut(StandardBoard64TilingIdentity),
+    ) -> Result<(), &'static str> {
+        match &self.normalized_solution_identities {
+            ResultIdentities::Owned(ids) => {
+                for id in ids.iter().skip(offset).take(limit) {
+                    visit(*id);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "parallel")]
+            ResultIdentities::Packed(p) => p.rows.for_each_page_identity(offset, limit, visit),
+        }
+    }
+
+    pub fn normalized_identity_count(&self) -> usize {
+        self.normalized_solution_identities.len()
+    }
+
+    /// Keep a shared interval or sparse set compact when reading coverage.
+    pub fn shared_coverage(&self) -> Option<&PatternBitSet> {
+        match &self.coverage_pattern_words {
+            ResultCoverage::Shared(bits) => Some(bits),
+            ResultCoverage::Words(_) => None,
+        }
     }
 
     pub fn representative_solution_identity(&self) -> Option<StandardBoard64TilingIdentity> {
@@ -2032,6 +2170,35 @@ mod tests {
                 .pc_score_distributed_merge_evidence(),
             None
         );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn packed_pc_rows_keep_piece_order_and_compare_without_materializing() {
+        use crate::tiling_solution_store::pack_tiling_row_ids;
+        let catalog = vec![
+            PiecePlacementMask::new(PieceKind::I, 0xf00),
+            PiecePlacementMask::new(PieceKind::O, 0xf),
+            PiecePlacementMask::new(PieceKind::J, 0xf0),
+        ];
+        let solution = |a: usize, b: usize| {
+            StandardBoard64TilingIdentity::from_placements(0, [catalog[a], catalog[b]]).unwrap()
+        };
+        let expected = vec![solution(0, 2), solution(1, 2)];
+        let oj = pack_tiling_row_ids(&[1, 2]).unwrap();
+        let ij = pack_tiling_row_ids(&[0, 2]).unwrap();
+        let store = TilingSolutionPageStore::new(0, catalog, vec![oj, ij, oj]).unwrap();
+        let keys = store.page_keys(0, usize::MAX).unwrap();
+        let eager = CoreExecutionResult::default().with_normalized_solution_keys(keys);
+        let packed = eager.clone().with_packed_pc_identities(Arc::new(store));
+        let before = packed.checked_resource_retained_bytes().unwrap();
+        assert_eq!(
+            packed,
+            eager.with_normalized_solution_identities(expected.clone())
+        );
+        assert_eq!(packed.checked_resource_retained_bytes(), Some(before));
+        assert_eq!(packed.normalized_solution_identities(), expected);
+        assert!(packed.checked_resource_retained_bytes().unwrap() > before);
     }
 
     fn synthetic_pageable_pc_tiling_result() -> CoreExecutionResult {

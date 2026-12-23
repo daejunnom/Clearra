@@ -283,11 +283,19 @@ fn decorate_percent_result(
         .piece_source()
         .materialized_universe()
         .ok_or("percent_pattern_universe_unavailable")?;
-    let coverage = PatternBitSet::from_words(
-        universe.pattern_count(),
-        result.coverage_pattern_words().to_vec(),
-    )
-    .map_err(|_| "percent_coverage_pattern_words_invalid")?;
+    let owned;
+    let coverage = match result.shared_coverage() {
+        Some(bits) if bits.pattern_count() == universe.pattern_count() => bits,
+        Some(_) => return Err("percent_coverage_pattern_words_invalid"),
+        None => {
+            owned = PatternBitSet::from_words(
+                universe.pattern_count(),
+                result.coverage_pattern_words().to_vec(),
+            )
+            .map_err(|_| "percent_coverage_pattern_words_invalid")?;
+            &owned
+        }
+    };
     let failed_pattern_count = universe
         .pattern_count()
         .saturating_sub(coverage.count_ones() as usize);

@@ -424,6 +424,61 @@ impl SymbolicPrefixOrders {
     }
 
     #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn certified_sparse_membership(
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+        profile: KickTableProfileId,
+        control: &ExecutionControl,
+        workspace: &mut ReachabilityWorkspace,
+        work: &mut SymbolicPrefixWork,
+        constraint: SourcePrefixConstraint,
+    ) -> Result<Option<bool>, SymbolicPrefixRefusal> {
+        if candidate.row_ids().len() <= MAX_OPERATIONS || constraint.inventory.is_none() {
+            return Ok(None);
+        }
+        #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+        {
+            static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DISABLED
+                .get_or_init(|| std::env::var("CLEARRA_AB_LAZY_MEMBERSHIP").as_deref() == Ok("0"))
+            {
+                return Ok(None);
+            }
+        }
+        if control.is_cancelled() {
+            return Err(SymbolicPrefixRefusal::Cancelled);
+        }
+        if !workspace.has_local_import() && builtin_kick_profile(profile).is_none() {
+            return Err(SymbolicPrefixRefusal::Unsupported);
+        }
+        let geometry = CandidateGeometry::for_symbolic_prefix_completion(catalog, candidate, 0)
+            .ok_or(SymbolicPrefixRefusal::Unsupported)?;
+        // Every edge below is checked with this same inventory. Only the
+        // complete original source can turn a single path into membership.
+        if !constraint
+            .certifies_every_word(geometry.pieces().len(), geometry.pieces().iter().copied())
+        {
+            return Ok(None);
+        }
+        workspace.configure_kick_profile(profile, false);
+        let span = SearchStageSpan::begin(ExecutorSearchStage::WasmLazyMembership);
+        let exists = sparse::has_order(
+            catalog,
+            candidate,
+            &geometry,
+            constraint.inventory,
+            workspace,
+            control,
+            work,
+        )?;
+        span.finish(u64::from(exists));
+        if control.is_cancelled() {
+            return Err(SymbolicPrefixRefusal::Cancelled);
+        }
+        Ok(Some(exists))
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_product_completion_with_source(
         catalog: &GeometryCatalog,

@@ -99,6 +99,124 @@ impl Frame {
     }
 }
 
+/// The same edge relation as the bulk compiler, consumed existentially.
+/// A visited set that has failed all its successors stays dead regardless of
+/// the order used to reach it. No successful path, row or rank is retained.
+struct Membership<'a> {
+    catalog: &'a GeometryCatalog,
+    candidate: &'a GeometryCandidate,
+    geometry: &'a CandidateGeometry,
+    inventory: Option<Inventory>,
+    control: &'a ExecutionControl,
+    workspace: &'a mut ReachabilityWorkspace,
+    work: &'a mut SymbolicPrefixWork,
+    frames: Vec<Frame>,
+    slots: [u8; MAX_FRAMES],
+    dead: [u64; (1 << MAX_BOARD64_PIECES) / 64],
+    full: u16,
+}
+
+pub(super) fn has_order(
+    catalog: &GeometryCatalog,
+    candidate: &GeometryCandidate,
+    geometry: &CandidateGeometry,
+    inventory: Option<Inventory>,
+    workspace: &mut ReachabilityWorkspace,
+    control: &ExecutionControl,
+    work: &mut SymbolicPrefixWork,
+) -> Result<bool, SymbolicPrefixRefusal> {
+    Membership {
+        catalog,
+        candidate,
+        geometry,
+        inventory,
+        control,
+        workspace,
+        work,
+        frames: Vec::new(),
+        slots: [u8::MAX; MAX_FRAMES],
+        dead: [0; (1 << MAX_BOARD64_PIECES) / 64],
+        full: (1 << geometry.pieces().len()) - 1,
+    }
+    .visit(0)
+}
+
+impl Membership<'_> {
+    fn visit(&mut self, subset: u16) -> Result<bool, SymbolicPrefixRefusal> {
+        if subset == self.full {
+            return Ok(true);
+        }
+        if self.work.represented_prefixes.is_multiple_of(64) && self.control.is_cancelled() {
+            return Err(Cancelled);
+        }
+        self.work.represented_prefixes += 1;
+        let deleted = self.geometry.symbolic_deleted_rows(subset);
+        let slot = &mut self.slots[usize::from(deleted)];
+        if *slot == u8::MAX {
+            *slot = self.frames.len() as u8;
+            append(
+                &mut self.frames,
+                Frame::compile(
+                    self.catalog,
+                    self.candidate,
+                    self.geometry,
+                    deleted,
+                    self.work,
+                )?,
+            )?;
+        }
+        let (possible, unknown) =
+            self.frames[usize::from(*slot)].upper(subset, self.inventory.as_ref(), self.work);
+        // Free corridors already prove exact entry. For obstructed ones
+        // use the normal ordered kick solver with the actual occupancy.
+        // A dead successor needs neither a new pose query nor recursion.
+        for mut remaining in [possible & !unknown, unknown] {
+            while remaining != 0 {
+                let op = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let bit = 1_u16 << op;
+                let child = subset | bit;
+                if self.dead[usize::from(child >> 6)] & (1_u64 << (child & 63)) != 0 {
+                    continue;
+                }
+                if unknown & bit != 0 && !self.can_enter(subset, deleted, op)? {
+                    continue;
+                }
+                if self.visit(child)? {
+                    return Ok(true);
+                }
+            }
+        }
+        self.dead[usize::from(subset >> 6)] |= 1_u64 << (subset & 63);
+        Ok(false)
+    }
+
+    fn can_enter(
+        &mut self,
+        subset: u16,
+        deleted: u16,
+        op: usize,
+    ) -> Result<bool, SymbolicPrefixRefusal> {
+        let locks = super::target_locks(self.catalog, self.candidate.row_ids()[op], deleted)?;
+        let board = self.geometry.symbolic_physical_board(subset, deleted);
+        let occupied = occupancy_planes(board, &[], &[], 1, self.work);
+        self.work.target_operations += 1;
+        self.workspace
+            .compile_prefix_target_lanes_from_planes(
+                self.catalog,
+                self.geometry.pieces()[op],
+                &occupied,
+                1,
+                &locks,
+                self.control,
+                &mut self.work.pose,
+            )
+            .map_err(map_relation_error)?
+            .map(|lanes| lanes & 1 != 0)
+            .ok_or(RelationLimit)
+    }
+}
+
 struct Pending {
     unknown: u16,
     // Before reverse closure this identifies the clear frame. Afterwards
@@ -417,6 +535,19 @@ mod tests {
         .unwrap();
         assert!(sparse_work.upper_remaining_unknown_edges > 0);
         assert_ne!(sparse.allowed(0), 0);
+        let mut lazy = SymbolicPrefixWork::default();
+        assert!(has_order(
+            &catalog,
+            &candidate,
+            packed.geometry(),
+            None,
+            &mut workspace,
+            &control,
+            &mut lazy
+        )
+        .unwrap());
+        assert!(lazy.target_operations > 0, "the kick is required");
+
         for &prefix in &sparse.subsets {
             let packed_mask = packed
                 .live_operations_after(prefix)
@@ -434,6 +565,53 @@ mod tests {
                 .unwrap(),
             root,
         );
+    }
+
+    #[test]
+    fn lazy_membership_matches_sparse_completion_for_crossed_clear_dependencies() {
+        for (cells, expected) in [
+            ([3 | (3 << 10), (12 << 20) | (12 << 30)], true),
+            ([3 | (3 << 20), (12 << 10) | (12 << 30)], false),
+        ] {
+            let required = cells[0] | cells[1];
+            let catalog = GeometryCatalog::compile_for_required_cells_on_dimensions(
+                10,
+                4,
+                ((1_u64 << 40) - 1) & !required,
+                required,
+            )
+            .unwrap();
+            let rows = cells.map(|mask| catalog.skeleton_id(PieceKind::O, mask).unwrap());
+            let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
+            let geometry =
+                CandidateGeometry::for_symbolic_prefix_completion(&catalog, &candidate, 0).unwrap();
+            let control = ExecutionControl::default();
+            let mut workspace = ReachabilityWorkspace::default();
+            let mut work = SymbolicPrefixWork::default();
+            let exists = has_order(
+                &catalog,
+                &candidate,
+                &geometry,
+                None,
+                &mut workspace,
+                &control,
+                &mut work,
+            )
+            .unwrap();
+            let complete = SparseRelation::compile(
+                &catalog,
+                &candidate,
+                &geometry,
+                None,
+                &mut workspace,
+                &control,
+                &mut work,
+                0,
+            )
+            .unwrap();
+            assert_eq!(exists, expected);
+            assert_eq!(exists, complete.allowed(0) != 0);
+        }
     }
 
     #[test]
@@ -472,6 +650,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(orders.terminal_prefix(), 0x7fff);
+        let mut lazy = SymbolicPrefixWork::default();
+        assert!(has_order(
+            &catalog,
+            &candidate,
+            orders.geometry(),
+            None,
+            &mut ReachabilityWorkspace::default(),
+            &ExecutionControl::default(),
+            &mut lazy,
+        )
+        .unwrap());
+        assert!(lazy.represented_prefixes < work.represented_prefixes);
         let mut prefix = 0;
         for row in rows {
             let operation = candidate

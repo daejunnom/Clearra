@@ -476,12 +476,56 @@ impl WorkerMemoryComponents {
     }
 }
 
+// Keep the unused tail below 96 KiB per worker, even for millions of
+// solutions. Completed runs move to the coordinator without copying rows.
+const PACKED_RUN_ROWS: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct PackedWorkerRows {
+    pub runs: Vec<Vec<PackedTilingRows>>,
+    sealed_capacity: usize,
+}
+
+impl PackedWorkerRows {
+    fn push(&mut self, rows: PackedTilingRows) -> Result<(), std::collections::TryReserveError> {
+        if self
+            .runs
+            .last()
+            .is_none_or(|run| run.len() == PACKED_RUN_ROWS)
+        {
+            let mut next = Vec::new();
+            self.runs.try_reserve(1)?;
+            if let Some(full) = self.runs.last() {
+                next.try_reserve_exact(PACKED_RUN_ROWS)?;
+                self.sealed_capacity += full.capacity();
+            }
+            self.runs.push(next);
+        }
+        let run = self.runs.last_mut().expect("run opened above");
+        run.try_reserve(1)?;
+        run.push(rows);
+        Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.runs.capacity() * core::mem::size_of::<Vec<PackedTilingRows>>()
+            + (self.sealed_capacity + self.runs.last().map_or(0, Vec::capacity))
+                * core::mem::size_of::<PackedTilingRows>()
+    }
+
+    #[cfg(any(test, all(feature = "local-search-ab", target_os = "linux")))]
+    fn used_bytes(&self) -> usize {
+        (self.runs.len().saturating_sub(1) * PACKED_RUN_ROWS + self.runs.last().map_or(0, Vec::len))
+            * core::mem::size_of::<PackedTilingRows>()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorkerAggregate {
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
     // All workers use the same immutable catalog. Keep only its original
     // row numbers until the family and the private search arenas are gone.
-    pub packed_identities: Option<Vec<PackedTilingRows>>,
+    pub packed_identities: Option<PackedWorkerRows>,
     pub solution_coverage: BTreeMap<StandardBoard64TilingIdentity, PatternBitSet>,
     pub coverage_row_count: usize,
     pub pattern_verified_execution_count: usize,
@@ -513,9 +557,19 @@ pub(super) struct WorkerAggregate {
 impl WorkerAggregate {
     fn identity_bytes(&self) -> usize {
         self.buildable_identities.capacity() * core::mem::size_of::<StandardBoard64TilingIdentity>()
-            + self.packed_identities.as_ref().map_or(0, |v| {
-                v.capacity() * core::mem::size_of::<PackedTilingRows>()
-            })
+            + self
+                .packed_identities
+                .as_ref()
+                .map_or(0, PackedWorkerRows::retained_bytes)
+    }
+
+    #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
+    fn used_identity_bytes(&self) -> usize {
+        self.buildable_identities.len() * core::mem::size_of::<StandardBoard64TilingIdentity>()
+            + self
+                .packed_identities
+                .as_ref()
+                .map_or(0, PackedWorkerRows::used_bytes)
     }
 
     fn retain_candidate(
@@ -529,8 +583,7 @@ impl WorkerAggregate {
             // identity keeps its original representation and participates
             // in the same exact terminal sort and deduplication.
             if let Some(rows) = pack_tiling_row_ids(candidate.row_ids()) {
-                packed.try_reserve(1).map_err(unavailable)?;
-                packed.push(rows);
+                packed.push(rows).map_err(unavailable)?;
                 return Ok(());
             }
         }
@@ -888,7 +941,7 @@ fn run_branch_worker_inner(
     #[cfg(feature = "local-search-ab")]
     let pack = pack && std::env::var_os("CLEARRA_AB_NO_PACKED_WORKER_ROWS").is_none();
     let mut aggregate = WorkerAggregate {
-        packed_identities: pack.then(Vec::new),
+        packed_identities: pack.then(PackedWorkerRows::default),
         count_complete: true,
         ..WorkerAggregate::default()
     };
@@ -946,7 +999,12 @@ fn run_branch_worker_inner(
         }
     }
 
-    if problem.objective().kind() != ObjectiveKind::Tiling {
+    let publish_union = problem.objective().kind() != ObjectiveKind::Tiling;
+    // This flush only updates the global bitset. Candidate evidence and
+    // representative selection are owned separately by the aggregate.
+    #[cfg(feature = "placement-dependency-pc")]
+    let publish_union = publish_union && !workspace.coverage_only_complete(shared_coverage);
+    if publish_union {
         workspace.publish_worker_standard_bag_coverage(shared_coverage)?;
     }
     #[cfg(feature = "local-search-ab")]
@@ -1018,6 +1076,7 @@ fn run_branch_worker_inner(
             worker,
             super::parallel_memory_peak::WorkerStorage {
                 solution_identity_bytes: aggregate.worker_memory_components.solution_identity_bytes,
+                used_identity_bytes: aggregate.used_identity_bytes(),
                 branch_and_digest_bytes: branch_storage_bytes(&outcomes),
                 ..Default::default()
             },
@@ -1063,6 +1122,7 @@ fn worker_storage(
         other_buildup_bytes: buildup.other_bytes,
         evaluator_bytes: evaluator.retained_bytes(),
         solution_identity_bytes: aggregate.identity_bytes(),
+        used_identity_bytes: aggregate.used_identity_bytes(),
         branch_and_digest_bytes,
     }
 }
@@ -1115,6 +1175,11 @@ fn run_branch(
         super::uses_order_independent_pc_candidate_digest(problem),
     );
     let mut local_ordinal = 0usize;
+    // Keep worker progress separate from the original weight of a retired seed.
+    #[cfg(feature = "placement-dependency-pc")]
+    let mut covered_family_count = None;
+    #[cfg(not(feature = "placement-dependency-pc"))]
+    let covered_family_count = None;
     let mut truncated_reason = None;
     let retain_failed_queue_rows = problem
         .pc_chance_evidence_policy()
@@ -1131,6 +1196,18 @@ fn run_branch(
     #[cfg(feature = "placement-dependency-pc")]
     let shared_saturation_scope =
         BuildUpWorkspace::shared_saturation_request_eligible(problem, exact_candidate_coverage);
+    #[cfg(feature = "placement-dependency-pc")]
+    let coverage_only_count = if !queue.streaming
+        && workspace.coverage_only_request_eligible(problem, exact_candidate_coverage, control)
+    {
+        search
+            .candidate_family_count()
+            .and_then(|n| usize::try_from(n).ok())
+    } else {
+        None
+    };
+    #[cfg(feature = "placement-dependency-pc")]
+    let publish_shared = shared_saturation_scope || coverage_only_count.is_some();
     #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
     let mut geometry_advance_calls = 0_usize;
     loop {
@@ -1142,6 +1219,21 @@ fn run_branch(
             return Err(WasmExactSearchError::InvalidProblem(
                 "wasm_parallel_branch_queue_aborted",
             ));
+        }
+        #[cfg(feature = "placement-dependency-pc")]
+        if let Some(count) = coverage_only_count {
+            if workspace.coverage_only_complete(shared_coverage) {
+                // This seed's exact weight includes all original ordinals.
+                // Do not report the suffix as verified or physically rejected.
+                let visited = search.raw_candidate_progress().unwrap_or(local_ordinal);
+                if count > visited {
+                    SearchStageSpan::begin(ExecutorSearchStage::WasmCoverageOnlyRetire)
+                        .finish((count - visited) as u64);
+                }
+                local_ordinal = visited;
+                covered_family_count = Some(count);
+                break;
+            }
         }
         #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
         let geometry_profile_scale = {
@@ -1295,11 +1387,7 @@ fn run_branch(
                         }
                     }
                     #[cfg(feature = "placement-dependency-pc")]
-                    workspace.merge_worker_coverage(
-                        shared_coverage,
-                        root,
-                        shared_saturation_scope,
-                    )?;
+                    workspace.merge_worker_coverage(shared_coverage, root, publish_shared)?;
                     #[cfg(not(feature = "placement-dependency-pc"))]
                     workspace.merge_standard_bag_coverage(root)?;
                 }
@@ -1332,7 +1420,7 @@ fn run_branch(
                     problem.output_policy().retains_representative_trace(),
                 )?;
                 #[cfg(feature = "placement-dependency-pc")]
-                if shared_saturation_scope {
+                if publish_shared {
                     workspace.publish_early_standard_bag_saturation(shared_coverage, control)?;
                 }
                 local_ordinal = local_ordinal.saturating_add(1);
@@ -1352,7 +1440,7 @@ fn run_branch(
         BranchSearchOutcome {
             canonical_index: task.canonical_index,
             geometry: search,
-            candidate_count: local_ordinal,
+            candidate_count: covered_family_count.unwrap_or(local_ordinal),
             candidate_digest,
             failed_queue_rows,
             truncated_reason,
@@ -1487,6 +1575,26 @@ mod tests {
             priority,
             search: GeometrySearch::placeholder(),
         }
+    }
+
+    #[test]
+    fn packed_worker_rows_seal_full_runs_without_reallocation() {
+        use super::{PackedWorkerRows, PACKED_RUN_ROWS};
+        let mut packed = PackedWorkerRows::default();
+        for i in 0..PACKED_RUN_ROWS {
+            packed.push([i as u64, 0, 0]).unwrap();
+        }
+        let first = packed.runs[0].as_ptr();
+        packed.push([9999, 0, 0]).unwrap();
+        assert_eq!(packed.runs[0].as_ptr(), first);
+        assert_eq!(packed.runs[0].len(), PACKED_RUN_ROWS);
+        assert_eq!(packed.runs[1].as_slice(), &[[9999, 0, 0]]);
+        assert_eq!(packed.used_bytes(), (PACKED_RUN_ROWS + 1) * 24);
+        assert_eq!(
+            packed.retained_bytes(),
+            packed.runs.capacity() * core::mem::size_of::<Vec<super::PackedTilingRows>>()
+                + packed.runs.iter().map(|r| r.capacity() * 24).sum::<usize>()
+        );
     }
 
     #[test]

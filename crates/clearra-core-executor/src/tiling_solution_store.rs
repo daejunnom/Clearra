@@ -383,7 +383,7 @@ impl TilingSolutionPageStore {
         Self::from_canonical_rows(initial_board_mask, catalog_rows, identities)
     }
 
-    fn from_canonical_rows(
+    pub(crate) fn from_canonical_rows(
         initial_board_mask: u64,
         catalog_rows: Vec<PiecePlacementMask>,
         mut identities: Vec<PackedTilingRows>,
@@ -540,16 +540,15 @@ impl TilingSolutionPageStore {
             }
             return Ok(keys);
         }
-        self.page_identities(offset, limit)?
-            .into_iter()
-            .map(|identity| {
-                Ok(
-                    NormalizedTilingSolutionKey::from_standard_board64_identity(identity)
-                        .as_str()
-                        .to_owned(),
-                )
-            })
-            .collect()
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(limit.min(self.len().saturating_sub(offset)))
+            .map_err(|_| "wasm_tiling_solution_page_storage_unavailable")?;
+        self.for_each_page_identity(offset, limit, |identity| {
+            keys.push(
+                NormalizedTilingSolutionKey::from_standard_board64_identity(identity).into_string(),
+            );
+        })?;
+        Ok(keys)
     }
 
     pub fn page_identities(
@@ -806,7 +805,10 @@ impl TilingSolutionPageStore {
         Some(false)
     }
 
-    fn identity_at(&self, index: usize) -> Result<StandardBoard64TilingIdentity, &'static str> {
+    pub(crate) fn identity_at(
+        &self,
+        index: usize,
+    ) -> Result<StandardBoard64TilingIdentity, &'static str> {
         if index >= self.identity_count {
             return Err("wasm_tiling_solution_index_out_of_range");
         }
@@ -1027,11 +1029,14 @@ pub(crate) fn canonicalize_catalog_rows(
     Ok((canonical_rows, canonical_rank_by_source))
 }
 
-#[cfg(test)]
-fn remap_packed_rows(
+#[cfg(any(test, feature = "parallel"))]
+pub(crate) fn remap_packed_rows(
     source: &PackedTilingRows,
     canonical_rank_by_source: &[u32],
 ) -> Result<PackedTilingRows, &'static str> {
+    // Geometry rows are already ordered by piece code then mask *within*
+    // each identity. ASCII ranks only compare different identities. Sorting
+    // the remapped values would swap e.g. O and J in the CTK1 key.
     let mut remapped = PackedTilingRows::default();
     for index in 0..STANDARD_BOARD64_TILING_MAX_PLACEMENTS {
         let encoded = read_packed_tiling_row(source, index);

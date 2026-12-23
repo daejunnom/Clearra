@@ -6,6 +6,55 @@ use super::super::parallel_coverage::SharedCoverage;
 use super::*;
 
 impl BuildUpWorkspace {
+    /// The sole consumer here is the final union. In particular, the typed
+    /// chance and failed-queue products also use CoverageSummary but require
+    /// every candidate row, including those adding no bits to the union.
+    pub fn coverage_only_request_eligible(
+        &self,
+        problem: &SearchProblem,
+        exact_candidate_coverage: bool,
+        control: &ExecutionControl,
+    ) -> bool {
+        use clearra_core_domain::objective::objective_kind::ObjectiveKind;
+        use clearra_problem::{PcChanceEvidencePolicy, SearchOutputPolicy};
+
+        if problem.output_policy() != SearchOutputPolicy::CoverageSummary
+            || exact_candidate_coverage
+            || problem.retains_candidate_digest()
+            || problem.pc_chance_evidence_policy() != PcChanceEvidencePolicy::Disabled
+            || problem.solution_probability_policy().requested()
+            || problem.objective().kind() != ObjectiveKind::Unique
+            || problem.backend_request().precompute_build_dependencies()
+            || control.partition().count() != 1
+            // This also requires CountUnique, full oracle visibility, no
+            // constraints, replay, filters or resource caps.
+            || !super::super::uses_pc_placement_dependency(problem)
+        {
+            return false;
+        }
+        #[cfg(any(test, feature = "local-search-ab"))]
+        if self.operation_mask_experiment_active() {
+            return false;
+        }
+        #[cfg(any(test, all(feature = "local-search-ab", not(target_family = "wasm"))))]
+        if super::super::symbolic_prefix_orders::in_strict_prefix_order() {
+            return false;
+        }
+        problem
+            .piece_source()
+            .materialized_universe()
+            .is_some_and(|universe| universe.complete() && universe.pattern_count() != 0)
+    }
+
+    #[inline]
+    pub fn coverage_only_complete(&self, source: &SharedCoverage) -> bool {
+        source.standard_bag_complete_proof().is_some_and(|proof| {
+            self.shared_standard_bag_request
+                .as_ref()
+                .is_some_and(|request| Arc::ptr_eq(request, proof.request()))
+        })
+    }
+
     pub fn shared_saturation_request_eligible(
         problem: &SearchProblem,
         exact_candidate_coverage: bool,

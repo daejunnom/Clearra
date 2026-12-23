@@ -341,6 +341,52 @@ fn physical_prefix_serial_skip_preserves_pc_coverage_and_original_counts() {
     );
 }
 
+#[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+#[test]
+fn coverage_only_parallel_retirement_preserves_serial_union_and_raw_count() {
+    use clearra_core_domain::piece::piece_kind::PieceKind;
+    use clearra_supply::queue::fixed_sequence::FixedSequence;
+
+    let _guard = session_test_guard();
+    // The 8x4 gap admits seven I tilings. Each vertical I spans the
+    // height, leaving zero, one (five offsets), or two 4x4 blocks of
+    // horizontal pieces. Every tiling covers the same original queue.
+    let initial = (0..4).fold(0_u64, |board, y| board | (0x300_u64 << (10 * y)));
+    let query = PcScenarioQuery::new(
+        PcScenarioBoard::standard_10(4, initial),
+        PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I; 8])),
+        PieceWindow::new(8),
+    )
+    .with_allow_hold(false)
+    .with_exact_pieces(Some(8))
+    .with_count_policy(PcCountPolicy::CountUnique)
+    .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
+    .with_execution_policy(execution_policy());
+    let problem = compile(&query, SearchOutputPolicy::CoverageSummary);
+    let reference = serial(&problem, PhysicalPrefixMode::Disabled);
+    assert_eq!(reference.usize_field("packing_candidate_count"), Some(7));
+    assert_eq!(reference.usize_field("coverage_pattern_count"), Some(1));
+    assert_eq!(reference.usize_field("covered_pattern_count"), Some(1));
+
+    let mut session = WasmExactSearchSession::new(&problem).unwrap();
+    session
+        .geometry
+        .enable_physical_prefix_pruning(PhysicalPrefixMode::SkipSubtrees);
+    let parallel = session
+        .execute_parallel_with_identity_storage(2, &ExecutionControl::default(), false)
+        .expect("finite native parallel execution")
+        .expect("fixture must retain multiple native branches");
+    assert_result_parity(&reference, &parallel);
+    assert_eq!(parallel.usize_field("workers_used"), Some(2));
+    let emitted = parallel
+        .usize_field("physical_prefix_emitted_candidate_count")
+        .unwrap();
+    let skipped = parallel
+        .usize_field("physical_prefix_skipped_candidate_count")
+        .unwrap();
+    assert!(emitted > 0 && emitted + skipped < 7);
+}
+
 #[cfg(feature = "parallel")]
 #[test]
 fn physical_prefix_native_parallel_preserves_exact_outputs_and_raw_ordinals() {

@@ -171,6 +171,16 @@ impl SourcePrefixConstraint {
         })
     }
 
+    /// Cheap eligibility check before constructing the candidate geometry.
+    /// The actual operation masks still require certifies_every_word.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn may_certify_sparse_membership(self) -> bool {
+        matches!(
+            self.certificate,
+            MembershipCertificate::SingleThenTwoFullBags
+        ) && self.inventory.is_some()
+    }
+
     /// Valid only for a nonempty exact language compiled using this very
     /// constraint. It proves existence in the full original source, never a
     /// particular source ordinal, coverage row, or path multiplicity.

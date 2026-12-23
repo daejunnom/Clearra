@@ -114,6 +114,49 @@ pub(super) fn verify_product(
             super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_candidate(
                 problem, inventory,
             );
+        // A complete coverage proof lets this consumer stop at one supplied
+        // physical path. Still run the usual acceptance gate, including the
+        // request owner and Boolean membership capability, before returning.
+        if let Some(constraint) = source_constraint.filter(|c| {
+            c.may_certify_sparse_membership()
+                && !retain_trace
+                && BuildUpWorkspace::bulk_membership_output(problem)
+                && BuildUpWorkspace::membership_consumer(problem, witness_mode)
+                && workspace
+                    .standard_bag_coverage
+                    .as_ref()
+                    .is_some_and(|owner| {
+                        owner.boolean_membership_enabled()
+                            && owner.can_use_boolean_pattern_membership()
+                    })
+        }) {
+            if let Some(exists) = SymbolicPrefixOrders::certified_sparse_membership(
+                catalog,
+                candidate,
+                problem.kick_profile().profile_id(),
+                control,
+                &mut workspace.reachability,
+                work,
+                constraint,
+            )
+            .map_err(map_prefix_refusal)?
+            {
+                if !exists {
+                    work.candidates_certified += 1;
+                    return Ok(certified_language_result(None));
+                }
+                if let Some(result) = workspace.accept_certified_membership(
+                    problem,
+                    witness_mode,
+                    retain_trace,
+                    control,
+                    || true,
+                )? {
+                    work.candidates_certified += 1;
+                    return Ok(result);
+                }
+            }
+        }
         let orders = SymbolicPrefixOrders::compile_product_completion_with_source(
             catalog,
             candidate,

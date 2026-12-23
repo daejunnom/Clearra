@@ -312,13 +312,13 @@ impl StandardBoard64TilingIdentity {
                 capacity: STANDARD_BOARD64_TILING_MAX_PLACEMENTS,
             });
         }
-        let mut pieces = Vec::with_capacity(placement_masks.len());
-        for index in 0..placement_masks.len() {
+        let mut pieces = [PieceKind::I; STANDARD_BOARD64_TILING_MAX_PLACEMENTS];
+        for (index, piece) in pieces.iter_mut().enumerate().take(placement_masks.len()) {
             let piece_code = ((packed_piece_codes >> (index * 3)) & 0x7) as u8;
             if piece_code > 6 {
                 return Err(NormalizedTilingSolutionError::InvalidCanonicalKey);
             }
-            pieces.push(piece_from_sort_key(piece_code));
+            *piece = piece_from_sort_key(piece_code);
         }
         let placements = placement_masks
             .iter()

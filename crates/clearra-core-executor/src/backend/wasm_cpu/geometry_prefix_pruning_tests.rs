@@ -594,6 +594,13 @@ fn p1p7p7_completed_subtree_diagnostic() {
     let mut reference_words = 0;
     let mut reference_workspace = BuildUpWorkspace::default();
     let mut reference_evaluator = CoverageProductEvaluator::default();
+    let mut lazy_checked = 0_usize;
+    let mut lazy_time = std::time::Duration::ZERO;
+    let mut lazy_work = super::super::symbolic_prefix_orders::SymbolicPrefixWork::default();
+    #[cfg(feature = "placement-dependency-pc")]
+    let check_lazy = setting("CLEARRA_P1P7P7_CHECK_LAZY", usize::from(cross_check)) != 0;
+    #[cfg(feature = "placement-dependency-pc")]
+    let mut lazy_workspace = super::super::reachability::ReachabilityWorkspace::default();
     loop {
         // A single task step exposes exactly which production check rejected
         // the current subtree and how many original leaves it represented.
@@ -612,7 +619,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
         }
         if let FamilyEnumerationAdvance::Candidate(candidate) = &step {
             let timer = Instant::now();
-            let (decision, _) = decide(&catalog, candidate, cut, false, cut_budget);
+            let (decision, _inventory) = decide(&catalog, candidate, cut, false, cut_budget);
             cut_time += timer.elapsed();
             cut_rejected += usize::from(decision == Decision::Impossible);
             cut_unknown += usize::from(decision == Decision::Unknown);
@@ -633,6 +640,32 @@ fn p1p7p7_completed_subtree_diagnostic() {
                 )
                 .unwrap();
                 verification += timer.elapsed();
+                #[cfg(feature = "placement-dependency-pc")]
+                if check_lazy {
+                    use super::super::symbolic_prefix_orders::{
+                        SourcePrefixConstraint, SymbolicPrefixOrders,
+                    };
+                    let timer = Instant::now();
+                    let source =
+                        SourcePrefixConstraint::for_candidate(&problem, _inventory).unwrap();
+                    let exists = SymbolicPrefixOrders::certified_sparse_membership(
+                        &catalog,
+                        candidate,
+                        problem.kick_profile().profile_id(),
+                        &control,
+                        &mut lazy_workspace,
+                        &mut lazy_work,
+                        source,
+                    )
+                    .unwrap()
+                    .expect("complete P1P7P7 source and lazy membership enabled");
+                    lazy_time += timer.elapsed();
+                    lazy_checked += 1;
+                    assert_eq!(
+                        exists, result.buildable,
+                        "membership disagreement on candidate {checked}"
+                    );
+                }
                 if decision == Decision::Impossible {
                     assert!(!result.buildable);
                     checked_rejected += 1;
@@ -721,6 +754,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
     }
     let check = checking.elapsed()
         - verification
+        - lazy_time
         - reference_time
         - cut_time
         - validation_time
@@ -777,6 +811,10 @@ fn p1p7p7_completed_subtree_diagnostic() {
                 "budget":cut_budget, "candidates":stats.emitted_candidates, "rejected":cut_rejected,
                 "unknown":cut_unknown, "rejected_in_verified_sample":checked_rejected,
                 "elapsed_ms":cut_time.as_secs_f64()*1000.0
+            },
+            "lazy_membership": {
+                "checked":lazy_checked, "elapsed_ms":lazy_time.as_secs_f64()*1000.0,
+                "prefixes":lazy_work.represented_prefixes, "reverse_queries":lazy_work.target_operations
             },
             "reference": {
                 "enabled":cross_check, "elapsed_ms":reference_time.as_secs_f64()*1000.0,

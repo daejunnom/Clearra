@@ -737,9 +737,9 @@ fn packed_rows_from_identity(
     pack_canonical_tiling_row_ids(&rows[..count], canonical_rank_by_source)
 }
 
-pub(super) fn canonical_tiling_rank_by_source(
+fn tiling_catalog_rows(
     catalog: &GeometryCatalog,
-) -> Result<Vec<u32>, WasmExactSearchError> {
+) -> Result<Vec<PiecePlacementMask>, WasmExactSearchError> {
     let mut catalog_rows = Vec::new();
     catalog_rows
         .try_reserve_exact(catalog.skeleton_count())
@@ -750,7 +750,33 @@ pub(super) fn canonical_tiling_rank_by_source(
         let row = catalog.skeleton(row_id as u32);
         catalog_rows.push(PiecePlacementMask::new(row.piece, row.cells));
     }
-    canonicalize_catalog_rows(catalog_rows)
+    Ok(catalog_rows)
+}
+
+#[derive(Default)]
+struct TerminalIdentities {
+    ids: Vec<StandardBoard64TilingIdentity>,
+    packed: Option<Arc<TilingSolutionPageStore>>,
+}
+
+impl TerminalIdentities {
+    fn len(&self) -> usize {
+        self.packed.as_ref().map_or(self.ids.len(), |p| p.len())
+    }
+
+    #[cfg(feature = "parallel")]
+    fn retained_bytes(&self) -> usize {
+        self.packed.as_ref().map_or_else(
+            || self.ids.capacity() * core::mem::size_of::<StandardBoard64TilingIdentity>(),
+            |p| p.retained_bytes(),
+        )
+    }
+}
+
+pub(super) fn canonical_tiling_rank_by_source(
+    catalog: &GeometryCatalog,
+) -> Result<Vec<u32>, WasmExactSearchError> {
+    canonicalize_catalog_rows(tiling_catalog_rows(catalog)?)
         .map(|(_, ranks)| ranks)
         .map_err(WasmExactSearchError::InvalidProblem)
 }
@@ -2191,12 +2217,71 @@ impl WasmExactSearchSession {
         &mut self,
         mut outcome: ParallelSearchOutcome,
         terminal_identity_move: bool,
-    ) -> Result<Option<Vec<StandardBoard64TilingIdentity>>, WasmExactSearchError> {
+    ) -> Result<Option<TerminalIdentities>, WasmExactSearchError> {
         let move_terminal_identities =
             terminal_identity_move && self.can_move_terminal_parallel_identities(&outcome);
         let canonical_minimum_source_complete =
             self.validate_parallel_minimum_cover_source(&mut outcome)?;
         let catalog_payload_bytes = self.catalog.retained_bytes();
+        let runs = core::mem::take(&mut outcome.row_runs);
+        let total = runs
+            .iter()
+            .try_fold(0usize, |n, run| n.checked_add(run.len()))
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_parallel_solution_count_overflow",
+            ))?;
+        // Select a representation only after the search. For tiny outputs the
+        // retained canonical catalog can cost more than the rows would save.
+        let saved_slots = total.saturating_mul(
+            core::mem::size_of::<StandardBoard64TilingIdentity>()
+                - core::mem::size_of::<PackedTilingRows>(),
+        );
+        let catalog_cost = self
+            .catalog
+            .skeleton_count()
+            .saturating_mul(core::mem::size_of::<PiecePlacementMask>())
+            .saturating_add(core::mem::size_of::<TilingSolutionPageStore>())
+            .saturating_add(core::mem::size_of::<Vec<PackedTilingRows>>());
+        let packed = if move_terminal_identities
+            && outcome.buildable_identities.is_empty()
+            && saved_slots > catalog_cost
+        {
+            let (catalog, ranks) = canonicalize_catalog_rows(tiling_catalog_rows(&self.catalog)?)
+                .map_err(WasmExactSearchError::InvalidProblem)?;
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(total).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
+            })?;
+            for run in runs {
+                for (i, row) in run.into_iter().enumerate() {
+                    if i.is_multiple_of(1024) && self.execution_control.is_cancelled() {
+                        return Err(WasmExactSearchError::Cancelled);
+                    }
+                    rows.push(
+                        crate::tiling_solution_store::remap_packed_rows(&row, &ranks)
+                            .map_err(WasmExactSearchError::InvalidProblem)?,
+                    );
+                }
+            }
+            let store = TilingSolutionPageStore::from_canonical_rows(
+                self.catalog.initial_board(),
+                catalog,
+                rows,
+            )
+            .map_err(WasmExactSearchError::InvalidProblem)?;
+            if self.execution_control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            Some(Arc::new(store))
+        } else {
+            parallel_search::restore_worker_rows(
+                &mut outcome.buildable_identities,
+                runs,
+                &self.catalog,
+                &self.execution_control,
+            )?;
+            None
+        };
         #[cfg(any(test, feature = "local-search-ab"))]
         {
             self.parallel_handoff_payload = (self.problem.objective().kind()
@@ -2204,6 +2289,7 @@ impl WasmExactSearchSession {
                 .then(|| ParallelHandoffPayload {
                     catalog_payload_bytes,
                     result_slots_bytes: reserved_slots_bytes(&outcome.buildable_identities)
+                        .saturating_add(packed.as_ref().map_or(0, |p| p.retained_bytes()))
                         .saturating_add(reserved_slots_bytes(&outcome.solution_coverage))
                         .saturating_add(reserved_slots_bytes(&outcome.representative_path)),
                     global_coverage_storage_bytes: outcome.covered_patterns.retained_bytes(),
@@ -2241,7 +2327,10 @@ impl WasmExactSearchSession {
             let mut identities = core::mem::take(&mut outcome.buildable_identities);
             identities.sort_unstable();
             identities.dedup();
-            Some(identities)
+            Some(TerminalIdentities {
+                ids: identities,
+                packed,
+            })
         } else {
             for identity in outcome.buildable_identities {
                 if self.problem.objective().kind() == ObjectiveKind::Tiling {
@@ -2316,11 +2405,11 @@ impl WasmExactSearchSession {
                         .shared_reachability_template_bytes,
                 )
                 .saturating_add(self.solution_identity_retained_bytes())
-                .saturating_add(terminal_identities.as_ref().map_or(0, |identities| {
-                    identities
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<StandardBoard64TilingIdentity>())
-                })),
+                .saturating_add(
+                    terminal_identities
+                        .as_ref()
+                        .map_or(0, TerminalIdentities::retained_bytes),
+                ),
         );
         if let Some(reason) = outcome.truncated_reason {
             self.mark_truncated(reason);
@@ -3382,16 +3471,7 @@ impl WasmExactSearchSession {
             return Ok(None);
         };
 
-        let mut catalog_rows = Vec::new();
-        catalog_rows
-            .try_reserve_exact(self.catalog.skeleton_count())
-            .map_err(|_| {
-                WasmExactSearchError::InvalidProblem("wasm_tiling_page_catalog_unavailable")
-            })?;
-        for row_id in 0..self.catalog.skeleton_count() {
-            let row = self.catalog.skeleton(row_id as u32);
-            catalog_rows.push(PiecePlacementMask::new(row.piece, row.cells));
-        }
+        let catalog_rows = tiling_catalog_rows(&self.catalog)?;
         let store = if let Some(runs) = self.distributed_tiling_root_runs.take() {
             if runs.iter().any(|run| !run.complete) {
                 return Err(WasmExactSearchError::InvalidProblem(
@@ -4536,7 +4616,7 @@ impl WasmExactSearchSession {
     fn complete_internal(
         &mut self,
         include_normalized_keys: bool,
-        terminal_identities: Option<Vec<StandardBoard64TilingIdentity>>,
+        terminal_identities: Option<TerminalIdentities>,
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
         let coverage_span = SearchStageSpan::begin(ExecutorSearchStage::WasmFinalCoverage);
         if self.problem.objective().kind() != ObjectiveKind::Tiling {
@@ -4641,7 +4721,7 @@ impl WasmExactSearchSession {
         };
         let solution_identity_count = terminal_identities
             .as_ref()
-            .map_or_else(|| self.solution_identity_count(), Vec::len);
+            .map_or_else(|| self.solution_identity_count(), TerminalIdentities::len);
         let result =
             self.build_result(include_normalized_keys, scoring_batch, terminal_identities)?;
         if (scoring_requested || self.canonical_tiling_terminal_authorized())
@@ -5004,7 +5084,7 @@ impl WasmExactSearchSession {
         &mut self,
         include_normalized_keys: bool,
         scoring_batch: Option<ExactScoringExecutionBatch>,
-        terminal_identities: Option<Vec<StandardBoard64TilingIdentity>>,
+        terminal_identities: Option<TerminalIdentities>,
     ) -> Result<CoreExecutionResult, WasmExactSearchError> {
         if matches!(
             self.problem_retention,
@@ -5080,14 +5160,16 @@ impl WasmExactSearchSession {
         };
         #[cfg(any(test, feature = "local-search-ab"))]
         let terminal_identities_moved = terminal_identities.is_some();
+        let mut pc_store = None;
         let mut identities = if !solution_set_materialized {
             Vec::new()
         } else if let Some(store) = &tiling_solution_store {
             store
                 .page_identities(0, TILING_SOLUTION_INITIAL_PAGE_SIZE)
                 .map_err(WasmExactSearchError::InvalidProblem)?
-        } else if let Some(identities) = terminal_identities {
-            identities
+        } else if let Some(terminal) = terminal_identities {
+            pc_store = terminal.packed;
+            terminal.ids
         } else {
             self.take_sorted_solution_identities()?
         };
@@ -5118,6 +5200,7 @@ impl WasmExactSearchSession {
             && (!tiling_only || self.tiling_supply_projection_complete);
         let source_solution_count = tiling_solution_store
             .as_ref()
+            .or(pc_store.as_ref())
             .map_or(identities.len(), |store| store.len());
         let mut solution_coverages = Vec::new();
         if let Some(coverage) = self.solution_coverage.as_ref() {
@@ -5273,10 +5356,11 @@ impl WasmExactSearchSession {
                 "minimum-cover-not-materialized"
             };
         }
-        let normalized_hash = if !solution_set_materialized {
-            "not-calculated".to_owned()
-        } else {
-            tiling_solution_store.as_ref().map_or_else(
+        let normalized_hash =
+            if !solution_set_materialized {
+                "not-calculated".to_owned()
+            } else {
+                tiling_solution_store.as_ref().or(pc_store.as_ref()).map_or_else(
                 || {
                     normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(
                         &identities,
@@ -5284,21 +5368,32 @@ impl WasmExactSearchSession {
                 },
                 |store| store.normalized_hash().to_owned(),
             )
-        };
+            };
         let normalized_keys = if solution_set_materialized && include_normalized_keys {
             let mut keys = Vec::new();
-            keys.try_reserve_exact(identities.len()).map_err(|_| {
-                WasmExactSearchError::InvalidProblem(
-                    "wasm_result_normalized_key_storage_unavailable",
+            keys.try_reserve_exact(pc_store.as_ref().map_or(identities.len(), |p| p.len()))
+                .map_err(|_| {
+                    WasmExactSearchError::InvalidProblem(
+                        "wasm_result_normalized_key_storage_unavailable",
+                    )
+                })?;
+            let mut append_key = |id| {
+                keys.push(
+                    NormalizedTilingSolutionKey::from_standard_board64_identity(id).into_string(),
                 )
-            })?;
-            keys.extend(
-                identities
-                    .iter()
-                    .copied()
-                    .map(NormalizedTilingSolutionKey::from_standard_board64_identity)
-                    .map(NormalizedTilingSolutionKey::into_string),
-            );
+            };
+            if let Some(store) = &pc_store {
+                for offset in (0..store.len()).step_by(1024) {
+                    if self.execution_control.is_cancelled() {
+                        return Err(WasmExactSearchError::Cancelled);
+                    }
+                    store
+                        .for_each_page_identity(offset, 1024, &mut append_key)
+                        .map_err(WasmExactSearchError::InvalidProblem)?;
+                }
+            } else {
+                identities.iter().copied().for_each(append_key);
+            }
             keys
         } else {
             Vec::new()
@@ -6462,6 +6557,7 @@ impl WasmExactSearchSession {
             // backing, a typed proof, or an encoding on the host. An identity
             // vector may have moved here from handoff: never add stages.
             let assembly_slots_bytes = reserved_slots_bytes(&identities)
+                .saturating_add(pc_store.as_ref().map_or(0, |p| p.retained_bytes()))
                 .saturating_add(reserved_slots_bytes(&normalized_keys))
                 .saturating_add(reserved_slots_bytes(&solution_coverages))
                 .saturating_add(reserved_slots_bytes(&normalized_solution_coverages))
@@ -6533,6 +6629,10 @@ impl WasmExactSearchSession {
             )
             .with_exact_scoring_execution_batch(scoring_batch)
             .with_pc_score_problem_evidence(pc_score_problem_evidence);
+        #[cfg(feature = "parallel")]
+        if let Some(store) = pc_store {
+            result = result.with_packed_pc_identities(store);
+        }
         if share_coverage {
             result = result.with_shared_coverage(self.covered_patterns.clone());
         }
@@ -6833,6 +6933,15 @@ mod tests {
         );
         assert!(reference.normalized_solution_identities().len() > 1);
         assert!(!reference.path_steps().is_empty());
+        // Visiting even a suffix must not allocate the compatibility slice.
+        let retained = moved.checked_resource_retained_bytes().unwrap();
+        let mut suffix = Vec::new();
+        moved
+            .for_each_normalized_identity(1, usize::MAX, |id| suffix.push(id))
+            .unwrap();
+        assert_eq!(suffix, &reference.normalized_solution_identities()[1..]);
+        assert_eq!(moved.normalized_identity_count(), suffix.len() + 1);
+        assert_eq!(moved.checked_resource_retained_bytes().unwrap(), retained);
         assert_eq!(
             moved.normalized_solution_identities(),
             reference.normalized_solution_identities()
@@ -6893,9 +7002,16 @@ mod tests {
             assert!(metric("parallel_worker_exit_branch_slots_bytes_sum") > 0);
             assert!(metric("parallel_handoff_catalog_payload_bytes") > 0);
             assert!(metric("parallel_handoff_global_coverage_storage_bytes") > 0);
-            let identity_bytes = core::mem::size_of::<
-                clearra_core_domain::solution::StandardBoard64TilingIdentity,
-            >() * result.normalized_solution_identities().len();
+            // The public compatibility slice above was read after both
+            // checkpoints. Its expansion must not be charged retroactively.
+            let identity_slot = if result.bool_field("parallel_terminal_identity_move")
+                == Some(true)
+            {
+                core::mem::size_of::<crate::tiling_solution_store::PackedTilingRows>()
+            } else {
+                core::mem::size_of::<clearra_core_domain::solution::StandardBoard64TilingIdentity>()
+            };
+            let identity_bytes = identity_slot * result.normalized_identity_count();
             assert!(metric("parallel_handoff_result_slots_bytes") >= identity_bytes);
             assert!(
                 metric("parallel_assembly_result_slots_bytes")

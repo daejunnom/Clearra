@@ -527,7 +527,17 @@ mod run {
         report["timing_ms"]["problem_compile"] = json!(millis(compile_started.elapsed()));
         let problem = compiled
             .map_err(|error| format!("problem compilation failed: {error:?}"))?
-            .with_output_policy(SearchOutputPolicy::Summary);
+            .with_output_policy(
+                if std::env::var("CLEARRA_AB_COVERAGE_ONLY").as_deref() == Ok("1") {
+                    SearchOutputPolicy::CoverageSummary
+                } else {
+                    SearchOutputPolicy::Summary
+                },
+            );
+        report["output_policy"] = json!(problem.output_policy().as_str());
+        report["lazy_membership_override"] =
+            json!(std::env::var("CLEARRA_AB_LAZY_MEMBERSHIP").ok());
+        report["residual_fnv_override"] = json!(std::env::var("CLEARRA_AB_RESIDUAL_FNV").ok());
         let problem = if std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").as_deref() == Ok("1") {
             problem.without_candidate_digest()
         } else {
@@ -705,6 +715,7 @@ mod run {
             "unique_solution_count",
             "normalized_unique_solution_count",
             "materialized_pattern_count",
+            "coverage_probability",
             "covered_pattern_count",
             "coverage_pattern_count",
             "solution_keys_complete",

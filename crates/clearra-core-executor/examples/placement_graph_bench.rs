@@ -895,18 +895,19 @@ mod run {
         for word in words {
             coverage_sha.update(word.to_le_bytes());
         }
-        let identities = result.normalized_solution_identities();
+        let identity_count = result.normalized_identity_count();
+        let retained_bytes_before_evidence = result.checked_resource_retained_bytes();
         let mut identity_sha = Sha256::new();
         identity_sha.update(b"clearra-materialized-ordered-ctk1-v1\0");
-        identity_sha.update((identities.len() as u64).to_le_bytes());
-        for identity in identities {
+        identity_sha.update((identity_count as u64).to_le_bytes());
+        result.for_each_normalized_identity(0, identity_count, |identity| {
             // The public key API owns the canonical CTK1 encoding; the
             // identity's private formatter is not part of this contract.
-            let canonical = NormalizedTilingSolutionKey::from_standard_board64_identity(*identity);
+            let canonical = NormalizedTilingSolutionKey::from_standard_board64_identity(identity);
             let bytes = canonical.as_str().as_bytes();
             identity_sha.update((bytes.len() as u64).to_le_bytes());
             identity_sha.update(bytes);
-        }
+        })?;
         let total_count = result.usize_field("normalized_unique_solution_count");
         let mut covered_ordinal_sample = Vec::new();
         for (index, &word) in words.iter().enumerate() {
@@ -1126,8 +1127,9 @@ mod run {
                 "sha256_le_v1": format!("{:x}", coverage_sha.finalize()),
                 "covered_ordinal_sample": covered_ordinal_sample,
                 "ordinal_sample_scope": "at most 16 original-universe bit indices; not a full queue export" },
-            "materialized_identities": { "count": identities.len(), "reported_total_count": total_count,
-                "covers_reported_family": total_count == Some(identities.len()),
+            "result_retained_bytes_before_evidence": retained_bytes_before_evidence,
+            "materialized_identities": { "count": identity_count, "reported_total_count": total_count,
+                "covers_reported_family": total_count == Some(identity_count),
                 "sha256_ordered_ctk1_v1": format!("{:x}", identity_sha.finalize()),
                 "scope": "only the identities actually exposed by this result; a partial page is never a full-set proof" },
             "materialized_solution_coverage_count": result.normalized_solution_coverages().len(),

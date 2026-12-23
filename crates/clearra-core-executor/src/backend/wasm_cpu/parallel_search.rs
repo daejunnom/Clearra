@@ -51,6 +51,7 @@ pub(super) struct ParallelSearchOutcome {
     pub geometry: GeometrySearch,
     pub covered_patterns: PatternBitSet,
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
+    pub row_runs: Vec<Vec<crate::tiling_solution_store::PackedTilingRows>>,
     pub solution_coverage: Vec<SolutionCoverage>,
     pub failed_queue_rows: Vec<CoverageRow>,
     pub packing_candidate_count: usize,
@@ -680,7 +681,7 @@ fn execute_plan(
     Ok(outcome)
 }
 
-fn restore_worker_rows(
+pub(super) fn restore_worker_rows(
     output: &mut Vec<StandardBoard64TilingIdentity>,
     runs: Vec<Vec<crate::tiling_solution_store::PackedTilingRows>>,
     catalog: &GeometryCatalog,
@@ -771,16 +772,12 @@ fn merge_results(
         ..WorkerAggregate::default()
     };
     let mut row_runs = Vec::new();
-    row_runs
-        .try_reserve_exact(worker_results.len())
-        .map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
-        })?;
     for mut worker in worker_results {
-        if let Some(run) = worker.aggregate.packed_identities.take() {
-            if !run.is_empty() {
-                row_runs.push(run);
-            }
+        if let Some(mut packed) = worker.aggregate.packed_identities.take() {
+            row_runs.try_reserve(packed.runs.len()).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
+            })?;
+            row_runs.append(&mut packed.runs);
         }
         branch_outcomes.extend(worker.branches);
         merged.merge(worker.aggregate)?;
@@ -842,9 +839,7 @@ fn merge_results(
     drop(searches);
     // Retire the publication bitmap while all worker rows are still packed.
     let covered_patterns = shared_coverage.into_bitset()?;
-    // The public result still requires complete CTK1 identities. Expand
-    // once, after releasing Geometry, and free each input run as consumed.
-    restore_worker_rows(&mut merged.buildable_identities, row_runs, catalog, control)?;
+
     if problem
         .pc_chance_evidence_policy()
         .retains_pc_path_v2_evidence()
@@ -855,6 +850,7 @@ fn merge_results(
     Ok(ParallelSearchOutcome {
         geometry,
         covered_patterns,
+        row_runs,
         buildable_identities: merged.buildable_identities,
         solution_coverage: merged
             .solution_coverage

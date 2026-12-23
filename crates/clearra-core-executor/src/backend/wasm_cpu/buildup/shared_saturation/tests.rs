@@ -238,6 +238,47 @@ fn check_shared_representative(problem: SearchProblem) {
 }
 
 #[test]
+fn coverage_only_retirement_requires_a_complete_union_on_the_same_request() {
+    use clearra_core_domain::execution_cancellation::ExecutionPartition;
+    let problem = problem(PcSolutionProbabilityPolicy::Omit)
+        .with_output_policy(SearchOutputPolicy::CoverageSummary);
+    let control = ExecutionControl::default();
+    let request = Arc::new(SharedStandardBagRequest::default());
+    let mut workspace = BuildUpWorkspace::default();
+    workspace
+        .set_shared_standard_bag_request(Arc::clone(&request))
+        .unwrap();
+    assert!(workspace.coverage_only_request_eligible(&problem, false, &control));
+    assert!(!workspace.coverage_only_request_eligible(&problem, true, &control));
+    let shard = control
+        .clone()
+        .with_partition(ExecutionPartition::new(0, 2).unwrap());
+    assert!(!workspace.coverage_only_request_eligible(&problem, false, &shard));
+    for richer in [
+        problem.clone().with_pc_chance_probability_v2_evidence(),
+        problem.clone().with_pc_failed_queue_v2_evidence(1),
+        problem
+            .clone()
+            .with_output_policy(SearchOutputPolicy::Summary),
+        problem.with_output_policy(SearchOutputPolicy::Trace),
+    ] {
+        assert!(!workspace.coverage_only_request_eligible(&richer, false, &control));
+    }
+    let shared = SharedCoverage::for_standard_bag_request(5040, Arc::clone(&request));
+    let almost = PatternBitSet::from_contiguous_range(5040, 0..5039).unwrap();
+    shared.union_for_request(Some(&request), &almost).unwrap();
+    assert!(!workspace.coverage_only_complete(&shared));
+    let last = PatternBitSet::from_contiguous_range(5040, 5039..5040).unwrap();
+    shared.union_for_request(Some(&request), &last).unwrap();
+    assert!(workspace.coverage_only_complete(&shared));
+    let mut foreign = BuildUpWorkspace::default();
+    foreign
+        .set_shared_standard_bag_request(Arc::new(SharedStandardBagRequest::default()))
+        .unwrap();
+    assert!(!foreign.coverage_only_complete(&shared));
+}
+
+#[test]
 fn shared_saturation_scope_rejects_capture_rows_countall_observation_and_constraints() {
     let ordinary = problem(PcSolutionProbabilityPolicy::Omit);
     assert!(!BuildUpWorkspace::shared_saturation_request_eligible(

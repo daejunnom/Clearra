@@ -117,6 +117,8 @@ pub(crate) enum ExecutorSearchStage {
     WasmSharedCoveragePublish,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     WasmSharedCoverageRetire,
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    WasmCoverageOnlyRetire,
     WasmSetupGeometryCompile,
     WasmSetupPartialBuild,
     WasmSetupCoverageGraphCompile,
@@ -130,6 +132,8 @@ pub(crate) enum ExecutorSearchStage {
         allow(dead_code)
     )]
     WasmCoveredDraw,
+    #[cfg(feature = "placement-dependency-pc")]
+    WasmLazyMembership,
     WasmCoverageRecycle,
     WasmBuildOrderReachability,
     WasmCoverageLanguageProduct,
@@ -249,6 +253,8 @@ impl ExecutorSearchStage {
         Self::WasmParallelMerge,
         Self::WasmSharedCoveragePublish,
         Self::WasmSharedCoverageRetire,
+        #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+        Self::WasmCoverageOnlyRetire,
         Self::WasmSetupGeometryCompile,
         Self::WasmSetupPartialBuild,
         Self::WasmSetupCoverageGraphCompile,
@@ -258,6 +264,8 @@ impl ExecutorSearchStage {
         Self::WasmCandidateGroundedCut,
         Self::WasmCandidateSymbolicMerge,
         Self::WasmCoveredDraw,
+        #[cfg(feature = "placement-dependency-pc")]
+        Self::WasmLazyMembership,
         Self::WasmCoverageRecycle,
         Self::WasmBuildOrderReachability,
         Self::WasmCoverageLanguageProduct,
@@ -370,6 +378,8 @@ impl ExecutorSearchStage {
             Self::WasmParallelMerge => "wasm.parallel.merge",
             Self::WasmSharedCoveragePublish => "wasm.parallel.shared_coverage_publish",
             Self::WasmSharedCoverageRetire => "wasm.parallel.shared_coverage_retire",
+            #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+            Self::WasmCoverageOnlyRetire => "wasm.parallel.coverage_only_retire",
             Self::WasmSetupGeometryCompile => "wasm.setup.geometry_compile",
             Self::WasmSetupPartialBuild => "wasm.setup.partial_build",
             Self::WasmSetupCoverageGraphCompile => "wasm.setup.coverage_graph_compile",
@@ -379,6 +389,8 @@ impl ExecutorSearchStage {
             Self::WasmCandidateGroundedCut => "wasm.candidate.grounded_cut",
             Self::WasmCandidateSymbolicMerge => "wasm.candidate.symbolic_merge",
             Self::WasmCoveredDraw => "wasm.candidate.covered_draw",
+            #[cfg(feature = "placement-dependency-pc")]
+            Self::WasmLazyMembership => "wasm.candidate.lazy_membership",
             Self::WasmCoverageRecycle => "wasm.coverage.recycle",
             Self::WasmBuildOrderReachability => "wasm.candidate.build_order_reachability",
             Self::WasmCoverageLanguageProduct => "wasm.candidate.coverage_language_product",

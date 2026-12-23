@@ -11,6 +11,8 @@ use clearra_supply::pattern_universe::{
     PatternPiecePositionIndexCompileSession, PieceMultisetKey,
 };
 
+#[cfg(any(test, feature = "local-search-ab"))]
+use super::mix_digest;
 use super::{
     catalog::GeometryCatalog,
     exact_collections::ExactHashMap,
@@ -22,7 +24,7 @@ use super::{
         FamilyNodeKind, GeometrySolutionFamily, PathCounts, FAMILY_EMPTY, FAMILY_INVALID,
     },
     geometry_projection::ProjectionReachabilityCache,
-    mix_digest, piece_index, WasmExactSearchError, MAX_BOARD64_PIECES,
+    piece_index, WasmExactSearchError, MAX_BOARD64_PIECES,
 };
 
 const NO_ROW: u32 = u32::MAX;
@@ -557,7 +559,18 @@ impl ResidualMemo {
 }
 
 fn residual_hash(key: ResidualKey) -> u64 {
-    mix_digest(mix_digest(0, key.remaining), u64::from(key.packed_counts))
+    #[cfg(feature = "local-search-ab")]
+    {
+        static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *REFERENCE.get_or_init(|| std::env::var_os("CLEARRA_AB_RESIDUAL_FNV").is_some()) {
+            return mix_digest(mix_digest(0, key.remaining), u64::from(key.packed_counts));
+        }
+    }
+    // Bucket selection only. As in the minimum-pivot cache, fold the upper
+    // board rows into the lower ones before taking the high product bits.
+    // Lookup compares both original fields and never enumerates by bucket.
+    let mixed = key.remaining ^ u64::from(key.packed_counts).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed ^ (mixed >> 32)).wrapping_mul(0x94d0_49bb_1331_11eb) >> 32
 }
 
 #[cfg(test)]
@@ -580,6 +593,31 @@ mod residual_memo_tests {
                 super::feasible_piece_mask_for(&prefixes, super::unpack_piece_counts(prefix),)
             );
         }
+    }
+
+    #[test]
+    fn residual_bucket_collision_preserves_both_key_fields() {
+        let mut memo = ResidualMemo::new(0);
+        memo.bucket_heads.truncate(1);
+        let left = ResidualKey {
+            remaining: 0xff,
+            packed_counts: 0x12,
+        };
+        let right = ResidualKey {
+            packed_counts: 0x21,
+            ..left
+        };
+        memo.insert_after_miss(left, 17);
+        memo.insert_after_miss(right, 32);
+        assert_eq!(memo.lookup(left), Some(17));
+        assert_eq!(memo.lookup(right), Some(32));
+        assert_eq!(
+            memo.lookup(ResidualKey {
+                remaining: 0xff00,
+                ..right
+            }),
+            None
+        );
     }
 
     #[test]
