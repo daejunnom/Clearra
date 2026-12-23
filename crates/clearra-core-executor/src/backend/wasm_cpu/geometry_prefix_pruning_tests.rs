@@ -226,7 +226,12 @@ fn physical_prefix_exact_weight_counts_all_product_continuations_and_overflow() 
     let b = family.append(2, FAMILY_EMPTY).unwrap();
     let two = family.union(a, b).unwrap();
     let four = family.product(two, two).unwrap();
-    let counts = family.path_count_table().unwrap();
+    let mut high = four;
+    for _ in 0..4 {
+        high = family.product(high, high).unwrap();
+    }
+    let counts = family.compact_path_counts().unwrap();
+    assert!(matches!(counts, PathCounts::Compact(_)));
     let mut task = TraversalTask {
         family: two,
         continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES],
@@ -238,9 +243,17 @@ fn physical_prefix_exact_weight_counts_all_product_continuations_and_overflow() 
     assert_eq!(exact_traversal_weight(task, &counts), Some(16));
     task.family = FAMILY_EMPTY;
     assert_eq!(exact_traversal_weight(task, &counts), Some(8));
-    let mut overflow_counts = counts;
-    overflow_counts[two as usize] = u128::MAX;
-    assert_eq!(exact_traversal_weight(task, &overflow_counts), None);
+    // Individual factors fit in u64 but their product needs u128.
+    task.continuations[..2].copy_from_slice(&[high, high]);
+    assert_eq!(exact_traversal_weight(task, &counts), Some(1_u128 << 64));
+    let wide = family.product(high, high).unwrap();
+    let counts = family.compact_path_counts().unwrap();
+    assert!(matches!(counts, PathCounts::Wide(_)));
+    assert_eq!(counts.get(wide as usize), Some(1_u128 << 64));
+    task.continuations[..2].copy_from_slice(&[wide, wide]);
+    assert_eq!(exact_traversal_weight(task, &counts), None);
+    family.product(wide, wide).unwrap();
+    assert!(family.compact_path_counts().is_none());
     let prior_task_bytes = (core::mem::size_of::<u32>() * (MAX_BOARD64_PIECES + 1) + 2 + 3) & !3;
     assert_eq!(
         core::mem::size_of::<TraversalTask>(),
@@ -429,7 +442,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
     };
     let budget = setting("CLEARRA_P1P7P7_EXPANDED_NODES", 200_000);
     let compare_limit = setting("CLEARRA_P1P7P7_COMPARE_LEAVES", 1_000_000);
-    assert!(budget > 0);
+    let compile_only = budget == 0;
     let start = Instant::now();
     use super::super::{
         buildup::{verify_candidate, BuildUpWorkspace, CandidateWitnessMode},
@@ -449,14 +462,31 @@ fn p1p7p7_completed_subtree_diagnostic() {
         true,
         packing_hold_projection(&problem),
     );
-    let (targets, bytes) = compile_target_groups(universe, &family, true).unwrap();
+    let cross_check = setting("CLEARRA_P1P7P7_CHECK_REFERENCE", 0) != 0;
+    let (targets, bytes) = compile_target_groups(
+        universe,
+        &family,
+        cross_check
+            || !super::super::standard_bag_coverage::StandardBagCoverage::supports(
+                universe,
+                problem.initial_hold(),
+            ),
+    )
+    .unwrap();
     assert_eq!(targets.len(), 7);
     let mut compiler = FamilyCompiler::new(catalog.required_cells(), targets.into());
     let depth = compiler.target_depth;
     assert_eq!(depth, 15);
     let setup = start.elapsed();
     let compiling = Instant::now();
-    while compiler.expanded_nodes < budget {
+    let mut next_log = 1_000_000;
+    while compile_only || compiler.expanded_nodes < budget {
+        if compile_only && compiler.expanded_nodes >= next_log {
+            eprintln!("geometry progress expanded={} family={} memo={} retained={} target_bytes={} elapsed_ms={}",
+                compiler.expanded_nodes, compiler.family.node_count(), compiler.residual_memo.entry_count,
+                compiler.retained_bytes(), bytes, compiling.elapsed().as_millis());
+            next_log += 1_000_000;
+        }
         match compiler.advance(&catalog) {
             CompileAdvance::Pending => {}
             CompileAdvance::Complete => break,
@@ -480,6 +510,20 @@ fn p1p7p7_completed_subtree_diagnostic() {
     } else {
         compiler.finalize_union(0).unwrap()
     };
+    if compile_only {
+        assert_eq!(open_frames, 0);
+        let expanded = compiler.expanded_nodes;
+        let nodes = compiler.family.node_count();
+        let retained = compiler.retained_bytes();
+        let targets = compiler.targets;
+        let family = compiler.family;
+        drop(compiler.residual_memo);
+        let (_, weight) =
+            FamilyEnumerator::from_completed_family(targets, family, root, depth, None);
+        eprintln!("geometry complete expanded={expanded} family={nodes} retained={retained} target_bytes={bytes} compile_ms={} raw={:?}",compile.as_millis(), weight);
+        assert!(weight.is_some());
+        return;
+    }
     let mut counts = None;
     let (mut marked, weight) = FamilyEnumerator::from_completed_family(
         compiler.targets,
@@ -531,7 +575,9 @@ fn p1p7p7_completed_subtree_diagnostic() {
     let mut cut_rejected = 0;
     let mut cut_unknown = 0;
     let mut checked_rejected = 0;
-    let cross_check = setting("CLEARRA_P1P7P7_CHECK_REFERENCE", 0) != 0;
+    let mut symbolic_rows = 0;
+    let mut validation_time = std::time::Duration::ZERO;
+    let mut union_time = std::time::Duration::ZERO;
     let mut reference_time = std::time::Duration::ZERO;
     let mut reference_graph_nodes = 0;
     let mut reference_words = 0;
@@ -581,39 +627,53 @@ fn p1p7p7_completed_subtree_diagnostic() {
                     checked_rejected += 1;
                 }
                 if cross_check {
-                    // Undecorated rows exercise the original full verifier
-                    // without a reused certificate or any inventory filter.
+                    // Compare to the legacy concrete graph and bitmap on the
+                    // same rows, including the same inventory optimization.
                     assert!(candidate.ilc_dependency_checked());
-                    let mut original = *candidate;
-                    original.ilc_dependency_checked = false;
+                    let original = *candidate;
                     let timer = Instant::now();
-                    let baseline = verify_candidate(
-                        &problem,
-                        &catalog,
-                        &original,
-                        target,
-                        &mut reference_workspace,
-                        &mut reference_evaluator,
-                        CandidateWitnessMode::Disabled,
-                        false,
-                        0,
-                        &control,
-                    )
-                    .unwrap();
+                    let baseline = super::super::with_pc_placement_dependency_reference(|| {
+                        use super::super::standard_bag_coverage::StandardBagCoverage;
+                        StandardBagCoverage::with_concrete_factorized_reference(|| {
+                            verify_candidate(
+                                &problem,
+                                &catalog,
+                                &original,
+                                target,
+                                &mut reference_workspace,
+                                &mut reference_evaluator,
+                                CandidateWitnessMode::Disabled,
+                                false,
+                                0,
+                                &control,
+                            )
+                            .unwrap()
+                        })
+                    });
                     reference_time += timer.elapsed();
+                    let validation = Instant::now();
                     reference_graph_nodes += baseline.graph_nodes;
                     reference_words += baseline.coverage_product_words;
                     assert_eq!(result.buildable, baseline.buildable);
                     assert_eq!(result.witness_pattern_id, baseline.witness_pattern_id);
                     assert_eq!(result.count_complete, baseline.count_complete);
-                    assert_eq!(
-                        result.symbolic_covered_pattern_count,
-                        baseline.symbolic_covered_pattern_count
-                    );
+                    let symbolic = result
+                        .symbolic_coverage_root
+                        .map(|root| workspace.materialize_standard_bag_root(root).unwrap());
+                    assert!(symbolic.is_none() || result.covered_patterns.is_none());
+                    assert!(baseline.symbolic_coverage_root.is_none());
                     assert!(
-                        result.covered_patterns.as_ref().map(|p| p.words())
-                            == baseline.covered_patterns.as_ref().map(|p| p.words())
+                        symbolic.as_ref().or(result.covered_patterns.as_ref())
+                            == baseline.covered_patterns.as_ref(),
+                        "queue disagreement on candidate {checked}"
                     );
+                    validation_time += validation.elapsed();
+                }
+                if let Some(root) = result.symbolic_coverage_root {
+                    symbolic_rows += 1;
+                    let union = Instant::now();
+                    workspace.merge_standard_bag_coverage(root).unwrap();
+                    union_time += union.elapsed();
                 }
                 checked += 1;
                 found += usize::from(result.buildable);
@@ -648,7 +708,16 @@ fn p1p7p7_completed_subtree_diagnostic() {
             break;
         }
     }
-    let check = checking.elapsed() - verification - reference_time - cut_time;
+    let check = checking.elapsed()
+        - verification
+        - reference_time
+        - cut_time
+        - validation_time
+        - union_time;
+    let terminal = Instant::now();
+    let final_coverage = workspace.materialize_standard_bag_coverage().unwrap();
+    let final_count = final_coverage.as_ref().map(|c| c.count_ones());
+    let terminal = terminal.elapsed();
     let stats = skipped.prefix.stats;
     assert_eq!(skipped.prefix.raw_candidates, raw);
     assert_eq!(stats.skipped_candidates + stats.emitted_candidates, raw);
@@ -695,6 +764,8 @@ fn p1p7p7_completed_subtree_diagnostic() {
                 "graph_nodes":reference_graph_nodes, "coverage_product_words":reference_words
             },
             "verification": {
+                "symbolic_rows":symbolic_rows, "symbolic_union_ms":union_time.as_secs_f64()*1000.0,
+                "terminal_ms":terminal.as_secs_f64()*1000.0, "terminal_covered":final_count,
                 "first_survivors":checked, "buildable":found, "elapsed_ms":verification.as_secs_f64()*1000.0,
                 "graph_nodes":graph_nodes,"coverage_product_words":product_words
             },

@@ -73,7 +73,6 @@ fn initialized_workspace(
             root,
             CandidateWitnessMode::Disabled,
             false,
-            false,
             &mut CoverageProductEvaluator::default(),
             &ExecutionControl::default(),
         )
@@ -153,7 +152,6 @@ fn shared_summary_bridge_publishes_once_adopts_partial_and_reverifies_representa
             root,
             mode,
             false,
-            false,
             &mut CoverageProductEvaluator::default(),
             &control,
         )
@@ -205,7 +203,6 @@ fn shared_summary_bridge_publishes_once_adopts_partial_and_reverifies_representa
             representative_root,
             CandidateWitnessMode::Disabled,
             true,
-            false,
             &mut CoverageProductEvaluator::default(),
             &control,
         )

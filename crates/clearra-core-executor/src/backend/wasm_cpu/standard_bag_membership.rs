@@ -177,16 +177,22 @@ impl StandardBagCoverage {
         Ok(found)
     }
 
-    /// Consume the caller's same-request, same-language positive source proof.
-    /// No positive or partial traversal is inserted into a coverage memo. The
-    /// Boolean-only contract still retires the full roots at this boundary.
-    pub fn accept_certified_pattern_language(
+    /// The exact dependency closure and same-request source proof jointly
+    /// establish existence. No language root survives or enters a memo.
+    pub fn accept_certified_membership(
         &mut self,
-        language: &PieceOrderLanguageCache,
-        language_root: u32,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        self.begin_boolean_membership_query(language, language_root, control)?;
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        if !self.can_use_boolean_pattern_membership() || !self.boolean_membership_enabled() {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_standard_bag_membership_scope_invalid",
+            ));
+        }
+        self.enter_boolean_membership_mode()?;
+        self.boolean_membership.calls = self.boolean_membership.calls.saturating_add(1);
         self.boolean_membership.certified_calls =
             self.boolean_membership.certified_calls.saturating_add(1);
         Ok(())

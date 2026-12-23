@@ -57,6 +57,38 @@ pub enum UniformCompactPatternSource<'a> {
 }
 
 impl MaterializedPatternUniverse {
+    /// Draw count and independent permutation boundaries in original rank
+    /// order. Bit d ends an atom after the zero-based draw d. A zero mask
+    /// denotes the ordinary repeating bag (including a clipped rank range).
+    /// A finite expression resets even its last partial permutation so that
+    /// no omitted complement can be drawn after the original queue ends.
+    pub fn canonical_bag_permutations(&self) -> Option<(usize, u64)> {
+        if let PatternSequenceStorage::Standard7BagLexicographic(space) = &self.sequences {
+            return Some((space.sequence_len(), 0));
+        }
+        let UniformCompactPatternSource::FactorizedExpression(shape) =
+            self.uniform_compact_source()?
+        else {
+            return None;
+        };
+        // A projected prefix retains multiplicity from hidden suffixes.
+        // The product enumerates one rank per distinct visible queue.
+        let len = shape.full_sequence_len();
+        if shape.visible_sequence_len() != len || len > u64::BITS as usize {
+            return None;
+        }
+        let mut depth = 0;
+        let mut boundaries = 0_u64;
+        for atom in shape.atoms() {
+            if atom.choices() != PieceKind::STANDARD_TETROMINOES {
+                return None;
+            }
+            depth += atom.draw_count();
+            boundaries |= 1 << (depth - 1);
+        }
+        Some((len, boundaries))
+    }
+
     pub fn uniform_compact_source(&self) -> Option<UniformCompactPatternSource<'_>> {
         // Equality of two Uniform variants is O(1). Explicit and terminal-
         // remainder variants do not compare equal, even if their samples do.

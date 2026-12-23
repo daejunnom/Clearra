@@ -1758,6 +1758,15 @@ impl WasmExactSearchSession {
                 universe.pattern_count(),
                 "wasm_covered_pattern_storage_unavailable",
             )?
+        } else if !native_candidate_window_accounting(&problem)
+            && problem.count_policy() == clearra_pc_graph::request::PcCountPolicy::CountUnique
+            && StandardBagCoverage::supports(universe, problem.initial_hold())
+            && universe.pattern_count() >= 4096
+        {
+            // The symbolic owner accumulates all accepted queues. Delay
+            // session words until the final union, which can share its Arc.
+            PatternBitSet::from_contiguous_range(universe.pattern_count(), 0..0)
+                .expect("empty interval belongs to every universe")
         } else {
             PatternBitSet::new(universe.pattern_count())
         };
@@ -6402,15 +6411,36 @@ impl WasmExactSearchSession {
                 })?,
             )
         };
+        // Explicitly capped/externally owned results keep the preflighted
+        // word buffer. An ordinary PC shares the already computed global set.
+        let share_coverage = self.covered_patterns.pattern_count() >= 4096
+            && !native_candidate_window_accounting(&self.problem)
+            && !matches!(
+                self.problem_retention,
+                SearchProblemRetention::ParentAuthorizedSharedInput { .. }
+            )
+            && self.problem.objective().kind() == ObjectiveKind::Unique
+            && self.problem.count_policy() == clearra_pc_graph::request::PcCountPolicy::CountUnique
+            && !self.problem.solution_probability_policy().requested()
+            && self.problem.pc_chance_evidence_policy() == PcChanceEvidencePolicy::Disabled;
         let mut coverage_pattern_words = Vec::new();
-        coverage_pattern_words
-            .try_reserve_exact(self.covered_patterns.words().len())
-            .map_err(|_| {
-                WasmExactSearchError::InvalidProblem(
-                    "wasm_result_coverage_word_storage_unavailable",
-                )
-            })?;
-        coverage_pattern_words.extend_from_slice(self.covered_patterns.words());
+        if !share_coverage {
+            coverage_pattern_words
+                .try_reserve_exact(self.covered_patterns.word_count())
+                .map_err(|_| {
+                    WasmExactSearchError::InvalidProblem(
+                        "wasm_result_coverage_word_storage_unavailable",
+                    )
+                })?;
+            if self.covered_patterns.stored_interval().is_some() {
+                coverage_pattern_words.extend(
+                    (0..self.covered_patterns.word_count())
+                        .map(|i| self.covered_patterns.word_at(i)),
+                );
+            } else {
+                coverage_pattern_words.extend_from_slice(self.covered_patterns.words());
+            }
+        }
         let mut representative_path = Vec::new();
         representative_path
             .try_reserve_exact(self.representative_path.len())
@@ -6433,7 +6463,11 @@ impl WasmExactSearchSession {
                 .saturating_add(reserved_slots_bytes(&solution_coverages))
                 .saturating_add(reserved_slots_bytes(&normalized_solution_coverages))
                 .saturating_add(reserved_slots_bytes(&solution_probabilities))
-                .saturating_add(reserved_slots_bytes(&coverage_pattern_words))
+                .saturating_add(if share_coverage {
+                    self.covered_patterns.retained_bytes()
+                } else {
+                    reserved_slots_bytes(&coverage_pattern_words)
+                })
                 .saturating_add(reserved_slots_bytes(&representative_path));
             let ownership_fields = [
                 field(
@@ -6496,6 +6530,9 @@ impl WasmExactSearchSession {
             )
             .with_exact_scoring_execution_batch(scoring_batch)
             .with_pc_score_problem_evidence(pc_score_problem_evidence);
+        if share_coverage {
+            result = result.with_shared_coverage(self.covered_patterns.clone());
+        }
         if let Some(evidence) = pc_chance_coverage_evidence {
             result = result.with_pc_chance_coverage_evidence(evidence);
         }

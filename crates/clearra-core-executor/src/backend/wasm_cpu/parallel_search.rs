@@ -112,17 +112,19 @@ pub(super) fn execute_if_worthwhile(
     }
 
     let plan_span = SearchStageSpan::begin(ExecutorSearchStage::WasmParallelPlan);
-    // Path requires every raw candidate. It may still use the same immutable
-    // batch handoff because its terminal evidence binds to shared targets.
-    // Keep ordinal windows, failed-queue commitments and ordered diagnostics
-    // on their original routes.
-    let stream = !problem.candidate_digest_requested()
+    // Complete one family before dispatch. Rotating the compiler every few
+    // batches discards reusable suffixes and can move most of the work past
+    // the first verified candidate. Retain the old schedule only for local
+    // measurements with the same evidence restrictions.
+    #[cfg(not(feature = "local-search-ab"))]
+    let stream = false;
+    #[cfg(feature = "local-search-ab")]
+    let stream = std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() == Ok("0")
+        && !problem.candidate_digest_requested()
         && (geometry.physical_prefix_mode() == super::geometry::PhysicalPrefixMode::SkipSubtrees
             || problem
                 .pc_chance_evidence_policy()
                 .retains_pc_path_v2_evidence());
-    #[cfg(feature = "local-search-ab")]
-    let stream = stream && std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() != Ok("1");
     let (plan, balanced_workers) = match geometry.prepare_parallel(
         &catalog,
         &control,
@@ -551,8 +553,8 @@ fn execute_plan(
             CoordinatorStorage::Verifying {
                 target_index_bytes: plan.group_pattern_index_bytes,
                 solution_family_bytes: plan.shared_family_bytes,
-                global_coverage_words_bytes: pattern_count.div_ceil(64)
-                    * core::mem::size_of::<u64>(),
+                // The shared owner publishes the allocation on first use.
+                global_coverage_words_bytes: 0,
             },
         );
     }

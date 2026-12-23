@@ -4,6 +4,7 @@ use clearra_core_domain::solution::normalized_tiling_solution::{
     StandardBoard64TilingIdentity, NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM,
     NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
 };
+use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_replay::{
     ExactScoringExecutionBatch, FullHeightExecutionBatch, ReplayTrace as PostProcessReplayTrace,
     SpinCoverageExecutionBatch,
@@ -128,6 +129,48 @@ pub enum PcScoreDistributedMergeEvidence {
     WasmVerifiedMerger,
 }
 
+/// Explicit packet owners transfer their buffer. Native PC can instead
+/// share the exact global set and expand an interval only on a slice read.
+#[derive(Clone, Debug)]
+enum ResultCoverage {
+    Words(Vec<u64>),
+    Shared(PatternBitSet),
+}
+
+impl Default for ResultCoverage {
+    fn default() -> Self {
+        Self::Words(Vec::new())
+    }
+}
+
+impl ResultCoverage {
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Words(words) => words,
+            Self::Shared(bits) => bits.words(),
+        }
+    }
+
+    fn checked_bytes(&self) -> Option<u128> {
+        match self {
+            Self::Words(words) => {
+                (words.capacity() as u128).checked_mul(core::mem::size_of::<u64>() as u128)
+            }
+            Self::Shared(bits) => bits.checked_storage_retained_bytes(),
+        }
+    }
+}
+
+impl PartialEq for ResultCoverage {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) if a.pattern_count() == b.pattern_count() => a == b,
+            _ => self.words() == other.words(),
+        }
+    }
+}
+impl Eq for ResultCoverage {}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CoreExecutionResult {
     fields: Vec<(String, String)>,
@@ -140,7 +183,7 @@ pub struct CoreExecutionResult {
     normalized_solution_keys: Vec<String>,
     normalized_solution_identities: Vec<StandardBoard64TilingIdentity>,
     representative_solution_identity: Option<StandardBoard64TilingIdentity>,
-    coverage_pattern_words: Vec<u64>,
+    coverage_pattern_words: ResultCoverage,
     pc_chance_coverage_evidence: Option<PcChanceCoverageEvidence>,
     distributed_pc_chance_coverage_rows: Option<DistributedPcChanceCoverageRows>,
     pc_score_problem_evidence: Option<PcScoreProblemEvidence>,
@@ -238,7 +281,7 @@ impl CoreExecutionResult {
             normalized_solution_keys: Vec::new(),
             normalized_solution_identities: Vec::new(),
             representative_solution_identity: None,
-            coverage_pattern_words: Vec::new(),
+            coverage_pattern_words: ResultCoverage::default(),
             pc_chance_coverage_evidence: None,
             distributed_pc_chance_coverage_rows: None,
             pc_score_problem_evidence: None,
@@ -366,7 +409,12 @@ impl CoreExecutionResult {
     }
 
     pub fn with_coverage_pattern_words(mut self, words: Vec<u64>) -> Self {
-        self.coverage_pattern_words = words;
+        self.coverage_pattern_words = ResultCoverage::Words(words);
+        self
+    }
+
+    pub(crate) fn with_shared_coverage(mut self, bits: PatternBitSet) -> Self {
+        self.coverage_pattern_words = ResultCoverage::Shared(bits);
         self
     }
 
@@ -1291,10 +1339,7 @@ impl CoreExecutionResult {
             (self.normalized_solution_identities.capacity() as u128)
                 .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)?,
         )?;
-        bytes = bytes.checked_add(
-            (self.coverage_pattern_words.capacity() as u128)
-                .checked_mul(core::mem::size_of::<u64>() as u128)?,
-        )?;
+        bytes = bytes.checked_add(self.coverage_pattern_words.checked_bytes()?)?;
         if let Some(evidence) = &self.pc_chance_coverage_evidence {
             bytes = bytes.checked_add(evidence.checked_non_pattern_storage_retained_bytes()?)?;
         }
@@ -1692,7 +1737,7 @@ impl CoreExecutionResult {
     }
 
     pub fn coverage_pattern_words(&self) -> &[u64] {
-        &self.coverage_pattern_words
+        self.coverage_pattern_words.words()
     }
 
     pub fn pc_chance_coverage_evidence(&self) -> Option<&PcChanceCoverageEvidence> {
@@ -2466,6 +2511,25 @@ mod tests {
                 + shared
                     .checked_storage_retained_bytes()
                     .expect("pattern storage")
+        );
+    }
+
+    #[test]
+    fn shared_ordinal_result_retains_exact_words_and_promotes_on_demand() {
+        let bits = clearra_coverage::pattern::pattern_bitset::PatternBitSet::from_contiguous_range(
+            130,
+            63..129,
+        )
+        .unwrap();
+        let result = CoreExecutionResult::default().with_shared_coverage(bits.clone());
+        let copy = result.clone();
+        assert_eq!(bits.storage_component_count(), 1);
+        let words = vec![1u64 << 63, u64::MAX, 1];
+        assert_eq!(copy.coverage_pattern_words(), words);
+        assert_eq!(bits.storage_component_count(), 2);
+        assert_eq!(
+            result,
+            CoreExecutionResult::default().with_coverage_pattern_words(words)
         );
     }
 

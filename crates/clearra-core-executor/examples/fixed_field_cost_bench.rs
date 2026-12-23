@@ -1,8 +1,8 @@
 //! Bounded diagnostics for fixed-field PC route and representation boundaries.
 //! Build with parallel,local-search-ab,wasm-stage-profiling, then run under the
 //! repository's benchmark-search supervisor. Each process executes one fixed
-//! queue source, and requests cooperative cancellation after at
-//! most 20 seconds. The supervisor remains the hard time and memory boundary.
+//! queue source. Long runs can include a full Geometry compilation before
+//! validation. The supervisor remains the hard time and memory boundary.
 //! Preparation, execution and cleanup share one budgeted compute owner; the
 //! requesting thread only admits the request, waits and prints its JSON.
 //! JSON is diagnostic evidence, not a count/probability or timing-adoption proof.
@@ -73,9 +73,9 @@ mod run {
     use serde_json::{json, Map, Value};
     use sha2::{Digest, Sha256};
 
-    const MAX_CANCEL_MS: u64 = 20_000;
+    const MAX_CANCEL_MS: u64 = 600_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7] [--cancel-after-ms 1..20000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7] [--cancel-after-ms 1..600000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -545,7 +545,7 @@ mod run {
         report["candidate_digest_requested"] = json!(problem.candidate_digest_requested());
         report["grounded_cut_override"] = json!(std::env::var("CLEARRA_AB_GROUNDED_CUT").ok());
         report["force_full_geometry"] =
-            json!(std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() == Ok("1"));
+            json!(std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() != Ok("0"));
         report["cpu"]["compiled_requested_workers"] = json!(problem.backend_policy().workers());
         report["compiled_materialized_pattern_count"] = json!(patterns);
         report["dispatch_predicates"] = json!({
@@ -902,11 +902,11 @@ mod run {
         #[test]
         fn cancellation_deadline_is_always_finite_and_strictly_parsed() {
             assert_eq!(parse_cancel_ms("1"), Ok(1));
-            assert_eq!(parse_cancel_ms("20000"), Ok(20_000));
+            assert_eq!(parse_cancel_ms("600000"), Ok(600_000));
             for value in [
                 "",
                 "0",
-                "20001",
+                "600001",
                 "-1",
                 "+1",
                 "1.0",

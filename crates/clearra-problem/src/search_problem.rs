@@ -789,7 +789,13 @@ mod pc_placement_dependency {
             let required = (all_cells & !initial).count_ones() as usize;
             if initial & !all_cells != 0
                 || !required.is_multiple_of(4)
-                || !(1..=11).contains(&(required / 4))
+                || !(1..=15).contains(&(required / 4))
+                // The wider dependency relation serves the ordinary Boolean
+                // product. Retain the previous evidence limits for Chance.
+                || (required / 4 > 11 && (!ordinary
+                    || self.objective().kind() != ObjectiveKind::Unique
+                    || !self.piece_source().materialized_universe()
+                        .is_some_and(|u| u.canonical_bag_permutations().is_some())))
                 || self.compact_pc_proven_empty_family_depth().is_some()
                 || self.compact_pc_has_unqualified_capped_family()
             {

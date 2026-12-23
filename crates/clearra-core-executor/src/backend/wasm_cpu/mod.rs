@@ -561,5 +561,8 @@ fn uses_order_independent_pc_candidate_digest(problem: &clearra_problem::SearchP
             .queue_observation_policy()
             .requires_observation_policy()
         && !problem.backend_policy().tablebase_requested()
+        // The public digest format predates symbolic factorized coverage.
+        // Keep its original choice even when the supply evaluator changes.
+        && matches!(universe.structure(), clearra_supply::pattern_universe::materialized_pattern_universe::MaterializedPatternUniverseStructure::Standard7BagLexicographic { .. })
         && standard_bag_coverage::StandardBagCoverage::supports(universe, problem.initial_hold())
 }

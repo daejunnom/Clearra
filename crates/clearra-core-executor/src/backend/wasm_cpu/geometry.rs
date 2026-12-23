@@ -18,7 +18,9 @@ use super::{
     geometry_domain::{
         hall_impossible, DomainPropagation, DomainStatus, DomainSupportCache, SameTileParentMode,
     },
-    geometry_family::{FamilyNodeKind, GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID},
+    geometry_family::{
+        FamilyNodeKind, GeometrySolutionFamily, PathCounts, FAMILY_EMPTY, FAMILY_INVALID,
+    },
     geometry_projection::ProjectionReachabilityCache,
     mix_digest, piece_index, WasmExactSearchError, MAX_BOARD64_PIECES,
 };
@@ -561,6 +563,24 @@ fn residual_hash(key: ResidualKey) -> u64 {
 #[cfg(test)]
 mod residual_memo_tests {
     use super::{ResidualKey, ResidualMemo};
+
+    #[test]
+    fn next_kind_masks_match_independent_prefix_lookups() {
+        let mut prefixes = Vec::new();
+        for target in [[2, 1, 0, 1, 1, 1, 1], [0, 2, 1, 1, 1, 0, 2]] {
+            super::enumerate_count_prefixes(target, 0, &mut [0; 7], &mut prefixes);
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let masks = super::compile_next_piece_masks(&prefixes);
+        assert_eq!(masks.len(), prefixes.len());
+        for (&prefix, mask) in prefixes.iter().zip(masks) {
+            assert_eq!(
+                mask,
+                super::feasible_piece_mask_for(&prefixes, super::unpack_piece_counts(prefix),)
+            );
+        }
+    }
 
     #[test]
     fn growing_residual_memo_preserves_every_exact_entry() {
@@ -1107,6 +1127,7 @@ enum CompileAdvance {
 struct FamilyCompiler {
     targets: Arc<[TargetGroup]>,
     admissible_prefixes: Vec<u32>,
+    next_piece_masks: Vec<u8>,
     compile_domain: FamilyCompileDomain,
     used_counts: [u8; 7],
     stack: Vec<CompileFrame>,
@@ -1156,6 +1177,7 @@ impl FamilyCompiler {
         Ok(Self {
             targets,
             admissible_prefixes,
+            next_piece_masks: Vec::new(),
             compile_domain: FamilyCompileDomain::PermutationClosedGeometry,
             used_counts: [0; 7],
             stack,
@@ -1190,6 +1212,7 @@ impl FamilyCompiler {
         let target_depth = targets.first().map_or(0, |target| target.key.total_count());
         Self {
             targets,
+            next_piece_masks: compile_next_piece_masks(&admissible_prefixes),
             admissible_prefixes,
             compile_domain: FamilyCompileDomain::PermutationClosedGeometry,
             used_counts: [0; 7],
@@ -1228,6 +1251,7 @@ impl FamilyCompiler {
         Self {
             targets,
             admissible_prefixes: state.geometry_prefixes,
+            next_piece_masks: Vec::new(),
             compile_domain: state.compile_domain,
             used_counts,
             stack: vec![CompileFrame::child(remaining, depth, NO_ROW, 0)],
@@ -1296,7 +1320,7 @@ impl FamilyCompiler {
                 return self.finish_top(catalog, FAMILY_INVALID, true);
             }
 
-            let feasible_piece_mask = self.feasible_piece_mask();
+            let feasible_piece_mask = self.feasible_piece_mask(key.packed_counts);
             if ProjectionReachabilityCache::cheap_residual_impossible(
                 catalog.projection_catalog(),
                 &self.targets,
@@ -1502,29 +1526,42 @@ impl FamilyCompiler {
             return CompileAdvance::Pending;
         }
         if frame.support_cursor < frame.support_end {
-            self.stack[top_index].support_cursor += 1;
-            let row_id = catalog.support(frame.support_cell)[frame.support_cursor];
-            let row = catalog.skeleton(row_id);
-            if !frame.domain.row_allowed(
-                catalog,
-                row_id,
-                frame.remaining,
-                frame.feasible_piece_mask,
-            ) {
+            // Stay inside this pivot's immutable support slice until we
+            // descend or run out of rows. Rejected incidences change no
+            // solver state and need no round trip through plan accounting.
+            // Preserve the original step granularity for bounded searches.
+            let support = catalog.support(frame.support_cell);
+            for (offset, &row_id) in support[frame.support_cursor..frame.support_end]
+                .iter()
+                .enumerate()
+            {
+                let cursor = frame.support_cursor + offset;
+                if !frame.domain.row_allowed(
+                    catalog,
+                    row_id,
+                    frame.remaining,
+                    frame.feasible_piece_mask,
+                ) {
+                    if self.resource_authoritative {
+                        self.stack[top_index].support_cursor = cursor + 1;
+                        return CompileAdvance::Pending;
+                    }
+                    continue;
+                }
+                self.stack[top_index].support_cursor = cursor + 1;
+                let row = catalog.skeleton(row_id);
+                if self.stack.try_reserve(1).is_err() {
+                    return CompileAdvance::ResourceIncomplete;
+                }
+                self.used_counts[piece_index(row.piece)] += 1;
+                self.stack.push(CompileFrame::child(
+                    frame.remaining ^ row.cells,
+                    frame.depth + 1,
+                    row_id,
+                    self.component_entries.len(),
+                ));
                 return CompileAdvance::Pending;
             }
-            self.used_counts[piece_index(row.piece)] += 1;
-            if self.stack.try_reserve(1).is_err() {
-                self.used_counts[piece_index(row.piece)] -= 1;
-                return CompileAdvance::ResourceIncomplete;
-            }
-            self.stack.push(CompileFrame::child(
-                frame.remaining ^ row.cells,
-                frame.depth + 1,
-                row_id,
-                self.component_entries.len(),
-            ));
-            return CompileAdvance::Pending;
         }
 
         let Some(family) = self.finalize_union(top_index) else {
@@ -1620,7 +1657,12 @@ impl FamilyCompiler {
         Some(result)
     }
 
-    fn feasible_piece_mask(&self) -> u8 {
+    fn feasible_piece_mask(&self, packed_counts: u32) -> u8 {
+        if !self.next_piece_masks.is_empty() {
+            if let Ok(index) = self.admissible_prefixes.binary_search(&packed_counts) {
+                return self.next_piece_masks[index];
+            }
+        }
         feasible_piece_mask_for(&self.admissible_prefixes, self.used_counts)
     }
 
@@ -1635,6 +1677,7 @@ impl FamilyCompiler {
     fn retained_bytes(&self) -> usize {
         target_bytes(&self.targets)
             + self.admissible_prefixes.capacity() * core::mem::size_of::<u32>()
+            + self.next_piece_masks.capacity()
             + self.stack.capacity() * core::mem::size_of::<CompileFrame>()
             + self.residual_memo.retained_bytes()
             + self.domain_support_cache.retained_bytes()
@@ -1658,8 +1701,15 @@ impl FamilyCompiler {
 
     fn into_enumerator(
         self,
-        parallel_counts: Option<&mut Option<Vec<u128>>>,
+        parallel_counts: Option<&mut Option<PathCounts>>,
     ) -> (FamilyEnumerator, Option<u128>) {
+        // Counting needs only the completed DAG. Release the large mutable
+        // tables before allocating a count per node, not after returning.
+        drop(self.residual_memo);
+        drop(self.next_piece_masks);
+        drop(self.admissible_prefixes);
+        drop(self.domain_support_cache);
+        drop(self.projection_cache);
         FamilyEnumerator::from_completed_family(
             self.targets,
             self.family,
@@ -2320,7 +2370,7 @@ struct FamilyEnumerator {
     prefix: PhysicalPrefixSummary,
     // Counts the existing immutable geometry expression only. It supplies no
     // positive physical/source proof. Shared once, only for subtree skipping.
-    prefix_counts: Option<Arc<Vec<u128>>>,
+    prefix_counts: Option<Arc<PathCounts>>,
     // An exact ordinal window over the existing immutable family. This is
     // scheduling only: every retained leaf still passes the ordinary caller's
     // Geometry/BuildUp/supply path. Counts provide no positive solver proof.
@@ -2337,17 +2387,17 @@ impl FamilyEnumerator {
     /// partition weights; a no-digest pruning owner may then adopt it once.
     fn from_completed_family(
         targets: Arc<[TargetGroup]>,
-        family: GeometrySolutionFamily,
+        mut family: GeometrySolutionFamily,
         root_family: u32,
         target_depth: u8,
-        parallel_counts: Option<&mut Option<Vec<u128>>>,
+        parallel_counts: Option<&mut Option<PathCounts>>,
     ) -> (Self, Option<u128>) {
+        family.disable_interning();
         let candidate_count = if let Some(counts) = parallel_counts {
-            *counts = family.path_count_table();
+            *counts = family.compact_path_counts();
             counts
                 .as_ref()
                 .and_then(|table| table.get(root_family as usize))
-                .copied()
         } else {
             family.path_count(root_family)
         };
@@ -2431,7 +2481,7 @@ impl FamilyEnumerator {
     fn into_parallel_enumerators(
         self,
         desired_partition_count: usize,
-        path_counts: Vec<u128>,
+        path_counts: PathCounts,
     ) -> Result<(Vec<Self>, usize), Self> {
         if self.tasks.len() != 1 || self.active_task.is_some() {
             return Err(self);
@@ -2526,7 +2576,7 @@ impl FamilyEnumerator {
         catalog: &GeometryCatalog,
     ) -> Result<FamilyEnumerationAdvance, ()> {
         if self.prefix.mode == PhysicalPrefixMode::SkipSubtrees && self.prefix_counts.is_none() {
-            let counts = self.family.path_count_table().filter(|counts| {
+            let counts = self.family.compact_path_counts().filter(|counts| {
                 self.tasks
                     .iter()
                     .try_fold(0_u128, |total, task| {
@@ -2724,7 +2774,7 @@ impl FamilyEnumerator {
     fn select_candidate_partition(
         &mut self,
         partition: &GeometryCandidatePartition,
-        counts: Option<Vec<u128>>,
+        counts: Option<PathCounts>,
     ) -> Result<Option<u128>, &'static str> {
         if self.active_task.is_some()
             || self.tasks.len() > 1
@@ -2735,7 +2785,7 @@ impl FamilyEnumerator {
             return Err("wasm_geometry_partition_state_invalid");
         }
         let total = self.tasks.first().map_or(Some(0), |task| {
-            exact_traversal_weight(*task, counts.as_deref()?)
+            exact_traversal_weight(*task, counts.as_ref()?)
         });
         let Some(total) = total else {
             // An unavailable exact count must never manufacture disjoint
@@ -2872,18 +2922,25 @@ impl GeometryCandidatePartition {
     }
 }
 
-fn prefix_count_owner_bytes(counts: &Vec<u128>) -> usize {
-    core::mem::size_of::<Vec<u128>>()
-        + 2 * core::mem::size_of::<usize>()
-        + counts.capacity() * core::mem::size_of::<u128>()
+fn prefix_count_owner_bytes(counts: &PathCounts) -> usize {
+    core::mem::size_of::<PathCounts>() + 2 * core::mem::size_of::<usize>() + counts.retained_bytes()
 }
 
-fn exact_traversal_weight(task: TraversalTask, counts: &[u128]) -> Option<u128> {
-    task.continuations[..usize::from(task.continuation_count)]
-        .iter()
-        .try_fold(*counts.get(task.family as usize)?, |weight, &family| {
-            weight.checked_mul(*counts.get(family as usize)?)
-        })
+fn exact_traversal_weight(task: TraversalTask, counts: &PathCounts) -> Option<u128> {
+    // Select the storage width once per skipped subtree, before walking
+    // continuations. Both instantiations retain the same exact product.
+    fn weight<T: Copy + Into<u128>>(task: &TraversalTask, counts: &[T]) -> Option<u128> {
+        let initial: u128 = (*counts.get(task.family as usize)?).into();
+        task.continuations[..usize::from(task.continuation_count)]
+            .iter()
+            .try_fold(initial, |weight, &family| {
+                weight.checked_mul((*counts.get(family as usize)?).into())
+            })
+    }
+    match counts {
+        PathCounts::Compact(table) => weight(&task, table),
+        PathCounts::Wide(table) => weight(&task, table),
+    }
 }
 
 #[cfg(test)]
@@ -3276,7 +3333,7 @@ mod family_enumerator_stack_tests {
 #[cfg(feature = "parallel")]
 fn split_traversal_seed(
     family: &GeometrySolutionFamily,
-    path_counts: &[u128],
+    path_counts: &PathCounts,
     mut seed: TraversalSeed,
 ) -> Option<(TraversalSeed, TraversalSeed)> {
     loop {
@@ -3328,13 +3385,13 @@ fn split_traversal_seed(
 }
 
 #[cfg(feature = "parallel")]
-fn traversal_weight(task: TraversalTask, path_counts: &[u128]) -> u128 {
-    let mut weight = path_counts.get(task.family as usize).copied().unwrap_or(0);
+fn traversal_weight(task: TraversalTask, path_counts: &PathCounts) -> u128 {
+    let mut weight = path_counts.get(task.family as usize).unwrap_or(0);
     for family in task.continuations[..usize::from(task.continuation_count)]
         .iter()
         .copied()
     {
-        weight = weight.saturating_mul(path_counts.get(family as usize).copied().unwrap_or(0));
+        weight = weight.saturating_mul(path_counts.get(family as usize).unwrap_or(0));
     }
     weight
 }
@@ -3383,6 +3440,32 @@ fn compile_admissible_prefixes_checked(
     prefixes.sort_unstable();
     prefixes.dedup();
     Ok(prefixes)
+}
+
+// Every geometry state with the same piece counts has the same legal
+// next kinds. The sorted prefixes and their one-piece shifts are both
+// monotone. Merge once for each kind instead of making seven binary
+// searches per residual. Bounded and one-shot residual queries retain
+// the allocation-free lookup below.
+fn compile_next_piece_masks(prefixes: &[u32]) -> Vec<u8> {
+    let mut masks = Vec::new();
+    if masks.try_reserve_exact(prefixes.len()).is_err() {
+        return masks;
+    }
+    masks.resize(prefixes.len(), 0);
+    for piece in 0..7 {
+        let mut candidates = prefixes.iter().copied().peekable();
+        for (&prefix, mask) in prefixes.iter().zip(&mut masks) {
+            let Some(next) = add_packed_piece(prefix, piece) else {
+                continue;
+            };
+            while candidates.next_if(|&key| key < next).is_some() {}
+            if candidates.peek() == Some(&next) {
+                *mask |= 1 << piece;
+            }
+        }
+    }
+    masks
 }
 
 fn feasible_piece_mask_for(admissible_prefixes: &[u32], used_counts: [u8; 7]) -> u8 {
@@ -4526,7 +4609,7 @@ impl GeometrySearch {
         &mut self,
         catalog: &GeometryCatalog,
         retained_limit_bytes: Option<u128>,
-        parallel_counts: Option<&mut Option<Vec<u128>>>,
+        parallel_counts: Option<&mut Option<PathCounts>>,
     ) -> GeometryAdvance {
         if let Some(mut preparation) = self.target_preparation.take() {
             if retained_limit_bytes
@@ -4840,7 +4923,7 @@ impl GeometrySearch {
                             None
                         }
                     },
-                    None => enumerator.family.path_count_table(),
+                    None => enumerator.family.compact_path_counts(),
                 });
         }
         #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
@@ -4879,7 +4962,7 @@ impl GeometrySearch {
     fn prepare_compiled_parallel(
         mut self,
         balanced_workers: usize,
-        path_counts: Option<Vec<u128>>,
+        path_counts: Option<PathCounts>,
     ) -> ParallelGeometryPreparation {
         if balanced_workers < 2 {
             if let Some(enumerator) = self.enumerator.as_mut() {
@@ -4918,7 +5001,7 @@ impl GeometrySearch {
     fn into_parallel_plan(
         mut self,
         requested_workers: usize,
-        path_counts: Vec<u128>,
+        path_counts: PathCounts,
     ) -> Result<ParallelGeometryPlan, Self> {
         if self.target_preparation.is_some() || self.compiler.is_some() {
             return Err(self);

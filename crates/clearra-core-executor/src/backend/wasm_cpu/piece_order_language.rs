@@ -168,8 +168,8 @@ struct ConditionalResidual {
     allowed: u16,
 }
 
-#[cfg(any(test, feature = "local-search-ab"))]
-const MAX_POSET_OPERATIONS: usize = 15;
+#[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
+const MAX_POSET_OPERATIONS: usize = super::MAX_BOARD64_PIECES;
 
 #[cfg(any(test, feature = "local-search-ab"))]
 struct PosetOperationClass {
@@ -851,7 +851,11 @@ impl PieceOrderLanguageCache {
     /// physical query. The owner performed terminal acceptance and emitted a
     /// bit only for an already verified operation. Unvisited entries in the
     /// dense subset lookup may still contain data from an earlier traversal.
-    #[cfg(any(test, all(feature = "local-search-ab", feature = "parallel")))]
+    #[cfg(any(
+        test,
+        feature = "placement-dependency-pc",
+        all(feature = "local-search-ab", feature = "parallel")
+    ))]
     pub(super) fn compile_traversed_subset_masks(
         &mut self,
         pieces: &[PieceKind],

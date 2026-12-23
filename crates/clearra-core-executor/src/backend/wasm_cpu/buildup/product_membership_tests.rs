@@ -35,11 +35,15 @@ pub(super) fn problem(probabilities: PcSolutionProbabilityPolicy) -> SearchProbl
 }
 
 pub(super) fn all_one_bag_words() -> BuildOrderGraph {
+    all_orders(PieceKind::STANDARD_TETROMINOES)
+}
+
+fn all_orders(pieces: [PieceKind; 7]) -> BuildOrderGraph {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     for subset in 0_usize..128 {
         let first = edges.len();
-        for (operation, piece) in PieceKind::STANDARD_TETROMINOES.into_iter().enumerate() {
+        for (operation, piece) in pieces.into_iter().enumerate() {
             if subset & (1 << operation) == 0 {
                 edges.push(BuildOrderGraph::edge(
                     (subset | (1 << operation)) as u32,
@@ -79,6 +83,42 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
         possible_patterns: Arc::new(PatternBitSet::all(5_040)),
         pattern_index: None,
     };
+    // Force recycling at the next safe boundary without a large fixture.
+    // An impossible supply has no root to merge. A successful supply must
+    // keep its root alive until the merge consumes it.
+    let mut tiny = BuildUpWorkspace {
+        shared_symbolic_workers: SYMBOLIC_CACHE_LIVE_LIMIT,
+        ..Default::default()
+    };
+    for pieces in [[PieceKind::I; 7], PieceKind::STANDARD_TETROMINOES] {
+        let root = tiny
+            .piece_order_languages
+            .canonicalize(&all_orders(pieces))
+            .unwrap();
+        let group = TargetGroup {
+            key: PieceMultisetKey::from_pieces(pieces),
+            ..target.clone()
+        };
+        let answer = tiny
+            .cover_piece_language(
+                &problem,
+                &group,
+                root,
+                CandidateWitnessMode::Disabled,
+                false,
+                &mut CoverageProductEvaluator::default(),
+                &ExecutionControl::default(),
+            )
+            .unwrap();
+        assert_eq!(answer.buildable, pieces == PieceKind::STANDARD_TETROMINOES);
+        if let Some(root) = answer.symbolic_coverage_root {
+            assert!(tiny.piece_order_languages.node_count() > 0);
+            tiny.merge_standard_bag_coverage(root).unwrap();
+        }
+        assert_eq!(tiny.piece_order_languages.node_count(), 0);
+    }
+    assert!(tiny.standard_bag_coverage_complete());
+
     let forbidden = || panic!("ineligible membership must not scan global coverage");
     let mut workspace = BuildUpWorkspace::default();
     assert_eq!(
@@ -97,7 +137,6 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             &target,
             root,
             CandidateWitnessMode::Disabled,
-            false,
             false,
             &mut evaluator,
             &control,
@@ -150,7 +189,6 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             root,
             mode,
             true,
-            false,
             &mut evaluator,
             &control,
         )
@@ -185,7 +223,6 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             root,
             mode,
             false,
-            false,
             &mut evaluator,
             &control,
         )
@@ -214,17 +251,17 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     // This fixture independently proved every original queue above; no
     // certificate result is used as the Boolean visitor's oracle.
     let certified = workspace
-        .cover_piece_language(
-            &problem,
-            &target,
-            root,
-            mode,
-            false,
-            true,
-            &mut evaluator,
-            &control,
-        )
+        .accept_certified_summary(&problem, mode, false, &control, || true)
+        .unwrap()
         .unwrap();
+    assert!(workspace
+        .accept_certified_summary(&problem, mode, false, &control, || false)
+        .unwrap()
+        .is_none());
+    assert!(workspace
+        .accept_certified_summary(&problem, mode, true, &control, forbidden)
+        .unwrap()
+        .is_none());
     assert!(certified.buildable);
     assert_eq!(certified.witness_pattern_id, None);
     assert_eq!(certified.coverage_product_states, 0);
@@ -242,17 +279,12 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     let trace = problem
         .clone()
         .with_output_policy(SearchOutputPolicy::Trace);
+    assert!(workspace
+        .accept_certified_summary(&trace, mode, false, &control, forbidden)
+        .unwrap()
+        .is_none());
     let trace_result = workspace
-        .cover_piece_language(
-            &trace,
-            &target,
-            root,
-            mode,
-            false,
-            true,
-            &mut evaluator,
-            &control,
-        )
+        .cover_piece_language(&trace, &target, root, mode, false, &mut evaluator, &control)
         .unwrap();
     assert!(trace_result.buildable);
     assert_eq!(trace_result.witness_pattern_id, Some(0));
@@ -271,6 +303,10 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
         .as_mut()
         .unwrap()
         .set_boolean_membership_enabled_for_test(false);
+    assert!(workspace
+        .accept_certified_summary(&problem, mode, false, &control, forbidden)
+        .unwrap()
+        .is_none());
     let ablated = workspace
         .cover_piece_language(
             &problem,
@@ -278,7 +314,6 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             root,
             mode,
             false,
-            true,
             &mut evaluator,
             &control,
         )

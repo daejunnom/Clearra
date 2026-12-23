@@ -7,6 +7,7 @@ use super::pattern_id::PatternId;
 enum PatternBitStorage {
     Dense(Arc<[u64]>),
     Sparse(Arc<SparsePatternStorage>),
+    Interval(Arc<IntervalStorage>),
 }
 
 /// The allocation layout selected by the same byte comparison used by
@@ -42,6 +43,31 @@ pub enum PatternBitSetAllocationError {
         required_memory_bytes: u128,
         max_memory_bytes: u128,
     },
+}
+
+/// Exact lexicographic rank block. A consumer asking for a word slice
+/// promotes it once. Reading, iterating or comparing ranks stays compact.
+#[derive(Debug)]
+struct IntervalStorage {
+    ranks: core::ops::Range<usize>,
+    dense: OnceLock<Arc<[u64]>>,
+}
+
+impl IntervalStorage {
+    fn word(&self, index: usize) -> u64 {
+        let base = index * 64;
+        let lo = self.ranks.start.saturating_sub(base).min(64);
+        let hi = self.ranks.end.saturating_sub(base).min(64);
+        if lo < hi {
+            (u64::MAX >> (64 - (hi - lo))) << lo
+        } else {
+            0
+        }
+    }
+    fn words(&self, len: usize) -> &Arc<[u64]> {
+        self.dense
+            .get_or_init(|| (0..len).map(|i| self.word(i)).collect())
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +133,7 @@ pub struct CoveredPatternIter<'a> {
 }
 
 enum CoveredPatternIterStorage<'a> {
+    Interval(core::ops::Range<usize>),
     Dense {
         words: &'a [u64],
         word_index: usize,
@@ -123,6 +150,7 @@ impl Iterator for CoveredPatternIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.storage {
+            CoveredPatternIterStorage::Interval(ids) => ids.next().map(PatternId::new),
             CoveredPatternIterStorage::Sparse { pattern_ids, index } => {
                 let pattern_id = *pattern_ids.get(*index)? as usize;
                 if pattern_id >= self.end_exclusive {
@@ -158,6 +186,9 @@ impl PartialEq for PatternBitSet {
             return false;
         }
         match (&self.storage, &other.storage) {
+            (PatternBitStorage::Interval(left), PatternBitStorage::Interval(right)) => {
+                left.ranks == right.ranks
+            }
             (PatternBitStorage::Sparse(left), PatternBitStorage::Sparse(right)) => {
                 left.pattern_ids == right.pattern_ids
             }
@@ -170,6 +201,32 @@ impl PartialEq for PatternBitSet {
 impl Eq for PatternBitSet {}
 
 impl PatternBitSet {
+    /// Represent one original ordinal interval without filling its complement.
+    pub fn from_contiguous_range(
+        pattern_count: usize,
+        ranks: core::ops::Range<usize>,
+    ) -> Option<Self> {
+        if ranks.start > ranks.end || ranks.end > pattern_count {
+            return None;
+        }
+        let ranks = if ranks.is_empty() { 0..0 } else { ranks };
+        Some(Self {
+            pattern_count,
+            storage: PatternBitStorage::Interval(Arc::new(IntervalStorage {
+                ranks,
+                dense: OnceLock::new(),
+            })),
+        })
+    }
+
+    /// Constant-time query, no dense or sparse scan.
+    pub fn stored_interval(&self) -> Option<core::ops::Range<usize>> {
+        match &self.storage {
+            PatternBitStorage::Interval(block) => Some(block.ranks.clone()),
+            _ => None,
+        }
+    }
+
     pub fn new(pattern_count: usize) -> Self {
         Self {
             pattern_count,
@@ -524,6 +581,7 @@ impl PatternBitSet {
 
     pub fn words(&self) -> &[u64] {
         match &self.storage {
+            PatternBitStorage::Interval(block) => block.words(self.word_count()),
             PatternBitStorage::Dense(words) => words,
             PatternBitStorage::Sparse(storage) => storage.words(self.pattern_count),
         }
@@ -540,6 +598,7 @@ impl PatternBitSet {
             return 0;
         }
         match &self.storage {
+            PatternBitStorage::Interval(block) => block.word(word_index),
             PatternBitStorage::Dense(words) => words.get(word_index).copied().unwrap_or(0),
             PatternBitStorage::Sparse(storage) => {
                 let last_pattern = first_pattern
@@ -571,6 +630,7 @@ impl PatternBitSet {
 
     pub fn shared_words(&self) -> Arc<[u64]> {
         match &self.storage {
+            PatternBitStorage::Interval(block) => Arc::clone(block.words(self.word_count())),
             PatternBitStorage::Dense(words) => Arc::clone(words),
             PatternBitStorage::Sparse(storage) => Arc::clone(storage.words(self.pattern_count)),
         }
@@ -594,6 +654,9 @@ impl PatternBitSet {
 
     pub fn storage_component_count(&self) -> usize {
         match &self.storage {
+            PatternBitStorage::Interval(block) => {
+                1 + usize::from(block.dense.get().is_some_and(|w| !w.is_empty()))
+            }
             PatternBitStorage::Dense(words) => usize::from(!words.is_empty()),
             PatternBitStorage::Sparse(storage) => {
                 1 + usize::from(!storage.pattern_ids.is_empty())
@@ -618,6 +681,19 @@ impl PatternBitSet {
                     retained_bytes: words.len() as u128 * core::mem::size_of::<u64>() as u128,
                 })
             }
+            PatternBitStorage::Interval(block) => match index {
+                0 => Some(PatternBitSetStorageComponent {
+                    address: Arc::as_ptr(block) as usize,
+                    retained_bytes: core::mem::size_of::<IntervalStorage>() as u128,
+                }),
+                1 => block.dense.get().filter(|w| !w.is_empty()).map(|words| {
+                    PatternBitSetStorageComponent {
+                        address: words.as_ptr() as usize,
+                        retained_bytes: core::mem::size_of_val(words.as_ref()) as u128,
+                    }
+                }),
+                _ => None,
+            },
             PatternBitStorage::Sparse(storage) => {
                 let mut remaining = index;
                 if remaining == 0 {
@@ -653,6 +729,9 @@ impl PatternBitSet {
     /// independently allocated bitsets are deliberately not considered shared.
     pub fn shares_storage_with(&self, other: &Self) -> bool {
         match (&self.storage, &other.storage) {
+            (PatternBitStorage::Interval(left), PatternBitStorage::Interval(right)) => {
+                Arc::ptr_eq(left, right)
+            }
             (PatternBitStorage::Dense(left), PatternBitStorage::Dense(right)) => {
                 Arc::ptr_eq(left, right)
             }
@@ -691,6 +770,7 @@ impl PatternBitSet {
             return false;
         }
         match &self.storage {
+            PatternBitStorage::Interval(block) => block.ranks.contains(&index),
             PatternBitStorage::Dense(words) => {
                 words[index / u64::BITS as usize] & (1_u64 << (index % u64::BITS as usize)) != 0
             }
@@ -712,6 +792,19 @@ impl PatternBitSet {
                 left: self.pattern_count,
                 right: other.pattern_count,
             });
+        }
+        if self.stored_interval().is_some_and(|range| range.is_empty()) {
+            self.storage = other.storage.clone();
+            return Ok(());
+        }
+        if let Some(range) = other.stored_interval() {
+            if !range.is_empty() {
+                let destination = self.dense_words_mut();
+                for index in range.start / 64..range.end.div_ceil(64) {
+                    destination[index] |= other.word_at(index);
+                }
+            }
+            return Ok(());
         }
         if let (PatternBitStorage::Sparse(left), PatternBitStorage::Sparse(right)) =
             (&self.storage, &other.storage)
@@ -747,6 +840,12 @@ impl PatternBitSet {
                 right: required.pattern_count,
             });
         }
+        if let Some(range) = required.stored_interval() {
+            return Ok((range.start / 64..range.end.div_ceil(64)).all(|i| {
+                let mask = required.word_at(i);
+                self.word_at(i) & mask == mask
+            }));
+        }
         if let PatternBitStorage::Sparse(required) = &required.storage {
             return Ok(required
                 .pattern_ids
@@ -766,6 +865,7 @@ impl PatternBitSet {
 
     pub fn is_empty(&self) -> bool {
         match &self.storage {
+            PatternBitStorage::Interval(block) => block.ranks.is_empty(),
             PatternBitStorage::Dense(words) => words.iter().all(|word| *word == 0),
             PatternBitStorage::Sparse(storage) => storage.pattern_ids.is_empty(),
         }
@@ -773,6 +873,9 @@ impl PatternBitSet {
 
     pub fn count_ones(&self) -> u32 {
         match &self.storage {
+            PatternBitStorage::Interval(block) => {
+                u32::try_from(block.ranks.len()).unwrap_or(u32::MAX)
+            }
             PatternBitStorage::Dense(words) => words
                 .iter()
                 .fold(0_u32, |count, word| count.saturating_add(word.count_ones())),
@@ -801,6 +904,9 @@ impl PatternBitSet {
         let end_exclusive = end_exclusive.min(self.pattern_count);
         let start_inclusive = start_inclusive.min(end_exclusive);
         let storage = match &self.storage {
+            PatternBitStorage::Interval(block) => CoveredPatternIterStorage::Interval(
+                block.ranks.start.max(start_inclusive)..block.ranks.end.min(end_exclusive),
+            ),
             PatternBitStorage::Dense(words) => {
                 let word_index = start_inclusive / u64::BITS as usize;
                 let bit_offset = start_inclusive % u64::BITS as usize;
@@ -828,6 +934,9 @@ impl PatternBitSet {
     /// Exact half-open interval of original IDs, if the selection has no
     /// gaps. Does not materialize words for sparse sets or allocate IDs.
     pub fn contiguous_range(&self) -> Option<core::ops::Range<usize>> {
+        if let Some(range) = self.stored_interval() {
+            return Some(range);
+        }
         let Some(first) = self.first_pattern() else {
             return Some(0..0);
         };
@@ -848,6 +957,7 @@ impl PatternBitSet {
 
     pub fn first_pattern(&self) -> Option<PatternId> {
         match &self.storage {
+            PatternBitStorage::Interval(block) => block.ranks.clone().next().map(PatternId::new),
             PatternBitStorage::Sparse(storage) => storage
                 .pattern_ids
                 .first()
@@ -866,12 +976,14 @@ impl PatternBitSet {
     }
 
     fn dense_words_mut(&mut self) -> &mut [u64] {
-        if let PatternBitStorage::Sparse(storage) = &self.storage {
+        if let PatternBitStorage::Interval(_) = &self.storage {
+            self.storage = PatternBitStorage::Dense(self.to_owned_words().into());
+        } else if let PatternBitStorage::Sparse(storage) = &self.storage {
             self.storage = PatternBitStorage::Dense(Arc::clone(storage.words(self.pattern_count)));
         }
         match &mut self.storage {
             PatternBitStorage::Dense(words) => Arc::make_mut(words),
-            PatternBitStorage::Sparse(_) => unreachable!("sparse storage was materialized"),
+            _ => unreachable!("compact storage was materialized"),
         }
     }
 }
@@ -977,6 +1089,44 @@ mod tests;
 #[cfg(test)]
 mod allocation_projection_tests {
     use super::*;
+
+    #[test]
+    fn intervals_preserve_ordinal_edges_without_dense_reads() {
+        for (n, range) in [
+            (0, 0..0),
+            (130, 2..2),
+            (130, 0..130),
+            (130, 63..129),
+            (130, 64..128),
+            (130, 65..66),
+        ] {
+            let block = PatternBitSet::from_contiguous_range(n, range.clone()).unwrap();
+            let mut dense = PatternBitSet::new(n);
+            for id in range {
+                dense.insert(PatternId::new(id)).unwrap();
+            }
+            assert_eq!(block, dense);
+            assert_eq!(block.count_ones(), dense.count_ones());
+            assert_eq!(block.first_pattern(), dense.first_pattern());
+            assert_eq!(block.contiguous_range(), dense.contiguous_range());
+            assert_eq!(
+                block.covered_patterns_in_range(64, 127).collect::<Vec<_>>(),
+                dense.covered_patterns_in_range(64, 127).collect::<Vec<_>>()
+            );
+            assert!(dense.is_superset(&block).unwrap());
+            let mut merged = PatternBitSet::new(n);
+            merged.union_with(&block).unwrap();
+            assert_eq!(merged, dense);
+            assert_eq!(block.storage_component_count(), 1);
+            let mut copy = block.clone();
+            if n > 0 {
+                copy.insert(PatternId::new(0)).unwrap();
+            }
+            assert_eq!(block.words(), dense.words());
+            assert_eq!(block.storage_component_count(), 1 + usize::from(n > 0));
+        }
+        assert!(PatternBitSet::from_contiguous_range(9, 8..10).is_none());
+    }
 
     #[test]
     fn projection_uses_the_same_strict_dense_sparse_threshold_as_storage() {

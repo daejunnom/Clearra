@@ -724,6 +724,10 @@ impl MaterializedPatternUniverse {
                     .map_err(PackingMultisetBuildError::PatternBitSet)?,
                 )
             }
+            None if self.pattern_count() >= 4096 => Arc::new(
+                PatternBitSet::from_contiguous_range(self.pattern_count(), 0..self.pattern_count())
+                    .ok_or(PackingMultisetBuildError::ProjectionOverflow)?,
+            ),
             None => Arc::new(PatternBitSet::all(self.pattern_count())),
         };
         let groups = keys
@@ -751,7 +755,21 @@ impl MaterializedPatternUniverse {
         initial_hold: HoldAutomatonState,
         hold_enabled: bool,
     ) -> Vec<PackingMultisetGroup> {
-        if self.multiset_rank_stride(placed_piece_count, initial_hold, hold_enabled) > 1 {
+        let stride = self.multiset_rank_stride(placed_piece_count, initial_hold, hold_enabled);
+        if stride > 1 && stride == self.pattern_count() {
+            // All atoms have fixed inventories. This API can represent the
+            // full range even if the last rank exceeds a materialized u32 ID.
+            let mut sequence = Vec::new();
+            self.write_sequence_at(0, &mut sequence);
+            return vec![PackingMultisetGroup {
+                key: PieceMultisetKey::from_pieces(sequence),
+                pattern_bits: Arc::new(
+                    PatternBitSet::from_contiguous_range(stride, 0..stride)
+                        .expect("the whole universe is a valid interval"),
+                ),
+            }];
+        }
+        if stride > 1 {
             return self
                 .packing_multiset_groups_with_workers(
                     placed_piece_count,
@@ -1037,7 +1055,19 @@ fn groups_from_sorted_records(
             required_memory_bytes: construction_base
                 .saturating_add(projection.constructor_peak_bytes),
         };
-        let pattern_bits = if dense_blocks {
+        // One contiguous rank block has no gaps. Preserve exact membership
+        // without allocating all its zero words. Explicitly bounded owners
+        // keep their preflighted allocation and promotion contract.
+        let pattern_bits = if memory_limit.is_none()
+            && dense_blocks
+            && records[end - 1].pattern_index.checked_add(stride)
+                == records[begin].pattern_index.checked_add(id_count)
+            && pattern_count >= 4096
+        {
+            let start = records[begin].pattern_index;
+            PatternBitSet::from_contiguous_range(pattern_count, start..start + id_count)
+                .ok_or(PackingMultisetBuildError::ProjectionOverflow)?
+        } else if dense_blocks {
             let mut words = Vec::new();
             let word_count = pattern_count.div_ceil(64);
             words
@@ -1437,6 +1467,27 @@ mod tests {
     fn materialized_ids_allow_the_last_u32_rank_but_no_larger_rank() {
         assert!(materialized_ids_fit(u32::MAX as usize + 1));
         assert!(!materialized_ids_fit(u32::MAX as usize + 2));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn full_permutation_inventory_does_not_require_materialized_ids() {
+        let expression = QueuePatternExpression::parse("P7P7P7", 0).unwrap();
+        let universe =
+            PatternUniverseMaterializer::queue_pattern_expression(&expression, 1).unwrap();
+        let empty =
+            HoldAutomatonState::new(PieceSourceId::new(1), 0, None, 0, 0, SupplyProvenanceId(1));
+        let groups = universe.packing_multiset_groups(21, empty, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].key().counts(), [3; 7]);
+        assert_eq!(
+            groups[0].pattern_bits().contiguous_range(),
+            Some(0..5040_usize.pow(3))
+        );
+        assert!(matches!(
+            universe.packing_multiset_groups_with_workers(21, empty, false, 1, None),
+            Err(PackingMultisetBuildError::ProjectionOverflow)
+        ));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "placement-dependency-pc")]
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 
@@ -10,8 +11,10 @@ use super::WasmExactSearchError;
 
 pub(super) struct SharedCoverage {
     pattern_count: usize,
-    words: Vec<AtomicU64>,
+    words: OnceLock<Box<[AtomicU64]>>,
     complete: AtomicBool,
+    #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
+    memory_probe: Option<std::sync::Arc<super::parallel_memory_peak::MemoryProbe>>,
     #[cfg(feature = "placement-dependency-pc")]
     standard_bag_request: Option<Arc<SharedStandardBagRequest>>,
 }
@@ -39,10 +42,10 @@ impl SharedCoverage {
     pub fn new(pattern_count: usize) -> Self {
         Self {
             pattern_count,
-            words: (0..pattern_count.div_ceil(u64::BITS as usize))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            words: OnceLock::new(),
             complete: AtomicBool::new(pattern_count == 0),
+            #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
+            memory_probe: super::parallel_memory_peak::current(),
             #[cfg(feature = "placement-dependency-pc")]
             standard_bag_request: None,
         }
@@ -111,6 +114,15 @@ impl SharedCoverage {
                 "wasm_parallel_coverage_universe_mismatch",
             ));
         }
+        if let Some(range) = coverage.stored_interval() {
+            if range.is_empty() {
+                return Ok(());
+            }
+            if range == (0..self.pattern_count) {
+                self.complete.store(true, Ordering::Release);
+                return Ok(());
+            }
+        }
         self.union_valid_words(coverage.words());
         Ok(())
     }
@@ -150,7 +162,7 @@ impl SharedCoverage {
             ));
         }
         if let Some(words) = coverage {
-            if words.len() != self.words.len() {
+            if words.len() != self.pattern_count.div_ceil(64) {
                 return Err(WasmExactSearchError::InvalidProblem(
                     "wasm_parallel_coverage_word_shape_mismatch",
                 ));
@@ -161,8 +173,23 @@ impl SharedCoverage {
     }
 
     fn union_valid_words(&self, coverage: &[u64]) {
+        if self.complete.load(Ordering::Acquire) {
+            return;
+        }
+        // Symbolic workers normally publish only when retiring. Keep the
+        // shared destination absent until the first real publication.
+        let words = self.words.get_or_init(|| {
+            let words: Box<[AtomicU64]> = (0..self.pattern_count.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect();
+            #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
+            if let Some(probe) = &self.memory_probe {
+                probe.shared_coverage_allocated(core::mem::size_of_val(words.as_ref()));
+            }
+            words
+        });
         let (Some((&last_word, coverage)), Some((last_destination, destinations))) =
-            (coverage.split_last(), self.words.split_last())
+            (coverage.split_last(), words.split_last())
         else {
             return;
         };
@@ -183,18 +210,40 @@ impl SharedCoverage {
         }
         // A published exact full bitmap absorbs every set in this same
         // universe. Keep the count check before the O(1) monotone latch.
-        self.complete.load(Ordering::Acquire)
-            || self
-                .words
-                .iter()
-                .zip(required.words().iter().copied())
-                .all(|(shared, required)| shared.load(Ordering::Acquire) & required == required)
+        if self.complete.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(words) = self.words.get() else {
+            return required.is_empty();
+        };
+        if let Some(range) = required.stored_interval() {
+            return (range.start / 64..range.end.div_ceil(64)).all(|index| {
+                let mask = required.word_at(index);
+                words[index].load(Ordering::Acquire) & mask == mask
+            });
+        }
+        words
+            .iter()
+            .zip(required.words().iter().copied())
+            .all(|(shared, required)| shared.load(Ordering::Acquire) & required == required)
     }
 
     pub fn to_bitset(&self) -> Result<PatternBitSet, WasmExactSearchError> {
+        if self.complete.load(Ordering::Acquire) || self.words.get().is_none() {
+            let end = if self.complete.load(Ordering::Acquire) {
+                self.pattern_count
+            } else {
+                0
+            };
+            return PatternBitSet::from_contiguous_range(self.pattern_count, 0..end).ok_or(
+                WasmExactSearchError::InvalidProblem("wasm_parallel_coverage_invalid"),
+            );
+        }
         PatternBitSet::from_words(
             self.pattern_count,
             self.words
+                .get()
+                .expect("published once")
                 .iter()
                 .map(|word| word.load(Ordering::Acquire))
                 .collect(),
@@ -206,8 +255,11 @@ impl SharedCoverage {
         if self.complete.load(Ordering::Acquire) {
             return true;
         }
-        self.words.iter().enumerate().all(|(index, word)| {
-            let expected = if index + 1 == self.words.len() {
+        let Some(words) = self.words.get() else {
+            return false;
+        };
+        words.iter().enumerate().all(|(index, word)| {
+            let expected = if index + 1 == words.len() {
                 self.tail_mask()
             } else {
                 u64::MAX
@@ -296,6 +348,20 @@ mod tests {
     }
 
     #[test]
+    fn complete_interval_absorbs_partial_publications_without_dense_storage() {
+        let shared = SharedCoverage::new(129);
+        let some = PatternBitSet::from_contiguous_range(129, 63..73).unwrap();
+        assert!(!shared.is_superset(&some));
+        shared
+            .union(&PatternBitSet::from_contiguous_range(129, 0..129).unwrap())
+            .unwrap();
+        shared.union(&some).unwrap();
+        assert!(shared.is_superset(&some));
+        assert!(shared.words.get().is_none());
+        assert_eq!(shared.to_bitset().unwrap(), PatternBitSet::all(129));
+    }
+
+    #[test]
     fn terminal_borrowed_union_masks_tail_and_rejects_malformed_shapes() {
         let direct = SharedCoverage::new(129);
         let materialized = SharedCoverage::new(129);
@@ -314,7 +380,7 @@ mod tests {
             );
         }
         assert!(direct.is_complete());
-        assert_eq!(direct.words[2].load(Ordering::Acquire), 1);
+        assert_eq!(direct.words.get().unwrap()[2].load(Ordering::Acquire), 1);
 
         let unchanged = SharedCoverage::new(129);
         assert!(matches!(

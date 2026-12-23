@@ -117,6 +117,7 @@ fn product(
             CandidateWitnessMode::Disabled,
             true,
             false,
+            None,
             &ExecutionControl::default(),
             1,
         )
@@ -313,6 +314,7 @@ fn candidate_ilc_cancelled_request_does_not_publish_a_negative() {
             CandidateWitnessMode::Disabled,
             false,
             false,
+            None,
             &control,
             1,
         )

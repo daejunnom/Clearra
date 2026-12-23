@@ -76,7 +76,7 @@ fn candidate_ilc_rejects(
 pub(super) fn supports_candidate(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> bool {
     catalog.width() == 10
         && (1..=6).contains(&catalog.height())
-        && (1..=11).contains(&candidate.row_ids().len())
+        && (1..=15).contains(&candidate.row_ids().len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,6 +90,7 @@ pub(super) fn verify_product(
     witness_mode: CandidateWitnessMode,
     retain_trace: bool,
     supply_first: bool,
+    inventory: Option<super::super::grounded_cut::Inventory>,
     control: &ExecutionControl,
     profile_scale: u64,
 ) -> Result<CandidateBuildResult, WasmExactSearchError> {
@@ -110,7 +111,9 @@ pub(super) fn verify_product(
             return Ok(infeasible_candidate_result(0));
         }
         let source_constraint =
-            super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_problem(problem);
+            super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_candidate(
+                problem, inventory,
+            );
         let orders = SymbolicPrefixOrders::compile_product_completion_with_source(
             catalog,
             candidate,
@@ -123,6 +126,33 @@ pub(super) fn verify_product(
             source_constraint,
         )
         .map_err(map_prefix_refusal)?;
+        // Both endpoints are live only after the exact kick closure.
+        // The source certificate covers every complete word, so existence
+        // can be consumed before interning the language of those words.
+        if orders.live_operations_after(0).next().is_none() {
+            if control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            work.candidates_certified += 1;
+            return Ok(certified_language_result(None));
+        }
+        if let Some(result) = workspace.accept_certified_summary(
+            problem,
+            witness_mode,
+            retain_trace,
+            control,
+            || {
+                source_constraint.is_some_and(|constraint| {
+                    constraint.certifies_every_word(
+                        candidate.row_ids().len(),
+                        orders.geometry().pieces().iter().copied(),
+                    )
+                })
+            },
+        )? {
+            work.candidates_certified += 1;
+            return Ok(result);
+        }
         let language_span = SearchStageSpan::begin_scaled(
             ExecutorSearchStage::PlacementDependencyPcLanguage,
             profile_scale,
@@ -131,25 +161,6 @@ pub(super) fn verify_product(
             orders.compile_product_language(&mut workspace.piece_order_languages, work)?;
         language_span.finish(1);
         let mut result = if let Some(root) = language {
-            // Count kinds only when the consumer can use existence alone.
-            // Full coverage, empty languages and retained witnesses avoid
-            // this additional O(candidate locks) check entirely.
-            let source_membership_certified = witness_mode == CandidateWitnessMode::MembershipOnly
-                && !retain_trace
-                && problem.output_policy() == clearra_problem::SearchOutputPolicy::Summary
-                && workspace
-                    .standard_bag_coverage
-                    .as_ref()
-                    .is_some_and(|coverage| coverage.boolean_membership_enabled())
-                && source_constraint.is_some_and(|constraint| {
-                    constraint.certifies_every_word(
-                        candidate.row_ids().len(),
-                        candidate
-                            .row_ids()
-                            .iter()
-                            .map(|&row| catalog.skeleton(row).piece),
-                    )
-                });
             let product_span = SearchStageSpan::begin_scaled(
                 ExecutorSearchStage::WasmCoverageLanguageProduct,
                 profile_scale,
@@ -160,9 +171,6 @@ pub(super) fn verify_product(
                 root,
                 witness_mode,
                 retain_trace,
-                // `root` is nonempty and was compiled from this candidate
-                // using the exact constraint which issued the certificate.
-                source_membership_certified,
                 evaluator,
                 control,
             )?;

@@ -14,21 +14,53 @@ pub(super) enum FamilyNodeKind {
     Product = 3,
 }
 
+/// Expanded only when a traversal needs to inspect a node. Append has
+/// one child and a row; Union and Product have two children and no row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(C)]
 pub(super) struct FamilyNode {
     pub left: u32,
     pub right: u32,
     pub row_id: u32,
     pub kind: FamilyNodeKind,
-    reserved: [u8; 3],
 }
 
-const _: () = assert!(core::mem::size_of::<FamilyNode>() == 16);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StoredNode {
+    left: u32,
+    right_or_row: u32,
+    kind: FamilyNodeKind,
+}
+
+const _: () = assert!(core::mem::size_of::<StoredNode>() == 12);
+
+/// One immutable table per family. The compact representation applies
+/// only to stored counts. Ordinals and products across continuations
+/// remain checked u128 even when each individual count fits in u64.
+#[derive(Debug)]
+pub(super) enum PathCounts {
+    Compact(Vec<u64>),
+    Wide(Vec<u128>),
+}
+
+impl PathCounts {
+    pub(super) fn get(&self, index: usize) -> Option<u128> {
+        match self {
+            Self::Compact(counts) => counts.get(index).copied().map(u128::from),
+            Self::Wide(counts) => counts.get(index).copied(),
+        }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Compact(counts) => counts.capacity() * core::mem::size_of::<u64>(),
+            Self::Wide(counts) => counts.capacity() * core::mem::size_of::<u128>(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct GeometrySolutionFamily {
-    chunks: Vec<Vec<FamilyNode>>,
+    chunks: Vec<Vec<StoredNode>>,
     node_count: u32,
     intern_slots: Vec<u32>,
     intern_count: usize,
@@ -78,12 +110,10 @@ impl GeometrySolutionFamily {
         if suffix == FAMILY_INVALID {
             return Some(FAMILY_INVALID);
         }
-        self.intern(FamilyNode {
+        self.intern(StoredNode {
             left: suffix,
-            right: FAMILY_INVALID,
-            row_id,
+            right_or_row: row_id,
             kind: FamilyNodeKind::Append,
-            reserved: [0; 3],
         })
     }
 
@@ -97,12 +127,10 @@ impl GeometrySolutionFamily {
         if right < left {
             core::mem::swap(&mut left, &mut right);
         }
-        self.intern(FamilyNode {
+        self.intern(StoredNode {
             left,
-            right,
-            row_id: 0,
+            right_or_row: right,
             kind: FamilyNodeKind::Union,
-            reserved: [0; 3],
         })
     }
 
@@ -119,16 +147,28 @@ impl GeometrySolutionFamily {
         if right < left {
             core::mem::swap(&mut left, &mut right);
         }
-        self.intern(FamilyNode {
+        self.intern(StoredNode {
             left,
-            right,
-            row_id: 0,
+            right_or_row: right,
             kind: FamilyNodeKind::Product,
-            reserved: [0; 3],
         })
     }
 
     pub fn node(&self, reference: u32) -> Option<FamilyNode> {
+        let node = self.stored(reference)?;
+        let (right, row_id) = match node.kind {
+            FamilyNodeKind::Append => (FAMILY_INVALID, node.right_or_row),
+            FamilyNodeKind::Union | FamilyNodeKind::Product => (node.right_or_row, 0),
+        };
+        Some(FamilyNode {
+            left: node.left,
+            right,
+            row_id,
+            kind: node.kind,
+        })
+    }
+
+    fn stored(&self, reference: u32) -> Option<StoredNode> {
         let index = reference.checked_sub(2)? as usize;
         if index >= self.node_count as usize {
             return None;
@@ -142,11 +182,11 @@ impl GeometrySolutionFamily {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.chunks.capacity() * core::mem::size_of::<Vec<FamilyNode>>()
+        self.chunks.capacity() * core::mem::size_of::<Vec<StoredNode>>()
             + self
                 .chunks
                 .iter()
-                .map(|chunk| chunk.capacity() * core::mem::size_of::<FamilyNode>())
+                .map(|chunk| chunk.capacity() * core::mem::size_of::<StoredNode>())
                 .sum::<usize>()
             + self.intern_slots.capacity() * core::mem::size_of::<u32>()
     }
@@ -156,17 +196,36 @@ impl GeometrySolutionFamily {
     }
 
     pub fn path_count(&self, root: u32) -> Option<u128> {
-        self.path_count_table()?.get(root as usize).copied()
+        self.compact_path_counts()?.get(root as usize)
+    }
+
+    pub(super) fn compact_path_counts(&self) -> Option<PathCounts> {
+        let value_count = (self.node_count as usize).checked_add(2)?;
+        let mut counts = Vec::new();
+        counts.try_reserve_exact(value_count).ok()?;
+        counts.extend([0_u64, 1]);
+        for index in 2..value_count {
+            let Some(count) =
+                self.checked_count(index as u32, &counts, u64::checked_add, u64::checked_mul)
+            else {
+                // A single overflowing sum or product requires the wider
+                // recurrence. Never hold both allocations at the same time.
+                drop(counts);
+                return self.path_count_table().map(PathCounts::Wide);
+            };
+            counts.push(count);
+        }
+        Some(PathCounts::Compact(counts))
     }
 
     pub fn path_count_table(&self) -> Option<Vec<u128>> {
-        let value_count = self.node_count as usize + 2;
+        let value_count = (self.node_count as usize).checked_add(2)?;
         let mut counts = Vec::new();
         counts.try_reserve_exact(value_count).ok()?;
-        counts.resize(value_count, 0_u128);
-        counts[FAMILY_EMPTY as usize] = 1;
-        for reference in 2..self.node_count + 2 {
-            counts[reference as usize] = self.path_count_for_reference(reference, &counts)?;
+        counts.extend([0_u128, 1]);
+        for index in 2..value_count {
+            let count = self.path_count_for_reference(index as u32, &counts)?;
+            counts.push(count);
         }
         Some(counts)
     }
@@ -174,12 +233,22 @@ impl GeometrySolutionFamily {
     /// Direct and resumable owners use the same checked DAG recurrence.
     /// A resumable owner supplies only the already counted prefix.
     pub(super) fn path_count_for_reference(&self, reference: u32, counts: &[u128]) -> Option<u128> {
-        let node = self.node(reference)?;
+        self.checked_count(reference, counts, u128::checked_add, u128::checked_mul)
+    }
+
+    fn checked_count<T: Copy>(
+        &self,
+        reference: u32,
+        counts: &[T],
+        add: impl FnOnce(T, T) -> Option<T>,
+        multiply: impl FnOnce(T, T) -> Option<T>,
+    ) -> Option<T> {
+        let node = self.stored(reference)?;
         let left = *counts.get(node.left as usize)?;
         match node.kind {
             FamilyNodeKind::Append => Some(left),
-            FamilyNodeKind::Union => left.checked_add(*counts.get(node.right as usize)?),
-            FamilyNodeKind::Product => left.checked_mul(*counts.get(node.right as usize)?),
+            FamilyNodeKind::Union => add(left, *counts.get(node.right_or_row as usize)?),
+            FamilyNodeKind::Product => multiply(left, *counts.get(node.right_or_row as usize)?),
         }
     }
 
@@ -230,7 +299,7 @@ impl GeometrySolutionFamily {
         self.intern_slots.fill(FAMILY_INVALID);
         self.intern_count = 0;
         for reference in 2..self.node_count + 2 {
-            let Some(node) = self.node(reference) else {
+            let Some(node) = self.stored(reference) else {
                 self.disable_interning();
                 return;
             };
@@ -238,9 +307,10 @@ impl GeometrySolutionFamily {
         }
     }
 
-    fn intern(&mut self, node: FamilyNode) -> Option<u32> {
+    fn intern(&mut self, node: StoredNode) -> Option<u32> {
+        let hash = node_hash(node);
         if !self.interning_disabled {
-            if let Some(reference) = self.find_interned(node) {
+            if let Some(reference) = self.find_interned(node, hash) {
                 return Some(reference);
             }
         }
@@ -249,13 +319,13 @@ impl GeometrySolutionFamily {
         if !self.interning_disabled {
             self.ensure_intern_capacity();
             if !self.interning_disabled {
-                self.insert_interned(reference, node_hash(node));
+                self.insert_interned(reference, hash);
             }
         }
         Some(reference)
     }
 
-    fn push_node(&mut self, node: FamilyNode) -> Option<u32> {
+    fn push_node(&mut self, node: StoredNode) -> Option<u32> {
         if self.node_count > u32::MAX - 2 {
             return None;
         }
@@ -263,11 +333,23 @@ impl GeometrySolutionFamily {
             .chunks
             .last()
             .is_none_or(|chunk| chunk.len() == FAMILY_NODE_CHUNK_CAPACITY);
-        if needs_chunk {
+        if needs_chunk && self.retained_limit_bytes.is_none() {
+            // The unrestricted compiler can grow its chunk directory
+            // geometrically. Recounting and moving all chunks for each
+            // new chunk would give quadratic bookkeeping.
+            if self.chunks.is_empty() {
+                self.chunks.try_reserve_exact(1).ok()?;
+            } else {
+                self.chunks.try_reserve(1).ok()?;
+            }
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(FAMILY_NODE_CHUNK_CAPACITY).ok()?;
+            self.chunks.push(chunk);
+        } else if needs_chunk {
             if self.chunks.len() == self.chunks.capacity() {
                 let requested = self.chunks.len().checked_add(1)?;
                 let replacement_peak = (requested as u128)
-                    .checked_mul(core::mem::size_of::<Vec<FamilyNode>>() as u128)?
+                    .checked_mul(core::mem::size_of::<Vec<StoredNode>>() as u128)?
                     .checked_add(self.retained_bytes() as u128)?;
                 if self
                     .retained_limit_bytes
@@ -279,7 +361,7 @@ impl GeometrySolutionFamily {
                 let mut replacement = Vec::new();
                 replacement.try_reserve_exact(requested).ok()?;
                 let replacement_bytes = (replacement.capacity() as u128)
-                    .checked_mul(core::mem::size_of::<Vec<FamilyNode>>() as u128)?;
+                    .checked_mul(core::mem::size_of::<Vec<StoredNode>>() as u128)?;
                 let replacement_peak =
                     (self.retained_bytes() as u128).checked_add(replacement_bytes)?;
                 if self
@@ -293,7 +375,7 @@ impl GeometrySolutionFamily {
                 self.chunks.extend(old);
             }
             let projected = (FAMILY_NODE_CHUNK_CAPACITY as u128)
-                .checked_mul(core::mem::size_of::<FamilyNode>() as u128)?
+                .checked_mul(core::mem::size_of::<StoredNode>() as u128)?
                 .checked_add(self.retained_bytes() as u128)?;
             if self
                 .retained_limit_bytes
@@ -305,7 +387,7 @@ impl GeometrySolutionFamily {
             let mut chunk = Vec::new();
             chunk.try_reserve_exact(FAMILY_NODE_CHUNK_CAPACITY).ok()?;
             let chunk_bytes = (chunk.capacity() as u128)
-                .checked_mul(core::mem::size_of::<FamilyNode>() as u128)?;
+                .checked_mul(core::mem::size_of::<StoredNode>() as u128)?;
             let projected = (self.retained_bytes() as u128).checked_add(chunk_bytes)?;
             if self
                 .retained_limit_bytes
@@ -322,18 +404,18 @@ impl GeometrySolutionFamily {
         Some(reference)
     }
 
-    fn find_interned(&self, node: FamilyNode) -> Option<u32> {
+    fn find_interned(&self, node: StoredNode, hash: u64) -> Option<u32> {
         if self.intern_slots.is_empty() {
             return None;
         }
         let mask = self.intern_slots.len() - 1;
-        let mut slot = node_hash(node) as usize & mask;
+        let mut slot = hash as usize & mask;
         for _ in 0..self.intern_slots.len() {
             let reference = self.intern_slots[slot];
             if reference == FAMILY_INVALID {
                 return None;
             }
-            if self.node(reference) == Some(node) {
+            if self.stored(reference) == Some(node) {
                 return Some(reference);
             }
             slot = (slot + 1) & mask;
@@ -388,7 +470,7 @@ impl GeometrySolutionFamily {
             .into_iter()
             .filter(|reference| *reference != FAMILY_INVALID)
         {
-            let Some(node) = self.node(reference) else {
+            let Some(node) = self.stored(reference) else {
                 self.disable_interning();
                 return;
             };
@@ -409,20 +491,19 @@ impl GeometrySolutionFamily {
         }
     }
 
-    fn disable_interning(&mut self) {
+    pub(super) fn disable_interning(&mut self) {
         self.intern_slots = Vec::new();
         self.intern_count = 0;
         self.interning_disabled = true;
     }
 }
 
-fn node_hash(node: FamilyNode) -> u64 {
+fn node_hash(node: StoredNode) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for value in [
         node.kind as u64,
         u64::from(node.left),
-        u64::from(node.right),
-        u64::from(node.row_id),
+        u64::from(node.right_or_row),
     ] {
         hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
         hash = hash.rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -450,6 +531,33 @@ mod tests {
         assert_eq!(family.path_count(two), Some(2));
         assert_eq!(family.path_count(three), Some(3));
         assert_eq!(family.path_count(root), Some(6));
+        let large = family.append(u32::MAX, root).unwrap();
+        assert_eq!(family.append(u32::MAX, root), Some(large));
+        let before = family.retained_bytes();
+        family.disable_interning();
+        assert!(family.retained_bytes() < before);
+        assert_eq!(family.node(large).unwrap().row_id, u32::MAX);
+        assert_eq!(family.path_count(large), Some(6));
+    }
+
+    #[test]
+    fn path_counts_widen_at_u64_and_refuse_u128_overflow() {
+        let mut family = GeometrySolutionFamily::new();
+        let a = family.append(1, FAMILY_EMPTY).unwrap();
+        let b = family.append(2, FAMILY_EMPTY).unwrap();
+        let mut root = family.union(a, b).unwrap();
+        for _ in 0..5 {
+            root = family.product(root, root).unwrap();
+        }
+        let small = family.compact_path_counts().unwrap();
+        assert!(matches!(small, super::PathCounts::Compact(_)));
+        assert_eq!(small.get(root as usize), Some(1_u128 << 32));
+        let wide = family.product(root, root).unwrap();
+        let large = family.compact_path_counts().unwrap();
+        assert!(matches!(large, super::PathCounts::Wide(_)));
+        assert_eq!(large.get(wide as usize), Some(1_u128 << 64));
+        let overflow = family.product(wide, wide).unwrap();
+        assert_eq!(family.path_count(overflow), None);
     }
 
     #[test]

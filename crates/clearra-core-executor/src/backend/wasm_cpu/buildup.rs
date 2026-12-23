@@ -1276,6 +1276,7 @@ pub(super) struct BuildUpWorkspace {
     piece_order_languages: PieceOrderLanguageCache,
     standard_bag_coverage: Option<StandardBagCoverage>,
     standard_bag_coverage_initialized: bool,
+    shared_symbolic_workers: usize,
     shared_standard_bag_request: Option<Arc<SharedStandardBagRequest>>,
     observation_language_roots: Vec<u32>,
     reachability: ReachabilityWorkspace,
@@ -1645,6 +1646,11 @@ impl BuildUpWorkspace {
         destination: &super::parallel_coverage::SharedCoverage,
     ) -> Result<(), WasmExactSearchError> {
         if let Some(coverage) = self.standard_bag_coverage.as_mut() {
+            // A complete union belongs to this same bound request. Publish
+            // its interval without a dense worker copy or an atomic scan.
+            if let Some(all) = coverage.complete_interval() {
+                return self.publish_worker_concrete_coverage(destination, &all);
+            }
             let (pattern_count, words) = coverage.flushed_global_words()?;
             #[cfg(feature = "placement-dependency-pc")]
             destination.union_original_words_for_request(
@@ -1779,6 +1785,7 @@ impl BuildUpWorkspace {
         &mut self,
         problem: &SearchProblem,
         language_root: u32,
+        candidate_counts: Option<[u8; 7]>,
         control: &ExecutionControl,
     ) -> Result<Option<StandardBagCoverageResult>, WasmExactSearchError> {
         if !self.standard_bag_coverage_initialized {
@@ -1800,14 +1807,72 @@ impl BuildUpWorkspace {
                     problem.supply().projects_unplaced_lookahead(),
                 )?,
             };
+            // Independent permutations can keep large, disjoint decision
+            // graphs in every worker. Share the existing cache allowance
+            // across this request. Eviction flushes the exact union and
+            // never limits geometry expansion or candidate verification.
+            if self.shared_standard_bag_request.is_some()
+                && universe
+                    .canonical_bag_permutations()
+                    .is_some_and(|(_, ends)| ends != 0)
+            {
+                self.shared_symbolic_workers = control.parallelism();
+            }
             self.standard_bag_coverage_initialized = true;
         }
         let Some(coverage) = self.standard_bag_coverage.as_mut() else {
             return Ok(None);
         };
-        coverage
-            .cover_language(&self.piece_order_languages, language_root, control)
-            .map(Some)
+        match candidate_counts {
+            Some(counts) => coverage.cover_candidate_language(
+                &self.piece_order_languages,
+                language_root,
+                counts,
+                control,
+            ),
+            None => coverage.cover_language(&self.piece_order_languages, language_root, control),
+        }
+        .map(Some)
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    fn membership_consumer(problem: &SearchProblem, witness_mode: CandidateWitnessMode) -> bool {
+        witness_mode == CandidateWitnessMode::MembershipOnly
+            && super::uses_pc_placement_dependency(problem)
+            && !problem.solution_probability_policy().requested()
+            && !problem
+                .pc_chance_evidence_policy()
+                .retains_pc_coverage_evidence()
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    fn accept_certified_summary(
+        &mut self,
+        problem: &SearchProblem,
+        witness_mode: CandidateWitnessMode,
+        retain_trace: bool,
+        control: &ExecutionControl,
+        certifies_nonempty_language: impl FnOnce() -> bool,
+    ) -> Result<Option<CandidateBuildResult>, WasmExactSearchError> {
+        if retain_trace
+            || problem.output_policy() != clearra_problem::SearchOutputPolicy::Summary
+            || !Self::membership_consumer(problem, witness_mode)
+        {
+            return Ok(None);
+        }
+        let Some(coverage) = self.standard_bag_coverage.as_mut() else {
+            return Ok(None);
+        };
+        if !coverage.boolean_membership_enabled()
+            || !coverage.can_use_boolean_pattern_membership()
+            || !certifies_nonempty_language()
+        {
+            return Ok(None);
+        }
+        coverage.accept_certified_membership(control)?;
+        let mut result = certified_language_result(None);
+        result.buildable = true;
+        Ok(Some(result))
     }
 
     /// Compose an exact Boolean placement language with the existing supply
@@ -1822,7 +1887,6 @@ impl BuildUpWorkspace {
         language_root: u32,
         witness_mode: CandidateWitnessMode,
         retain_trace: bool,
-        source_membership_certified: bool,
         evaluator: &mut CoverageProductEvaluator,
         control: &ExecutionControl,
     ) -> Result<CandidateBuildResult, WasmExactSearchError> {
@@ -1831,13 +1895,7 @@ impl BuildUpWorkspace {
         // only when its consumer requests one. Include/capture and every
         // richer evidence consumer keep the full product. Recheck the owner's
         // capability at consumption.
-        if witness_mode == CandidateWitnessMode::MembershipOnly
-            && super::uses_pc_placement_dependency(problem)
-            && !problem.solution_probability_policy().requested()
-            && !problem
-                .pc_chance_evidence_policy()
-                .retains_pc_coverage_evidence()
-        {
+        if Self::membership_consumer(problem, witness_mode) {
             if let Some(coverage) = self.standard_bag_coverage.as_mut().filter(|coverage| {
                 coverage.can_use_first_pattern_witness()
                     || (problem.output_policy() == clearra_problem::SearchOutputPolicy::Summary
@@ -1856,20 +1914,11 @@ impl BuildUpWorkspace {
                     && !retain_trace
                     && coverage.boolean_membership_enabled()
                 {
-                    let buildable = if source_membership_certified {
-                        coverage.accept_certified_pattern_language(
-                            &self.piece_order_languages,
-                            language_root,
-                            control,
-                        )?;
-                        true
-                    } else {
-                        coverage.contains_pattern_language(
-                            &self.piece_order_languages,
-                            language_root,
-                            control,
-                        )?
-                    };
+                    let buildable = coverage.contains_pattern_language(
+                        &self.piece_order_languages,
+                        language_root,
+                        control,
+                    )?;
                     (buildable, None)
                 } else {
                     let witness = coverage.first_pattern_witness(
@@ -1889,8 +1938,20 @@ impl BuildUpWorkspace {
                 return Ok(result);
             }
         }
-        if let Some(coverage) = self.cover_standard_bag_language(problem, language_root, control)? {
-            return Ok(certified_language_result(Some(coverage)));
+        if let Some(coverage) = self.cover_standard_bag_language(
+            problem,
+            language_root,
+            Some(target.key.counts()),
+            control,
+        )? {
+            let result = certified_language_result(Some(coverage));
+            // An exact physical order can have no legal source. Such a
+            // result carries no decision root to merge, so it must also
+            // reach the recycling check during long runs of negatives.
+            if result.symbolic_coverage_root.is_none() {
+                self.recycle_symbolic_caches_if_needed()?;
+            }
+            return Ok(result);
         }
         let pattern_index =
             target
@@ -1956,7 +2017,7 @@ impl BuildUpWorkspace {
             .as_ref()
             .map_or(0, StandardBagCoverage::local_live_bytes);
         if standard_live.saturating_add(self.piece_order_languages.local_live_bytes())
-            <= SYMBOLIC_CACHE_LIVE_LIMIT
+            <= SYMBOLIC_CACHE_LIVE_LIMIT / self.shared_symbolic_workers.max(1)
         {
             return Ok(());
         }
@@ -2798,6 +2859,7 @@ fn verify_candidate_for_completion_mode(
                 witness_mode,
                 retain_trace,
                 witness_mode.enabled() && problem.piece_source().fixed_sequence().is_some(),
+                inventory,
                 control,
                 profile_scale,
             );
@@ -2976,7 +3038,7 @@ fn verify_strict_prefix_order(
                     profile_scale,
                 );
                 let coverage = workspace
-                    .cover_standard_bag_language(problem, root, control)?
+                    .cover_standard_bag_language(problem, root, None, control)?
                     .ok_or_else(unsupported_supply)?;
                 #[cfg(all(
                     feature = "local-search-ab",
@@ -3421,7 +3483,8 @@ fn verify_conditional_order(
         }
     };
     let coverage = if let Some(root) = language.root {
-        let Some(coverage) = workspace.cover_standard_bag_language(problem, root, control)? else {
+        let Some(coverage) = workspace.cover_standard_bag_language(problem, root, None, control)?
+        else {
             #[cfg(test)]
             ordered.handoff(movement_proofs);
             record_conditional_order(metrics);
@@ -3846,7 +3909,8 @@ fn verify_certified_poset(
     if control.is_cancelled() {
         return Err(WasmExactSearchError::Cancelled);
     }
-    let Some(coverage) = workspace.cover_standard_bag_language(problem, language.root, control)?
+    let Some(coverage) =
+        workspace.cover_standard_bag_language(problem, language.root, None, control)?
     else {
         return Ok(None);
     };
@@ -4018,7 +4082,7 @@ fn verify_candidate_with_projection(
         let coverage = language_root
             .map(|root| {
                 workspace
-                    .cover_standard_bag_language(problem, root, control)?
+                    .cover_standard_bag_language(problem, root, None, control)?
                     .ok_or(WasmExactSearchError::InvalidProblem(
                         "wasm_operation_masks_require_standard_bag_coverage",
                     ))
@@ -4251,14 +4315,18 @@ fn verify_candidate_with_projection(
                     ExecutorSearchStage::StrictStandardBagProduct,
                     profile_scale,
                 );
-                let symbolic =
-                    match workspace.cover_standard_bag_language(problem, language_id, control) {
-                        Ok(symbolic) => symbolic,
-                        Err(error) => {
-                            workspace.recycle_graph(graph);
-                            return Err(error);
-                        }
-                    };
+                let symbolic = match workspace.cover_standard_bag_language(
+                    problem,
+                    language_id,
+                    Some(target.key.counts()),
+                    control,
+                ) {
+                    Ok(symbolic) => symbolic,
+                    Err(error) => {
+                        workspace.recycle_graph(graph);
+                        return Err(error);
+                    }
+                };
                 #[cfg(all(
                     feature = "local-search-ab",
                     feature = "parallel",

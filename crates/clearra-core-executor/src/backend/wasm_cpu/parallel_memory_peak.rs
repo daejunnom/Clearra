@@ -188,6 +188,18 @@ impl MemoryProbe {
         owners.coordinator_published_at = Instant::now();
     }
 
+    pub fn shared_coverage_allocated(&self, bytes: usize) {
+        let mut owners = self.owners();
+        if let CoordinatorStorage::Verifying {
+            global_coverage_words_bytes,
+            ..
+        } = &mut owners.coordinator
+        {
+            *global_coverage_words_bytes = bytes;
+            owners.coordinator_published_at = Instant::now();
+        }
+    }
+
     pub fn worker(&self, index: usize, storage: WorkerStorage, returned: bool) {
         let mut owners = self.owners();
         if let Some(worker) = owners.workers.get_mut(index) {

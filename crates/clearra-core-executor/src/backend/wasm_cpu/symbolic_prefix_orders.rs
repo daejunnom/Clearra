@@ -12,6 +12,9 @@ use crate::performance::{ExecutorSearchStage, SearchStageSpan};
 
 #[path = "symbolic_prefix_source_pruning.rs"]
 mod source_pruning;
+#[cfg(feature = "placement-dependency-pc")]
+#[path = "symbolic_prefix_sparse.rs"]
+mod sparse;
 pub(super) use source_pruning::SourcePrefixConstraint;
 
 use super::{
@@ -299,8 +302,17 @@ pub(super) struct ExactPrefixRelation {
     active_prefixes: [u64; MAX_PREFIX_WORDS],
 }
 
+// Inline bounded words avoid one heap allocation on every small PC candidate.
+#[allow(clippy::large_enum_variant)]
+#[derive(PartialEq, Eq)]
+enum PrefixRelation {
+    Packed(ExactPrefixRelation),
+    #[cfg(feature = "placement-dependency-pc")]
+    Sparse(sparse::SparseRelation),
+}
+
 pub(super) struct SymbolicPrefixOrders {
-    relation: ExactPrefixRelation,
+    relation: PrefixRelation,
     // Retain the exact original-cell/frame owner used by the proof. The
     // policy adapter must not rebind a relation to a lookalike candidate.
     #[cfg(feature = "placement-dependency-pc")]
@@ -424,6 +436,37 @@ impl SymbolicPrefixOrders {
         expected_final_board: u64,
         source_constraint: Option<SourcePrefixConstraint>,
     ) -> Result<Self, SymbolicPrefixRefusal> {
+        if candidate.row_ids().len() > MAX_OPERATIONS {
+            if control.is_cancelled() {
+                return Err(SymbolicPrefixRefusal::Cancelled);
+            }
+            if !workspace.has_local_import() && builtin_kick_profile(profile).is_none() {
+                return Err(SymbolicPrefixRefusal::Unsupported);
+            }
+            let geometry = CandidateGeometry::for_symbolic_prefix_completion(
+                catalog,
+                candidate,
+                expected_final_board,
+            )
+            .ok_or(SymbolicPrefixRefusal::Unsupported)?;
+            workspace.configure_kick_profile(profile, false);
+            let relation = sparse::SparseRelation::compile(
+                catalog,
+                candidate,
+                &geometry,
+                source_constraint.and_then(|value| value.inventory),
+                workspace,
+                control,
+                work,
+                profile_scale,
+            )?;
+            return Ok(Self {
+                relation: PrefixRelation::Sparse(relation),
+                geometry,
+                #[cfg(test)]
+                complete_language_only: true,
+            });
+        }
         // Product does not consult the process environment, thread-local
         // experiment selection or optional shared-catalog prototype.
         Self::compile_with_options(
@@ -468,7 +511,6 @@ impl SymbolicPrefixOrders {
         let upper_span =
             SearchStageSpan::begin_scaled(ExecutorSearchStage::StrictPrefixUpper, profile_scale);
         let operation_count = candidate.row_ids().len();
-        let domain = PrefixDomain::new(operation_count).ok_or(Unsupported)?;
         if !workspace.has_local_import() && builtin_kick_profile(profile).is_none() {
             return Err(Unsupported);
         }
@@ -478,9 +520,10 @@ impl SymbolicPrefixOrders {
             expected_final_board,
         )
         .ok_or(Unsupported)?;
+        workspace.configure_kick_profile(profile, false);
+        let domain = PrefixDomain::new(operation_count).ok_or(Unsupported)?;
         let mut pieces = [PieceKind::I; MAX_OPERATIONS];
         pieces[..operation_count].copy_from_slice(geometry.pieces());
-        workspace.configure_kick_profile(profile, false);
         let floor = (1_u64 << catalog.width()) - 1;
         let target_reverse = options.target_reverse;
         let bound = options.upper_bound;
@@ -756,12 +799,12 @@ impl SymbolicPrefixOrders {
         });
         closure_span.finish(1);
         Ok(Self {
-            relation: ExactPrefixRelation {
+            relation: PrefixRelation::Packed(ExactPrefixRelation {
                 permitted_parents,
                 pieces,
                 operation_count,
                 active_prefixes,
-            },
+            }),
             #[cfg(feature = "placement-dependency-pc")]
             geometry,
             #[cfg(test)]
@@ -771,15 +814,18 @@ impl SymbolicPrefixOrders {
 
     #[cfg(test)]
     pub(super) fn local_edge_permission(&self, prefix: usize, operation: usize) -> Option<bool> {
+        let relation = match &self.relation {
+            PrefixRelation::Packed(relation) => relation,
+            #[cfg(feature = "placement-dependency-pc")]
+            PrefixRelation::Sparse(_) => return None,
+        };
         if self.complete_language_only
-            || operation >= self.relation.operation_count
-            || prefix >= (1 << self.relation.operation_count)
+            || operation >= relation.operation_count
+            || prefix >= (1 << relation.operation_count)
         {
             return None;
         }
-        Some(
-            self.relation.permitted_parents[operation][prefix / 64] & (1_u64 << (prefix % 64)) != 0,
-        )
+        Some(relation.permitted_parents[operation][prefix / 64] & (1_u64 << (prefix % 64)) != 0)
     }
 
     #[cfg(any(
@@ -795,17 +841,23 @@ impl SymbolicPrefixOrders {
         cache: &mut PieceOrderLanguageCache,
         work: &mut SymbolicPrefixWork,
     ) -> Result<Option<u32>, WasmExactSearchError> {
-        work.language_states += self
-            .relation
+        let relation = match &self.relation {
+            PrefixRelation::Packed(relation) => relation,
+            #[cfg(feature = "placement-dependency-pc")]
+            PrefixRelation::Sparse(relation) => {
+                return relation.language(self.geometry.pieces(), cache, work)
+            }
+        };
+        work.language_states += relation
             .active_prefixes
             .iter()
             .map(|word| u64::from(word.count_ones()))
             .sum::<u64>();
         let previous = cache.frontier_compilations();
         let language = cache.compile_closed_prefix_language(
-            &self.relation.pieces[..self.relation.operation_count],
-            &self.relation.permitted_parents[..self.relation.operation_count],
-            &self.relation.active_prefixes,
+            &relation.pieces[..relation.operation_count],
+            &relation.permitted_parents[..relation.operation_count],
+            &relation.active_prefixes,
             &mut work.language_transitions,
         )?;
         work.frontier_compilations += cache.frontier_compilations().saturating_sub(previous) as u64;
@@ -818,10 +870,16 @@ impl SymbolicPrefixOrders {
         cache: &mut PieceOrderLanguageCache,
         work: &mut SymbolicPrefixWork,
     ) -> Result<Option<u32>, WasmExactSearchError> {
+        let relation = match &self.relation {
+            PrefixRelation::Packed(relation) => relation,
+            PrefixRelation::Sparse(relation) => {
+                return relation.language(self.geometry.pieces(), cache, work)
+            }
+        };
         cache.compile_product_closed_prefix_language(
-            &self.relation.pieces[..self.relation.operation_count],
-            &self.relation.permitted_parents[..self.relation.operation_count],
-            &self.relation.active_prefixes,
+            &relation.pieces[..relation.operation_count],
+            &relation.permitted_parents[..relation.operation_count],
+            &relation.active_prefixes,
             &mut work.language_transitions,
         )
     }
@@ -833,7 +891,7 @@ impl SymbolicPrefixOrders {
 
     #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn terminal_prefix(&self) -> u16 {
-        self.relation.terminal_prefix()
+        (1_u16 << self.geometry.pieces().len()) - 1
     }
 
     #[cfg(feature = "placement-dependency-pc")]
@@ -841,61 +899,31 @@ impl SymbolicPrefixOrders {
         &self,
         prefix: u16,
     ) -> impl Iterator<Item = (usize, PieceKind)> + '_ {
-        self.relation.live_operations_after(prefix)
+        let sparse_allowed = match &self.relation {
+            PrefixRelation::Packed(_) => None,
+            PrefixRelation::Sparse(relation) => Some(relation.allowed(prefix)),
+        };
+        self.geometry
+            .pieces()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(move |&(operation, _)| {
+                let added = 1_u16 << operation;
+                if let Some(mask) = sparse_allowed {
+                    return mask & added != 0;
+                }
+                let PrefixRelation::Packed(relation) = &self.relation else {
+                    unreachable!()
+                };
+                let parent = usize::from(prefix);
+                let child = usize::from(prefix | added);
+                prefix & added == 0
+                    && relation.permitted_parents[operation][parent / 64] & (1_u64 << (parent % 64))
+                        != 0
+                    && relation.active_prefixes[child / 64] & (1_u64 << (child % 64)) != 0
+            })
     }
-}
-
-#[cfg(feature = "placement-dependency-pc")]
-impl ExactPrefixRelation {
-    pub(super) fn pieces(&self) -> &[PieceKind] {
-        &self.pieces[..self.operation_count]
-    }
-
-    pub(super) fn active_words(&self) -> &[u64] {
-        let words = (1_usize << self.operation_count).div_ceil(64);
-        &self.active_prefixes[..words]
-    }
-
-    pub(super) fn terminal_prefix(&self) -> u16 {
-        (1_u16 << self.operation_count) - 1
-    }
-
-    pub(super) fn live_operations_after(
-        &self,
-        prefix: u16,
-    ) -> impl Iterator<Item = (usize, PieceKind)> + '_ {
-        live_operation_derivatives(
-            self.pieces(),
-            self.permitted_parents.as_flattened(),
-            MAX_PREFIX_WORDS,
-            self.active_words(),
-            prefix,
-        )
-    }
-}
-
-/// The same labelled derivative for transient padded proof words and their
-/// compact shared representation. Storage stride does not change semantics.
-#[cfg(feature = "placement-dependency-pc")]
-pub(super) fn live_operation_derivatives<'a>(
-    pieces: &'a [PieceKind],
-    parents: &'a [u64],
-    parent_stride: usize,
-    active: &'a [u64],
-    prefix: u16,
-) -> impl Iterator<Item = (usize, PieceKind)> + 'a {
-    let prefix = usize::from(prefix);
-    pieces
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(move |&(operation, _)| {
-            let added = 1_usize << operation;
-            let child = prefix | added;
-            prefix & added == 0
-                && parents[operation * parent_stride + prefix / 64] & (1_u64 << (prefix % 64)) != 0
-                && active[child / 64] & (1_u64 << (child % 64)) != 0
-        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,6 +945,22 @@ struct CatalogStaticGuard {
 }
 
 impl CatalogStaticGuard {
+    fn owners(&self, operation: usize, placements: &[u64]) -> (u16, u16) {
+        let mut supporting = 0_u16;
+        let mut blocking = 0_u16;
+        for (owner, &cells) in placements.iter().enumerate() {
+            if owner != operation {
+                if !self.static_ground && cells & self.support != 0 {
+                    supporting |= 1 << owner;
+                }
+                if !self.static_block && cells & self.corridor != 0 {
+                    blocking |= 1 << owner;
+                }
+            }
+        }
+        (supporting, blocking)
+    }
+
     fn compile(
         catalog: &GeometryCatalog,
         row: u32,
@@ -1151,19 +1195,7 @@ impl UpperFrameGuards<'_> {
                     LockStatus::Invalid => return Err(InconsistentProjection),
                     LockStatus::Valid => work.projected_locks += 1,
                 }
-                let mut supporting = 0_u16;
-                let mut blocking = 0_u16;
-                for (owner, &cells) in placements.iter().enumerate() {
-                    if owner == operation {
-                        continue;
-                    }
-                    if !guard.static_ground && cells & guard.support != 0 {
-                        supporting |= 1 << owner;
-                    }
-                    if !guard.static_block && cells & guard.corridor != 0 {
-                        blocking |= 1 << owner;
-                    }
-                }
+                let (supporting, blocking) = guard.owners(operation, placements);
                 for word in set_bit_indices(frame_words) {
                     let lanes = applicable(word);
                     let grounded = if guard.static_ground {
@@ -1274,6 +1306,23 @@ struct FrameQueries<'a> {
     unresolved: [u64; MAX_OPERATIONS],
 }
 
+// Use the eager catalog's exact ordered slice when available. Raw and
+// lazy catalogs resolve the same order through their canonical iterator.
+fn target_locks(
+    catalog: &GeometryCatalog,
+    row: u32,
+    deleted: u16,
+) -> Result<std::borrow::Cow<'_, [InstantiatedRealization]>, SymbolicPrefixRefusal> {
+    let locks = match catalog.instantiated_realizations(row, deleted) {
+        Some(locks) => std::borrow::Cow::Borrowed(locks),
+        None => std::borrow::Cow::Owned(catalog.instantiations(row, deleted).collect::<Vec<_>>()),
+    };
+    if locks.is_empty() {
+        return Err(SymbolicPrefixRefusal::InconsistentProjection);
+    }
+    Ok(locks)
+}
+
 struct PackedFrameQueries<'a> {
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
@@ -1338,22 +1387,7 @@ impl PackedFrameQueries<'_> {
                     continue;
                 }
                 work.upper_reloaded_placements += 1;
-                // The eager catalog already owns this exact ordered slice.
-                // Raw and lazy catalogs still use their canonical iterator.
-                let fallback;
-                let locks = match self.catalog.instantiated_realizations(row, deleted as u16) {
-                    Some(locks) => locks,
-                    None => {
-                        fallback = self
-                            .catalog
-                            .instantiations(row, deleted as u16)
-                            .collect::<Vec<_>>();
-                        fallback.as_slice()
-                    }
-                };
-                if locks.is_empty() {
-                    return Err(InconsistentProjection);
-                }
+                let locks = target_locks(self.catalog, row, deleted as u16)?;
                 while selected[..self.domain.word_count()]
                     .iter()
                     .any(|&lanes| lanes != 0)
@@ -1376,7 +1410,7 @@ impl PackedFrameQueries<'_> {
                             self.geometry.pieces()[operation],
                             &occupied,
                             lanes,
-                            locks,
+                            &locks,
                             control,
                             &mut work.pose,
                         )
@@ -1520,7 +1554,7 @@ fn split_frame_domains(
 pub(super) fn occupancy_planes(
     initial: u64,
     placements: &[u64],
-    owners: &[u64; MAX_OPERATIONS],
+    owners: &[u64],
     active: u64,
     work: &mut SymbolicPrefixWork,
 ) -> [u64; CELL_PLANES] {
@@ -1605,7 +1639,11 @@ mod tests {
                     0,
                 )
                 .unwrap();
-                (orders.relation, work)
+                match orders.relation {
+                    PrefixRelation::Packed(relation) => (relation, work),
+                    #[cfg(feature = "placement-dependency-pc")]
+                    PrefixRelation::Sparse(_) => panic!("small relation must stay packed"),
+                }
             };
             let (reference, baseline) = run(false);
             let (actual, work) = run(true);
@@ -1685,14 +1723,7 @@ mod tests {
         let baseline = run(&catalog, &mut work_a).unwrap();
         let cached =
             with_catalog_static_guards(Arc::clone(&table), || run(&catalog, &mut work_b)).unwrap();
-        assert_eq!(
-            baseline.relation.permitted_parents,
-            cached.relation.permitted_parents
-        );
-        assert_eq!(
-            baseline.relation.active_prefixes,
-            cached.relation.active_prefixes
-        );
+        assert!(baseline.relation == cached.relation);
         assert_eq!(work_a.harddrop_certificates, work_b.harddrop_certificates);
         assert_eq!(
             work_a.upper_remaining_unknown_edges,

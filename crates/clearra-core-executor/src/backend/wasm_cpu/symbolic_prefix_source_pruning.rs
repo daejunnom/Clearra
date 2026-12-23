@@ -12,6 +12,8 @@ use clearra_core_domain::piece::piece_kind::PieceKind;
 #[derive(Clone, Copy)]
 pub(in super::super) struct SourcePrefixConstraint {
     distinct_prefix_len: usize,
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) inventory: Option<super::super::grounded_cut::Inventory>,
     #[cfg(any(test, feature = "placement-dependency-pc"))]
     full_original_draws: Option<usize>,
 }
@@ -35,6 +37,27 @@ const fn low_depth_lanes() -> [u64; 8] {
 }
 
 impl SourcePrefixConstraint {
+    /// Forward the bounded inventory screen's exact per-operation masks.
+    /// A failed or unavailable screen never supplies a membership witness.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn for_candidate(
+        problem: &clearra_problem::SearchProblem,
+        inventory: Option<super::super::grounded_cut::Inventory>,
+    ) -> Option<Self> {
+        let original = Self::for_problem(problem);
+        if inventory.is_none() {
+            return original;
+        }
+        Some(Self {
+            inventory,
+            ..original.unwrap_or(Self {
+                distinct_prefix_len: 0,
+                full_original_draws: None,
+                inventory: None,
+            })
+        })
+    }
+
     #[cfg(feature = "placement-dependency-pc")]
     pub(in super::super) fn for_problem(problem: &clearra_problem::SearchProblem) -> Option<Self> {
         Self::for_source(
@@ -93,6 +116,8 @@ impl SourcePrefixConstraint {
             && initial.observation().policy == observation)
             .then_some(sequence_len);
         Some(Self {
+            #[cfg(feature = "placement-dependency-pc")]
+            inventory: None,
             distinct_prefix_len: if hold_enabled { 6 } else { 7 },
             full_original_draws,
         })
@@ -193,6 +218,8 @@ mod tests {
         ] {
             for limit in [6, 7] {
                 let constraint = SourcePrefixConstraint {
+                    #[cfg(feature = "placement-dependency-pc")]
+                    inventory: None,
                     distinct_prefix_len: limit,
                     full_original_draws: None,
                 };
@@ -229,6 +256,8 @@ mod tests {
         checked: &mut usize,
     ) {
         let constraint = SourcePrefixConstraint {
+            #[cfg(feature = "placement-dependency-pc")]
+            inventory: None,
             distinct_prefix_len: if hold { 6 } else { 7 },
             full_original_draws: None,
         };

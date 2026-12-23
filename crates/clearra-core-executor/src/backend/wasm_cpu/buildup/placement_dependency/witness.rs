@@ -17,9 +17,8 @@ use crate::backend::wasm_cpu::{
     exact_collections::ExactHashSet,
     geometry::GeometryCandidate,
     reachability::{harddrop_path_mask, PrefixPoseWork, ReachabilityWorkspace},
-    symbolic_prefix_domain::MAX_OPERATIONS,
     symbolic_prefix_orders::SymbolicPrefixOrders,
-    WasmExactSearchError,
+    WasmExactSearchError, MAX_BOARD64_PIECES,
 };
 use crate::CorePathStep;
 
@@ -71,7 +70,7 @@ impl PatternWitness<'_> {
         // choices. The former fixed-source shortcut orders Current before
         // Hold across all operations. Generate both from the same existing
         // supply transitions, changing only that bounded choice ordering.
-        let mut choices = [None; MAX_OPERATIONS * 3];
+        let mut choices = [None; MAX_BOARD64_PIECES * 3];
         let mut choice_count = 0;
         for (operation, piece) in self.orders.live_operations_after(subset) {
             let next = subset | (1_u16 << operation);
