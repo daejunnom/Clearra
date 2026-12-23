@@ -1851,7 +1851,24 @@ impl BuildUpWorkspace {
     }
 
     #[cfg(feature = "placement-dependency-pc")]
-    fn accept_certified_summary(
+    fn bulk_membership_output(problem: &SearchProblem) -> bool {
+        use clearra_core_domain::objective::objective_kind::ObjectiveKind;
+        use clearra_problem::SearchOutputPolicy;
+
+        match problem.output_policy() {
+            SearchOutputPolicy::Summary => true,
+            // Imported profiles can suppress replay generation even for a
+            // representative. Keep the original ordinal in that case.
+            SearchOutputPolicy::Trace => {
+                problem.objective().kind() == ObjectiveKind::Unique
+                    && problem.rule_profile().verified_kick_profile().is_none()
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    fn accept_certified_membership(
         &mut self,
         problem: &SearchProblem,
         witness_mode: CandidateWitnessMode,
@@ -1860,7 +1877,7 @@ impl BuildUpWorkspace {
         certifies_nonempty_language: impl FnOnce() -> bool,
     ) -> Result<Option<CandidateBuildResult>, WasmExactSearchError> {
         if retain_trace
-            || problem.output_policy() != clearra_problem::SearchOutputPolicy::Summary
+            || !Self::bulk_membership_output(problem)
             || !Self::membership_consumer(problem, witness_mode)
         {
             return Ok(None);
@@ -1901,24 +1918,18 @@ impl BuildUpWorkspace {
         // richer evidence consumer keep the full product. Recheck the owner's
         // capability at consumption.
         if Self::membership_consumer(problem, witness_mode) {
+            let bulk = !retain_trace && Self::bulk_membership_output(problem);
             if let Some(coverage) = self.standard_bag_coverage.as_mut().filter(|coverage| {
                 coverage.can_use_first_pattern_witness()
-                    || (problem.output_policy() == clearra_problem::SearchOutputPolicy::Summary
-                        && !retain_trace
+                    || (bulk
                         && coverage.boolean_membership_enabled()
                         && coverage.can_use_boolean_pattern_membership())
             }) {
                 let (states_before, edges_before) = coverage.product_work_counts();
-                // Summary still exposes the canonical representative. Serial
-                // construction retains its first trace here; parallel workers
-                // select the original geometry rank, then reverify that one
-                // candidate with a fresh full owner and retain_trace=true.
-                // Trace keeps minimum-ordinal membership even in bulk work.
-                let (buildable, witness) = if problem.output_policy()
-                    == clearra_problem::SearchOutputPolicy::Summary
-                    && !retain_trace
-                    && coverage.boolean_membership_enabled()
-                {
+                // Serial reducers request an ordinal for every candidate that
+                // could replace the representative. Native workers reverify
+                // the winning geometry rank on a fresh owner after reduction.
+                let (buildable, witness) = if bulk && coverage.boolean_membership_enabled() {
                     let buildable = coverage.contains_pattern_language(
                         &self.piece_order_languages,
                         language_root,
@@ -2564,6 +2575,9 @@ struct FixedWitnessProductState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CandidateWitnessMode {
     Disabled,
+    // Never licenses generic membership or dropping the owner's local data.
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    CoveredDraw(u8),
     MembershipOnly,
     ExactSinglePatternCoverage,
 }
@@ -2614,7 +2628,10 @@ impl CandidateWitnessMode {
     }
 
     const fn enabled(self) -> bool {
-        !matches!(self, Self::Disabled)
+        matches!(
+            self,
+            Self::MembershipOnly | Self::ExactSinglePatternCoverage
+        )
     }
 
     const fn returns_coverage(self) -> bool {

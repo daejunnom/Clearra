@@ -14,6 +14,9 @@ use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_problem::SearchProblem;
 
 use crate::performance::{profile_sample_scale, ExecutorSearchStage, SearchStageSpan};
+use crate::tiling_solution_store::{
+    pack_tiling_row_ids, PackedTilingRows, PACKED_TILING_MAX_ROW_ID,
+};
 
 #[cfg(any(test, feature = "local-search-ab"))]
 use super::result::{capture_candidate_solution_coverage, SolutionCoverageCapture};
@@ -476,6 +479,9 @@ impl WorkerMemoryComponents {
 #[derive(Default)]
 pub(super) struct WorkerAggregate {
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
+    // All workers use the same immutable catalog. Keep only its original
+    // row numbers until the family and the private search arenas are gone.
+    pub packed_identities: Option<Vec<PackedTilingRows>>,
     pub solution_coverage: BTreeMap<StandardBoard64TilingIdentity, PatternBitSet>,
     pub coverage_row_count: usize,
     pub pattern_verified_execution_count: usize,
@@ -505,6 +511,36 @@ pub(super) struct WorkerAggregate {
 }
 
 impl WorkerAggregate {
+    fn identity_bytes(&self) -> usize {
+        self.buildable_identities.capacity() * core::mem::size_of::<StandardBoard64TilingIdentity>()
+            + self.packed_identities.as_ref().map_or(0, |v| {
+                v.capacity() * core::mem::size_of::<PackedTilingRows>()
+            })
+    }
+
+    fn retain_candidate(
+        &mut self,
+        candidate: &GeometryCandidate,
+    ) -> Result<(), WasmExactSearchError> {
+        let unavailable =
+            |_| WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable");
+        if let Some(packed) = self.packed_identities.as_mut() {
+            // A catalog may also have a zero-piece solution. A non-packable
+            // identity keeps its original representation and participates
+            // in the same exact terminal sort and deduplication.
+            if let Some(rows) = pack_tiling_row_ids(candidate.row_ids()) {
+                packed.try_reserve(1).map_err(unavailable)?;
+                packed.push(rows);
+                return Ok(());
+            }
+        }
+        self.buildable_identities
+            .try_reserve(1)
+            .map_err(unavailable)?;
+        self.buildable_identities.push(candidate.identity);
+        Ok(())
+    }
+
     fn observe_tiling(
         &mut self,
         branch_index: usize,
@@ -585,10 +621,7 @@ impl WorkerAggregate {
         }
 
         if retain_solution_set {
-            self.buildable_identities.try_reserve(1).map_err(|_| {
-                WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
-            })?;
-            self.buildable_identities.push(candidate.identity);
+            self.retain_candidate(&candidate)?;
         }
         let next = self
             .build_variant_count
@@ -612,6 +645,12 @@ impl WorkerAggregate {
     }
 
     pub fn merge(&mut self, mut other: Self) -> Result<(), WasmExactSearchError> {
+        // The coordinator drains packed runs before merging worker state.
+        if other.packed_identities.is_some() {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_parallel_undrained_packed_solutions",
+            ));
+        }
         if self.buildable_identities.is_empty() {
             // Adopt the first payload. Appending to an empty vector allocated
             // another complete identity array while its producer stayed live.
@@ -843,7 +882,13 @@ fn run_branch_worker_inner(
         workspace.set_shared_standard_bag_request(Arc::clone(shared_standard_bag))?;
     }
     let mut evaluator = CoverageProductEvaluator::default();
+    let pack = problem.objective().kind() == ObjectiveKind::Unique
+        && problem.backend_request().max_memory_mib().is_none()
+        && catalog.skeleton_count() <= PACKED_TILING_MAX_ROW_ID as usize + 1;
+    #[cfg(feature = "local-search-ab")]
+    let pack = pack && std::env::var_os("CLEARRA_AB_NO_PACKED_WORKER_ROWS").is_none();
     let mut aggregate = WorkerAggregate {
+        packed_identities: pack.then(Vec::new),
         count_complete: true,
         ..WorkerAggregate::default()
     };
@@ -920,8 +965,7 @@ fn run_branch_worker_inner(
     aggregate.worker_memory_components = WorkerMemoryComponents {
         buildup: buildup_memory,
         evaluator_bytes: evaluator.retained_bytes(),
-        solution_identity_bytes: aggregate.buildable_identities.capacity()
-            * core::mem::size_of::<StandardBoard64TilingIdentity>(),
+        solution_identity_bytes: aggregate.identity_bytes(),
         solution_coverage_bytes: aggregate
             .solution_coverage
             .values()
@@ -1018,8 +1062,7 @@ fn worker_storage(
         graph_projection_bytes: buildup.graph_projection_bytes,
         other_buildup_bytes: buildup.other_bytes,
         evaluator_bytes: evaluator.retained_bytes(),
-        solution_identity_bytes: aggregate.buildable_identities.capacity()
-            * core::mem::size_of::<StandardBoard64TilingIdentity>(),
+        solution_identity_bytes: aggregate.identity_bytes(),
         branch_and_digest_bytes,
     }
 }
@@ -1184,6 +1227,15 @@ fn run_branch(
                     exact_candidate_coverage,
                     workspace.can_use_first_pattern_witness() || shared_boolean_complete,
                 );
+                #[cfg(feature = "placement-dependency-pc")]
+                let witness_mode =
+                    if shared_saturation_scope && witness_mode == CandidateWitnessMode::Disabled {
+                        workspace
+                            .covered_draw(shared_coverage, target)
+                            .map_or(witness_mode, CandidateWitnessMode::CoveredDraw)
+                    } else {
+                        witness_mode
+                    };
                 let mut result = verify_candidate(
                     problem,
                     catalog,
@@ -1242,6 +1294,13 @@ fn run_branch(
                             solution_coverage = Some(materialized);
                         }
                     }
+                    #[cfg(feature = "placement-dependency-pc")]
+                    workspace.merge_worker_coverage(
+                        shared_coverage,
+                        root,
+                        shared_saturation_scope,
+                    )?;
+                    #[cfg(not(feature = "placement-dependency-pc"))]
                     workspace.merge_standard_bag_coverage(root)?;
                 }
                 if retain_failed_queue_rows {

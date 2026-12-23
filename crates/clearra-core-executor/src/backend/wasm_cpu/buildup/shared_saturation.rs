@@ -11,7 +11,7 @@ impl BuildUpWorkspace {
         exact_candidate_coverage: bool,
     ) -> bool {
         !exact_candidate_coverage
-            && problem.output_policy() == clearra_problem::SearchOutputPolicy::Summary
+            && Self::bulk_membership_output(problem)
             && problem.count_policy() == PcCountPolicy::CountUnique
             && !problem.solution_probability_policy().requested()
             && !problem
@@ -22,6 +22,41 @@ impl BuildUpWorkspace {
                 .queue_observation_policy()
                 .requires_observation_policy()
             && super::super::uses_pc_placement_dependency(problem)
+    }
+
+    /// Ordinary bulk consumers can write exact canonical blocks straight to
+    /// this request's result instead of maintaining one bitmap per worker.
+    pub fn merge_worker_coverage(
+        &mut self,
+        destination: &SharedCoverage,
+        root: u32,
+        bulk: bool,
+    ) -> Result<(), WasmExactSearchError> {
+        if bulk && self.shared_saturation_owner_enabled() {
+            if let (Some(owner), Some(request)) = (
+                self.standard_bag_coverage.as_mut(),
+                self.shared_standard_bag_request.as_ref(),
+            ) {
+                if owner.publish_tail(root, request, destination)? {
+                    return self.recycle_symbolic_caches_if_needed();
+                }
+            }
+        }
+        self.merge_standard_bag_coverage(root)
+    }
+
+    pub fn covered_draw(&self, destination: &SharedCoverage, target: &TargetGroup) -> Option<u8> {
+        let request = self.shared_standard_bag_request.as_ref()?;
+        // Only the complete, canonical single-then-two-bags source can
+        // authorize this. The exact sparse verifier rechecks that binding.
+        if !self.shared_saturation_owner_enabled() {
+            return None;
+        }
+        let counts = target.key.counts();
+        let first = counts.iter().position(|&n| n == 3)?;
+        destination
+            .covered_first_draw(request, first)
+            .then_some(first as u8)
     }
 
     fn shared_saturation_owner_enabled(&self) -> bool {
@@ -43,7 +78,7 @@ impl BuildUpWorkspace {
             })
     }
 
-    /// The caller has checked the immutable Summary scope and has no pending
+    /// The caller has checked the bulk consumer scope and has no pending
     /// candidate roots. Disabled owners do not even inspect the shared latch.
     pub fn adopt_shared_standard_bag_saturation(
         &mut self,

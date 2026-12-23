@@ -551,6 +551,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
             mode: PhysicalPrefixMode::SkipSubtrees,
             ..Default::default()
         },
+        grounding: prefix_pruning::Grounding::default(),
         prefix_counts: Some(Arc::new(counts.unwrap())),
         candidate_window: None,
         #[cfg(feature = "parallel")]

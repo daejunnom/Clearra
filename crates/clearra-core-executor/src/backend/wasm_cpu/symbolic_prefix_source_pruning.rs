@@ -228,6 +228,19 @@ impl SourcePrefixConstraint {
         observed == operation_count
     }
 
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    pub(in super::super) fn certifies_covered_draw(self, draw: u8, pieces: &[PieceKind]) -> bool {
+        matches!(
+            self.certificate,
+            MembershipCertificate::SingleThenTwoFullBags
+        ) && self.certifies_every_word(pieces.len(), pieces.iter().copied())
+            && pieces
+                .iter()
+                .filter(|&&piece| super::super::piece_index(piece) == usize::from(draw))
+                .count()
+                == 3
+    }
+
     pub(super) fn filter_lanes(self, pieces: &[PieceKind], word: usize, active: u64) -> u64 {
         let high_depth = word.count_ones() as usize;
         if high_depth > self.distinct_prefix_len || active == 0 {

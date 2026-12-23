@@ -9,7 +9,14 @@ use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use super::standard_bag_coverage::SharedStandardBagRequest;
 use super::WasmExactSearchError;
 
+#[cfg(feature = "placement-dependency-pc")]
+mod tail_publication;
+#[cfg(feature = "placement-dependency-pc")]
+pub(super) use tail_publication::TailPublication;
+
 pub(super) struct SharedCoverage {
+    #[cfg(feature = "placement-dependency-pc")]
+    tails: OnceLock<tail_publication::TailProgress>,
     pattern_count: usize,
     words: OnceLock<Box<[AtomicU64]>>,
     complete: AtomicBool,
@@ -42,6 +49,8 @@ impl SharedCoverage {
     pub fn new(pattern_count: usize) -> Self {
         Self {
             pattern_count,
+            #[cfg(feature = "placement-dependency-pc")]
+            tails: OnceLock::new(),
             words: OnceLock::new(),
             complete: AtomicBool::new(pattern_count == 0),
             #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
@@ -172,13 +181,8 @@ impl SharedCoverage {
         Ok(())
     }
 
-    fn union_valid_words(&self, coverage: &[u64]) {
-        if self.complete.load(Ordering::Acquire) {
-            return;
-        }
-        // Symbolic workers normally publish only when retiring. Keep the
-        // shared destination absent until the first real publication.
-        let words = self.words.get_or_init(|| {
+    fn word_storage(&self) -> &[AtomicU64] {
+        self.words.get_or_init(|| {
             let words: Box<[AtomicU64]> = (0..self.pattern_count.div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect();
@@ -187,7 +191,16 @@ impl SharedCoverage {
                 probe.shared_coverage_allocated(core::mem::size_of_val(words.as_ref()));
             }
             words
-        });
+        })
+    }
+
+    fn union_valid_words(&self, coverage: &[u64]) {
+        if self.complete.load(Ordering::Acquire) {
+            return;
+        }
+        // Symbolic workers normally publish only when retiring. Keep the
+        // shared destination absent until the first real publication.
+        let words = self.word_storage();
         let (Some((&last_word, coverage)), Some((last_destination, destinations))) =
             (coverage.split_last(), words.split_last())
         else {
@@ -232,27 +245,44 @@ impl SharedCoverage {
             .all(|(shared, required)| shared.load(Ordering::Acquire) & required == required)
     }
 
-    pub fn to_bitset(&self) -> Result<PatternBitSet, WasmExactSearchError> {
-        if self.complete.load(Ordering::Acquire) || self.words.get().is_none() {
-            let end = if self.complete.load(Ordering::Acquire) {
-                self.pattern_count
-            } else {
-                0
-            };
+    /// The coordinator owns every word after the workers join. Retire the
+    /// atomic buffer before compacting the final result, without keeping
+    /// both a shared bitmap and a private staging bitmap alive through it.
+    pub fn into_bitset(self) -> Result<PatternBitSet, WasmExactSearchError> {
+        let complete = self.complete.into_inner();
+        let words = self.words.into_inner();
+        if complete || words.is_none() {
+            let end = if complete { self.pattern_count } else { 0 };
             return PatternBitSet::from_contiguous_range(self.pattern_count, 0..end).ok_or(
                 WasmExactSearchError::InvalidProblem("wasm_parallel_coverage_invalid"),
             );
         }
-        PatternBitSet::from_words(
-            self.pattern_count,
-            self.words
-                .get()
-                .expect("published once")
-                .iter()
-                .map(|word| word.load(Ordering::Acquire))
-                .collect(),
-        )
-        .map_err(|_| WasmExactSearchError::InvalidProblem("wasm_parallel_coverage_invalid"))
+        let words = words
+            .expect("published once")
+            .into_vec()
+            .into_iter()
+            .map(AtomicU64::into_inner)
+            .collect();
+        PatternBitSet::from_words(self.pattern_count, words)
+            .map_err(|_| WasmExactSearchError::InvalidProblem("wasm_parallel_coverage_invalid"))
+    }
+
+    // Tests may need to inspect a partial publication and keep publishing.
+    #[cfg(test)]
+    pub fn to_bitset(&self) -> Result<PatternBitSet, WasmExactSearchError> {
+        let snapshot = Self::new(self.pattern_count);
+        snapshot
+            .complete
+            .store(self.complete.load(Ordering::Acquire), Ordering::Relaxed);
+        if let Some(words) = self.words.get() {
+            snapshot.words.get_or_init(|| {
+                words
+                    .iter()
+                    .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
+                    .collect()
+            });
+        }
+        snapshot.into_bitset()
     }
 
     fn is_complete(&self) -> bool {

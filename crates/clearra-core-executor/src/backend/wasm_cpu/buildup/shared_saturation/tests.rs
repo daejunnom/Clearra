@@ -84,9 +84,15 @@ fn initialized_workspace(
 }
 
 #[test]
-fn shared_summary_bridge_publishes_once_adopts_partial_and_reverifies_representative_with_fresh_owner(
-) {
-    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+fn shared_saturation_reverifies_the_representative_with_a_fresh_owner() {
+    for output in [SearchOutputPolicy::Summary, SearchOutputPolicy::Trace] {
+        check_shared_representative(
+            problem(PcSolutionProbabilityPolicy::Omit).with_output_policy(output),
+        );
+    }
+}
+
+fn check_shared_representative(problem: SearchProblem) {
     assert!(BuildUpWorkspace::shared_saturation_request_eligible(
         &problem, false
     ));
@@ -232,20 +238,23 @@ fn shared_summary_bridge_publishes_once_adopts_partial_and_reverifies_representa
 }
 
 #[test]
-fn shared_summary_scope_rejects_trace_capture_rows_countall_observation_and_constraints() {
+fn shared_saturation_scope_rejects_capture_rows_countall_observation_and_constraints() {
     let ordinary = problem(PcSolutionProbabilityPolicy::Omit);
     assert!(!BuildUpWorkspace::shared_saturation_request_eligible(
         &ordinary, true
     )); // Capture/rows.
-    for output in [
-        SearchOutputPolicy::Trace,
-        SearchOutputPolicy::CoverageSummary,
-    ] {
-        assert!(!BuildUpWorkspace::shared_saturation_request_eligible(
-            &ordinary.clone().with_output_policy(output),
-            false
-        ));
-    }
+    assert!(!BuildUpWorkspace::shared_saturation_request_eligible(
+        &ordinary
+            .clone()
+            .with_output_policy(SearchOutputPolicy::Trace),
+        true
+    ));
+    assert!(!BuildUpWorkspace::shared_saturation_request_eligible(
+        &ordinary
+            .clone()
+            .with_output_policy(SearchOutputPolicy::CoverageSummary),
+        false
+    ));
     assert!(!BuildUpWorkspace::shared_saturation_request_eligible(
         &problem(PcSolutionProbabilityPolicy::Include),
         false

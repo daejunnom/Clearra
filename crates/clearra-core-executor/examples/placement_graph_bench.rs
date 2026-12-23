@@ -9,6 +9,8 @@
 //! CLEARRA_APDP_PARENT_RECHECK=1 restores the redundant APDP reference.
 //! The reference is opt-in and labeled separately from the product route.
 //! Diagnostic reports cannot serve as uninstrumented timing adoption evidence.
+//! CLEARRA_AB_PRODUCT_OUTPUT=1 omits the raw candidate digest on the
+//! ordinary P7P4 Trace and Summary paths, as in product requests.
 //! With --summary and ordinary stage profiling, setting
 //! CLEARRA_SEARCH_DIAGNOSTIC_CANCEL_MS to 1..60000 emits a separate, bounded
 //! diagnostic report even when cooperative cancellation interrupts the search.
@@ -380,7 +382,8 @@ mod run {
         let no_entry_components_mode = experiment_mode("CLEARRA_NO_ENTRY_COMPONENTS")?;
         let same_tile_parent_reuse_mode = experiment_mode("CLEARRA_SAME_TILE_PARENT_REUSE")?;
         let conditional_order_mode = experiment_mode("CLEARRA_CONDITIONAL_ORDER")?;
-        let terminal_identity_move_mode = experiment_mode("CLEARRA_TERMINAL_IDENTITY_MOVE")?;
+        let terminal_identity_move_mode =
+            experiment_mode_with_default("CLEARRA_TERMINAL_IDENTITY_MOVE", "1")?;
         let operation_mask_mode = optional_experiment_mode("CLEARRA_OPERATION_MASKS")?;
         let strict_prefix_mode = optional_experiment_mode("CLEARRA_STRICT_PREFIX")?;
         if summary_requested && (strict_prefix_mode.is_some() || operation_mask_mode.is_some()) {
@@ -422,7 +425,6 @@ mod run {
             &no_entry_components_mode,
             &same_tile_parent_reuse_mode,
             &conditional_order_mode,
-            &terminal_identity_move_mode,
         ]
         .into_iter()
         .any(|mode| mode != "0");
@@ -504,7 +506,6 @@ mod run {
             &no_entry_components_mode,
             &same_tile_parent_reuse_mode,
             &conditional_order_mode,
-            &terminal_identity_move_mode,
         ]
         .into_iter()
         .any(|mode| mode != "0");
@@ -540,7 +541,6 @@ mod run {
                 &no_entry_components_mode,
                 &same_tile_parent_reuse_mode,
                 &conditional_order_mode,
-                &terminal_identity_move_mode,
             ]
             .into_iter()
             .any(|mode| mode != "0")
@@ -567,6 +567,12 @@ mod run {
         let problem = compile_problem(fixture, policy, strict_prefix_mode.is_some())?;
         let problem = if summary_requested {
             product_summary(problem)?
+        } else if args.is_empty()
+            && strict_prefix_mode.is_none()
+            && operation_mask_mode.is_none()
+            && std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").as_deref() == Ok("1")
+        {
+            problem.without_candidate_digest()
         } else {
             problem
         };
@@ -1077,6 +1083,9 @@ mod run {
             }
         });
         let mut process_configuration = json!({
+            "CLEARRA_AB_SONIC_DROP": std::env::var("CLEARRA_AB_SONIC_DROP").ok(),
+            "CLEARRA_AB_FIRST_CLEAR_ONLY": std::env::var("CLEARRA_AB_FIRST_CLEAR_ONLY").ok(),
+            "CLEARRA_AB_NO_PACKED_WORKER_ROWS": std::env::var("CLEARRA_AB_NO_PACKED_WORKER_ROWS").ok(),
             "CLEARRA_AB_PRODUCT_OUTPUT": std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").ok(),
             "CLEARRA_AB_GROUNDED_CUT": std::env::var("CLEARRA_AB_GROUNDED_CUT").ok(),
             "CLEARRA_AB_FULL_GEOMETRY": std::env::var("CLEARRA_AB_FULL_GEOMETRY").ok(),
@@ -2548,7 +2557,7 @@ mod run {
                 && no_entry_components == "0"
                 && same_tile_parent_reuse == "0"
                 && conditional == "0"
-                && terminal_move == "0"
+                && terminal_move == "1"
             {
                 times.entry(mode).or_default().push(ms);
             }

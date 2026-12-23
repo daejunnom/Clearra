@@ -2103,9 +2103,9 @@ impl WasmExactSearchSession {
     ) -> Result<Option<CoreExecutionResult>, WasmExactSearchError> {
         #[cfg(any(test, feature = "local-search-ab"))]
         let terminal_identity_move =
-            std::env::var_os("CLEARRA_TERMINAL_IDENTITY_MOVE").is_some_and(|mode| mode == "1");
+            std::env::var_os("CLEARRA_TERMINAL_IDENTITY_MOVE").is_none_or(|mode| mode != "0");
         #[cfg(not(any(test, feature = "local-search-ab")))]
-        let terminal_identity_move = false;
+        let terminal_identity_move = true;
         self.execute_parallel_with_identity_storage(worker_count, control, terminal_identity_move)
     }
 
@@ -3526,6 +3526,13 @@ impl WasmExactSearchSession {
             exact_candidate_coverage,
             self.buildup_workspace.can_use_first_pattern_witness(),
         );
+        // External verification packets can arrive out of ordinal order.
+        // Preserve the exact witness for every possible new representative.
+        let retain_representative_trace = !self.buildup_workspace.has_local_import()
+            && self.problem.output_policy().retains_representative_trace()
+            && self
+                .representative_rank
+                .is_none_or(|rank| candidate_ordinal < rank);
         if matches!(
             self.problem_retention,
             SearchProblemRetention::ParentAuthorizedSharedInput { .. }
@@ -3535,8 +3542,7 @@ impl WasmExactSearchSession {
                 &self.problem,
                 &self.catalog,
                 &candidate,
-                self.problem.output_policy().retains_representative_trace()
-                    && self.representative_path.is_empty(),
+                retain_representative_trace,
             )
             .ok_or_else(|| {
                 self.memory_projection_unavailable(
@@ -3545,9 +3551,6 @@ impl WasmExactSearchSession {
             })?;
             self.ensure_session_memory_bound(future)?;
         }
-        let retain_representative_trace = !self.buildup_workspace.has_local_import()
-            && self.problem.output_policy().retains_representative_trace()
-            && self.representative_path.is_empty();
         let result = match verify_candidate(
             &self.problem,
             &self.catalog,

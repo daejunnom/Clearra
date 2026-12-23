@@ -2368,6 +2368,7 @@ struct FamilyEnumerator {
     target_depth: u8,
     retained_limit_bytes: Option<u128>,
     prefix: PhysicalPrefixSummary,
+    grounding: prefix_pruning::Grounding,
     // Counts the existing immutable geometry expression only. It supplies no
     // positive physical/source proof. Shared once, only for subtree skipping.
     prefix_counts: Option<Arc<PathCounts>>,
@@ -2421,6 +2422,7 @@ impl FamilyEnumerator {
                 target_depth,
                 retained_limit_bytes: None,
                 prefix: PhysicalPrefixSummary::default(),
+                grounding: prefix_pruning::Grounding::default(),
                 prefix_counts: None,
                 candidate_window: None,
                 #[cfg(feature = "parallel")]
@@ -2467,6 +2469,7 @@ impl FamilyEnumerator {
             target_depth,
             retained_limit_bytes: Some(retained_limit_bytes),
             prefix: PhysicalPrefixSummary::default(),
+            grounding: prefix_pruning::Grounding::default(),
             prefix_counts: None,
             candidate_window: None,
             #[cfg(feature = "parallel")]
@@ -2551,6 +2554,7 @@ impl FamilyEnumerator {
                     mode,
                     ..PhysicalPrefixSummary::default()
                 },
+                grounding: prefix_pruning::Grounding::default(),
                 prefix_counts: prefix_counts.as_ref().map(Arc::clone),
                 candidate_window: None,
                 #[cfg(feature = "parallel")]
@@ -2628,6 +2632,7 @@ impl FamilyEnumerator {
                 self.prefix
                     .dependencies
                     .restore(catalog, &self.rows, task.depth);
+                self.grounding.truncate(task.depth);
             }
             loop {
                 if YIELD {
@@ -2672,10 +2677,10 @@ impl FamilyEnumerator {
                         == 0
                     {
                         self.prefix.stats.first_clear_checks += 1;
-                        if prefix_pruning::selected_first_clear_stalls(
-                            catalog,
-                            &self.rows[..usize::from(task.depth)],
-                        ) {
+                        if self
+                            .grounding
+                            .stalls(catalog, &self.rows[..usize::from(task.depth)])
+                        {
                             task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
                             self.prefix.stats.negative_prefixes += 1;
                         }

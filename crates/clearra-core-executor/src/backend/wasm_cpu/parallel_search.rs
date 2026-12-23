@@ -529,7 +529,8 @@ fn execute_plan(
     };
     #[cfg(not(feature = "placement-dependency-pc"))]
     let coverage = SharedCoverage::new(pattern_count);
-    let inputs = Arc::new(BranchWorkerInputs {
+    // Workers only borrow the inputs. Keep a unique owner for finalization.
+    let inputs = Box::new(BranchWorkerInputs {
         problem,
         catalog,
         targets: plan.targets,
@@ -637,7 +638,7 @@ fn execute_plan(
         &inputs.catalog,
         &inputs.targets,
         &inputs.control,
-        &inputs.coverage,
+        inputs.coverage,
         &inputs.request,
         worker_results,
         plan.group_pattern_index_bytes,
@@ -679,6 +680,48 @@ fn execute_plan(
     Ok(outcome)
 }
 
+fn restore_worker_rows(
+    output: &mut Vec<StandardBoard64TilingIdentity>,
+    runs: Vec<Vec<crate::tiling_solution_store::PackedTilingRows>>,
+    catalog: &GeometryCatalog,
+    control: &ExecutionControl,
+) -> Result<(), WasmExactSearchError> {
+    use crate::tiling_solution_store::read_packed_tiling_row;
+    use clearra_core_domain::solution::normalized_tiling_solution::{
+        PiecePlacementMask, STANDARD_BOARD64_TILING_MAX_PLACEMENTS,
+    };
+    let unavailable =
+        WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable");
+    let additional = runs
+        .iter()
+        .try_fold(0usize, |size, run| size.checked_add(run.len()))
+        .ok_or(unavailable)?;
+    output.try_reserve_exact(additional).map_err(|_| {
+        WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
+    })?;
+    for run in runs {
+        for (i, rows) in run.into_iter().enumerate() {
+            if i.is_multiple_of(1024) && control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            let placements = (0..STANDARD_BOARD64_TILING_MAX_PLACEMENTS)
+                .map(|j| read_packed_tiling_row(&rows, j))
+                .take_while(|&id| id != 0)
+                .map(|id| {
+                    let row = catalog.skeleton((id - 1) as u32);
+                    PiecePlacementMask::new(row.piece, row.cells)
+                });
+            output.push(
+                StandardBoard64TilingIdentity::from_placements(catalog.initial_board(), placements)
+                    .map_err(|_| {
+                        WasmExactSearchError::InvalidProblem("wasm_parallel_solution_rows_invalid")
+                    })?,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn branch_tasks(searches: Vec<GeometrySearch>) -> Vec<ParallelBranchTask> {
     searches
         .into_iter()
@@ -697,7 +740,7 @@ fn merge_results(
     catalog: &GeometryCatalog,
     targets: &Arc<[TargetGroup]>,
     control: &ExecutionControl,
-    shared_coverage: &SharedCoverage,
+    shared_coverage: SharedCoverage,
     shared_request: &SharedWorkerRequest,
     worker_results: Vec<ParallelWorkerResult>,
     group_pattern_index_bytes: usize,
@@ -727,7 +770,18 @@ fn merge_results(
         count_complete: true,
         ..WorkerAggregate::default()
     };
-    for worker in worker_results {
+    let mut row_runs = Vec::new();
+    row_runs
+        .try_reserve_exact(worker_results.len())
+        .map_err(|_| {
+            WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
+        })?;
+    for mut worker in worker_results {
+        if let Some(run) = worker.aggregate.packed_identities.take() {
+            if !run.is_empty() {
+                row_runs.push(run);
+            }
+        }
         branch_outcomes.extend(worker.branches);
         merged.merge(worker.aggregate)?;
     }
@@ -785,6 +839,12 @@ fn merge_results(
         group_pattern_index_bytes,
         dispatch.peak_family_bytes,
     );
+    drop(searches);
+    // Retire the publication bitmap while all worker rows are still packed.
+    let covered_patterns = shared_coverage.into_bitset()?;
+    // The public result still requires complete CTK1 identities. Expand
+    // once, after releasing Geometry, and free each input run as consumed.
+    restore_worker_rows(&mut merged.buildable_identities, row_runs, catalog, control)?;
     if problem
         .pc_chance_evidence_policy()
         .retains_pc_path_v2_evidence()
@@ -794,7 +854,7 @@ fn merge_results(
 
     Ok(ParallelSearchOutcome {
         geometry,
-        covered_patterns: shared_coverage.to_bitset()?,
+        covered_patterns,
         buildable_identities: merged.buildable_identities,
         solution_coverage: merged
             .solution_coverage

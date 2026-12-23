@@ -3183,6 +3183,94 @@ mod supply_automaton_tests {
         }
     }
 
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    #[test]
+    fn shared_tail_or_matches_literal_bits_across_workers_and_arena_reuse() {
+        use super::super::parallel_coverage::SharedCoverage;
+        let (universe, initial) = factorized_universe("P1P7");
+        let request = Arc::new(SharedStandardBagRequest::default());
+        let output = SharedCoverage::for_standard_bag_request(
+            universe.pattern_count(),
+            Arc::clone(&request),
+        );
+        let make = || {
+            StandardBagCoverage::for_universe_with_shared(&universe, initial, true, true, &request)
+                .unwrap()
+                .unwrap()
+        };
+        let mut owners = [make(), make()];
+        let mut reference = PatternBitSet::new(universe.pattern_count());
+        let mut languages = PieceOrderLanguageCache::default();
+        for i in 0..49 {
+            let owner = &mut owners[i % 2];
+            let pieces = universe.sequence_at((i * 4021 + 3) % universe.pattern_count());
+            let root = cover_chain(owner, &mut languages, &pieces).root;
+            let row = owner.materialize_root(root).unwrap();
+            reference.union_with(&row).unwrap();
+            for _ in 0..2 {
+                assert!(owner.publish_tail(root, &request, &output).unwrap());
+            }
+            assert!(owner.global_words.is_empty());
+            assert!(!owner.global_is_complete());
+            if i % 5 == 0 {
+                owner.flush_and_recycle_local_cache().unwrap();
+            }
+        }
+        assert_eq!(output.to_bitset().unwrap(), reference);
+        assert!(output.standard_bag_complete_proof().is_none());
+        let foreign = Arc::new(SharedStandardBagRequest::default());
+        let mut children = [REJECT; 7];
+        for i in 0..7 {
+            children.fill(REJECT);
+            children[i] = ACCEPT;
+            let owner = &mut owners[i % 2];
+            let root = owner.intern_node(0, FULL_STANDARD_BAG, children).unwrap();
+            assert!(owner.publish_tail(root, &foreign, &output).is_err());
+            assert!(owner.publish_tail(root, &request, &output).unwrap());
+            assert_eq!(output.standard_bag_complete_proof().is_some(), i == 6);
+        }
+        assert_eq!(
+            output.to_bitset().unwrap(),
+            PatternBitSet::all(universe.pattern_count())
+        );
+    }
+
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    #[test]
+    fn shared_tail_one_first_draw_never_promotes_another_draw_or_request() {
+        use super::super::parallel_coverage::SharedCoverage;
+        let (universe, initial) = factorized_universe("P1P7P7");
+        let request = Arc::new(SharedStandardBagRequest::default());
+        let output = SharedCoverage::for_standard_bag_request(
+            universe.pattern_count(),
+            Arc::clone(&request),
+        );
+        // A single decision suffices to describe 25,401,600 ranks. Race two
+        // equivalent publications so a repeated OR cannot double-credit it.
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut owner = StandardBagCoverage::for_universe_with_shared(
+                        &universe, initial, true, true, &request,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let mut children = [REJECT; 7];
+                    children[2] = ACCEPT;
+                    let root = owner.intern_node(0, FULL_STANDARD_BAG, children).unwrap();
+                    assert!(owner.publish_tail(root, &request, &output).unwrap());
+                    assert!(owner.global_words.is_empty());
+                    assert!(!owner.global_is_complete());
+                });
+            }
+        });
+        for draw in 0..7 {
+            assert_eq!(output.covered_first_draw(&request, draw), draw == 2);
+        }
+        assert!(!output.covered_first_draw(&Arc::new(SharedStandardBagRequest::default()), 2));
+        assert!(output.standard_bag_complete_proof().is_none());
+    }
+
     #[test]
     fn factorized_bag_first_draw_mask_retains_hold_paths_and_memo_meaning() {
         use PieceKind::{I, J, L, O, S, T, Z};

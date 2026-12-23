@@ -128,7 +128,7 @@ impl ReverseRelation<'_> {
         self.scratch.poses[index].free
     }
 
-    fn enqueue(&mut self, index: usize, lanes: u64) {
+    fn enqueue(&mut self, index: usize, lanes: u64, priority: bool) {
         // Every seed, translation and rotation computes the source's free
         // lanes first, so it cannot enqueue a pose with stale visitation.
         debug_assert_ne!(
@@ -139,11 +139,74 @@ impl ReverseRelation<'_> {
         let unseen = lanes & !pose.visited;
         if unseen != 0 {
             if pose.pending == 0 {
-                self.scratch.queue.push_back(index as u16);
+                if priority {
+                    self.scratch.queue.push_front(index as u16);
+                } else {
+                    self.scratch.queue.push_back(index as u16);
+                }
             }
             pose.pending |= unseen;
             pose.visited |= unseen;
         }
+    }
+
+    // A horizontal or first-success kick predecessor is already free and
+    // has a legal continuation to the requested lock in each input lane.
+    // Test the whole vertical run here, before examining further edges.
+    // A sky exit proves a forward drop plus that continuation. A blocker
+    // only stops this shortcut. The ordinary queue still visits every
+    // intermediate height for lateral moves and kicks.
+    #[inline]
+    fn discover<const SONIC: bool, const GROUND_FIRST: bool>(
+        &mut self,
+        template: &ReachabilityTemplate,
+        index: usize,
+        lanes: u64,
+        work: &mut PrefixPoseWork,
+    ) -> u64 {
+        if !SONIC {
+            self.enqueue(index, lanes, false);
+            return 0;
+        }
+        let unseen = lanes & !self.scratch.poses[index].visited;
+        if unseen == 0 {
+            return 0;
+        }
+        let mut vertical = unseen;
+        let mut pose = index;
+        while vertical != 0 && !template.is_sky_seed(pose) {
+            // Translation slot zero reverses an ordinary downward step.
+            let next = template.reverse_translation_sources[pose][0];
+            if next == INVALID_STATE_INDEX {
+                vertical = 0;
+                break;
+            }
+            work.translation_terms += 1;
+            pose = usize::from(next);
+            // An enqueued pose on this lane already failed its vertical
+            // probe, or inherited that fact along free down edges.
+            vertical &= self.free(template, pose, work) & !self.scratch.poses[pose].visited;
+        }
+        let blocked = unseen & !vertical;
+        if blocked != 0 {
+            // A grounded predecessor can be the landing of a sonic drop.
+            // Prefer it without splitting a mixed word or requeueing an
+            // existing pose. Airborne predecessors stay in the same search.
+            let priority = GROUND_FIRST
+                && !self.scratch.queue.is_empty()
+                && self.scratch.poses[index].pending == 0
+                && {
+                    let down = template.translation_targets[index][0];
+                    if down == INVALID_STATE_INDEX {
+                        true
+                    } else {
+                        work.ground_terms += 1;
+                        blocked & !self.free(template, usize::from(down), work) != 0
+                    }
+                };
+            self.enqueue(index, blocked, priority);
+        }
+        vertical
     }
 
     fn pop(&mut self) -> Option<(usize, u64)> {
@@ -153,7 +216,42 @@ impl ReverseRelation<'_> {
     }
 }
 
-pub(super) fn compile_prefix_target_lanes_from_planes(
+/// BLOCKED reuses a preceding harddrop_path_mask check on every input
+/// lane. Standalone callers with unknown corridors use false.
+pub(super) fn compile_prefix_target_lanes_from_planes<const BLOCKED: bool>(
+    template: &ReachabilityTemplate,
+    occupied: &[u64; WORD_BITS],
+    lanes: u64,
+    locks: &[InstantiatedRealization],
+    control: &ExecutionControl,
+    work: &mut PrefixPoseWork,
+    scratch: &mut ReverseScratch,
+) -> Result<Option<u64>, WasmExactSearchError> {
+    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
+    {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        match *MODE.get_or_init(|| match std::env::var("CLEARRA_AB_SONIC_DROP").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            _ => 2,
+        }) {
+            0 => {
+                return reverse_target::<false, false, false>(
+                    template, occupied, lanes, locks, control, work, scratch,
+                )
+            }
+            1 => {
+                return reverse_target::<true, false, BLOCKED>(
+                    template, occupied, lanes, locks, control, work, scratch,
+                )
+            }
+            _ => (),
+        }
+    }
+    reverse_target::<true, true, BLOCKED>(template, occupied, lanes, locks, control, work, scratch)
+}
+
+fn reverse_target<const SONIC: bool, const GROUND_FIRST: bool, const BLOCKED: bool>(
     template: &ReachabilityTemplate,
     occupied: &[u64; WORD_BITS],
     lanes: u64,
@@ -224,12 +322,27 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             return Ok(None);
         }
     }
+    // The sparse and packed upper relations, frame queries and witness
+    // replay all remove direct drops before requesting exact entry. The
+    // corridor is the union of the footprint shifted by every whole row.
+    // Check the precondition against this batch's actual occupancy.
+    #[cfg(debug_assertions)]
+    if BLOCKED {
+        let mut corridor = super::harddrop_path_mask(first.lock_mask, template.width);
+        let mut clear = lanes;
+        while corridor != 0 && clear != 0 {
+            clear &= !occupied[corridor.trailing_zeros() as usize];
+            corridor &= corridor - 1;
+        }
+        debug_assert_eq!(clear, 0, "unobstructed lane in blocked target batch");
+    }
     work.lane_boards += u64::from(lanes.count_ones());
     let Some(mut relation) = scratch.start(occupied, lanes, state_count, work) else {
         check()?;
         return Ok(None);
     };
     let mut unresolved = 0_u64;
+    let mut reached = 0_u64;
     for (seed, is_floor) in seeds.into_iter().flatten() {
         let mut grounded = relation.free(template, seed, work);
         let down = template.translation_targets[seed][0];
@@ -238,15 +351,26 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             grounded &= !relation.free(template, usize::from(down), work);
         }
         unresolved |= grounded;
-        relation.enqueue(seed, grounded);
+        if BLOCKED {
+            // Realizations were checked against exactly the same footprint.
+            // This proof applies only to seeds. A lateral move or ordered
+            // kick may still enter from an unobstructed column.
+            relation.enqueue(seed, grounded, false);
+        } else {
+            reached |= relation.discover::<SONIC, false>(template, seed, grounded & !reached, work);
+        }
     }
+    unresolved &= !reached;
 
-    let mut reached = 0_u64;
     let mut worklist_pops = 0_usize;
     let maximum_pops = state_count * lanes.count_ones() as usize;
     let mut action_terms = 0_u64;
     while unresolved != 0 {
         let Some((current, pending)) = relation.pop() else {
+            // A lane with no incoming edge from outside its grounded
+            // seeds ends here after just those seeds. Above, lateral and
+            // ordered kick predecessors include airborne poses, so there
+            // is no additional soft-drop search to perform.
             break;
         };
         if worklist_pops.is_multiple_of(CANCEL_INTERVAL) {
@@ -262,16 +386,15 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             continue;
         }
         work.reached_pose_lanes += u64::from(delta.count_ones());
-        if template.is_sky_seed(current) {
+        if !SONIC && template.is_sky_seed(current) {
             reached |= delta;
             unresolved &= !delta;
             continue;
         }
-        // Slot zero is the inverse of a plain downward translation. If
-        // the entire column of poses is free up to a sky seed, this lane
-        // already has a forward witness. The other lanes keep their first
-        // legal upward step and all sideways and ordered kick options.
-        // Never mark an intermediate pose visited merely for being free.
+        // A free upward step inherits its parent's failed vertical probe.
+        // Otherwise the same sky path followed by one down step would
+        // have resolved the parent. Queue the step for nonvertical edges.
+        // The local reference instead probes at every pop.
         let [above, left, right] = template.reverse_translation_sources[current];
         if above != INVALID_STATE_INDEX {
             let above = usize::from(above);
@@ -279,7 +402,7 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             let first = delta & relation.free(template, above, work);
             let mut vertical = first;
             let mut pose = above;
-            while vertical != 0 {
+            while !SONIC && vertical != 0 {
                 if template.is_sky_seed(pose) {
                     reached |= vertical;
                     unresolved &= !vertical;
@@ -297,7 +420,7 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             if delta == 0 {
                 continue;
             }
-            relation.enqueue(above, first & delta);
+            relation.enqueue(above, first & delta, false);
         }
         for source in [left, right] {
             if source != INVALID_STATE_INDEX {
@@ -305,8 +428,18 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
                 work.translation_terms += 1;
                 let source = usize::from(source);
                 let added = delta & relation.free(template, source, work);
-                relation.enqueue(source, added);
+                let proved =
+                    relation.discover::<SONIC, GROUND_FIRST>(template, source, added, work);
+                reached |= proved;
+                unresolved &= !proved;
+                delta &= !proved;
+                if delta == 0 {
+                    break;
+                }
             }
+        }
+        if delta == 0 {
+            continue;
         }
         let start = template.reverse_rotation_offsets[current] as usize;
         let end = template.reverse_rotation_offsets[current + 1] as usize;
@@ -338,7 +471,13 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
                 // wins, even if that earlier pose was already visited.
                 added &= !relation.free(template, usize::from(prior), work);
             }
-            relation.enqueue(source, added);
+            let proved = relation.discover::<SONIC, GROUND_FIRST>(template, source, added, work);
+            reached |= proved;
+            unresolved &= !proved;
+            delta &= !proved;
+            if delta == 0 {
+                break;
+            }
         }
     }
 
@@ -425,7 +564,7 @@ mod tests {
                 }
                 for locks in targets.values().step_by(7) {
                     let mut work = PrefixPoseWork::default();
-                    let actual = compile_prefix_target_lanes_from_planes(
+                    let actual = compile_prefix_target_lanes_from_planes::<false>(
                         &template,
                         &occupied,
                         lanes,
@@ -437,6 +576,19 @@ mod tests {
                     .unwrap()
                     .expect("bounded concrete operation");
                     assert_eq!(work.completed_relations, 1);
+                    assert_eq!(
+                        reverse_target::<false, false, false>(
+                            &template,
+                            &occupied,
+                            lanes,
+                            locks,
+                            &control,
+                            &mut PrefixPoseWork::default(),
+                            &mut scratch,
+                        )
+                        .unwrap(),
+                        Some(actual)
+                    );
                     observed_realization_union |= locks.len() > 1;
                     for (lane, anchors) in reference {
                         let expected = locks.iter().any(|lock| {
@@ -479,7 +631,7 @@ mod tests {
             let (occupied, lanes) = planes(boards);
             let mut work = PrefixPoseWork::default();
             assert_eq!(
-                compile_prefix_target_lanes_from_planes(
+                reverse_target::<true, true, false>(
                     &template,
                     &occupied,
                     lanes,
@@ -492,9 +644,130 @@ mod tests {
                 Some(expected)
             );
             if boards.len() == 1 {
-                assert_eq!(work.worklist_pops, 1);
+                assert_eq!(work.worklist_pops, 0);
                 assert_eq!(work.ordered_kick_terms, 0);
             }
+        }
+    }
+
+    #[test]
+    fn reverse_target_prioritizes_grounded_slide_and_exhausts_sealed_seeds() {
+        let profile = KickTableProfileId::NoKick;
+        let template = ReachabilityTemplate::compile(10, 6, PieceKind::O, profile);
+        let locks = RotationState::ALL.map(|rotation| InstantiatedRealization {
+            lock_mask: 0xc03,
+            rotation,
+            x: 0,
+            lock_y: 0,
+        });
+        // Open: drop at x=2 to the floor, slide left twice under x=1.
+        // Sealed: neither up nor right is free. In-place rotations only
+        // connect the four seeds, so no outside predecessor can enter.
+        let open = 1_u64 << 31;
+        let sealed = (1_u64 << 20) | (1 << 2);
+        let control = ExecutionControl::default();
+        let mut scratch = ReverseScratch::default();
+        for (boards, expected, visits) in [
+            (&[(0, open)][..], 1, 2),
+            (&[(63, sealed)][..], 0, 4),
+            (&[(0, open), (63, sealed)][..], 1, 6),
+        ] {
+            let (occupied, lanes) = planes(boards);
+            let mut work = PrefixPoseWork::default();
+            assert_eq!(
+                reverse_target::<true, true, true>(
+                    &template,
+                    &occupied,
+                    lanes,
+                    &locks,
+                    &control,
+                    &mut work,
+                    &mut scratch,
+                )
+                .unwrap(),
+                Some(expected)
+            );
+            assert_eq!(work.reached_pose_lanes, visits);
+            if boards.len() == 1 && expected == 1 {
+                let mut fifo = PrefixPoseWork::default();
+                assert_eq!(
+                    reverse_target::<true, false, true>(
+                        &template,
+                        &occupied,
+                        lanes,
+                        &locks,
+                        &control,
+                        &mut fifo,
+                        &mut scratch,
+                    )
+                    .unwrap(),
+                    Some(expected)
+                );
+                assert!(work.worklist_pops < fifo.worklist_pops);
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_target_sonic_preserves_intermediate_entry_and_stops_on_discovery() {
+        let profile = KickTableProfileId::NoKick;
+        let template = ReachabilityTemplate::compile(10, 6, PieceKind::O, profile);
+        let locks = RotationState::ALL.map(|rotation| InstantiatedRealization {
+            lock_mask: 0xc03,
+            rotation,
+            x: 0,
+            lock_y: 0,
+        });
+        // An O must shift left at y=1 under the roof and then descend.
+        // The side cell blocks the same shift at floor height. Lowering
+        // the roof by one seals the only opening.
+        let open = (1_u64 << 30) | (1 << 2);
+        let sealed = (1_u64 << 20) | (1 << 2);
+        for (board, expected) in [(open, true), (sealed, false)] {
+            let anchors = reachability_reference::reference_spawn_lock_anchors(
+                10,
+                6,
+                board,
+                PieceKind::O,
+                profile,
+            )
+            .unwrap();
+            assert_eq!(anchors[0] & 1 != 0, expected);
+        }
+        let control = ExecutionControl::default();
+        let mut scratch = ReverseScratch::default();
+        for boards in [&[(0, open)][..], &[(0, open), (63, sealed)][..]] {
+            let (occupied, lanes) = planes(boards);
+            let mut reference = PrefixPoseWork::default();
+            let mut sonic = PrefixPoseWork::default();
+            assert_eq!(
+                reverse_target::<false, false, false>(
+                    &template,
+                    &occupied,
+                    lanes,
+                    &locks,
+                    &control,
+                    &mut reference,
+                    &mut scratch,
+                )
+                .unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                reverse_target::<true, true, true>(
+                    &template,
+                    &occupied,
+                    lanes,
+                    &locks,
+                    &control,
+                    &mut sonic,
+                    &mut scratch,
+                )
+                .unwrap(),
+                Some(1)
+            );
+            assert!(sonic.worklist_pops < reference.worklist_pops);
+            assert!(sonic.ordered_kick_terms < reference.ordered_kick_terms);
         }
     }
 
@@ -514,7 +787,7 @@ mod tests {
         let mut work = PrefixPoseWork::default();
         let mut scratch = ReverseScratch::default();
         assert_eq!(
-            compile_prefix_target_lanes_from_planes(
+            compile_prefix_target_lanes_from_planes::<true>(
                 &template,
                 &occupied,
                 lanes,
@@ -542,7 +815,7 @@ mod tests {
             ..target
         };
         assert_eq!(
-            compile_prefix_target_lanes_from_planes(
+            compile_prefix_target_lanes_from_planes::<true>(
                 &template,
                 &occupied,
                 lanes,
@@ -557,7 +830,7 @@ mod tests {
         assert_eq!(work.completed_relations, 1);
         control.cancellation.handle().cancel();
         assert!(matches!(
-            compile_prefix_target_lanes_from_planes(
+            compile_prefix_target_lanes_from_planes::<true>(
                 &template,
                 &occupied,
                 lanes,
@@ -593,7 +866,7 @@ mod tests {
             let (occupied, lanes) = planes(boards);
             let solve = |scratch: &mut ReverseScratch| {
                 let mut work = PrefixPoseWork::default();
-                let result = compile_prefix_target_lanes_from_planes(
+                let result = compile_prefix_target_lanes_from_planes::<true>(
                     &template,
                     &occupied,
                     lanes,

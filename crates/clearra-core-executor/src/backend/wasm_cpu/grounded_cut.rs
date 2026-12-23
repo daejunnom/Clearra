@@ -311,6 +311,12 @@ mod tests {
                     let proof =
                         SourcePrefixConstraint::for_candidate(&problem, Some(inventory)).unwrap();
                     assert!(proof.certifies_every_word(15, word));
+                    #[cfg(feature = "parallel")]
+                    {
+                        let draw = piece_index(a) as u8;
+                        assert!(proof.certifies_covered_draw(draw, &word));
+                        assert!(!proof.certifies_covered_draw((draw + 1) % 7, &word));
+                    }
                     assert!(!proof.certifies_every_word(14, word));
                     assert!(!proof.certifies_every_word(15, [a; 15]));
                     let mut wrong_order = word;

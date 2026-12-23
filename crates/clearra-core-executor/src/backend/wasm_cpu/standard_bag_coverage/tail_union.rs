@@ -3,6 +3,9 @@
 //! The memo belongs to one decision arena. A collision costs a decode only.
 use super::*;
 
+#[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+use super::super::parallel_coverage::TailPublication;
+
 const RANKS: usize = 5040;
 const WORDS: usize = RANKS.div_ceil(64);
 const SLOTS: usize = 512;
@@ -40,11 +43,129 @@ impl TailUnion {
     }
 
     pub(super) fn reset(&mut self) {
-        self.cache.clear();
+        // Keep the buffers, invalidate the arena-local IDs. Decoding a
+        // cache miss replaces every word including the trailing padding.
+        for entry in &mut self.cache {
+            entry.root = REJECT;
+        }
+    }
+}
+
+// Each emitted block is indexed by original ordinal. The local and shared
+// consumers use the same decoding and handling of unaligned block boundaries.
+trait Output {
+    fn full(&self, _base: usize) -> bool {
+        false
+    }
+    fn block(&mut self, base: usize, block: &[u64; WORDS]) -> usize;
+    fn range(&mut self, base: usize, len: usize) -> usize;
+}
+
+impl Output for Vec<u64> {
+    fn block(&mut self, base: usize, block: &[u64; WORDS]) -> usize {
+        merge_block(self, base, block)
+    }
+    fn range(&mut self, base: usize, len: usize) -> usize {
+        set_range_count_new(self, base, base + len)
+    }
+}
+
+#[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+impl Output for TailPublication<'_> {
+    fn full(&self, base: usize) -> bool {
+        self.full(base)
+    }
+    fn block(&mut self, base: usize, block: &[u64; WORDS]) -> usize {
+        let n = emit_block(base, block, |i, mask| self.add(i, mask));
+        self.record(base, n);
+        n
+    }
+    fn range(&mut self, base: usize, len: usize) -> usize {
+        const ALL: [u64; WORDS] = {
+            let mut words = [u64::MAX; WORDS];
+            words[WORDS - 1] = u64::MAX >> (WORDS * 64 - RANKS);
+            words
+        };
+        debug_assert!(len.is_multiple_of(RANKS));
+        let mut total = 0;
+        for start in (base..base + len).step_by(RANKS) {
+            if !self.full(start) {
+                total += self.block(start, &ALL);
+            }
+        }
+        total
     }
 }
 
 impl StandardBagCoverage {
+    fn prepare_tail_cache(&mut self) -> bool {
+        if !self.tail.cache.is_empty() {
+            return true;
+        }
+        if self.tail.cache.try_reserve_exact(self.tail.slots).is_err() {
+            return false;
+        }
+        self.tail.cache.resize_with(self.tail.slots, || Tail {
+            root: REJECT,
+            words: [0; WORDS],
+        });
+        true
+    }
+
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    pub(in super::super) fn publish_tail(
+        &mut self,
+        root: u32,
+        request: &Arc<SharedStandardBagRequest>,
+        destination: &super::super::parallel_coverage::SharedCoverage,
+    ) -> Result<bool, WasmExactSearchError> {
+        if !self.use_tail_blocks() || root == ACCEPT || root == REJECT || self.global_is_complete()
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "local-search-ab")]
+        {
+            static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DISABLED.get_or_init(|| std::env::var_os("CLEARRA_AB_NO_SHARED_TAIL").is_some()) {
+                return Ok(false);
+            }
+        }
+        self.require_coverage_root_mode()?;
+        if !request
+            .snapshot
+            .get()
+            .and_then(|s| s.tables.as_ref().ok()?.as_ref())
+            .is_some_and(|tables| Arc::ptr_eq(tables, &self.tables))
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_standard_bag_shared_saturation_request_mismatch",
+            ));
+        }
+        if !self.prepare_tail_cache() {
+            return Ok(false);
+        }
+        let limit = self.materialized_pattern_count;
+        let Some(mut sink) = destination.tail_publication(request, limit)? else {
+            return Ok(false);
+        };
+        let span = crate::performance::SearchStageSpan::begin(
+            crate::performance::ExecutorSearchStage::WasmCandidateSymbolicMerge,
+        );
+        self.accumulate_blocks(
+            root,
+            SourceState {
+                depth: 0,
+                bag_remainder: FULL_STANDARD_BAG,
+            },
+            0,
+            limit,
+            &mut sink,
+        )?;
+        self.global_merge_calls = self.global_merge_calls.saturating_add(1);
+        span.finish(1);
+        Ok(true)
+    }
+
     fn use_tail_blocks(&self) -> bool {
         self.tail.slots != 0 && self.resource_boundary.is_none() && self.resource_owner.is_none()
     }
@@ -79,17 +200,11 @@ impl StandardBagCoverage {
             bag_remainder: FULL_STANDARD_BAG,
         };
         let limit = self.materialized_pattern_count;
-        if self.use_tail_blocks() {
-            if self.tail.cache.is_empty() {
-                if self.tail.cache.try_reserve_exact(self.tail.slots).is_err() {
-                    return self.accumulate_global(root, source, 0, limit as u128);
-                }
-                self.tail.cache.resize_with(self.tail.slots, || Tail {
-                    root: REJECT,
-                    words: [0; WORDS],
-                });
-            }
-            return self.accumulate_blocks(root, source, 0, limit);
+        if self.use_tail_blocks() && self.prepare_tail_cache() {
+            let mut words = core::mem::take(&mut self.global_words);
+            let added = self.accumulate_blocks(root, source, 0, limit, &mut words);
+            self.global_words = words;
+            return added;
         }
         self.accumulate_global(root, source, 0, limit as u128)
     }
@@ -100,16 +215,13 @@ impl StandardBagCoverage {
         source: SourceState,
         base: usize,
         len: usize,
+        output: &mut impl Output,
     ) -> Result<usize, WasmExactSearchError> {
         if root == REJECT {
             return Ok(0);
         }
         if root == ACCEPT {
-            return Ok(set_range_count_new(
-                &mut self.global_words,
-                base,
-                base + len,
-            ));
+            return Ok(output.range(base, len));
         }
         let index = reference_index(root);
         if self.node_levels.get(index).copied() != Some(source.depth) {
@@ -120,17 +232,16 @@ impl StandardBagCoverage {
         if self.sequence_len - source.depth == 7 {
             debug_assert_eq!(source.bag_remainder, FULL_STANDARD_BAG);
             debug_assert_eq!(len, RANKS);
+            if output.full(base) {
+                return Ok(0);
+            }
             let slot = index % self.tail.slots;
             if self.tail.cache[slot].root != root {
                 let mut words = [0; WORDS];
                 self.accumulate_into(root, source, 0, RANKS as u128, &mut words)?;
                 self.tail.cache[slot] = Tail { root, words };
             }
-            return Ok(merge_block(
-                &mut self.global_words,
-                base,
-                &self.tail.cache[slot].words,
-            ));
+            return Ok(output.block(base, &self.tail.cache[slot].words));
         }
         let children = self.nodes[index].children;
         let mut valid = source.bag_remainder;
@@ -143,7 +254,7 @@ impl StandardBagCoverage {
             let child = children[piece];
             if child != REJECT {
                 let next = self.advance_source(source, piece)?;
-                added += self.accumulate_blocks(child, next, start, span)?;
+                added += self.accumulate_blocks(child, next, start, span, output)?;
             }
             start += span;
         }
@@ -152,23 +263,31 @@ impl StandardBagCoverage {
 }
 
 fn merge_block(words: &mut [u64], start: usize, block: &[u64; WORDS]) -> usize {
+    emit_block(start, block, |i, mask| set_word_mask(&mut words[i], mask))
+}
+
+fn emit_block(
+    start: usize,
+    block: &[u64; WORDS],
+    mut set: impl FnMut(usize, u64) -> usize,
+) -> usize {
     let offset = start % 64;
-    let dest = &mut words[start / 64..(start + RANKS).div_ceil(64)];
+    let first = start / 64;
     if offset == 0 {
-        return dest
-            .iter_mut()
-            .zip(block)
-            .map(|(d, &b)| set_word_mask(d, b))
+        return block
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| set(first + i, b))
             .sum();
     }
     let mut carry = 0;
     let mut count = 0;
-    for (out, &word) in dest.iter_mut().zip(block) {
-        count += set_word_mask(out, (word << offset) | carry);
+    for (i, &word) in block.iter().enumerate() {
+        count += set(first + i, (word << offset) | carry);
         carry = word >> (64 - offset);
     }
-    if dest.len() > WORDS {
-        count += set_word_mask(&mut dest[WORDS], carry);
+    if carry != 0 {
+        count += set(first + WORDS, carry);
     }
     count
 }

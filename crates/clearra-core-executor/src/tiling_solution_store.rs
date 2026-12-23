@@ -92,7 +92,7 @@ impl PackedTilingMergeIndex {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "parallel"))]
 pub(crate) fn pack_tiling_row_ids(rows: &[u32]) -> Option<PackedTilingRows> {
     if rows.is_empty() || rows.len() > STANDARD_BOARD64_TILING_MAX_PLACEMENTS {
         return None;

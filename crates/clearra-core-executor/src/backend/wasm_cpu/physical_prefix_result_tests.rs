@@ -600,17 +600,46 @@ fn summary_boolean_serial_preserves_trace_representative_and_original_ordinals()
         }
         panic!("bounded P7 representative fixture must complete");
     };
-    let (reference, reference_work) = execute(SearchOutputPolicy::Trace);
+    let (trace, trace_work) = execute(SearchOutputPolicy::Trace);
     let (summary, summary_work) = execute(SearchOutputPolicy::Summary);
-    assert_result_parity(&reference, &summary);
+    assert_result_parity(&trace, &summary);
     assert!(summary.solution_found());
     assert!(!summary.path_steps().is_empty());
     assert_eq!(summary.usize_field("covered_pattern_count"), Some(5_040));
     assert_eq!(
-        reference_work.boolean_membership_calls, 0,
-        "Trace cannot use a first-success Boolean witness"
+        trace_work.boolean_membership_calls,
+        summary_work.boolean_membership_calls
     );
-    assert_eq!(reference_work.boolean_certified_membership_calls, 0);
+    assert_eq!(
+        trace_work.boolean_certified_membership_calls,
+        summary_work.boolean_certified_membership_calls
+    );
+    // A distributed verifier receives original ordinals from its producer.
+    // Deliver two executable solutions in reverse rank order. The result must
+    // retain the same witness as when the lower rank was processed first.
+    let problem = compile(&query, SearchOutputPolicy::Trace);
+    let verify = |order: [usize; 2]| {
+        let mut verifier = WasmExactSearchSession::new_external_geometry(&problem).unwrap();
+        let control = ExecutionControl::default();
+        while !verifier
+            .advance_external_geometry_preparation(&control)
+            .unwrap()
+        {}
+        for rank in order {
+            let identity = trace.normalized_solution_identities()[rank];
+            assert!(verifier
+                .process_external_geometry_identity_with_ordinal(identity, rank as u64, &control)
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(verifier.representative_rank, Some(0));
+        assert!(!verifier.representative_path.is_empty());
+        (
+            verifier.representative_pattern_id.unwrap(),
+            verifier.representative_path,
+        )
+    };
+    assert_eq!(verify([1, 0]), verify([0, 1]));
     // A finite session proves output parity. Whether this fixture reaches Ω
     // before its last useful candidate is recorded, not assumed from its final
     // probability. Primitive tests separately force the exact transition.

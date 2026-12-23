@@ -125,6 +125,11 @@ pub(crate) enum ExecutorSearchStage {
     WasmCandidateFeasibility,
     WasmCandidateGroundedCut,
     WasmCandidateSymbolicMerge,
+    #[cfg_attr(
+        not(all(feature = "placement-dependency-pc", feature = "parallel")),
+        allow(dead_code)
+    )]
+    WasmCoveredDraw,
     WasmCoverageRecycle,
     WasmBuildOrderReachability,
     WasmCoverageLanguageProduct,
@@ -252,6 +257,7 @@ impl ExecutorSearchStage {
         Self::WasmCandidateFeasibility,
         Self::WasmCandidateGroundedCut,
         Self::WasmCandidateSymbolicMerge,
+        Self::WasmCoveredDraw,
         Self::WasmCoverageRecycle,
         Self::WasmBuildOrderReachability,
         Self::WasmCoverageLanguageProduct,
@@ -372,6 +378,7 @@ impl ExecutorSearchStage {
             Self::WasmCandidateFeasibility => "wasm.candidate.feasibility",
             Self::WasmCandidateGroundedCut => "wasm.candidate.grounded_cut",
             Self::WasmCandidateSymbolicMerge => "wasm.candidate.symbolic_merge",
+            Self::WasmCoveredDraw => "wasm.candidate.covered_draw",
             Self::WasmCoverageRecycle => "wasm.coverage.recycle",
             Self::WasmBuildOrderReachability => "wasm.candidate.build_order_reachability",
             Self::WasmCoverageLanguageProduct => "wasm.candidate.coverage_language_product",

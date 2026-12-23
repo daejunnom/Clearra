@@ -312,7 +312,7 @@ mod run {
             ("CLEARRA_NO_ENTRY_COMPONENTS", "0"),
             ("CLEARRA_SAME_TILE_PARENT_REUSE", "0"),
             ("CLEARRA_CONDITIONAL_ORDER", "0"),
-            ("CLEARRA_TERMINAL_IDENTITY_MOVE", "0"),
+            ("CLEARRA_TERMINAL_IDENTITY_MOVE", "1"),
             ("CLEARRA_STRICT_PREFIX", "1"),
             ("CLEARRA_REACHABILITY_VISITED_FIRST", "1"),
             ("CLEARRA_STANDARD_BAG_GLOBAL_SATURATION", "1"),

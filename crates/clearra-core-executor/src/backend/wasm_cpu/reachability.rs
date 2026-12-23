@@ -1961,6 +1961,8 @@ impl ReachabilityWorkspace {
             not(target_family = "wasm")
         )
     ))]
+    /// Resolve only the lanes left by the direct-drop guard. Every board
+    /// must obstruct the upward corridor of the common lock footprint.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_prefix_target_lanes_from_planes(
         &mut self,
@@ -1979,7 +1981,7 @@ impl ReachabilityWorkspace {
         let template = self.templates[piece_index(piece)]
             .as_deref()
             .expect("symbolic reverse reachability initialized the template");
-        symbolic_target::compile_prefix_target_lanes_from_planes(
+        symbolic_target::compile_prefix_target_lanes_from_planes::<true>(
             template,
             occupied,
             lanes,

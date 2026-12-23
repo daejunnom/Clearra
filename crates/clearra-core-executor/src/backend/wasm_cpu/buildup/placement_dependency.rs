@@ -136,7 +136,27 @@ pub(super) fn verify_product(
             work.candidates_certified += 1;
             return Ok(certified_language_result(None));
         }
-        if let Some(result) = workspace.accept_certified_summary(
+        // The candidate's only possible first draw is already fully covered.
+        // A surviving exact path plus its supply proof suffices for this one
+        // result. Other draw groups and replay still need their own evidence.
+        #[cfg(feature = "parallel")]
+        if let CandidateWitnessMode::CoveredDraw(draw) = witness_mode {
+            if !retain_trace
+                && source_constraint
+                    .is_some_and(|c| c.certifies_covered_draw(draw, orders.geometry().pieces()))
+            {
+                if control.is_cancelled() {
+                    return Err(WasmExactSearchError::Cancelled);
+                }
+                work.candidates_certified += 1;
+                let span = SearchStageSpan::begin(ExecutorSearchStage::WasmCoveredDraw);
+                let mut result = certified_language_result(None);
+                result.buildable = true;
+                span.finish(1);
+                return Ok(result);
+            }
+        }
+        if let Some(result) = workspace.accept_certified_membership(
             problem,
             witness_mode,
             retain_trace,

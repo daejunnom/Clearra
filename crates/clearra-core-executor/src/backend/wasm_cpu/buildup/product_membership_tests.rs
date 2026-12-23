@@ -247,19 +247,19 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     assert_eq!(accounting.union_capacity, 0);
     assert_eq!(accounting.boolean_negative_roots, 0);
 
-    // The caller's positive source proof is only consumed by Summary bulk.
+    // The caller's positive source proof is only consumed by bulk work.
     // This fixture independently proved every original queue above; no
     // certificate result is used as the Boolean visitor's oracle.
     let certified = workspace
-        .accept_certified_summary(&problem, mode, false, &control, || true)
+        .accept_certified_membership(&problem, mode, false, &control, || true)
         .unwrap()
         .unwrap();
     assert!(workspace
-        .accept_certified_summary(&problem, mode, false, &control, || false)
+        .accept_certified_membership(&problem, mode, false, &control, || false)
         .unwrap()
         .is_none());
     assert!(workspace
-        .accept_certified_summary(&problem, mode, true, &control, forbidden)
+        .accept_certified_membership(&problem, mode, true, &control, forbidden)
         .unwrap()
         .is_none());
     assert!(certified.buildable);
@@ -280,14 +280,26 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
         .clone()
         .with_output_policy(SearchOutputPolicy::Trace);
     assert!(workspace
-        .accept_certified_summary(&trace, mode, false, &control, forbidden)
+        .accept_certified_membership(&trace, mode, true, &control, forbidden)
         .unwrap()
         .is_none());
+    let proof = workspace
+        .accept_certified_membership(&trace, mode, false, &control, || true)
+        .unwrap()
+        .unwrap();
+    assert!(proof.buildable);
+    assert_eq!(proof.witness_pattern_id, None);
     let trace_result = workspace
         .cover_piece_language(&trace, &target, root, mode, false, &mut evaluator, &control)
         .unwrap();
     assert!(trace_result.buildable);
-    assert_eq!(trace_result.witness_pattern_id, Some(0));
+    assert_eq!(trace_result.witness_pattern_id, None);
+    // An earlier ordinal may arrive after a bulk candidate. A local owner
+    // can switch back to exact minimum-ordinal membership for that trace.
+    let representative = workspace
+        .cover_piece_language(&trace, &target, root, mode, true, &mut evaluator, &control)
+        .unwrap();
+    assert_eq!(representative.witness_pattern_id, Some(0));
     assert_eq!(
         workspace
             .standard_bag_coverage
@@ -295,7 +307,7 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             .unwrap()
             .memo_accounting()
             .boolean_certified_membership_calls,
-        1
+        2
     );
 
     workspace
@@ -304,19 +316,11 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
         .unwrap()
         .set_boolean_membership_enabled_for_test(false);
     assert!(workspace
-        .accept_certified_summary(&problem, mode, false, &control, forbidden)
+        .accept_certified_membership(&trace, mode, false, &control, forbidden)
         .unwrap()
         .is_none());
     let ablated = workspace
-        .cover_piece_language(
-            &problem,
-            &target,
-            root,
-            mode,
-            false,
-            &mut evaluator,
-            &control,
-        )
+        .cover_piece_language(&trace, &target, root, mode, false, &mut evaluator, &control)
         .unwrap();
     assert_eq!(ablated.witness_pattern_id, Some(0));
     assert!(ablated.buildable);
@@ -327,7 +331,7 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
             .unwrap()
             .memo_accounting()
             .boolean_certified_membership_calls,
-        1
+        2
     );
     assert_eq!(
         workspace
