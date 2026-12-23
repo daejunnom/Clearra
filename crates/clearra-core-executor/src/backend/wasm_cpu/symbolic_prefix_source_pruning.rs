@@ -1,5 +1,6 @@
 //! Necessary source conditions, applied before physical prefix compilation.
-//! The exact source/Hold product still decides every surviving language.
+//! A complete inventory proof can also settle Boolean existence once the
+//! exact physical order relation has at least one surviving path.
 
 use clearra_core_domain::piece::piece_kind::PieceKind;
 
@@ -15,7 +16,16 @@ pub(in super::super) struct SourcePrefixConstraint {
     #[cfg(feature = "placement-dependency-pc")]
     pub(super) inventory: Option<super::super::grounded_cut::Inventory>,
     #[cfg(any(test, feature = "placement-dependency-pc"))]
-    full_original_draws: Option<usize>,
+    certificate: MembershipCertificate,
+}
+
+#[cfg(any(test, feature = "placement-dependency-pc"))]
+#[derive(Clone, Copy)]
+enum MembershipCertificate {
+    None,
+    StandardBag(usize),
+    #[cfg(feature = "placement-dependency-pc")]
+    SingleThenTwoFullBags,
 }
 
 const LOW_DEPTH_LANES: [u64; 8] = low_depth_lanes();
@@ -50,12 +60,47 @@ impl SourcePrefixConstraint {
         }
         Some(Self {
             inventory,
-            ..original.unwrap_or(Self {
+            ..original.unwrap_or_else(|| Self {
                 distinct_prefix_len: 0,
-                full_original_draws: None,
+                certificate: if Self::single_then_two_full_bags(problem) {
+                    MembershipCertificate::SingleThenTwoFullBags
+                } else {
+                    MembershipCertificate::None
+                },
                 inventory: None,
             })
         })
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    fn single_then_two_full_bags(problem: &clearra_problem::SearchProblem) -> bool {
+        use clearra_supply::{hold::hold_policy::HoldPolicy, QueueObservationPolicy};
+
+        let initial = problem.initial_hold();
+        let oracle = QueueObservationPolicy::FullQueueOracle;
+        const COUNT: usize = 7 * 5040 * 5040;
+        const ENDS: u64 = 1 | (1 << 7) | (1 << 14);
+        problem.exact_pieces() == Some(15)
+            && problem.supply().hold_enabled()
+            && problem.supply().projects_unplaced_lookahead()
+            && !problem.supply().projects_standard_bag_lookahead()
+            && initial.cursor() == 0
+            && initial.hold_empty()
+            && initial.hold_piece().is_none()
+            && initial.hold_policy() == HoldPolicy::Allowed
+            && initial.bag_epoch() == 0
+            && initial.bag_remainder_key() == 0
+            && initial.observation().policy == oracle
+            && problem.queue_observation_policy() == oracle
+            && problem
+                .piece_source()
+                .materialized_universe()
+                .is_some_and(|universe| {
+                    universe.complete()
+                        && universe.pattern_count() == COUNT
+                        && universe.total_possible_pattern_count() == COUNT as u128
+                        && universe.canonical_bag_permutations() == Some((15, ENDS))
+                })
     }
 
     #[cfg(feature = "placement-dependency-pc")]
@@ -119,18 +164,21 @@ impl SourcePrefixConstraint {
             #[cfg(feature = "placement-dependency-pc")]
             inventory: None,
             distinct_prefix_len: if hold_enabled { 6 } else { 7 },
-            full_original_draws,
+            certificate: full_original_draws.map_or(
+                MembershipCertificate::None,
+                MembershipCertificate::StandardBag,
+            ),
         })
     }
 
     /// Valid only for a nonempty exact language compiled using this very
-    /// constraint. Its first six (Hold) or seven (no Hold) placed kinds must
-    /// be distinct. It proves existence in the full original source, never a
+    /// constraint. It proves existence in the full original source, never a
     /// particular source ordinal, coverage row, or path multiplicity.
     ///
-    /// With Hold, write the first six distinct pieces as A..F and the missing
-    /// kind as G. The first bag [G,A,..,F] stores G and places A..F. In the
-    /// remaining <=5 positions only G can occur twice. If it does, replace
+    /// For an ordinary bag with Hold, write the first six distinct pieces as
+    /// A..F and the missing kind as G. The first bag [G,A,..,F] stores G and
+    /// places A..F. In the remaining <=5 positions only G can occur twice.
+    /// If it does, replace
     /// the first G draw by a kind X absent from that suffix and swap held G;
     /// draw the second G normally. All second-bag draws are distinct. Without
     /// Hold, seven distinct first pieces and <=2 of each kind make the suffix
@@ -142,8 +190,18 @@ impl SourcePrefixConstraint {
         operation_count: usize,
         pieces: impl IntoIterator<Item = PieceKind>,
     ) -> bool {
-        let Some(draws) = self.full_original_draws else {
-            return false;
+        let draws = match self.certificate {
+            MembershipCertificate::None => return false,
+            MembershipCertificate::StandardBag(draws) => draws,
+            #[cfg(feature = "placement-dependency-pc")]
+            MembershipCertificate::SingleThenTwoFullBags => {
+                // Only the sparse compiler enforces inventory on every edge.
+                return operation_count == 15
+                    && operation_count > super::MAX_OPERATIONS
+                    && self.inventory.is_some_and(|inventory| {
+                        inventory.certifies_single_then_two_full_bags(pieces)
+                    });
+            }
         };
         // The filter constrains nonterminal parents. At exactly six/seven
         // locks the relevant terminal would not carry its proof.
@@ -221,7 +279,7 @@ mod tests {
                     #[cfg(feature = "placement-dependency-pc")]
                     inventory: None,
                     distinct_prefix_len: limit,
-                    full_original_draws: None,
+                    certificate: MembershipCertificate::None,
                 };
                 let count = 1_usize << pieces.len();
                 for word in 0..count.div_ceil(64) {
@@ -259,7 +317,7 @@ mod tests {
             #[cfg(feature = "placement-dependency-pc")]
             inventory: None,
             distinct_prefix_len: if hold { 6 } else { 7 },
-            full_original_draws: None,
+            certificate: MembershipCertificate::None,
         };
         if !placed.is_empty() {
             let subset = (1_usize << placed.len()) - 1;
@@ -313,6 +371,33 @@ mod tests {
             inspect_prefixes(&queue, 0, None, &mut Vec::new(), hold, &mut checked);
         }
         assert!(checked > 100);
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    #[test]
+    fn source_certificate_requires_exact_permutation_boundaries_and_hold() {
+        use clearra_pc_graph::request::{
+            PcQueueInput, PcScenarioBoard, PcScenarioQuery, PieceWindow,
+        };
+        use clearra_problem::ProblemCompiler;
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+
+        // Both expressions contain the same number of queues and the same
+        // total inventories. Only the leading single supports this proof.
+        for (expression, hold) in [("P7P7P1", true), ("P1P7P7", false)] {
+            let queue = QueuePatternExpression::parse(expression, 7 * 5040 * 5040).unwrap();
+            let problem = ProblemCompiler::compile_scenario_pc(
+                &PcScenarioQuery::new(
+                    PcScenarioBoard::standard_10(6, 0),
+                    PcQueueInput::pattern_expression(queue),
+                    PieceWindow::new(15),
+                )
+                .with_allow_hold(hold)
+                .with_exact_pieces(Some(15)),
+            )
+            .unwrap();
+            assert!(!SourcePrefixConstraint::single_then_two_full_bags(&problem));
+        }
     }
 
     #[cfg(feature = "placement-dependency-pc")]

@@ -559,7 +559,17 @@ fn p1p7p7_completed_subtree_diagnostic() {
     let seal = sealing.elapsed();
     let mut workspace = BuildUpWorkspace::default();
     let mut evaluator = CoverageProductEvaluator::default();
-    let control = ExecutionControl::default();
+    // Model one worker's cache sharing without introducing scheduling
+    // noise into the fixed candidate comparison.
+    let workers = setting("CLEARRA_P1P7P7_WORKERS", 1).max(1);
+    if workers > 1 {
+        workspace
+            .set_shared_standard_bag_request(Arc::new(
+                super::super::standard_bag_coverage::SharedStandardBagRequest::default(),
+            ))
+            .unwrap();
+    }
+    let control = ExecutionControl::default().with_parallelism(workers);
     let mut verification = std::time::Duration::ZERO;
     let mut checked = 0;
     let mut found = 0;
@@ -718,6 +728,14 @@ fn p1p7p7_completed_subtree_diagnostic() {
     let final_coverage = workspace.materialize_standard_bag_coverage().unwrap();
     let final_count = final_coverage.as_ref().map(|c| c.count_ones());
     let terminal = terminal.elapsed();
+    let queue_digest = final_coverage.as_ref().map(|c| {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        for w in c.words() {
+            sha.update(w.to_le_bytes());
+        }
+        format!("{:x}", sha.finalize())
+    });
     let stats = skipped.prefix.stats;
     assert_eq!(skipped.prefix.raw_candidates, raw);
     assert_eq!(stats.skipped_candidates + stats.emitted_candidates, raw);
@@ -765,7 +783,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
             },
             "verification": {
                 "symbolic_rows":symbolic_rows, "symbolic_union_ms":union_time.as_secs_f64()*1000.0,
-                "terminal_ms":terminal.as_secs_f64()*1000.0, "terminal_covered":final_count,
+                "terminal_ms":terminal.as_secs_f64()*1000.0, "terminal_covered":final_count, "terminal_sha256":queue_digest, "cache_workers":workers,
                 "first_survivors":checked, "buildable":found, "elapsed_ms":verification.as_secs_f64()*1000.0,
                 "graph_nodes":graph_nodes,"coverage_product_words":product_words
             },

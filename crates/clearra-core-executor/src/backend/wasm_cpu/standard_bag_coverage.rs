@@ -33,6 +33,7 @@ mod membership;
 mod shared_saturation;
 #[cfg(test)]
 mod supply_reuse_tests;
+mod tail_union;
 
 const REJECT: u32 = 0;
 const ACCEPT: u32 = 1;
@@ -955,6 +956,7 @@ pub(super) struct StandardBagCoverage {
         any(test, feature = "local-search-ab")
     ))]
     boolean_membership_enabled: bool,
+    tail: tail_union::TailUnion,
     epoch_global_root: u32,
     global_words: Vec<u64>,
     global_covered_pattern_count: usize,
@@ -1190,6 +1192,7 @@ impl StandardBagCoverage {
             materialized_pattern_count: universe.pattern_count(),
             hold_enabled,
             projects_unplaced_lookahead,
+            tail: tail_union::TailUnion::new(&tables, universe.pattern_count()),
             initial_hold_code: tables.initial_hold_code,
             #[cfg(test)]
             supply_identity: tables.supply_identity,
@@ -1389,8 +1392,7 @@ impl StandardBagCoverage {
             self.global_merge_saturated_skips = self.global_merge_saturated_skips.saturating_add(1);
             return Ok(());
         }
-        self.epoch_global_root = self.union(self.epoch_global_root, root)?;
-        Ok(())
+        self.merge_tail(root)
     }
 
     pub const fn global_is_complete(&self) -> bool {
@@ -1680,6 +1682,7 @@ impl StandardBagCoverage {
             + self.bucket_heads.capacity() * core::mem::size_of::<u32>()
             + self.memo_retained_payload_bytes()
             + self.product_memo.directory_retained_bytes()
+            + self.tail.retained_bytes()
             + self.global_words.capacity() * core::mem::size_of::<u64>();
         #[cfg(feature = "placement-dependency-pc")]
         let retained = retained + self.boolean_membership.detached_identity_retained_bytes();
@@ -1798,7 +1801,13 @@ impl StandardBagCoverage {
     }
 
     pub fn flush_and_recycle_local_cache(&mut self) -> Result<(), WasmExactSearchError> {
+        let flush = crate::performance::SearchStageSpan::begin(
+            crate::performance::ExecutorSearchStage::WasmCoverageRecycle,
+        );
+        let before = self.global_covered_pattern_count;
         self.flush_epoch_global()?;
+        flush.finish(self.global_covered_pattern_count.saturating_sub(before) as u64);
+        self.tail.reset();
         #[cfg(any(test, feature = "local-search-ab"))]
         {
             self.p7p4_capture = P7P4CaptureCache::default();
@@ -2416,6 +2425,10 @@ impl StandardBagCoverage {
         if left == REJECT || right == ACCEPT {
             return Ok(right);
         }
+        self.union_nontrivial(left, right)
+    }
+
+    fn union_nontrivial(&mut self, left: u32, right: u32) -> Result<u32, WasmExactSearchError> {
         let (left, right) = if left < right {
             (left, right)
         } else {
@@ -2449,7 +2462,14 @@ impl StandardBagCoverage {
         let right_children = self.nodes[right_index].children;
         let mut children = [REJECT; 7];
         for index in 0..7 {
-            children[index] = self.union(left_children[index], right_children[index])?;
+            let (a, b) = (left_children[index], right_children[index]);
+            children[index] = if a == b || b == REJECT || a == ACCEPT {
+                a
+            } else if a == REJECT || b == ACCEPT {
+                b
+            } else {
+                self.union_nontrivial(a, b)?
+            };
         }
         // Both roots already have this level and valid mask. If the union
         // preserves an operand's exact child vector, reuse that decision
@@ -2518,12 +2538,17 @@ impl StandardBagCoverage {
         let source = source.normalized();
         let mut covered_pattern_count = 0_u64;
         let mut first_pattern_offset = NO_PATTERN_OFFSET;
+        // Sibling draws always leave equal-size suffixes, including at
+        // permutation boundaries. Read one actual span before clamping.
+        let mut valid = source.bag_remainder;
+        let next = self.advance_source(source, valid.trailing_zeros() as usize)?;
+        let span = clamp_pattern_count(self.suffix_count(next));
         let mut child_base = 0_u64;
-        for (piece_index, child) in children.into_iter().enumerate() {
-            if source.bag_remainder & (1_u8 << piece_index) == 0 {
-                continue;
-            }
-            let next = self.advance_source(source, piece_index)?;
+        while valid != 0 {
+            let child = children[valid.trailing_zeros() as usize];
+            valid &= valid - 1;
+            // A nonterminal's summary is intrinsic to its node and depth.
+            // ACCEPT uses only the shared suffix size.
             let child_summary = self.summary(child, next)?;
             covered_pattern_count =
                 covered_pattern_count.saturating_add(child_summary.covered_pattern_count);
@@ -2533,7 +2558,7 @@ impl StandardBagCoverage {
                 first_pattern_offset =
                     child_base.saturating_add(child_summary.first_pattern_offset);
             }
-            child_base = child_base.saturating_add(clamp_pattern_count(self.suffix_count(next)));
+            child_base = child_base.saturating_add(span);
         }
         Ok(DecisionSummary {
             covered_pattern_count,
@@ -2650,7 +2675,7 @@ impl StandardBagCoverage {
         Ok(())
     }
 
-    fn flush_epoch_global(&mut self) -> Result<(), WasmExactSearchError> {
+    pub(super) fn flush_epoch_global(&mut self) -> Result<(), WasmExactSearchError> {
         let root = self.epoch_global_root;
         if root == REJECT {
             return Ok(());
@@ -2662,15 +2687,7 @@ impl StandardBagCoverage {
             return Ok(());
         }
         self.allocate_global_words()?;
-        let newly_covered = self.accumulate_global(
-            root,
-            SourceState {
-                depth: 0,
-                bag_remainder: FULL_STANDARD_BAG,
-            },
-            0,
-            self.materialized_pattern_count as u128,
-        )?;
+        let newly_covered = self.accumulate_epoch(root)?;
         self.global_covered_pattern_count = self
             .global_covered_pattern_count
             .saturating_add(newly_covered)
@@ -3117,6 +3134,53 @@ mod supply_automaton_tests {
             coverage.merge_global(result.root).unwrap();
         }
         assert!(coverage.global_words.is_empty());
+    }
+
+    #[test]
+    fn factorized_last_bag_union_matches_original_words_across_recycled_node_ids() {
+        let (universe, initial) = factorized_universe("P1P7");
+        let make = || {
+            StandardBagCoverage::for_universe(&universe, initial, true, true)
+                .unwrap()
+                .unwrap()
+        };
+        let mut reference = make();
+        reference.tail.slots = 0;
+        let mut actual = make();
+        assert_eq!(actual.tail.slots, 7);
+        assert_eq!(coverage_for_len(15, true).tail.slots, 0);
+        let (partial, initial) = factorized_universe("P7P1");
+        assert_eq!(
+            StandardBagCoverage::for_universe(&partial, initial, true, true)
+                .unwrap()
+                .unwrap()
+                .tail
+                .slots,
+            0
+        );
+        let mut languages = PieceOrderLanguageCache::default();
+        for i in 0..85 {
+            let pieces = universe.sequence_at((i * 5039 + 17) % universe.pattern_count());
+            for coverage in [&mut actual, &mut reference] {
+                let result = cover_chain(coverage, &mut languages, &pieces);
+                coverage.merge_global(result.root).unwrap();
+                coverage.merge_global(result.root).unwrap();
+            }
+            if i % 11 == 9 {
+                actual.flush_and_recycle_local_cache().unwrap();
+                reference.flush_and_recycle_local_cache().unwrap();
+            }
+            if i % 17 == 16 {
+                assert_eq!(
+                    actual.materialize_global().unwrap(),
+                    reference.materialize_global().unwrap()
+                );
+                assert_eq!(
+                    actual.global_covered_pattern_count,
+                    reference.global_covered_pattern_count
+                );
+            }
+        }
     }
 
     #[test]

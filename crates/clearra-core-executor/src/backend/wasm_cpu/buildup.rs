@@ -1614,7 +1614,9 @@ impl BuildUpWorkspace {
                     .ok_or(WasmExactSearchError::InvalidProblem(
                         "wasm_standard_bag_coverage_not_initialized",
                     ))?;
+            let merge = SearchStageSpan::begin(ExecutorSearchStage::WasmCandidateSymbolicMerge);
             coverage.merge_global(root)?;
+            merge.finish(1);
         }
         self.recycle_symbolic_caches_if_needed()
     }
@@ -1648,6 +1650,9 @@ impl BuildUpWorkspace {
         if let Some(coverage) = self.standard_bag_coverage.as_mut() {
             // A complete union belongs to this same bound request. Publish
             // its interval without a dense worker copy or an atomic scan.
+            if !coverage.global_is_complete() {
+                coverage.flush_epoch_global()?;
+            }
             if let Some(all) = coverage.complete_interval() {
                 return self.publish_worker_concrete_coverage(destination, &all);
             }

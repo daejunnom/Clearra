@@ -257,7 +257,7 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
         // This is a termination invariant, not an empirical work cutoff.
         debug_assert!(worklist_pops <= maximum_pops);
         work.worklist_pops += 1;
-        let delta = pending & unresolved;
+        let mut delta = pending & unresolved;
         if delta == 0 {
             continue;
         }
@@ -267,7 +267,39 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             unresolved &= !delta;
             continue;
         }
-        for &source in &template.reverse_translation_sources[current] {
+        // Slot zero is the inverse of a plain downward translation. If
+        // the entire column of poses is free up to a sky seed, this lane
+        // already has a forward witness. The other lanes keep their first
+        // legal upward step and all sideways and ordered kick options.
+        // Never mark an intermediate pose visited merely for being free.
+        let [above, left, right] = template.reverse_translation_sources[current];
+        if above != INVALID_STATE_INDEX {
+            let above = usize::from(above);
+            work.translation_terms += 1;
+            let first = delta & relation.free(template, above, work);
+            let mut vertical = first;
+            let mut pose = above;
+            while vertical != 0 {
+                if template.is_sky_seed(pose) {
+                    reached |= vertical;
+                    unresolved &= !vertical;
+                    delta &= !vertical;
+                    break;
+                }
+                let next = template.reverse_translation_sources[pose][0];
+                if next == INVALID_STATE_INDEX {
+                    break;
+                }
+                work.translation_terms += 1;
+                pose = usize::from(next);
+                vertical &= relation.free(template, pose, work);
+            }
+            if delta == 0 {
+                continue;
+            }
+            relation.enqueue(above, first & delta);
+        }
+        for source in [left, right] {
             if source != INVALID_STATE_INDEX {
                 action_terms += 1;
                 work.translation_terms += 1;
@@ -285,7 +317,14 @@ pub(super) fn compile_prefix_target_lanes_from_planes(
             }
             work.ordered_kick_terms += 1;
             let source = usize::from(rotation.source);
-            let mut added = delta & relation.free(template, source, work);
+            // Each visited source already has a path to this operation
+            // on that lane. Its kick priority cannot add a new path here.
+            let mut added = delta
+                & relation.free(template, source, work)
+                & !relation.scratch.poses[source].visited;
+            if added == 0 {
+                continue;
+            }
             for &prior in super::reverse_rotation_prior_targets(template, rotation) {
                 if added == 0 {
                     break;
@@ -416,6 +455,47 @@ mod tests {
             }
         }
         assert!(observed_witness && observed_miss && observed_realization_union);
+    }
+
+    #[test]
+    fn reverse_target_direct_column_stops_before_kicks_and_keeps_blocked_lanes() {
+        let template =
+            ReachabilityTemplate::compile(10, 6, PieceKind::T, KickTableProfileId::Srs90);
+        let target = InstantiatedRealization {
+            lock_mask: 0x201c,
+            rotation: RotationState::Zero,
+            x: 2,
+            lock_y: 0,
+        };
+        let control = ExecutionControl::default();
+        let mut scratch = ReverseScratch::default();
+        for (boards, expected) in [
+            (&[(9, 0)][..], 1_u64 << 9),
+            (
+                &[(9, 0), (0, 0x4002), (63, 0x4802)][..],
+                (1_u64 << 9) | (1_u64 << 63),
+            ),
+        ] {
+            let (occupied, lanes) = planes(boards);
+            let mut work = PrefixPoseWork::default();
+            assert_eq!(
+                compile_prefix_target_lanes_from_planes(
+                    &template,
+                    &occupied,
+                    lanes,
+                    &[target],
+                    &control,
+                    &mut work,
+                    &mut scratch,
+                )
+                .unwrap(),
+                Some(expected)
+            );
+            if boards.len() == 1 {
+                assert_eq!(work.worklist_pops, 1);
+                assert_eq!(work.ordered_kick_terms, 0);
+            }
+        }
     }
 
     #[test]

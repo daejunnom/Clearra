@@ -90,12 +90,10 @@ impl BuildUpWorkspace {
             return Err(WasmExactSearchError::Cancelled);
         }
         let span = SearchStageSpan::begin(ExecutorSearchStage::WasmSharedCoveragePublish);
-        let (count, words) = owner.flushed_global_words()?;
-        destination.union_original_words_for_request(
-            self.shared_standard_bag_request.as_ref(),
-            count,
-            words,
-        )?;
+        // needs_early_shared_publication requires an exact local proof of Ω.
+        // Publish that interval through the same request check as retirement.
+        let all = owner.complete_interval().expect("complete local coverage");
+        destination.union_for_request(self.shared_standard_bag_request.as_ref(), &all)?;
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }

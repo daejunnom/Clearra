@@ -194,7 +194,11 @@ impl SharedCoverage {
             return;
         };
         for (shared, word) in destinations.iter().zip(coverage.iter().copied()) {
-            shared.fetch_or(word, Ordering::AcqRel);
+            // Other workers may have published the same ranks already.
+            // Bits are monotone, so a stale load can only cause an extra OR.
+            if word != 0 && shared.load(Ordering::Relaxed) & word != word {
+                shared.fetch_or(word, Ordering::AcqRel);
+            }
         }
         // Match PatternBitSet::from_words when the borrowed source spans only
         // part of its last storage word.

@@ -146,6 +146,7 @@ impl StandardBagCoverage {
         {
             self.p7p4_capture = Default::default();
         }
+        self.tail = Default::default();
         self.epoch_global_root = REJECT;
         self.interning_disabled = false;
     }

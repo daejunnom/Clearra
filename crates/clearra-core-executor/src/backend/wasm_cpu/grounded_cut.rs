@@ -27,6 +27,42 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    /// The exact sparse relation applies permitted() to every edge. Its
+    /// first seven locks contain all kinds once or the tripled kind A
+    /// twice with one kind H missing. Store the single A draw and use the
+    /// first full bag in lock order. At the second A draw H instead and
+    /// swap out A. If there was no repeat, H is A and no swap is needed.
+    ///
+    /// The last eight locks now contain H twice and each other kind once.
+    /// If the final lock X is H, play the first seven directly. Otherwise
+    /// draw X at the second H and swap out H. Both constructions end with
+    /// X held for the terminal release. No extra queue draw is required.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn certifies_single_then_two_full_bags(
+        &self,
+        pieces: impl IntoIterator<Item = clearra_core_domain::piece::piece_kind::PieceKind>,
+    ) -> bool {
+        if self.depth != 7 {
+            return false;
+        }
+        // Bind the exact operation masks as well as the total counts.
+        let mut kinds = [0_u16; 7];
+        let mut observed = 0;
+        for piece in pieces {
+            if observed == 15 {
+                return false;
+            }
+            kinds[piece_index(piece)] |= 1 << observed;
+            observed += 1;
+        }
+        // Fifteen locks and seven counts in 2..=3 imply exactly one 3.
+        observed == 15
+            && kinds == self.kinds
+            && kinds.iter().zip(self.supply).all(|(mask, limit)| {
+                (1..=2).contains(&limit) && mask.count_ones() == u32::from(limit) + 1
+            })
+    }
+
     pub(super) fn permitted(&self, placed: u16, mut pending: u16) -> u16 {
         if (placed.count_ones() as usize) < self.depth {
             for (&mask, &limit) in self.kinds.iter().zip(&self.supply) {
@@ -212,6 +248,86 @@ impl Prefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "placement-dependency-pc")]
+    #[test]
+    fn source_certificate_single_then_two_bags_replays_swaps_and_terminal_release() {
+        use super::super::symbolic_prefix_orders::SourcePrefixConstraint;
+        use clearra_core_domain::piece::piece_kind::PieceKind;
+        use clearra_supply::execution_automaton::{SupplyBranchKind, SupplyExecutionAutomaton};
+        use SupplyBranchKind::{Current, StoreCurrent, SwapHeld};
+
+        let problem = super::super::geometry::prefix_pruning_tests::p1p7p7_problem();
+        let cut = SupplyCut::for_problem(&problem).unwrap();
+        let automaton = SupplyExecutionAutomaton::sequence();
+        const KINDS: [PieceKind; 7] = PieceKind::STANDARD_TETROMINOES;
+        // Vary the tripled kind, the carry between bags and the EOF release.
+        for a in KINDS {
+            let mut supply = [2; 7];
+            supply[piece_index(a)] += 1;
+            for h in KINDS {
+                for x in KINDS {
+                    let mut queue = [a; 15];
+                    queue[1..8].copy_from_slice(&KINDS);
+                    queue[8..].copy_from_slice(&KINDS);
+                    // Put each stored piece first in the next permutation.
+                    queue.swap(1, 1 + piece_index(a));
+                    queue.swap(8, 8 + piece_index(h));
+                    let mut state = problem.initial_hold();
+                    let mut word = [a; 15];
+                    for (lock, piece) in word[..14].iter_mut().enumerate() {
+                        let cursor = usize::from(state.cursor());
+                        let action = match lock {
+                            0 => StoreCurrent,
+                            1..=6 if h != a && queue[cursor] == h => SwapHeld,
+                            7..=13 if x != h && queue[cursor] == x => SwapHeld,
+                            _ => Current,
+                        };
+                        let step = automaton
+                            .transition(
+                                state,
+                                action,
+                                queue[cursor],
+                                queue.get(cursor + 1).copied(),
+                            )
+                            .unwrap();
+                        *piece = step.used_piece;
+                        state = step.next_state;
+                    }
+                    assert_eq!(state.cursor(), 15);
+                    assert_eq!(state.hold_piece(), Some(x));
+                    word[14] = x;
+                    let mut inventory = Inventory {
+                        kinds: [0; 7],
+                        supply: cut.counts_for(supply).unwrap(),
+                        depth: cut.depth,
+                    };
+                    for (op, piece) in word.into_iter().enumerate() {
+                        inventory.kinds[piece_index(piece)] |= 1 << op;
+                    }
+                    for op in 0..15 {
+                        assert_ne!(inventory.permitted((1 << op) - 1, 1 << op), 0);
+                    }
+                    let proof =
+                        SourcePrefixConstraint::for_candidate(&problem, Some(inventory)).unwrap();
+                    assert!(proof.certifies_every_word(15, word));
+                    assert!(!proof.certifies_every_word(14, word));
+                    assert!(!proof.certifies_every_word(15, [a; 15]));
+                    let mut wrong_order = word;
+                    let other = word.iter().position(|&piece| piece != a).unwrap();
+                    wrong_order.swap(0, other);
+                    assert!(!proof.certifies_every_word(15, wrong_order));
+                    inventory.depth -= 1;
+                    assert!(
+                        !SourcePrefixConstraint::for_candidate(&problem, Some(inventory))
+                            .unwrap()
+                            .certifies_every_word(15, word)
+                    );
+                }
+            }
+        }
+        assert!(SourcePrefixConstraint::for_candidate(&problem, None).is_none());
+    }
 
     #[test]
     fn first_bag_mask_expires_at_the_boundary_and_respects_extra_draws() {

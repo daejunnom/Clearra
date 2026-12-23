@@ -20,6 +20,9 @@ pub(super) struct ProjectionCatalog {
     height: u8,
     bits_per_column: u8,
     column_value_mask: u64,
+    first_column: u64,
+    checker_even: u64,
+    column_capacity_floor: Option<[u8; 7]>,
     piece_options: [Vec<u64>; 7],
     piece_minimum: [Vec<u8>; 7],
     piece_maximum: [Vec<u8>; 7],
@@ -198,11 +201,29 @@ impl ProjectionCatalog {
                     }
                 });
 
+        let mut first_column = 0_u64;
+        let mut checker_even = 0_u64;
+        for cell in 0..64_u8 {
+            let x = cell % width;
+            let y = cell / width;
+            if x == 0 {
+                first_column |= 1_u64 << cell;
+            }
+            if (x + y).is_multiple_of(2) {
+                checker_even |= 1_u64 << cell;
+            }
+        }
+        let column_capacity_floor = piece_minimum.iter().flatten().all(|&n| n == 0).then(|| {
+            core::array::from_fn(|piece| piece_maximum[piece].iter().copied().min().unwrap_or(0))
+        });
         Some(Self {
             width,
             height,
             bits_per_column,
             column_value_mask,
+            first_column,
+            checker_even,
+            column_capacity_floor,
             piece_options,
             piece_minimum,
             piece_maximum,
@@ -214,18 +235,17 @@ impl ProjectionCatalog {
         })
     }
 
-    fn project_residual(&self, mut cells: u64) -> ResidualProjection {
+    fn project_residual(&self, cells: u64) -> ResidualProjection {
+        // Count a whole column at once. Row gaps have already been
+        // projected into original cells in the immutable catalog.
+        let checker_delta = (cells & self.checker_even).count_ones() as i8
+            - (cells & !self.checker_even).count_ones() as i8;
         let mut signature = 0_u64;
-        let mut checker_delta = 0_i8;
         let mut column_mod_four_residue = 0_u8;
-        while cells != 0 {
-            let cell = cells.trailing_zeros() as u8;
-            cells &= cells - 1;
-            let x = cell % self.width;
-            let y = cell / self.width;
-            signature += 1_u64 << (usize::from(x) * usize::from(self.bits_per_column));
-            checker_delta += if (x + y).is_multiple_of(2) { 1 } else { -1 };
-            column_mod_four_residue = (column_mod_four_residue + x) & 3;
+        for x in 0..self.width {
+            let count = (cells & (self.first_column << x)).count_ones();
+            signature += u64::from(count) << (x * self.bits_per_column);
+            column_mod_four_residue = (column_mod_four_residue + x * (count as u8 & 3)) & 3;
         }
         ResidualProjection {
             signature,
@@ -291,6 +311,18 @@ impl ProjectionCatalog {
     }
 
     fn cheap_bounds_allow(&self, counts: [u8; 7], demand: u64) -> bool {
+        // With every minimum zero, a lower bound on the upper capacity
+        // covering the entire height proves every actual column fits.
+        if let Some(floor) = self.column_capacity_floor {
+            let capacity = counts
+                .iter()
+                .zip(floor)
+                .map(|(&n, f)| u16::from(n) * u16::from(f))
+                .sum::<u16>();
+            if capacity >= u16::from(self.height) {
+                return true;
+            }
+        }
         for x in 0..self.width as usize {
             let requested =
                 ((demand >> (x * self.bits_per_column as usize)) & self.column_value_mask) as u16;
@@ -1024,6 +1056,64 @@ mod tests {
                     }
                 }
                 assert_eq!(convolve_mod_four(domain, options), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_projection_matches_per_cell_demands_and_column_bounds() {
+        for (width, height) in [(4, 5), (7, 4), (10, 6), (8, 8)] {
+            let full = u64::MAX >> (64 - width * height);
+            let catalog =
+                super::super::catalog::GeometryCatalog::compile_for_required_cells_on_dimensions(
+                    width, height, 0, full,
+                )
+                .unwrap();
+            let projection = catalog.projection_catalog();
+            for cells in [
+                0,
+                full,
+                full & 0xe52b_033f_22e8_a580,
+                1,
+                1 << (width * height - 1),
+            ] {
+                let demand = projection.project_residual(cells);
+                let mut columns = [0_u8; 10];
+                let mut checker = 0_i8;
+                let mut residue = 0_u8;
+                for cell in 0..width * height {
+                    if cells & (1 << cell) != 0 {
+                        let x = cell % width;
+                        columns[usize::from(x)] += 1;
+                        checker += if (x + cell / width).is_multiple_of(2) {
+                            1
+                        } else {
+                            -1
+                        };
+                        residue = (residue + x) & 3;
+                    }
+                }
+                assert_eq!(
+                    demand.signature,
+                    pack_cells(width, projection_bits(height), cells)
+                );
+                assert_eq!(demand.checker_delta, checker);
+                assert_eq!(demand.column_mod_four_residue, residue);
+                for counts in [[0; 7], [1; 7], [0, 1, 2, 0, 0, 0, 0]] {
+                    let reference = (0..width as usize).all(|x| {
+                        let max = (0..7)
+                            .map(|p| counts[p] * projection.piece_maximum[p][x])
+                            .sum::<u8>();
+                        let min = (0..7)
+                            .map(|p| counts[p] * projection.piece_minimum[p][x])
+                            .sum::<u8>();
+                        (min..=max).contains(&columns[x])
+                    });
+                    assert_eq!(
+                        projection.cheap_bounds_allow(counts, demand.signature),
+                        reference
+                    );
+                }
             }
         }
     }
