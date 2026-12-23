@@ -85,7 +85,54 @@ struct Pose {
     pending: u64,
 }
 
-/// Worker-owned storage. No board, rule, or result is reused between queries.
+// Compact boards and canonical target poses repeat across neighboring
+// tilings and deletion frames. Cache only the Boolean on the *physical*
+// board, with the immutable rule and dimensions pinned by the workspace.
+// Hash collisions evict an answer; they cannot authorize a hit.
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[derive(Clone, Copy, Default)]
+struct ScalarEntry {
+    board: u64,
+    footprint: u64,
+    poses: u64,
+}
+
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+impl ScalarEntry {
+    // Low bit is reserved for a complete answer. Encode the exact sequence
+    // of up to four (rotation,x,y) seeds, including its length and kind.
+    fn key(piece: usize, board: u64, locks: &[InstantiatedRealization]) -> Option<Self> {
+        if !(1..=4).contains(&locks.len()) {
+            return None;
+        }
+        let footprint = locks[0].lock_mask;
+        let mut poses = ((piece << 3) | locks.len()) as u64;
+        for lock in locks {
+            if lock.lock_mask != footprint
+                || !(0..10).contains(&lock.x)
+                || !(0..6).contains(&lock.lock_y)
+            {
+                return None;
+            }
+            poses = (poses << 9)
+                | (u64::from(lock.rotation.quarter_turns()) << 7)
+                | (u64::from(lock.x as u8) << 3)
+                | u64::from(lock.lock_y as u8);
+        }
+        Some(Self {
+            board,
+            footprint,
+            poses: poses << 1,
+        })
+    }
+
+    fn lookup(self, key: Self) -> Option<bool> {
+        (self.board == key.board && self.footprint == key.footprint && self.poses & !1 == key.poses)
+            .then_some(self.poses & 1 != 0)
+    }
+}
+
+/// Worker-owned storage, invalidated on dimension and profile changes.
 #[derive(Default)]
 pub(super) struct ReverseScratch {
     // Lanes cache free masks. For one board the collision test itself
@@ -93,10 +140,80 @@ pub(super) struct ReverseScratch {
     pose_bits: Vec<u64>,
     poses: Vec<Pose>,
     queue: VecDeque<u16>,
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    entry_memo: Vec<ScalarEntry>,
 }
 
 impl ReverseScratch {
-    pub(super) fn checked_retained_upper_bound(states: u128) -> Option<u128> {
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    pub(super) fn clear_entries(&mut self) {
+        self.entry_memo = Vec::new();
+    }
+
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    pub(super) fn entry_slots(width: u8, height: u8) -> usize {
+        if (width, height) != (10, 6) {
+            return 0;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_ENTRY_MEMO").as_deref() == Ok("1")) {
+            return 0;
+        }
+        1 << 13
+    }
+
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn memoized_entry(
+        &mut self,
+        template: &ReachabilityTemplate,
+        piece: usize,
+        board: u64,
+        locks: &[InstantiatedRealization],
+        control: &ExecutionControl,
+        work: &mut PrefixPoseWork,
+        capacity: usize,
+    ) -> Result<Option<bool>, WasmExactSearchError> {
+        // Allocation failure and out-of-domain inputs keep the exact traversal.
+        let key = (capacity != 0)
+            .then(|| ScalarEntry::key(piece, board, locks))
+            .flatten()
+            .and_then(|key| {
+                if self.entry_memo.is_empty() {
+                    self.entry_memo.try_reserve_exact(capacity).ok()?;
+                    self.entry_memo.resize(capacity, ScalarEntry::default());
+                }
+                let mix = board ^ key.footprint.rotate_left(21);
+                let slot = (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+                    & (self.entry_memo.len() - 1);
+                Some((slot, key))
+            });
+        if let Some((slot, key)) = key {
+            if let Some(answer) = self.entry_memo[slot].lookup(key) {
+                return Ok(Some(answer));
+            }
+        }
+        let reached =
+            compile_prefix_target::<true>(template, &board, 1, locks, control, work, self)?;
+        if let (Some((slot, mut key)), Some(bit)) = (key, reached) {
+            key.poses |= bit;
+            self.entry_memo[slot] = key;
+        }
+        Ok(reached.map(|bit| bit != 0))
+    }
+
+    pub(super) fn checked_retained_upper_bound(
+        states: u128,
+        width: u8,
+        height: u8,
+    ) -> Option<u128> {
+        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+        let extra = Self::entry_slots(width, height) * core::mem::size_of::<ScalarEntry>();
+        #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
+        let extra = {
+            let _ = (width, height);
+            0
+        };
         states
             .checked_mul((core::mem::size_of::<Pose>() + 2 * core::mem::size_of::<u16>()) as u128)?
             .checked_add(
@@ -104,11 +221,17 @@ impl ReverseScratch {
                     .checked_add(63)?
                     .checked_div(64)?
                     .checked_mul(core::mem::size_of::<u64>() as u128)?,
-            )
+            )?
+            .checked_add(extra as u128)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.poses.capacity() * core::mem::size_of::<Pose>()
+        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+        let extra = self.entry_memo.capacity() * core::mem::size_of::<ScalarEntry>();
+        #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
+        let extra = 0;
+        extra
+            + self.poses.capacity() * core::mem::size_of::<Pose>()
             + self.queue.capacity() * core::mem::size_of::<u16>()
             + self.pose_bits.capacity() * core::mem::size_of::<u64>()
     }
@@ -629,6 +752,8 @@ mod tests {
             KickTableProfileId::Jstris180,
             KickTableProfileId::NoKick,
         ] {
+            #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+            scratch.clear_entries();
             for piece in PieceKind::STANDARD_TETROMINOES {
                 let template = ReachabilityTemplate::compile(width, height, piece, profile);
                 let reference = boards.map(|(lane, board)| {
@@ -714,6 +839,30 @@ mod tests {
                                 "{profile:?} {piece:?} board={board:#x}"
                             );
                             assert_eq!(single.plane_validation_terms, 1);
+                            #[cfg(all(
+                                feature = "local-search-ab",
+                                feature = "placement-dependency-pc"
+                            ))]
+                            {
+                                // Force every different query into one slot and
+                                // require the second identical probe to hit.
+                                let mut repeated = PrefixPoseWork::default();
+                                for _ in 0..2 {
+                                    let answer = scratch
+                                        .memoized_entry(
+                                            &template,
+                                            super::super::piece_index(piece),
+                                            board,
+                                            locks,
+                                            &control,
+                                            &mut repeated,
+                                            1,
+                                        )
+                                        .unwrap();
+                                    assert_eq!(answer, Some(expected));
+                                }
+                                assert_eq!(repeated.attempted_relations, 1);
+                            }
                         }
                         observed_witness |= expected;
                         observed_miss |= !expected;

@@ -358,6 +358,8 @@ mod run {
         for key in [
             "CLEARRA_AB_ARCHIVE_RUNS",
             "CLEARRA_AB_SUFFIX_FIRST",
+            "CLEARRA_AB_LOW_FIRST",
+            "CLEARRA_AB_ENTRY_MEMO",
             "CLEARRA_AB_FAMILY_INDEX",
             "CLEARRA_AB_LEAF_ILC",
             "CLEARRA_AB_NO_DIGEST_ONLY",

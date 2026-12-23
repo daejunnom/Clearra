@@ -1038,3 +1038,13 @@ fn streamed_candidate_keeps_a_t_kick_unlocked_by_placing_o_first() {
     }
     assert_eq!(found, 1);
 }
+
+#[cfg(all(
+    feature = "local-search-ab",
+    feature = "parallel",
+    feature = "placement-dependency-pc",
+    target_pointer_width = "64",
+    not(target_family = "wasm")
+))]
+#[path = "geometry_membership_probe.rs"]
+mod probe;

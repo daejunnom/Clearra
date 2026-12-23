@@ -323,6 +323,8 @@ pub(super) fn checked_reachability_retained_upper_bound(
     {
         bytes = bytes.checked_add(ReverseScratch::checked_retained_upper_bound(
             maximum_scratch_states,
+            width,
+            height,
         )?)?;
     }
     bytes.checked_add(core::mem::size_of::<ReachabilityWorkspace>() as u128)
@@ -2028,6 +2030,21 @@ impl ReachabilityWorkspace {
         work: &mut PrefixPoseWork,
     ) -> Result<Option<bool>, super::WasmExactSearchError> {
         let (template, scratch) = self.prefix_target_workspace(catalog, piece, control)?;
+        #[cfg(feature = "local-search-ab")]
+        {
+            let slots = ReverseScratch::entry_slots(catalog.width(), catalog.height());
+            if slots != 0 {
+                return scratch.memoized_entry(
+                    template,
+                    piece_index(piece),
+                    board,
+                    locks,
+                    control,
+                    work,
+                    slots,
+                );
+            }
+        }
         let reached = symbolic_target::compile_prefix_target::<true>(
             template, &board, 1, locks, control, work, scratch,
         )?;
@@ -2103,6 +2120,8 @@ impl ReachabilityWorkspace {
     }
 
     fn clear_cache_preserving_policy(&mut self) {
+        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+        self.symbolic_reverse_scratch.clear_entries();
         #[cfg(any(test, feature = "local-search-ab"))]
         {
             self.static_influence_cache = static_influence::StaticInfluenceCache::default();
