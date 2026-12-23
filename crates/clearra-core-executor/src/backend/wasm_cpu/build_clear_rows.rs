@@ -1,6 +1,6 @@
 // SRP rationale: bound inverse Build row projections by the rows its exact target can complete.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct ClearRowDomain(u32);
 
 impl ClearRowDomain {
@@ -28,6 +28,10 @@ impl ClearRowDomain {
             }
         }
         Self(rows)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
     }
 
     pub const fn is_empty(self) -> bool {

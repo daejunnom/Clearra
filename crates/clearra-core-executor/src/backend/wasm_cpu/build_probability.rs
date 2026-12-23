@@ -4631,9 +4631,13 @@ impl CompactBuildProbabilitySession {
                 (core::mem::size_of::<StandardBoard64TilingIdentity>()
                     + core::mem::size_of::<PatternBitSet>()) as u128,
             )?)?;
-            for patterns in coverage.values() {
-                total = total.checked_add(patterns.retained_bytes() as u128)?;
-            }
+            // Both reducers start each retained row with PatternBitSet::new
+            // for the validated universe. Union into that dense destination
+            // stays dense even when the incoming worker row is sparse.
+            let row_bytes =
+                PatternBitSet::checked_all_projection(self.covered_patterns.pattern_count())?
+                    .storage_retained_bytes;
+            total = total.checked_add((coverage.len() as u128).checked_mul(row_bytes)?)?;
         }
         total = total.checked_add(
             (self.representative_path.capacity() as u128)
@@ -7411,6 +7415,63 @@ mod finesse_integration_tests {
             sparse.checked_storage_retained_bytes(),
             Some(sparse_retained_bytes)
         );
+    }
+
+    #[test]
+    fn compact_coverage_bytes_match_dense_rows_after_local_and_worker_unions() {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(4, 0),
+            PcQueueInput::standard_7_bag(),
+            PieceWindow::new(1),
+        )
+        .with_exact_pieces(Some(1))
+        .with_supply_window_size(clearra_pc_graph::request::SupplyWindowSize::new(7))
+        .with_solution_probability_policy(PcSolutionProbabilityPolicy::Include);
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        let field = BuildProbabilityField::from_words(4, [0; 4], [0xf, 0, 0, 0]).unwrap();
+        let mut session = CompactBuildProbabilitySession::new(
+            &problem,
+            field,
+            BuildProbabilityAggregation::Buildability,
+        )
+        .unwrap();
+        let empty = session.checked_retained_bytes().unwrap();
+        let count = session.covered_patterns.pattern_count();
+        let sparse = PatternBitSet::from_pattern_indices(count, vec![1]).unwrap();
+        assert_eq!(sparse.storage_component_count(), 2);
+        let [left, right] = [0xf, 0xf0].map(|mask| {
+            StandardBoard64TilingIdentity::from_placements(
+                0,
+                [PiecePlacementMask::new(PieceKind::I, mask)],
+            )
+            .unwrap()
+        });
+        let mut check = |session: &CompactBuildProbabilitySession, _, _| {
+            let rows = session.solution_coverage.as_ref().unwrap();
+            let table = rows.capacity()
+                * (core::mem::size_of::<StandardBoard64TilingIdentity>()
+                    + core::mem::size_of::<PatternBitSet>());
+            let payload = rows
+                .values()
+                .map(PatternBitSet::retained_bytes)
+                .sum::<usize>();
+            assert_eq!(
+                session.checked_retained_bytes(),
+                Some(empty + (table + payload) as u128)
+            );
+            Ok(())
+        };
+        session.merge_solution_coverage(left, &sparse).unwrap();
+        session
+            .merge_solution_coverage_with_memory_guard(right, &sparse, &mut check)
+            .unwrap();
+        session
+            .merge_solution_coverage_with_memory_guard(left, &PatternBitSet::all(count), &mut check)
+            .unwrap();
+        assert_eq!(sparse.storage_component_count(), 2);
+        let rows = session.solution_coverage.as_ref().unwrap();
+        assert_eq!(rows[&left], PatternBitSet::all(count));
+        assert_eq!(rows[&right], sparse);
     }
 
     #[test]

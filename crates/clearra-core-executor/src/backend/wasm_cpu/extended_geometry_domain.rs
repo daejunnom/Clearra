@@ -1,9 +1,7 @@
-use std::collections::BTreeMap;
-
 use super::{
     extended_board::ExtendedBoard,
     extended_inverse_catalog::{ExtendedInverseCatalog, ExtendedSkeletonRow},
-    geometry_apdp::{APDP_ARM, APDP_ELBOW},
+    geometry_apdp::{ArmPairIndex, APDP_ARM, APDP_ELBOW},
     geometry_domain::ApdpParentRecheckMode,
     geometry_projection::ProjectionReachabilityCache,
     mix_digest, piece_index,
@@ -12,123 +10,18 @@ use super::{
 const NO_CELL: u16 = u16::MAX;
 const BUMPER_MAX_RESIDUAL_CELLS: u32 = 24;
 
-#[derive(Clone, Copy)]
-struct ExtendedParentRange {
-    partial_cells: ExtendedBoard,
-    parent_start: u32,
-    parent_count: u16,
-}
-
-#[derive(Clone)]
-pub(super) struct ExtendedArmPairIndex {
-    ranges: Vec<ExtendedParentRange>,
-    parent_rows: Vec<u32>,
-    row_support_flags: Vec<u8>,
-    identity_digest: u64,
-}
+pub(super) type ExtendedArmPairIndex = ArmPairIndex<ExtendedBoard>;
 
 impl ExtendedArmPairIndex {
     pub fn compile(width: u8, rows: &[ExtendedSkeletonRow]) -> Option<Self> {
-        let mut parents_by_partial = BTreeMap::<ExtendedBoard, Vec<u32>>::new();
-        let mut row_support_flags = Vec::new();
-        row_support_flags.try_reserve_exact(rows.len()).ok()?;
-        for (row_id, row) in rows.iter().enumerate() {
-            let mut partials = [ExtendedBoard::EMPTY; 4];
-            let mut kinds = [0_u8; 4];
-            let mut partial_count = 0usize;
-            for cell in row.cells.cells() {
-                let partial = row.cells.without(single_cell(cell));
-                let kind = partial_shape_kind(width, partial);
-                if kind != 0 {
-                    partials[partial_count] = partial;
-                    kinds[partial_count] = kind;
-                    partial_count += 1;
-                }
-            }
-            let mut flags = 0_u8;
-            for left in 0..partial_count {
-                for right in left + 1..partial_count {
-                    if partials[left].union(partials[right]) != row.cells {
-                        continue;
-                    }
-                    flags |= match (kinds[left], kinds[right]) {
-                        (APDP_ARM, APDP_ARM) => 1,
-                        (APDP_ELBOW, APDP_ELBOW) => 4,
-                        _ => 2,
-                    };
-                    let row_id = u32::try_from(row_id).ok()?;
-                    parents_by_partial
-                        .entry(partials[left])
-                        .or_default()
-                        .push(row_id);
-                    parents_by_partial
-                        .entry(partials[right])
-                        .or_default()
-                        .push(row_id);
-                }
-            }
-            row_support_flags.push(flags);
-        }
-        let mut ranges = Vec::new();
-        let mut parent_rows = Vec::new();
-        ranges.try_reserve_exact(parents_by_partial.len()).ok()?;
-        for (partial_cells, mut parents) in parents_by_partial {
-            parents.sort_unstable();
-            parents.dedup();
-            let parent_start = u32::try_from(parent_rows.len()).ok()?;
-            let parent_count = u16::try_from(parents.len()).ok()?;
-            parent_rows.try_reserve(parents.len()).ok()?;
-            parent_rows.extend_from_slice(&parents);
-            ranges.push(ExtendedParentRange {
-                partial_cells,
-                parent_start,
-                parent_count,
-            });
-        }
-        let mut identity_digest = mix_digest(0, u64::from(width));
-        for range in &ranges {
-            for word in range.partial_cells.words() {
-                identity_digest = mix_digest(identity_digest, word);
-            }
-            identity_digest = mix_digest(identity_digest, u64::from(range.parent_start));
-            identity_digest = mix_digest(identity_digest, u64::from(range.parent_count));
-        }
-        for row in &parent_rows {
-            identity_digest = mix_digest(identity_digest, u64::from(*row));
-        }
-        Some(Self {
-            ranges,
-            parent_rows,
-            row_support_flags,
-            identity_digest,
+        let partials = rows.iter().map(|row| {
+            row.cells
+                .cells()
+                .map(move |cell| row.cells.without(single_cell(cell)))
+        });
+        Self::from_partials(width, partials, partial_shape_kind, |digest, board| {
+            board.words().into_iter().fold(digest, mix_digest)
         })
-    }
-
-    pub fn row_supports(&self, row_id: u32, partial_cells: ExtendedBoard) -> bool {
-        let Ok(index) = self
-            .ranges
-            .binary_search_by_key(&partial_cells, |range| range.partial_cells)
-        else {
-            return false;
-        };
-        let range = self.ranges[index];
-        let start = range.parent_start as usize;
-        let end = start + usize::from(range.parent_count);
-        self.parent_rows[start..end].binary_search(&row_id).is_ok()
-    }
-
-    pub fn row_support_flags(&self, row_id: u32) -> u8 {
-        self.row_support_flags[row_id as usize]
-    }
-
-    pub const fn identity_digest(&self) -> u64 {
-        self.identity_digest
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        self.ranges.capacity() * core::mem::size_of::<ExtendedParentRange>()
-            + self.parent_rows.capacity() * core::mem::size_of::<u32>()
-            + self.row_support_flags.capacity() * core::mem::size_of::<u8>()
     }
 }
 

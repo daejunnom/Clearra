@@ -99,6 +99,8 @@ pub(super) struct ExtendedBuildProbabilitySession {
     full_draw_required_piece_counts: Option<[u8; 7]>,
     covered_patterns: PatternBitSet,
     buildable_tilings: HashSet<ExtendedTilingKey>,
+    // Variable placement allocations only. The table owns each inline key.
+    tiling_placement_bytes: u128,
     solution_coverage: Option<HashMap<String, PatternBitSet>>,
     spin_execution_graphs: Vec<SpinCoverageExecutionGraph>,
     distributed_solution_keys: HashSet<String>,
@@ -566,6 +568,7 @@ impl ExtendedBuildProbabilitySession {
             full_draw_required_piece_counts: self.full_draw_required_piece_counts,
             covered_patterns: PatternBitSet::new(pattern_count),
             buildable_tilings: HashSet::new(),
+            tiling_placement_bytes: 0,
             solution_coverage: self.solution_coverage.as_ref().map(|_| HashMap::new()),
             spin_execution_graphs: Vec::new(),
             distributed_solution_keys: HashSet::new(),
@@ -753,6 +756,7 @@ impl ExtendedBuildProbabilitySession {
             full_draw_required_piece_counts,
             covered_patterns: PatternBitSet::new(pattern_count),
             buildable_tilings: HashSet::new(),
+            tiling_placement_bytes: 0,
             solution_coverage: prepared.solution_coverage_requested.then(HashMap::new),
             spin_execution_graphs: Vec::new(),
             distributed_solution_keys: HashSet::new(),
@@ -998,6 +1002,7 @@ impl ExtendedBuildProbabilitySession {
             full_draw_required_piece_counts,
             covered_patterns,
             buildable_tilings: HashSet::new(),
+            tiling_placement_bytes: 0,
             solution_coverage: (problem.solution_probability_policy().requested()
                 || problem.objective().score().requested()
                 || ((purpose == ExtendedFamilyPurpose::Pc
@@ -1266,10 +1271,9 @@ impl ExtendedBuildProbabilitySession {
                 )
             })?;
             if !self.finesse_requested {
-                self.buildable_tilings.insert(tiling);
-                return Ok(());
+                return self.insert_admitted_tiling(tiling);
             }
-            self.buildable_tilings.insert(tiling.clone());
+            self.insert_admitted_tiling(tiling.clone())?;
         }
         // Apply the same negative-only ILC closure as compact physical-prefix
         // pruning before allocating a full candidate order graph. Keep the
@@ -1799,8 +1803,31 @@ impl ExtendedBuildProbabilitySession {
             self.truncated_reason = Some("solution_storage_capacity_exceeded");
             return Ok(());
         }
-        self.buildable_tilings.insert(tiling);
+        self.insert_admitted_tiling(tiling)
+    }
+
+    // Local, native and distributed callers have already admitted table
+    // growth. Charge the actual allocation of each distinct immutable key
+    // once, rather than walking every previous solution at each memory check.
+    fn insert_admitted_tiling(
+        &mut self,
+        tiling: ExtendedTilingKey,
+    ) -> Result<(), WasmExactSearchError> {
+        let retained = tiling.retained_bytes() as u128;
+        if self.buildable_tilings.insert(tiling) {
+            self.tiling_placement_bytes = retained
+                .checked_sub(core::mem::size_of::<ExtendedTilingKey>() as u128)
+                .and_then(|nested| self.tiling_placement_bytes.checked_add(nested))
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "extended_pc_memory_projection_unavailable",
+                ))?;
+        }
         Ok(())
+    }
+
+    fn take_buildable_tilings(&mut self) -> HashSet<ExtendedTilingKey> {
+        self.tiling_placement_bytes = 0;
+        core::mem::take(&mut self.buildable_tilings)
     }
 
     fn merge_solution_coverage(
@@ -3043,6 +3070,7 @@ impl ExtendedBuildProbabilitySession {
             PatternBitSet::new(self.covered_patterns.pattern_count())
         };
         self.buildable_tilings.clear();
+        self.tiling_placement_bytes = 0;
         if let Some(solution_coverage) = self.solution_coverage.as_mut() {
             solution_coverage.clear();
         }
@@ -3761,7 +3789,7 @@ impl ExtendedBuildProbabilitySession {
         let initial = self.catalog.initial_board();
         let height = self.field.height();
         keys.extend(
-            core::mem::take(&mut self.buildable_tilings)
+            self.take_buildable_tilings()
                 .into_iter()
                 .map(|tiling| tiling.canonical_key(initial, height)),
         );
@@ -4735,12 +4763,17 @@ impl ExtendedBuildProbabilitySession {
             self.buildable_tilings.capacity(),
             core::mem::size_of::<ExtendedTilingKey>(),
         )?)?;
-        for key in &self.buildable_tilings {
-            total = total.checked_add(
-                (key.retained_bytes() as u128)
-                    .checked_sub(core::mem::size_of::<ExtendedTilingKey>() as u128)?,
-            )?;
-        }
+        total = total.checked_add(self.tiling_placement_bytes)?;
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.tiling_placement_bytes,
+            self.buildable_tilings
+                .iter()
+                .map(|key| {
+                    (key.retained_bytes() - core::mem::size_of::<ExtendedTilingKey>()) as u128
+                })
+                .sum::<u128>(),
+        );
         if let Some(coverage) = self.solution_coverage.as_ref() {
             total = total.checked_add(checked_hash_retained_bytes(
                 coverage.capacity(),
@@ -5327,6 +5360,21 @@ mod tests {
                 }
             }
             let result = completed.expect("one I must finish within the test-only slice bound");
+            let key = session.buildable_tilings.iter().next().unwrap().clone();
+            let bytes = session.tiling_placement_bytes;
+            assert_eq!(
+                bytes,
+                (key.retained_bytes() - core::mem::size_of::<ExtendedTilingKey>()) as u128
+            );
+            let retained = session.checked_retained_bytes().unwrap();
+            session.insert_admitted_tiling(key.clone()).unwrap();
+            assert_eq!(session.checked_retained_bytes(), Some(retained));
+            session.reset_distributed_evidence_aggregation(false);
+            assert_eq!(session.tiling_placement_bytes, 0);
+            session.insert_admitted_tiling(key).unwrap();
+            assert_eq!(session.tiling_placement_bytes, bytes);
+            assert_eq!(session.take_buildable_tilings().len(), 1);
+            assert_eq!(session.tiling_placement_bytes, 0);
             assert_eq!(
                 result.normalized_solution_keys(),
                 [format!(
@@ -5964,7 +6012,7 @@ mod tests {
 
         let mut sealed = make_terminal_source();
         // The cooperative reducer moves these away before final assembly.
-        drop(core::mem::take(&mut sealed.buildable_tilings));
+        drop(sealed.take_buildable_tilings());
         let shared_bytes = sealed.checked_retained_bytes().unwrap();
         let probe = SharedExecutionMemoryBudget::new(bound, shared_bytes, 1).unwrap();
         let candidate = family();

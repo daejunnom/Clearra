@@ -19,6 +19,7 @@ pub(super) struct ExtendedSkeletonRow {
     pub cells: ExtendedBoard,
     realization_start: u32,
     realization_count: u32,
+    occupied_rows: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -67,6 +68,7 @@ pub(super) struct ExtendedInverseCatalog {
     height: u8,
     initial_board: ExtendedBoard,
     required_cells: ExtendedBoard,
+    completed_rows: ClearRowDomain,
     skeletons: Vec<ExtendedSkeletonRow>,
     realizations: Vec<ExtendedRealization>,
     support_offsets: Vec<u32>,
@@ -170,7 +172,7 @@ impl ExtendedInverseCatalog {
 
     /// Bounded producer for a request that already owns finite memory. The
     /// caller credits 2048 bytes per realization (including geometric Vec
-    /// growth, its skeleton, at most four APDP partials/twelve parent entries,
+    /// growth, its skeleton, at most four APDP partial/parent entries,
     /// support lists, projection scratch and simultaneous catalog owners),
     /// plus a 32KiB fixed carrier, before catalog construction starts.
     pub fn compile_bounded(
@@ -219,11 +221,12 @@ impl ExtendedInverseCatalog {
             ));
         }
 
+        let completed = initial_board.union(required_cells);
+        let completed_rows = ClearRowDomain::for_completed_target(width, height, |row| {
+            u64::from(completed.row_bits(width, row))
+        });
         let clear_rows = if prune {
-            let completed = initial_board.union(required_cells);
-            ClearRowDomain::for_completed_target(width, height, |row| {
-                u64::from(completed.row_bits(width, row))
-            })
+            completed_rows
         } else {
             ClearRowDomain::unrestricted()
         };
@@ -309,6 +312,7 @@ impl ExtendedInverseCatalog {
                 cells,
                 realization_start: start as u32,
                 realization_count: (ordered_realizations.len() - start) as u32,
+                occupied_rows: occupied_rows(width, cells),
             });
         }
 
@@ -370,6 +374,7 @@ impl ExtendedInverseCatalog {
             height,
             initial_board,
             required_cells,
+            completed_rows,
             skeletons,
             realizations: ordered_realizations,
             support_offsets,
@@ -393,6 +398,10 @@ impl ExtendedInverseCatalog {
         self.initial_board
     }
 
+    pub const fn completed_rows(&self) -> u32 {
+        self.completed_rows.bits()
+    }
+
     pub const fn required_cells(&self) -> ExtendedBoard {
         self.required_cells
     }
@@ -406,11 +415,7 @@ impl ExtendedInverseCatalog {
     }
 
     pub fn skeleton_occupied_rows(&self, row_id: u32) -> u32 {
-        let mut rows = 0_u32;
-        for cell in self.skeleton(row_id).cells.cells() {
-            rows |= 1_u32 << (cell / u16::from(self.width));
-        }
-        rows
+        self.skeletons[row_id as usize].occupied_rows
     }
 
     pub fn realization_requirement_is_satisfied(&self, row_id: u32, deleted_rows: u32) -> bool {
@@ -430,7 +435,12 @@ impl ExtendedInverseCatalog {
     pub fn instantiations(&self, row_id: u32, deleted_rows: u32) -> ExtendedInstantiationIter<'_> {
         let row = self.skeleton(row_id);
         let start = row.realization_start as usize;
-        let end = start + row.realization_count as usize;
+        // All rotations of this skeleton occupy the same logical cells.
+        let end = if row.occupied_rows & deleted_rows == 0 {
+            start + row.realization_count as usize
+        } else {
+            start
+        };
         ExtendedInstantiationIter {
             catalog: self,
             realizations: self.realizations[start..end].iter(),
@@ -489,11 +499,6 @@ impl ExtendedInverseCatalog {
         if realization.required_deleted_rows & !deleted_rows != 0 {
             return None;
         }
-        for row in occupied_rows(self.width, realization.cells) {
-            if deleted_rows & (1_u32 << row) != 0 {
-                return None;
-            }
-        }
         let anchor = realization.target_anchor_y as u8;
         let deleted_below = (deleted_rows & lower_row_mask(anchor)).count_ones() as i8;
         let lock_y = realization.target_anchor_y - deleted_below;
@@ -525,12 +530,12 @@ impl ExtendedInverseCatalog {
     }
 }
 
-fn occupied_rows(width: u8, cells: ExtendedBoard) -> impl Iterator<Item = u8> {
+fn occupied_rows(width: u8, cells: ExtendedBoard) -> u32 {
     let mut rows = 0_u32;
     for cell in cells.cells() {
         rows |= 1_u32 << (cell / u16::from(width));
     }
-    (0..32).filter(move |row| rows & (1_u32 << row) != 0)
+    rows
 }
 
 fn deleted_row_interval_mask(first_deleted: u8, next_target_row: u8) -> u32 {

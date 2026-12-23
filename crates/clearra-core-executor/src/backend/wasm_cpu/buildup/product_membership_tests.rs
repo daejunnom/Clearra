@@ -75,6 +75,7 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     let target = TargetGroup {
         key: PieceMultisetKey::from_pieces(PieceKind::STANDARD_TETROMINOES),
         pattern_index_id: 0,
+        membership_owner: 0,
         possible_patterns: Arc::new(PatternBitSet::all(5_040)),
         pattern_index: None,
     };

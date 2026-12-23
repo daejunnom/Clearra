@@ -10,21 +10,10 @@ use super::{
     catalog::GeometryCatalog, extended_inverse_catalog::ExtendedInverseCatalog, MAX_BOARD64_PIECES,
 };
 
-const MAX_HEIGHT: usize = 24;
 const MAX_OPERATIONS: usize = 60;
 
 pub(super) fn selected_compact_prefix_stalls(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
-    // GeometryCatalog validates the compact dimensions when compiled.
-    let width = catalog.width();
-    let target = catalog.initial_board() | catalog.required_cells();
-    let row_mask = u64::MAX >> (64 - width);
-    let mut completed = 0_u16;
-    for row in 0..catalog.height() {
-        if (target >> (u32::from(row) * u32::from(width))) & row_mask == row_mask {
-            completed |= 1 << row;
-        }
-    }
-    compact_dependency_stalls(catalog, rows, Some(completed))
+    compact_dependency_stalls(catalog, rows, Some(catalog.completed_rows()))
 }
 
 /// A complete candidate has no future contributors. Keep the original
@@ -37,32 +26,20 @@ pub(super) fn complete_compact_candidate_stalls(catalog: &GeometryCatalog, rows:
 fn compact_dependency_stalls(
     catalog: &GeometryCatalog,
     rows: &[u32],
-    completed_target_rows: Option<u16>,
+    completed_target_rows: Option<u32>,
 ) -> bool {
     if rows.is_empty() || rows.len() > MAX_BOARD64_PIECES {
         return false;
     }
-    let mut contributors = [0_u16; 16];
-    let mut touched = 0_u16;
-    for (operation, &row_id) in rows.iter().enumerate() {
-        if catalog.try_skeleton(row_id).is_none() {
-            return false;
-        }
-        let mut occupied = catalog.skeleton_occupied_rows(row_id);
-        touched |= occupied;
-        while occupied != 0 {
-            let row = occupied.trailing_zeros() as usize;
-            occupied &= occupied - 1;
-            contributors[row] |= 1_u16 << operation;
-        }
-    }
     dependency_closure_stalls(
-        &contributors[..usize::from(catalog.height())],
-        u32::from(completed_target_rows.unwrap_or(touched)),
-        rows.len(),
-        |operation, deleted| {
-            catalog.realization_requirement_is_satisfied(rows[operation], deleted as u16)
+        rows,
+        completed_target_rows,
+        |id| {
+            catalog
+                .try_skeleton(id)
+                .map(|_| u32::from(catalog.skeleton_occupied_rows(id)))
         },
+        |id, deleted| catalog.realization_requirement_is_satisfied(id, deleted as u16),
     )
 }
 
@@ -70,81 +47,61 @@ pub(super) fn selected_full_height_prefix_stalls(
     catalog: &ExtendedInverseCatalog,
     rows: &[u32],
 ) -> bool {
-    let width = catalog.width();
-    let height = catalog.height();
-    if rows.is_empty()
-        || rows.len() > MAX_OPERATIONS
-        || height == 0
-        || usize::from(height) > MAX_HEIGHT
-        || width == 0
-        || width > 10
-    {
+    if rows.is_empty() || rows.len() > MAX_OPERATIONS {
         return false;
     }
-    let mut contributors = [0_u64; MAX_HEIGHT];
-    for (operation, &row_id) in rows.iter().enumerate() {
-        if catalog.skeletons().get(row_id as usize).is_none() {
-            return false;
-        }
-        let mut occupied = catalog.skeleton_occupied_rows(row_id);
-        while occupied != 0 {
-            let row = occupied.trailing_zeros() as usize;
-            occupied &= occupied - 1;
-            let Some(contributors) = contributors[..usize::from(height)].get_mut(row) else {
-                return false;
-            };
-            *contributors |= 1_u64 << operation;
-        }
-    }
-    let target = catalog.initial_board().union(catalog.required_cells());
-    let row_mask = u64::MAX >> (64 - width);
-    let mut completed = 0_u32;
-    for row in 0..height {
-        if u64::from(target.row_bits(width, row)) == row_mask {
-            completed |= 1 << row;
-        }
-    }
     dependency_closure_stalls(
-        &contributors[..usize::from(height)],
-        completed,
-        rows.len(),
-        |operation, deleted| catalog.realization_requirement_is_satisfied(rows[operation], deleted),
+        rows,
+        Some(catalog.completed_rows()),
+        |id| {
+            catalog
+                .skeletons()
+                .get(id as usize)
+                .map(|_| catalog.skeleton_occupied_rows(id))
+        },
+        |id, deleted| catalog.realization_requirement_is_satisfied(id, deleted),
     )
 }
 
-// Use one fixed point for both row domains and both board representations.
-// Compact callers keep their 16-bit contributor table on the stack.
+// A row is blocked iff some unplaced operation touches it. Accumulate these
+// masks directly, without transposing the operations into a per-row table.
+// The first pass places everything requiring no deletions. A larger deleted
+// set can only enable more operations. An unchanged one proves a stall.
 fn dependency_closure_stalls(
-    contributors: &[impl Copy + Into<u64>],
-    completed_rows: u32,
-    operation_count: usize,
-    mut requirement_is_satisfied: impl FnMut(usize, u32) -> bool,
+    rows: &[u32],
+    completed_rows: Option<u32>,
+    occupied_rows: impl Fn(u32) -> Option<u32>,
+    requirement_is_satisfied: impl Fn(u32, u32) -> bool,
 ) -> bool {
-    let all = u64::MAX >> (64 - operation_count);
-    let mut placed = 0_u64;
-    while placed != all {
-        let mut deleted = 0_u32;
-        for (row, contributors) in contributors.iter().copied().enumerate() {
-            if completed_rows & (1 << row) != 0 && contributors.into() & !placed == 0 {
-                deleted |= 1 << row;
+    let mut remaining = u64::MAX >> (64 - rows.len());
+    let mut deleted = 0;
+    let mut touched = 0;
+    loop {
+        let mut blocked = 0;
+        let mut pending = remaining;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let id = rows[index];
+            let Some(occupied) = occupied_rows(id) else {
+                return false;
+            };
+            touched |= occupied;
+            if requirement_is_satisfied(id, deleted) {
+                remaining &= !(1_u64 << index);
+            } else {
+                blocked |= occupied;
             }
         }
-        let mut ready = 0_u64;
-        let mut remaining = all & !placed;
-        while remaining != 0 {
-            let operation = remaining.trailing_zeros() as usize;
-            let bit = 1_u64 << operation;
-            remaining &= remaining - 1;
-            if requirement_is_satisfied(operation, deleted) {
-                ready |= bit;
-            }
+        if remaining == 0 {
+            return false;
         }
-        if ready == 0 {
+        let next = completed_rows.unwrap_or(touched) & !blocked;
+        if next == deleted {
             return true;
         }
-        placed |= ready;
+        deleted = next;
     }
-    false
 }
 
 #[cfg(test)]
@@ -244,16 +201,20 @@ mod tests {
     #[test]
     fn shared_prefix_dependency_handles_sixty_operations_and_high_rows() {
         for (first_row, second_row) in [(0, 1), (20, 23)] {
-            let mut contributors = [0_u64; MAX_HEIGHT];
-            contributors[first_row] = 1_u64 << 59;
-            contributors[second_row] = (1_u64 << 59) - 1;
+            let rows: [u32; 60] = std::array::from_fn(|index| index as u32);
             let completed = (1_u32 << first_row) | (1_u32 << second_row);
             for cyclic in [false, true] {
                 assert_eq!(
                     dependency_closure_stalls(
-                        &contributors,
-                        completed,
-                        60,
+                        &rows,
+                        Some(completed),
+                        |operation| Some(
+                            1 << if operation == 59 {
+                                first_row
+                            } else {
+                                second_row
+                            }
+                        ),
                         |operation, deleted| {
                             let required = if operation == 59 {
                                 if cyclic {

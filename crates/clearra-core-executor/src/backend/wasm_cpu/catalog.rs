@@ -50,6 +50,7 @@ pub(super) struct GeometryCatalog {
     height: u8,
     initial_board: u64,
     required_cells: u64,
+    completed_rows: ClearRowDomain,
     skeletons: Vec<SkeletonRow>,
     realizations: Vec<Realization>,
     skeleton_occupied_rows: Vec<u16>,
@@ -485,15 +486,16 @@ impl GeometryCatalog {
             ));
         }
 
+        let full_row = if width == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << width) - 1
+        };
+        let completed_rows = ClearRowDomain::for_completed_target(width, height, |row| {
+            ((initial_board | required_cells) >> (u32::from(row) * u32::from(width))) & full_row
+        });
         let clear_rows = if build_target {
-            let full_row = if width == 64 {
-                u64::MAX
-            } else {
-                (1_u64 << width) - 1
-            };
-            ClearRowDomain::for_completed_target(width, height, |row| {
-                ((initial_board | required_cells) >> (u32::from(row) * u32::from(width))) & full_row
-            })
+            completed_rows
         } else {
             ClearRowDomain::unrestricted()
         };
@@ -618,7 +620,14 @@ impl GeometryCatalog {
         let eager_instantiation = true;
         let (clear_state_count, instantiation_offsets, instantiated_realizations) =
             if eager_instantiation {
-                compile_instantiation_table(width, height, &skeletons, &ordered_realizations)
+                compile_instantiation_table(
+                    width,
+                    height,
+                    &skeletons,
+                    &ordered_realizations,
+                    &skeleton_occupied_rows,
+                    skeleton_requirement_domains.as_deref(),
+                )
             } else {
                 (1_usize << height, None, Vec::new())
             };
@@ -651,6 +660,7 @@ impl GeometryCatalog {
             height,
             initial_board,
             required_cells,
+            completed_rows,
             skeletons,
             realizations: ordered_realizations,
             skeleton_occupied_rows,
@@ -705,6 +715,10 @@ impl GeometryCatalog {
 
     pub const fn initial_board(&self) -> u64 {
         self.initial_board
+    }
+
+    pub const fn completed_rows(&self) -> u32 {
+        self.completed_rows.bits()
     }
 
     pub const fn required_cells(&self) -> u64 {
@@ -1155,6 +1169,24 @@ fn checked_row_projection_count(
 
 const MAX_INSTANTIATION_TABLE_VALUES: usize = 4 * 1024 * 1024;
 
+// Bit d is set iff deleting row set d satisfies all required gaps.
+// For up to six rows all possible deletion sets fit in one word.
+const REQUIRED_DOMAINS: [u64; 64] = {
+    let mut domains = [0; 64];
+    let mut required = 0;
+    while required < 64 {
+        let mut deleted = 0;
+        while deleted < 64 {
+            if required & !deleted == 0 {
+                domains[required] |= 1_u64 << deleted;
+            }
+            deleted += 1;
+        }
+        required += 1;
+    }
+    domains
+};
+
 fn compile_skeleton_temporal_metadata(
     width: u8,
     height: u8,
@@ -1171,27 +1203,16 @@ fn compile_skeleton_temporal_metadata(
         None
     };
     for skeleton in skeletons {
-        let mut row_mask = 0_u16;
-        let mut cells = skeleton.cells;
-        while cells != 0 {
-            let cell = cells.trailing_zeros() as usize;
-            cells &= cells - 1;
-            row_mask |= 1_u16 << (cell / usize::from(width));
-        }
-        occupied_rows.push(row_mask);
+        occupied_rows.push(self::occupied_rows(width, skeleton.cells));
 
         if let Some(domains) = requirement_domains.as_mut() {
             let start = skeleton.realization_start as usize;
             let end = start + skeleton.realization_count as usize;
-            let mut domain = 0_u64;
-            for deleted_rows in 0..(1_u16 << height) {
-                if realizations[start..end]
-                    .iter()
-                    .any(|realization| realization.required_deleted_rows & !deleted_rows == 0)
-                {
-                    domain |= 1_u64 << deleted_rows;
-                }
+            let mut domain = 0;
+            for realization in &realizations[start..end] {
+                domain |= REQUIRED_DOMAINS[usize::from(realization.required_deleted_rows)];
             }
+            domain &= u64::MAX >> (64 - (1_usize << height));
             domains.push(domain);
         }
     }
@@ -1203,6 +1224,8 @@ fn compile_instantiation_table(
     height: u8,
     skeletons: &[SkeletonRow],
     realizations: &[Realization],
+    occupied: &[u16],
+    domains: Option<&[u64]>,
 ) -> (usize, Option<Vec<u32>>, Vec<InstantiatedRealization>) {
     let clear_state_count = 1_usize << height;
     let Some(offset_count) = skeletons
@@ -1218,18 +1241,42 @@ fn compile_instantiation_table(
     if value_upper_bound > MAX_INSTANTIATION_TABLE_VALUES {
         return (clear_state_count, None, Vec::new());
     }
+    // Complementing a six-bit deletion set d maps bit d to 63 - d.
+    // A skeleton can exist only if every occupied row survives. Combining
+    // that test with the union of its gap domains gives a safe value bound.
+    let valid_states = |index: usize| {
+        domains.map_or(u64::MAX, |domains| {
+            domains[index] & REQUIRED_DOMAINS[usize::from(occupied[index])].reverse_bits()
+        })
+    };
+    let capacity = if domains.is_some() {
+        skeletons
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                valid_states(index).count_ones() as usize * usize::from(row.realization_count)
+            })
+            .sum()
+    } else {
+        value_upper_bound
+    };
     let mut offsets = Vec::new();
     let mut values = Vec::new();
     if offsets.try_reserve_exact(offset_count).is_err()
-        || values.try_reserve_exact(value_upper_bound).is_err()
+        || values.try_reserve_exact(capacity).is_err()
     {
         return (clear_state_count, None, Vec::new());
     }
     offsets.push(0);
-    for skeleton in skeletons {
+    for (index, skeleton) in skeletons.iter().enumerate() {
+        let valid = valid_states(index);
         let start = skeleton.realization_start as usize;
         let end = start + skeleton.realization_count as usize;
         for deleted_rows in 0..clear_state_count {
+            if domains.is_some() && valid & (1_u64 << deleted_rows) == 0 {
+                offsets.push(values.len() as u32);
+                continue;
+            }
             let value_start = values.len();
             for realization in &realizations[start..end] {
                 if let Some(instantiated) = instantiate_realization_raw(
@@ -1447,35 +1494,49 @@ mod exact_clear_domain_tests {
 
     #[test]
     fn exact_clear_domains_match_raw_projection_when_table_storage_is_unavailable() {
-        let table =
-            GeometryCatalog::compile_for_required_cells_on_dimensions(4, 4, 0, 0xffff).unwrap();
-        assert!(table.has_instantiation_table());
-        let mut raw = table.clone();
-        // Model the bounded table allocation declining without changing the
-        // admitted dimensions, skeletons, projections, or weak domains.
-        raw.instantiation_offsets = None;
-        raw.instantiated_realizations = Vec::new();
+        for height in [4, 6] {
+            let table = GeometryCatalog::compile_for_required_cells_on_dimensions(
+                4,
+                height,
+                0,
+                (1_u64 << (4 * height)) - 1,
+            )
+            .unwrap();
+            assert!(table.has_instantiation_table());
+            let mut raw = table.clone();
+            // Model the bounded table allocation declining without changing the
+            // admitted dimensions, skeletons, projections, or weak domains.
+            raw.instantiation_offsets = None;
+            raw.instantiated_realizations = Vec::new();
 
-        for row_id in 0..table.skeleton_count() as u32 {
-            assert_eq!(
-                table.exact_clear_domain_mask(row_id),
-                raw.exact_clear_domain_mask(row_id),
-                "row={row_id}"
-            );
-            for deleted in 0..16 {
-                let mut table_values: Vec<_> = table.instantiations(row_id, deleted).collect();
-                let mut raw_values: Vec<_> = raw.instantiations(row_id, deleted).collect();
-                table_values.sort_unstable();
-                table_values.dedup();
-                raw_values.sort_unstable();
-                raw_values.dedup();
-                assert_eq!(table_values, raw_values, "row={row_id} deleted={deleted}");
+            for row_id in 0..table.skeleton_count() as u32 {
+                assert_eq!(
+                    table.exact_clear_domain_mask(row_id),
+                    raw.exact_clear_domain_mask(row_id),
+                    "row={row_id}"
+                );
+                for deleted in 0..1_u16 << height {
+                    assert_eq!(
+                        table.realization_requirement_is_satisfied(row_id, deleted),
+                        table
+                            .realizations(row_id)
+                            .iter()
+                            .any(|r| r.required_deleted_rows & !deleted == 0)
+                    );
+                    let mut table_values: Vec<_> = table.instantiations(row_id, deleted).collect();
+                    let mut raw_values: Vec<_> = raw.instantiations(row_id, deleted).collect();
+                    table_values.sort_unstable();
+                    table_values.dedup();
+                    raw_values.sort_unstable();
+                    raw_values.dedup();
+                    assert_eq!(table_values, raw_values, "row={row_id} deleted={deleted}");
+                }
             }
+            assert_eq!(
+                table.exact_clear_domain_mask(table.skeleton_count() as u32),
+                None
+            );
         }
-        assert_eq!(
-            table.exact_clear_domain_mask(table.skeleton_count() as u32),
-            None
-        );
     }
 
     #[test]

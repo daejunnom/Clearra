@@ -1016,6 +1016,9 @@ impl GeometryCompletionOracle {
 pub(super) struct TargetGroup {
     pub key: PieceMultisetKey,
     pub pattern_index_id: u32,
+    // First target with this membership Arc in the immutable sorted family.
+    // It also owns the position index when one is compiled.
+    pub membership_owner: u32,
     pub possible_patterns: Arc<PatternBitSet>,
     pub pattern_index: Option<Arc<PatternPiecePositionIndex>>,
 }
@@ -2143,6 +2146,7 @@ fn prepare_setup_geometry_targets(
         .map(|(index, key)| TargetGroup {
             key,
             pattern_index_id: index as u32,
+            membership_owner: 0,
             possible_patterns: Arc::clone(&possible_patterns),
             pattern_index: None,
         })
@@ -3519,13 +3523,7 @@ impl TargetGroupCompileSession {
         family: &PackingMultisetFamily,
         retained_upper_bound_bytes: usize,
     ) -> Result<Self, WasmExactSearchError> {
-        let mut targets = target_groups_without_pattern_indexes(family)?;
-        targets.sort_unstable_by_key(|target| target.key);
-        for (target_index, target) in targets.iter_mut().enumerate() {
-            target.pattern_index_id = u32::try_from(target_index).map_err(|_| {
-                WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
-            })?;
-        }
+        let targets = target_groups_without_pattern_indexes(family)?;
         Ok(Self {
             universe: universe.clone(),
             targets,
@@ -3552,15 +3550,10 @@ impl TargetGroupCompileSession {
                             group_pattern_index_bytes: target_nested_bytes,
                         }));
                     }
-                    if let Some(index) = self.targets[..self.next_target].iter().find_map(|prior| {
-                        Arc::ptr_eq(
-                            &prior.possible_patterns,
-                            &self.targets[self.next_target].possible_patterns,
-                        )
-                        .then(|| prior.pattern_index.as_ref().map(Arc::clone))
-                        .flatten()
-                    }) {
-                        self.targets[self.next_target].pattern_index = Some(index);
+                    let owner = self.targets[self.next_target].membership_owner as usize;
+                    if owner != self.next_target {
+                        self.targets[self.next_target].pattern_index =
+                            self.targets[owner].pattern_index.clone();
                         self.next_target += 1;
                         return Ok(TargetGroupCompileAdvance::Pending);
                     }
@@ -3661,11 +3654,29 @@ fn target_groups_without_pattern_indexes(
         targets.push(TargetGroup {
             key: group.key(),
             pattern_index_id: 0,
+            membership_owner: 0,
             possible_patterns: group.shared_pattern_bits(),
             pattern_index: None,
         });
     }
+    targets.sort_unstable_by_key(|target| target.key);
+    assign_target_owners(&mut targets)?;
     Ok(targets)
+}
+
+fn assign_target_owners(targets: &mut [TargetGroup]) -> Result<(), WasmExactSearchError> {
+    for index in 0..targets.len() {
+        let (prior, rest) = targets.split_at_mut(index);
+        let target = &mut rest[0];
+        target.pattern_index_id = u32::try_from(index).map_err(|_| {
+            WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
+        })?;
+        target.membership_owner = prior
+            .iter()
+            .find(|other| Arc::ptr_eq(&other.possible_patterns, &target.possible_patterns))
+            .map_or(target.pattern_index_id, |other| other.pattern_index_id);
+    }
+    Ok(())
 }
 
 impl SharedTargetGroups {
@@ -3719,47 +3730,25 @@ pub(super) fn compile_target_groups(
     family: &PackingMultisetFamily,
     compile_pattern_indexes: bool,
 ) -> Result<(Vec<TargetGroup>, usize), WasmExactSearchError> {
-    let mut targets = Vec::<TargetGroup>::new();
-    targets.try_reserve_exact(family.len()).map_err(|_| {
-        WasmExactSearchError::InvalidProblem("wasm_pattern_index_storage_unavailable")
-    })?;
-    for group in family.groups() {
-        let membership = group.shared_pattern_bits();
-        let pattern_index = if compile_pattern_indexes {
-            if let Some(index) = targets.iter().find_map(|target| {
-                Arc::ptr_eq(&target.possible_patterns, &membership)
-                    .then(|| target.pattern_index.as_ref().map(Arc::clone))
-                    .flatten()
-            }) {
-                Some(index)
-            } else {
-                let index = Arc::new(
+    let mut targets = target_groups_without_pattern_indexes(family)?;
+    if compile_pattern_indexes {
+        for index in 0..targets.len() {
+            let owner = targets[index].membership_owner as usize;
+            targets[index].pattern_index = if owner == index {
+                Some(Arc::new(
                     PatternPiecePositionIndex::compile_subset_before(
                         universe,
-                        membership.as_ref(),
+                        targets[index].possible_patterns.as_ref(),
                         universe.pattern_count(),
                     )
                     .map_err(|_| {
                         WasmExactSearchError::InvalidProblem("wasm_pattern_index_compile_failed")
                     })?,
-                );
-                Some(index)
-            }
-        } else {
-            None
-        };
-        targets.push(TargetGroup {
-            key: group.key(),
-            pattern_index_id: 0,
-            possible_patterns: membership,
-            pattern_index,
-        });
-    }
-    targets.sort_unstable_by_key(|target| target.key);
-    for (target_index, target) in targets.iter_mut().enumerate() {
-        target.pattern_index_id = u32::try_from(target_index).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
-        })?;
+                ))
+            } else {
+                targets[owner].pattern_index.clone()
+            };
+        }
     }
     let target_nested_bytes = checked_target_nested_retained_bytes(&targets)
         .and_then(|bytes| usize::try_from(bytes).ok())
@@ -3831,18 +3820,20 @@ pub(super) fn checked_target_group_build_peak_additional_bytes(
     };
     bytes = bytes
         .checked_add(residual_bucket_count.checked_mul(core::mem::size_of::<u32>() as u128)?)?;
+    if !compile_pattern_indexes {
+        return Some(bytes);
+    }
     let mut max_sequence_scratch_bytes = 0_u128;
     for (group_index, group) in family.groups().iter().enumerate() {
-        let membership = group.shared_pattern_bits();
-        let already_compiled = family.groups()[..group_index].iter().any(|prior| {
-            let prior = prior.shared_pattern_bits();
-            Arc::ptr_eq(&prior, &membership)
-        });
-        if already_compiled || !compile_pattern_indexes {
+        let membership = group.pattern_bits();
+        let already_compiled = family.groups()[..group_index]
+            .iter()
+            .any(|prior| std::ptr::eq(prior.pattern_bits(), membership));
+        if already_compiled {
             continue;
         }
         let member_count = usize::try_from(membership.count_ones()).ok()?;
-        let sequence_len = max_covered_sequence_len(universe, membership.as_ref());
+        let sequence_len = max_covered_sequence_len(universe, membership);
         let word_count = member_count.div_ceil(u64::BITS as usize);
         let local_id_bytes =
             (member_count as u128).checked_mul(core::mem::size_of::<u32>() as u128)?;
@@ -3985,6 +3976,23 @@ mod target_group_memory_admission_tests {
         .expect("exact cap admits target construction");
         assert_eq!(targets.len(), family.len());
         assert!(retained_bytes > 0);
+        assert_eq!(targets.len(), 2);
+        let mut mixed = vec![targets[0].clone(), targets[1].clone(), targets[0].clone()];
+        super::assign_target_owners(&mut mixed).unwrap();
+        assert_eq!(
+            super::checked_target_nested_retained_bytes(&mixed),
+            Some(retained_bytes as u128)
+        );
+
+        let shared =
+            std::sync::Arc::new(PatternBitSet::from_pattern_indices(16_385, vec![2]).unwrap());
+        mixed[0].possible_patterns = shared.clone();
+        mixed[2].possible_patterns = shared.clone();
+        super::assign_target_owners(&mut mixed).unwrap();
+        let before = super::checked_target_nested_retained_bytes(&mixed).unwrap();
+        let words = shared.words();
+        let after = super::checked_target_nested_retained_bytes(&mixed).unwrap();
+        assert_eq!(after - before, core::mem::size_of_val(words) as u128);
     }
 
     #[test]
@@ -4057,26 +4065,16 @@ fn checked_admissible_prefix_count_upper_bound(family: &PackingMultisetFamily) -
 
 fn checked_target_nested_retained_bytes(targets: &[TargetGroup]) -> Option<u128> {
     let mut bytes = 0_u128;
-    for (index, target) in targets.iter().enumerate() {
-        if !targets[..index]
-            .iter()
-            .any(|prior| Arc::ptr_eq(&prior.possible_patterns, &target.possible_patterns))
-        {
-            bytes = bytes
-                .checked_add(core::mem::size_of::<PatternBitSet>() as u128)?
-                .checked_add(target.possible_patterns.retained_bytes() as u128)?;
+    // Cache ownership only. Sparse bitsets can still materialize their
+    // dense words through another Arc after this family was compiled.
+    for target in targets {
+        if target.membership_owner != target.pattern_index_id {
+            continue;
         }
+        bytes = bytes.checked_add(target.possible_patterns.checked_shared_retained_bytes()?)?;
         let Some(pattern_index) = target.pattern_index.as_ref() else {
             continue;
         };
-        if targets[..index].iter().any(|prior| {
-            prior
-                .pattern_index
-                .as_ref()
-                .is_some_and(|prior| Arc::ptr_eq(prior, pattern_index))
-        }) {
-            continue;
-        }
         bytes = bytes
             .checked_add(core::mem::size_of::<PatternPiecePositionIndex>() as u128)?
             .checked_add(pattern_index.retained_bytes() as u128)?;
@@ -4178,13 +4176,7 @@ impl GeometrySearch {
             }
         }
         if !compile_pattern_indexes {
-            let mut targets = target_groups_without_pattern_indexes(family)?;
-            targets.sort_unstable_by_key(|target| target.key);
-            for (target_index, target) in targets.iter_mut().enumerate() {
-                target.pattern_index_id = u32::try_from(target_index).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
-                })?;
-            }
+            let targets = target_groups_without_pattern_indexes(family)?;
             let target_nested_bytes = checked_target_nested_retained_bytes(&targets)
                 .and_then(|bytes| usize::try_from(bytes).ok())
                 .ok_or(WasmExactSearchError::InvalidProblem(
@@ -4299,13 +4291,7 @@ impl GeometrySearch {
         memory_limit: Option<(u128, u128)>,
     ) -> Result<Self, WasmExactSearchError> {
         if !compile_pattern_indexes {
-            let mut targets = target_groups_without_pattern_indexes(family)?;
-            targets.sort_unstable_by_key(|target| target.key);
-            for (target_index, target) in targets.iter_mut().enumerate() {
-                target.pattern_index_id = u32::try_from(target_index).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
-                })?;
-            }
+            let targets = target_groups_without_pattern_indexes(family)?;
             let target_nested_bytes = checked_target_nested_retained_bytes(&targets)
                 .and_then(|bytes| usize::try_from(bytes).ok())
                 .ok_or(WasmExactSearchError::InvalidProblem(

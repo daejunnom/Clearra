@@ -6827,6 +6827,7 @@ mod tests {
         let mut target = TargetGroup {
             key: PieceMultisetKey::from_pieces([PieceKind::I]),
             pattern_index_id: 0,
+            membership_owner: 0,
             possible_patterns: Arc::clone(&bits),
             pattern_index: None,
         };
