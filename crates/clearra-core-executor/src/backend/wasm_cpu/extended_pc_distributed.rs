@@ -971,9 +971,22 @@ mod tests {
 
     #[test]
     fn delegated_pc_minimum_path_score_and_failed_queue_keep_distinct_root_authority() {
-        for mode in ["minimum", "path", "score", "failed"] {
-            let problem = forced_problem(8, srs_plus(), mode);
+        for (mode, omit_digest) in [
+            ("minimum", false),
+            ("path", false),
+            ("score", false),
+            ("failed", false),
+            ("path", true),
+            ("score", true),
+        ] {
+            let mut problem = forced_problem(8, srs_plus(), mode);
+            if omit_digest {
+                problem = Arc::new(problem.as_ref().clone().without_candidate_digest());
+            }
             let (mut merger, summary, wires) = delegated(&problem, 3);
+            // The producer still binds this single nonempty geometry family
+            // to the merger even when its public diagnostic is omitted.
+            assert_ne!(summary.candidate_digest, 0);
             for wire in &wires {
                 assert_eq!(&wire[..8], b"CPC24P01");
                 // These bytes are deliberately not a public Core-result wire.
@@ -988,6 +1001,15 @@ mod tests {
                 .finish(&summary, 3, &ExecutionControl::default())
                 .unwrap();
             assert!(!result.normalized_solution_keys().is_empty());
+            let expected = if omit_digest {
+                "not-calculated".to_owned()
+            } else {
+                format!("{:016x}", summary.candidate_digest)
+            };
+            assert_eq!(
+                result.field("packing_candidate_digest"),
+                Some(expected.as_str())
+            );
             match mode {
                 "minimum" => assert!(result.pc_chance_coverage_evidence().unwrap().complete()),
                 "path" => assert!(result

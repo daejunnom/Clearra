@@ -528,6 +528,11 @@ mod run {
         let problem = compiled
             .map_err(|error| format!("problem compilation failed: {error:?}"))?
             .with_output_policy(SearchOutputPolicy::Summary);
+        let problem = if std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").as_deref() == Ok("1") {
+            problem.without_candidate_digest()
+        } else {
+            problem
+        };
         let patterns = problem
             .piece_source()
             .materialized_universe()
@@ -537,6 +542,9 @@ mod run {
                 "compiled queue count differs from fixture: {patterns:?}"
             ));
         }
+        report["candidate_digest_requested"] = json!(problem.candidate_digest_requested());
+        report["force_full_geometry"] =
+            json!(std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() == Ok("1"));
         report["cpu"]["compiled_requested_workers"] = json!(problem.backend_policy().workers());
         report["compiled_materialized_pattern_count"] = json!(patterns);
         report["dispatch_predicates"] = json!({

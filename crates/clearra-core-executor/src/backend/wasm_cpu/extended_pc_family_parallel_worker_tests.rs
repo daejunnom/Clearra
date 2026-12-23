@@ -134,6 +134,7 @@ fn symbolic_worker_finalization_keeps_digest_bytes_in_aggregate_admission() {
         engine,
         digests: vec![DigestSegment {
             first_ordinal: 0,
+            count: values.len(),
             values,
         }],
         private_peak_bytes: 0,
@@ -468,8 +469,65 @@ fn extended_pc_native_cooperative_worker_waves_preserve_exact_family_and_drain()
     drop(root);
     drop(admission);
     assert_exact_composed_dry_run(&problem, field, &expected);
-    assert!(admit_budget_bound_search_execution(&problem, WORKERS).is_ok());
+    assert_digest_opt_out(problem.without_candidate_digest(), field, &expected);
     println!("\nclearra_worker_wave_conformance=complete");
+}
+
+fn assert_digest_opt_out(
+    problem: SearchProblem,
+    field: BuildProbabilityField,
+    expected: &CoreExecutionResult,
+) {
+    let check = |result: &CoreExecutionResult| {
+        assert_eq!(
+            result.field("packing_candidate_digest"),
+            Some("not-calculated")
+        );
+        for field in [
+            "packing_candidate_count",
+            "build_variant_count",
+            "normalized_solution_set_hash",
+            "coverage_probability",
+        ] {
+            assert_eq!(result.field(field), expected.field(field), "{field}");
+        }
+        assert_eq!(
+            result.normalized_solution_keys(),
+            expected.normalized_solution_keys()
+        );
+        assert_eq!(
+            result.coverage_pattern_words(),
+            expected.coverage_pattern_words()
+        );
+        assert_eq!(result.path_steps(), expected.path_steps());
+    };
+    let control = ExecutionControl::default();
+    {
+        let admission = admit_budget_bound_search_execution(&problem, WORKERS).unwrap();
+        let mut serial = engine(&problem, field, &admission);
+        let BuildProbabilityAdvance::Completed(result) = serial.advance(100_000, &control).unwrap()
+        else {
+            panic!("bounded seven-line family did not complete");
+        };
+        check(&result);
+        assert_eq!(serial.candidate_digest, 0);
+        let mut native = engine(&problem, field, &admission);
+        check(
+            &native
+                .execute_pc_family_parallel(WORKERS, &control)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(native.candidate_digest, 0);
+    }
+    let mut owner = DryRunOwner::new(&problem, field).unwrap();
+    assert!((0..100_000).any(|_| owner.advance(3, &control).unwrap().0));
+    assert_eq!(owner.completed().unwrap().digest, 0);
+    let (result, _retention) = owner
+        .into_parallel_result(&control)
+        .unwrap()
+        .into_result_and_retention();
+    check(&result);
 }
 
 fn assert_exact_composed_dry_run(

@@ -201,6 +201,20 @@ fn crossed_o_rows_keep_raw_tilings_but_have_no_executable_order() {
             marked.usize_field("normalized_unique_solution_count"),
             Some(usize::from(buildable))
         );
+        // A crossed pair can be rejected before any packet reaches a worker.
+        // It still contributes one raw candidate to the coordinator result.
+        let product = physical.clone().without_candidate_digest();
+        let distributed = super::tests::execute_distributed_candidates(&product);
+        assert_eq!(distributed.usize_field("packing_candidate_count"), Some(1));
+        assert_eq!(distributed.solution_found(), buildable);
+        assert_eq!(
+            distributed.field("packing_candidate_set_digest"),
+            Some("not-calculated")
+        );
+        assert_eq!(
+            distributed.normalized_solution_identities(),
+            reference.normalized_solution_identities()
+        );
 
         // The GUI's Build --tiling-only aggregation has a separate ingress.
         let field =
@@ -348,16 +362,49 @@ fn physical_prefix_native_parallel_preserves_exact_outputs_and_raw_ordinals() {
         ),
     ] {
         let problem = compile(&query, output);
-        let execute = |mode| {
-            let mut session = WasmExactSearchSession::new(&problem).unwrap();
+        let execute = |problem: &SearchProblem, mode| {
+            let mut session = WasmExactSearchSession::new(problem).unwrap();
             session.geometry.enable_physical_prefix_pruning(mode);
             session
                 .execute_parallel_with_identity_storage(2, &ExecutionControl::default(), false)
                 .expect("finite native parallel execution")
                 .expect("fixture must retain multiple native branches")
         };
-        let reference = execute(PhysicalPrefixMode::Disabled);
-        let pruned = execute(mode);
+        let reference = execute(&problem, PhysicalPrefixMode::Disabled);
+        let pruned = execute(&problem, mode);
+        let product = problem.clone().without_candidate_digest();
+        let streamed = execute(&product, PhysicalPrefixMode::SkipSubtrees);
+        assert_eq!(
+            streamed.field("packing_candidate_set_digest"),
+            Some("not-calculated")
+        );
+        assert_eq!(
+            streamed.bool_field("packing_candidate_set_digest_calculated"),
+            Some(false)
+        );
+        assert_eq!(
+            streamed.normalized_solution_identities(),
+            reference.normalized_solution_identities()
+        );
+        assert_eq!(
+            streamed.coverage_pattern_words(),
+            reference.coverage_pattern_words()
+        );
+        assert_eq!(
+            streamed.path_steps().is_empty(),
+            reference.path_steps().is_empty()
+        );
+        for key in [
+            "packing_candidate_count",
+            "geometry_candidate_family_count",
+            "normalized_solution_set_hash",
+            "covered_pattern_count",
+            "coverage_probability",
+            "count_complete",
+            "probability_complete",
+        ] {
+            assert_eq!(streamed.field(key), reference.field(key), "{key}");
+        }
         assert_result_parity(&reference, &pruned);
         assert!(reference.solution_found());
         assert!(reference.usize_field("covered_pattern_count").unwrap() > 0);

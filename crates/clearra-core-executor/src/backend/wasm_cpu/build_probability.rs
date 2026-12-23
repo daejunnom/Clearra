@@ -2785,6 +2785,13 @@ impl CompactBuildProbabilitySession {
         Ok(BuildProbabilityAdvance::Pending)
     }
 
+    fn record_candidate_digest(&mut self, candidate: &GeometryCandidate) {
+        if self.problem.candidate_digest_requested() {
+            self.candidate_digest =
+                super::mix_digest(self.candidate_digest, candidate.identity.bucket_hash());
+        }
+    }
+
     /// Both direct and external callers bind the candidate to the supplied
     /// colored authority before counting it or reaching BuildUp.
     fn process_candidate(
@@ -2803,8 +2810,7 @@ impl CompactBuildProbabilitySession {
             return Ok(());
         }
         self.candidate_count += 1;
-        self.candidate_digest =
-            super::mix_digest(self.candidate_digest, candidate.identity.bucket_hash());
+        self.record_candidate_digest(&candidate);
         if self.aggregation.is_tiling_only() {
             self.buildable_tilings.try_reserve(1).map_err(|_| {
                 WasmExactSearchError::InvalidProblem(
@@ -3057,8 +3063,7 @@ impl CompactBuildProbabilitySession {
                 )?;
                 let ordinal = self.candidate_count as u64;
                 self.candidate_count = self.candidate_count.saturating_add(1);
-                self.candidate_digest =
-                    super::mix_digest(self.candidate_digest, candidate.identity.bucket_hash());
+                self.record_candidate_digest(&candidate);
                 Ok(WasmCandidateProducerAdvance::Candidate(
                     WasmCandidatePacket::for_pass(
                         ordinal,
@@ -4279,7 +4284,11 @@ impl CompactBuildProbabilitySession {
             ),
             field(
                 "packing_candidate_set_digest",
-                format!("{:016x}", self.candidate_digest),
+                if self.problem.candidate_digest_requested() {
+                    format!("{:016x}", self.candidate_digest)
+                } else {
+                    "not-calculated".to_owned()
+                },
             ),
             field("unique_solution_count", identities.len()),
             field("normalized_solution_set_hash", normalized_hash),
@@ -6831,7 +6840,9 @@ mod finesse_integration_tests {
         assert_eq!(direct.field("coverage_probability"), Some("0"));
         assert!(direct.normalized_solution_identities().is_empty());
 
-        let mut raw = CompactBuildProbabilitySession::new(&unfiltered, field, aggregation).unwrap();
+        let without_digest = unfiltered.clone().without_candidate_digest();
+        let mut raw =
+            CompactBuildProbabilitySession::new(&without_digest, field, aggregation).unwrap();
         let mut restricted =
             CompactBuildProbabilitySession::new(&constrained, field, aggregation).unwrap();
         let packet = (0..512)
@@ -6843,6 +6854,7 @@ mod finesse_integration_tests {
                 },
             )
             .expect("unfiltered candidate");
+        assert_eq!(raw.candidate_digest, 0);
         assert!((0..512).any(|_| {
             match restricted
                 .advance_distributed_geometry(0, &control)
@@ -6871,6 +6883,25 @@ mod finesse_integration_tests {
             .unwrap();
         let raw_result = raw_worker.complete_distributed_worker().unwrap();
         assert!(!raw_result.normalized_solution_identities().is_empty());
+        assert_ne!(raw_worker.candidate_digest, 0);
+        let mut product_worker = external(&without_digest);
+        product_worker
+            .process_external_candidate(&packet, &control)
+            .unwrap();
+        let product_result = product_worker.complete_distributed_worker().unwrap();
+        assert_eq!(product_worker.candidate_digest, 0);
+        assert_eq!(
+            product_result.field("packing_candidate_set_digest"),
+            Some("not-calculated")
+        );
+        assert_eq!(
+            product_result.normalized_solution_identities(),
+            raw_result.normalized_solution_identities()
+        );
+        assert_eq!(
+            product_result.coverage_pattern_words(),
+            raw_result.coverage_pattern_words()
+        );
         assert!(matches!(
             restricted_worker.absorb_distributed_result(&raw_result),
             Err(WasmExactSearchError::InvalidProblem(

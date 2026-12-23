@@ -325,21 +325,26 @@ impl WasmCpuCandidateProducer {
                 row_ids,
                 identity_hash,
             } => {
-                let ordinal = u64::try_from(self.candidate_count)
+                let ordinal = self
+                    .session
+                    .current_candidate_ordinal(self.candidate_count)
+                    .map_err(map_error)?;
+                let ordinal = u64::try_from(ordinal)
                     .map_err(|_| "wasm_distributed_candidate_ordinal_overflow")?;
                 self.candidate_count = self
                     .candidate_count
                     .checked_add(1)
                     .ok_or("wasm_distributed_candidate_count_overflow")?;
-                self.candidate_digest = if self.failed_queue_owner.is_some() {
-                    compact_pc_failed_queue::mix_candidate_commitment(
+                if self.failed_queue_owner.is_some() {
+                    self.candidate_digest = compact_pc_failed_queue::mix_candidate_commitment(
                         self.candidate_digest,
                         ordinal,
-                        identity_hash,
-                    )
-                } else {
-                    mix_digest(self.candidate_digest, identity_hash)
-                };
+                        identity_hash
+                            .ok_or("wasm_distributed_pc_failed_queue_commitment_invalid")?,
+                    );
+                } else if let Some(identity_hash) = identity_hash {
+                    self.candidate_digest = mix_digest(self.candidate_digest, identity_hash);
+                }
                 let candidate = WasmCandidatePacket::new(ordinal, target_index, row_ids);
                 if !self.verification_required {
                     match self

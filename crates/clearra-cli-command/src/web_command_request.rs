@@ -89,6 +89,7 @@ pub struct WebCommandRequest {
     automatic_worker_limit: Option<usize>,
     worker_hardware_limit: usize,
     runtime_webgpu_available: bool,
+    candidate_digest_requested: bool,
     use_all_logical_processors: bool,
     cpu_warmup: bool,
     gpu_warmup: bool,
@@ -161,6 +162,7 @@ impl WebCommandRequest {
             automatic_worker_limit: None,
             worker_hardware_limit: clearra_pc_graph::request::WorkerPolicy::hardware_worker_limit(),
             runtime_webgpu_available: true,
+            candidate_digest_requested: true,
             use_all_logical_processors: false,
             cpu_warmup: false,
             gpu_warmup: false,
@@ -234,6 +236,7 @@ impl WebCommandRequest {
             automatic_worker_limit: None,
             worker_hardware_limit: clearra_pc_graph::request::WorkerPolicy::hardware_worker_limit(),
             runtime_webgpu_available: true,
+            candidate_digest_requested: true,
             use_all_logical_processors: false,
             cpu_warmup: false,
             gpu_warmup: false,
@@ -555,6 +558,13 @@ impl WebCommandRequest {
 
     pub fn with_runtime_webgpu_available(mut self, available: bool) -> Self {
         self.runtime_webgpu_available = available;
+        self
+    }
+
+    /// Host-only projection. Never derive this from a user-supplied search
+    /// flag such as the worker count or the output format.
+    pub fn without_candidate_digest(mut self) -> Self {
+        self.candidate_digest_requested = false;
         self
     }
 
@@ -1766,6 +1776,9 @@ impl WebCommandRequest {
             .with_precompute_build_dependencies(self.precompute_build_dependencies)
             .with_exact_legal_board_enabled(self.exact_legal_board_enabled)
             .with_conditioned_reachability_enabled(self.conditioned_reachability_enabled);
+        if !self.candidate_digest_requested {
+            policy = policy.without_candidate_digest();
+        }
         if let Some(max_patterns) = self.max_patterns {
             policy = policy.with_max_patterns(max_patterns);
         }

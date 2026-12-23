@@ -140,14 +140,14 @@ export class ClearraCommandRunner {
       return await new Promise((resolveJob, rejectJob) => {
       let child;
       try {
-        const childEnvironment = expectedVcpuEnvironment(
-          this.config.expectedVcpus,
-        );
+        const childEnvironment = expectedVcpuEnvironment(this.config.expectedVcpus)
+          ?? { ...process.env };
+        childEnvironment.CLEARRA_SKIP_CANDIDATE_DIGEST = "1";
         child = this.spawn(this.config.executable, arguments_, {
           shell: false,
           windowsHide: true,
           stdio: ["ignore", "pipe", "pipe"],
-          ...(childEnvironment ? { env: childEnvironment } : {}),
+          env: childEnvironment,
         });
         nextStage("execute");
       } catch (error) {

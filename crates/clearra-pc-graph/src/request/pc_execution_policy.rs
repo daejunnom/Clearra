@@ -65,6 +65,7 @@ mod policy {
         exact_legal_board_enabled: bool,
         conditioned_reachability_enabled: bool,
         precompute_build_dependencies: bool,
+        candidate_digest_requested: bool,
         deterministic: bool,
         max_nodes: usize,
         max_frontier_states: usize,
@@ -163,6 +164,17 @@ mod policy {
     impl PcExecutionPolicy {
         pub fn precompute_build_dependencies(&self) -> bool {
             self.precompute_build_dependencies
+        }
+
+        /// Diagnostic evidence only. This does not alter the search target,
+        /// candidate counts, normalized solution identities or replay policy.
+        pub fn candidate_digest_requested(&self) -> bool {
+            self.candidate_digest_requested
+        }
+
+        pub fn without_candidate_digest(mut self) -> Self {
+            self.candidate_digest_requested = false;
+            self
         }
     }
     impl PcExecutionPolicy {
@@ -380,6 +392,7 @@ mod policy {
                 exact_legal_board_enabled: true,
                 conditioned_reachability_enabled: true,
                 precompute_build_dependencies: false,
+                candidate_digest_requested: true,
                 deterministic: defaults.execution_deterministic(),
                 max_nodes: defaults.max_nodes(),
                 max_frontier_states: defaults.execution_max_frontier_states(),

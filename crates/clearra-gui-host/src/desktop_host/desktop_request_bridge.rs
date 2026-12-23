@@ -135,7 +135,7 @@ mod cli_request_parser {
         build_cli_command_app_request(&value)
     }
 
-    fn build_cli_command_app_request(
+    pub(super) fn build_cli_command_app_request(
         value: &Value,
     ) -> Result<AppRequest, DesktopTauriCommandError> {
         let object = value.as_object().ok_or_else(|| {
@@ -255,6 +255,7 @@ mod cli_request_parser {
             ))
         })?;
         parsed
+            .without_candidate_digest()
             .to_app_request()
             .map(|request| request.with_language(language))
             .map_err(|error| {
@@ -301,6 +302,7 @@ mod cli_request_parser {
             .expect("canonical desktop CLI request");
             let direct = CliCommandParser::parse_tokens(&arguments)
                 .expect("shared CLI parser")
+                .without_candidate_digest()
                 .to_app_request()
                 .expect("shared CLI lowering")
                 .with_language(LanguageId::Ko);
@@ -344,11 +346,13 @@ mod cli_request_parser {
             .expect("canonical Desktop minimals argv");
             let cli = CliCommandParser::parse_tokens(&arguments)
                 .expect("canonical CLI minimals tokens")
+                .without_candidate_digest()
                 .to_app_request()
                 .expect("typed CLI minimals request")
                 .with_language(LanguageId::En);
             let web = CliCommandParser::parse(&arguments.join(" "))
                 .expect("canonical Web minimals command text")
+                .without_candidate_digest()
                 .to_app_request()
                 .expect("typed Web minimals request")
                 .with_language(LanguageId::En);
@@ -363,6 +367,10 @@ mod cli_request_parser {
                 panic!("field-backed pc minimals must be the shared Scenario command")
             };
             assert_eq!(command.query().count_policy(), PcCountPolicy::CountUnique);
+            assert!(!command
+                .query()
+                .execution_policy()
+                .candidate_digest_requested());
             assert_eq!(
                 command.result_projection(),
                 PcResultProjection::MinimumCoverV2(PcMinimalsIngressOrigin::CanonicalPcMinimals)
@@ -438,11 +446,13 @@ mod cli_request_parser {
                 .expect("canonical Desktop pc score argv");
                 let cli = CliCommandParser::parse_tokens(&arguments)
                     .expect("canonical CLI pc score tokens")
+                    .without_candidate_digest()
                     .to_app_request()
                     .expect("typed CLI pc score request")
                     .with_language(LanguageId::En);
                 let web = CliCommandParser::parse(&arguments.join(" "))
                     .expect("canonical Web pc score text")
+                    .without_candidate_digest()
                     .to_app_request()
                     .expect("typed Web pc score request")
                     .with_language(LanguageId::En);
@@ -519,6 +529,7 @@ mod cli_request_parser {
             };
             assert_eq!(policy.requested_backend(), RequestedSearchBackend::Cpu);
             assert_eq!(policy.worker_policy(), WorkerPolicy::Fixed(2));
+            assert!(!policy.candidate_digest_requested());
             assert!(policy.use_all_logical_processors());
             assert!(policy.cpu_warmup());
             assert!(!policy.allow_backend_fallback());
@@ -589,6 +600,7 @@ mod cli_request_parser {
                 .with_language(LanguageId::En);
             let web = CliCommandParser::parse(&arguments.join(" "))
                 .expect("canonical Web minimals text")
+                .without_candidate_digest()
                 .to_app_request()
                 .expect("typed Web minimals request")
                 .with_language(LanguageId::En);
@@ -736,7 +748,7 @@ mod legacy_form_parser {
         if value.get("app_request_model").and_then(Value::as_str)
             == Some("clearra-cli/CommandRequest")
         {
-            return build_cli_command_app_request(&value);
+            return super::cli_request_parser::build_cli_command_app_request(&value);
         }
         validate_app_request_envelope(&value)?;
         let request_structural_profiles = parse_request_structural_profiles(&value)?;
@@ -780,145 +792,6 @@ mod legacy_form_parser {
             .map_err(|error| {
                 DesktopTauriCommandError::invalid_request(format!(
                     "invalid desktop request profile selection: {error}"
-                ))
-            })
-    }
-
-    const DESKTOP_CLI_COMMAND_FIELDS: &[&str] =
-        &["app_request_model", "command", "language", "arguments"];
-    const DESKTOP_CLI_ARGUMENT_TOKEN_LIMIT: usize = 512;
-    const DESKTOP_CLI_ARGUMENT_BYTES_LIMIT: usize = 64 << 20;
-    const DESKTOP_CLI_SINGLE_ARGUMENT_BYTES_LIMIT: usize = 16 << 20;
-
-    /// Compiles the exact canonical argv emitted by the GUI through the same
-    /// frontend-neutral grammar used by native CLI and browser WASM. This
-    /// transport owns only a closed JSON envelope; it must not reconstruct
-    /// product defaults or split an escaped command string.
-    fn build_cli_command_app_request(
-        value: &Value,
-    ) -> Result<AppRequest, DesktopTauriCommandError> {
-        let object = value.as_object().ok_or_else(|| {
-            DesktopTauriCommandError::invalid_request("desktop CLI request must be a JSON object")
-        })?;
-        if let Some(field) = object
-            .keys()
-            .find(|field| !DESKTOP_CLI_COMMAND_FIELDS.contains(&field.as_str()))
-        {
-            return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop CLI request does not accept field '{field}'"
-            )));
-        }
-        if object.get("app_request_model").and_then(Value::as_str)
-            != Some("clearra-cli/CommandRequest")
-        {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop CLI request requires clearra-cli/CommandRequest",
-            ));
-        }
-        if object.get("command").and_then(Value::as_str) != Some("cli") {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop CLI request command must be 'cli'",
-            ));
-        }
-        let language = object
-            .get("language")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                DesktopTauriCommandError::invalid_request(
-                    "desktop CLI request requires a string language",
-                )
-            })
-            .and_then(|language| {
-                LanguageId::parse(language).ok_or_else(|| {
-                    DesktopTauriCommandError::invalid_request(format!(
-                        "invalid desktop language '{language}'"
-                    ))
-                })
-            })?;
-        let argument_values = object
-            .get("arguments")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                DesktopTauriCommandError::invalid_request(
-                    "desktop CLI request requires a string arguments array",
-                )
-            })?;
-        if argument_values.len() < 2 || argument_values.len() > DESKTOP_CLI_ARGUMENT_TOKEN_LIMIT {
-            return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop CLI arguments must contain between 2 and {DESKTOP_CLI_ARGUMENT_TOKEN_LIMIT} tokens"
-            )));
-        }
-        let mut arguments = Vec::with_capacity(argument_values.len());
-        let mut argument_bytes = 0usize;
-        for value in argument_values {
-            let argument = value.as_str().ok_or_else(|| {
-                DesktopTauriCommandError::invalid_request(
-                    "desktop CLI arguments must contain only strings",
-                )
-            })?;
-            if argument.contains('\0') || argument.len() > DESKTOP_CLI_SINGLE_ARGUMENT_BYTES_LIMIT {
-                return Err(DesktopTauriCommandError::invalid_request(
-                    "desktop CLI argument is empty-safe text but exceeds its size limit or contains NUL",
-                ));
-            }
-            argument_bytes = argument_bytes.checked_add(argument.len()).ok_or_else(|| {
-                DesktopTauriCommandError::invalid_request(
-                    "desktop CLI argument byte count overflowed",
-                )
-            })?;
-            arguments.push(argument.to_owned());
-        }
-        if argument_bytes > DESKTOP_CLI_ARGUMENT_BYTES_LIMIT {
-            return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop CLI arguments exceed {DESKTOP_CLI_ARGUMENT_BYTES_LIMIT} bytes"
-            )));
-        }
-        if arguments.first().map(String::as_str) != Some("clearra") {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop CLI arguments must begin with the canonical 'clearra' token",
-            ));
-        }
-        let root = arguments.get(1).map(String::as_str).unwrap_or_default();
-        if !matches!(
-            root,
-            "pc" | "failed-queue"
-                | "build-probability"
-                | "build"
-                | "finesse"
-                | "setup-finder"
-                | "setup"
-                | "damage"
-                | "spin-finder"
-                | "ren"
-                | "spin-structure"
-                | "utility"
-        ) {
-            return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop GUI does not expose CLI command root '{root}'"
-            )));
-        }
-        if root == "pc"
-            && matches!(
-                arguments.get(2).map(String::as_str),
-                Some("saves" | "best-save")
-            )
-        {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop GUI does not expose pc saves or pc best-save",
-            ));
-        }
-
-        let parsed = CliCommandParser::parse_tokens(&arguments).map_err(|error| {
-            DesktopTauriCommandError::invalid_request(format!(
-                "invalid canonical desktop CLI arguments: {error}"
-            ))
-        })?;
-        parsed
-            .to_app_request()
-            .map(|request| request.with_language(language))
-            .map_err(|error| {
-                DesktopTauriCommandError::validation(format!(
-                    "desktop CLI request failed typed lowering: {error}"
                 ))
             })
     }
@@ -7496,6 +7369,7 @@ mod tests {
         .expect("closed canonical CLI argv envelope");
         let direct = CliCommandParser::parse_tokens(&arguments)
             .expect("shared CLI parser")
+            .without_candidate_digest()
             .to_app_request()
             .expect("shared typed lowering")
             .with_language(LanguageId::Ko);

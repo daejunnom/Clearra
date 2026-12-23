@@ -1077,6 +1077,8 @@ mod run {
             }
         });
         let mut process_configuration = json!({
+            "CLEARRA_AB_PRODUCT_OUTPUT": std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").ok(),
+            "CLEARRA_AB_FULL_GEOMETRY": std::env::var("CLEARRA_AB_FULL_GEOMETRY").ok(),
             "CLEARRA_STANDARD_BAG_MEMO": std::env::var("CLEARRA_STANDARD_BAG_MEMO").ok(),
             "CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT": std::env::var("CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT").ok(),
             "CLEARRA_REACHABILITY_VISITED_FIRST": reachability_visited_first_mode,
@@ -1737,7 +1739,14 @@ mod run {
                     .into(),
             );
         }
-        Ok(problem.with_output_policy(SearchOutputPolicy::Summary))
+        let problem = problem.with_output_policy(SearchOutputPolicy::Summary);
+        Ok(
+            if std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").as_deref() == Ok("1") {
+                problem.without_candidate_digest()
+            } else {
+                problem
+            },
+        )
     }
 
     fn compile_problem(

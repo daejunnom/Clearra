@@ -42,10 +42,35 @@ pub(super) struct ParallelBranchTask {
 }
 
 pub(super) struct ParallelBranchQueue {
-    tasks: Mutex<VecDeque<ParallelBranchTask>>,
+    tasks: Mutex<BranchSource>,
+    streaming: bool,
     state: AtomicU8,
     #[cfg(test)]
     lock_attempts: AtomicUsize,
+}
+
+struct BranchSource {
+    ready: VecDeque<ParallelBranchTask>,
+    producer: Option<Box<GeometrySearch>>,
+    dispatched: usize,
+    peak_family_bytes: usize,
+    live: Vec<LiveBatch>,
+    summary: Option<Box<BranchSearchOutcome>>,
+}
+
+// Keep completion evidence only for batches that still have work in flight.
+// A slow branch can overlap newer snapshots, but each such snapshot must
+// own at least one worker or be the single batch currently being dispatched.
+struct LiveBatch {
+    first: usize,
+    pending: Vec<bool>,
+    bytes: usize,
+}
+
+pub(super) struct DispatchTotals {
+    pub count: usize,
+    pub peak_family_bytes: usize,
+    pub summary: Option<Box<BranchSearchOutcome>>,
 }
 
 #[repr(u8)]
@@ -56,47 +81,179 @@ enum BranchQueueState {
 }
 
 impl ParallelBranchQueue {
-    pub fn new(mut tasks: Vec<ParallelBranchTask>) -> Self {
+    fn sort(tasks: &mut [ParallelBranchTask]) {
         tasks.sort_unstable_by(|left, right| {
             right
                 .priority
                 .cmp(&left.priority)
                 .then_with(|| left.canonical_index.cmp(&right.canonical_index))
         });
-        let state = if tasks.is_empty() {
+    }
+
+    #[cfg(test)]
+    fn new(tasks: Vec<ParallelBranchTask>) -> Self {
+        Self::from_plan(tasks, None, 0)
+    }
+
+    pub fn from_plan(
+        mut tasks: Vec<ParallelBranchTask>,
+        producer: Option<Box<GeometrySearch>>,
+        shared_family_bytes: usize,
+    ) -> Self {
+        Self::sort(&mut tasks);
+        let streaming = producer.is_some();
+        let state = if tasks.is_empty() && !streaming {
             BranchQueueState::Exhausted
         } else {
             BranchQueueState::Available
         };
         Self {
-            tasks: Mutex::new(tasks.into()),
+            tasks: Mutex::new(BranchSource {
+                dispatched: tasks.len(),
+                ready: tasks.into(),
+                producer,
+                peak_family_bytes: shared_family_bytes,
+                live: Vec::new(),
+                summary: None,
+            }),
+            streaming,
             state: AtomicU8::new(state as u8),
             #[cfg(test)]
             lock_attempts: AtomicUsize::new(0),
         }
     }
 
-    pub fn pop(&self) -> Result<Option<ParallelBranchTask>, WasmExactSearchError> {
-        // This queue only hands out pre-partitioned branches; workers do not
-        // enqueue into it. Once exhausted, there is no work to steal later.
+    fn record_completed(
+        &self,
+        mut branch: BranchSearchOutcome,
+    ) -> Result<(), WasmExactSearchError> {
+        let mut source = self.tasks.lock().map_err(|_| {
+            WasmExactSearchError::InvalidProblem("wasm_parallel_branch_queue_poisoned")
+        })?;
+        if !matches!(branch.candidate_digest, CandidateDigestEvidence::Disabled)
+            || !branch.failed_queue_rows.is_empty()
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "geometry_stream_ordered_evidence",
+            ));
+        }
+        let index = branch.canonical_index;
+        let missing =
+            || WasmExactSearchError::InvalidProblem("wasm_parallel_branch_result_incomplete");
+        let position = source
+            .live
+            .iter()
+            .position(|batch| {
+                index
+                    .checked_sub(batch.first)
+                    .is_some_and(|offset| batch.pending.get(offset) == Some(&true))
+            })
+            .ok_or_else(missing)?;
+        let batch = &mut source.live[position];
+        batch.pending[index - batch.first] = false;
+        if !batch.pending.contains(&true) {
+            source.live.swap_remove(position);
+        }
+        if let Some(summary) = source.summary.as_mut() {
+            summary.candidate_count = summary
+                .candidate_count
+                .checked_add(branch.candidate_count)
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "geometry_stream_count_overflow",
+                ))?;
+            summary.geometry.add_parallel_branch(&branch.geometry);
+            summary.truncated_reason = summary.truncated_reason.or(branch.truncated_reason);
+        } else {
+            // Only order-independent totals are reduced here. Workers retain
+            // representative ranks and all solution/coverage evidence.
+            branch.canonical_index = 0;
+            source.summary = Some(Box::new(branch));
+        }
+        Ok(())
+    }
+
+    pub fn dispatch_totals(&self) -> Result<DispatchTotals, WasmExactSearchError> {
+        let mut source = self.tasks.lock().map_err(|_| {
+            WasmExactSearchError::InvalidProblem("wasm_parallel_branch_queue_poisoned")
+        })?;
+        if source.producer.is_some()
+            || !source.ready.is_empty()
+            || !source.live.is_empty()
+            || (self.streaming && source.summary.is_none())
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_parallel_branch_result_incomplete",
+            ));
+        }
+        Ok(DispatchTotals {
+            count: if self.streaming { 1 } else { source.dispatched },
+            peak_family_bytes: source.peak_family_bytes,
+            summary: source.summary.take(),
+        })
+    }
+
+    #[cfg(test)]
+    fn pop(&self) -> Result<Option<ParallelBranchTask>, WasmExactSearchError> {
+        self.claim(|_| unreachable!())
+    }
+
+    fn claim(
+        &self,
+        refill: impl FnOnce(
+            &mut GeometrySearch,
+        )
+            -> Result<super::geometry::ParallelGeometryPlan, WasmExactSearchError>,
+    ) -> Result<Option<ParallelBranchTask>, WasmExactSearchError> {
         if self.state.load(Ordering::Acquire) != BranchQueueState::Available as u8 {
             return Ok(None);
         }
         #[cfg(test)]
         self.lock_attempts.fetch_add(1, Ordering::Relaxed);
-        let mut tasks = self.tasks.lock().map_err(|_| {
+        let mut source = self.tasks.lock().map_err(|_| {
             self.abort();
             WasmExactSearchError::InvalidProblem("wasm_parallel_branch_queue_poisoned")
         })?;
-        let Some(task) = tasks.pop_front() else {
-            // This worker can have observed Available before another worker
-            // claimed the last branch under the same lock.
+        if self.is_aborted() {
             return Ok(None);
-        };
-        if tasks.is_empty() {
+        }
+        // The empty-list claimant compiles one batch while its peers verify
+        // already claimed subtrees. No second compiler, queue growth or new
+        // thread. Canonical indices depend on DFS order, never completion order.
+        if source.ready.is_empty() {
+            if let Some(producer) = source.producer.as_mut() {
+                let plan = refill(producer).inspect_err(|_| self.abort())?;
+                if !producer.has_pending_compiler() {
+                    source.producer = None;
+                }
+                let start = source.dispatched;
+                source.live.push(LiveBatch {
+                    first: start,
+                    pending: vec![true; plan.searches.len()],
+                    bytes: plan.shared_family_bytes,
+                });
+                let live_bytes = source
+                    .live
+                    .iter()
+                    .fold(0usize, |bytes, batch| bytes.saturating_add(batch.bytes));
+                source.peak_family_bytes = source.peak_family_bytes.max(live_bytes);
+                source.dispatched = start.checked_add(plan.searches.len()).ok_or(
+                    WasmExactSearchError::InvalidProblem("geometry_stream_branch_overflow"),
+                )?;
+                for (index, search) in plan.searches.into_iter().enumerate() {
+                    source.ready.push_back(ParallelBranchTask {
+                        canonical_index: start + index,
+                        priority: search.parallel_priority(),
+                        search,
+                    });
+                }
+                Self::sort(source.ready.make_contiguous());
+            }
+        }
+        let task = source.ready.pop_front();
+        if source.ready.is_empty() && source.producer.is_none() {
             self.mark_exhausted();
         }
-        Ok(Some(task))
+        Ok(task)
     }
 
     fn mark_exhausted(&self) {
@@ -697,7 +854,9 @@ fn run_branch_worker_inner(
     if let Some((probe, worker)) = memory_probe {
         probe.worker(worker, Default::default(), false);
     }
-    while let Some(task) = queue.pop()? {
+    while let Some(task) = queue
+        .claim(|producer| producer.next_parallel_batch(catalog, control, control.parallelism()))?
+    {
         if control.is_cancelled() {
             queue.abort();
             return Err(WasmExactSearchError::Cancelled);
@@ -719,10 +878,14 @@ fn run_branch_worker_inner(
             memory_probe.map(|(probe, worker)| (probe, worker, branch_storage_bytes(&outcomes))),
         )?;
         worker_candidate_count = worker_candidate_count.saturating_add(candidate_count);
-        outcomes.try_reserve(1).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_parallel_branch_result_unavailable")
-        })?;
-        outcomes.push(outcome);
+        if queue.streaming {
+            queue.record_completed(outcome)?;
+        } else {
+            outcomes.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_parallel_branch_result_unavailable")
+            })?;
+            outcomes.push(outcome);
+        }
         #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
         if let Some((probe, worker)) = memory_probe {
             probe.worker(
@@ -861,6 +1024,21 @@ fn worker_storage(
     }
 }
 
+// A cancelled branch may already have finished many BuildUp evaluations.
+// Count only successful verifier returns, including the unfinished branch.
+struct VerificationProgress {
+    span: Option<SearchStageSpan>,
+    verified: u64,
+}
+
+impl Drop for VerificationProgress {
+    fn drop(&mut self) {
+        if let Some(span) = self.span.take() {
+            span.finish(self.verified);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_branch(
     problem: &SearchProblem,
@@ -883,8 +1061,14 @@ fn run_branch(
     )>,
 ) -> Result<(BranchSearchOutcome, usize), WasmExactSearchError> {
     let mut search = task.search;
+    let mut progress = VerificationProgress {
+        span: queue
+            .streaming
+            .then(|| SearchStageSpan::begin(ExecutorSearchStage::WasmParallelStreamVerify)),
+        verified: 0,
+    };
     let mut candidate_digest = CandidateDigestEvidence::new(
-        problem.output_policy().retains_candidate_digest(),
+        problem.retains_candidate_digest(),
         super::uses_order_independent_pc_candidate_digest(problem),
     );
     let mut local_ordinal = 0usize;
@@ -952,7 +1136,7 @@ fn run_branch(
                 if !problem.allows_solution_identity(&candidate.identity) {
                     continue;
                 }
-                if problem.output_policy().retains_candidate_digest() {
+                if problem.retains_candidate_digest() {
                     candidate_digest.observe(candidate.identity.bucket_hash())?;
                 }
                 if problem.objective().kind() == ObjectiveKind::Tiling {
@@ -1012,6 +1196,7 @@ fn run_branch(
                     profile_sample_scale(local_ordinal.saturating_add(1)),
                     control,
                 )?;
+                progress.verified += 1;
                 let mut solution_coverage = None;
                 #[cfg(any(test, feature = "local-search-ab"))]
                 if let Some(capture) = solution_coverage_capture {
@@ -1243,6 +1428,49 @@ mod tests {
             priority,
             search: GeometrySearch::placeholder(),
         }
+    }
+
+    #[test]
+    fn stream_reduction_rejects_missing_or_repeated_branches() {
+        let queue = ParallelBranchQueue::from_plan(
+            Vec::new(),
+            Some(Box::new(GeometrySearch::placeholder())),
+            0,
+        );
+        let first = queue
+            .claim(|_| {
+                Ok(super::super::geometry::ParallelGeometryPlan {
+                    targets: std::sync::Arc::from([]),
+                    searches: vec![GeometrySearch::placeholder(), GeometrySearch::placeholder()],
+                    producer: None,
+                    group_pattern_index_bytes: 0,
+                    shared_family_bytes: 123,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        let last = queue.pop().unwrap().unwrap();
+        let outcome = |index| super::BranchSearchOutcome {
+            canonical_index: index,
+            geometry: GeometrySearch::placeholder(),
+            candidate_count: index + 1,
+            candidate_digest: CandidateDigestEvidence::Disabled,
+            failed_queue_rows: Vec::new(),
+            truncated_reason: None,
+        };
+        queue
+            .record_completed(outcome(last.canonical_index))
+            .unwrap();
+        assert!(queue.dispatch_totals().is_err());
+        assert!(queue
+            .record_completed(outcome(last.canonical_index))
+            .is_err());
+        queue
+            .record_completed(outcome(first.canonical_index))
+            .unwrap();
+        let totals = queue.dispatch_totals().unwrap();
+        assert_eq!(totals.peak_family_bytes, 123);
+        assert_eq!(totals.summary.unwrap().candidate_count, 3);
     }
 
     #[test]

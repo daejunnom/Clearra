@@ -165,6 +165,10 @@ fn wasm_command_compiles_to_app_request() {
         AppCommand::Pc(command) => {
             assert_eq!(command.query().target().lines(), 2);
             assert_eq!(command.query().execution_policy().backend().as_str(), "cpu");
+            assert!(!command
+                .query()
+                .execution_policy()
+                .candidate_digest_requested());
         }
         _ => panic!("expected pc command"),
     }
@@ -183,6 +187,10 @@ fn wasm_command_compiles_to_app_request() {
         "wasm-cpu"
     );
     assert!(result.app_response().resource_report().solver_executed());
+    let report = result.search_report().expect("PC search report");
+    assert_eq!(report.packing_candidate_set_digest, "not-calculated");
+    assert!(report.packing_candidate_count > 0);
+    assert!(report.normalized_solution_set_hash.starts_with("cts1:"));
     assert!(result
         .app_response()
         .resource_report()
@@ -226,6 +234,10 @@ fn wasm_command_compiles_to_app_request() {
         .expect("WASM CPU CoreExecutionResult");
     assert!(core_result.solution_found());
     assert_eq!(core_result.field("count_complete"), Some("true"));
+    assert_eq!(
+        core_result.field("packing_candidate_set_digest_calculated"),
+        Some("false")
+    );
 }
 
 #[test]
@@ -1691,6 +1703,7 @@ fn finite_pattern_releases_terminal_hold_for_complete_build_coverage() {
     assert_eq!(report.source_sequence_length, 3);
     assert_eq!(report.covered_pattern_count, 6);
     assert_eq!(report.unique_solution_count, 2);
+    assert_eq!(report.packing_candidate_set_digest, "not-calculated");
     assert_eq!(report.normalized_solution_set_hash, "cts1:2770e9c1ff9a940e");
     assert!(
         (report
@@ -4534,6 +4547,7 @@ fn four_piece_high_work_count_all_uses_distributed_workers_with_serial_parity() 
     let serial_report = serial
         .search_report()
         .expect("four-piece high-work serial CountAll report");
+    assert_eq!(serial_report.packing_candidate_set_digest, "not-calculated");
     let serial_projection = (
         serial_report.packing_candidate_count,
         serial_report.geometry_candidate_family_count.clone(),

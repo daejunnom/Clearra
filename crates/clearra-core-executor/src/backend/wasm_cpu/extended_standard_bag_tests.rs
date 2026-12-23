@@ -492,6 +492,20 @@ fn extended_standard_bag_complete_full_height_build_matches_dense_result() {
     assert!(!field.is_compact());
     let dense = complete_physical_fixture(&problem, field, false);
     let symbolic = complete_physical_fixture(&problem, field, true);
+    let product = complete_physical_fixture(&problem.without_candidate_digest(), field, true);
+    assert_eq!(
+        product.field("packing_candidate_set_digest"),
+        Some("not-calculated")
+    );
+    assert_eq!(
+        product.coverage_pattern_words(),
+        dense.coverage_pattern_words()
+    );
+    assert_eq!(
+        product.normalized_solution_keys(),
+        dense.normalized_solution_keys()
+    );
+    assert_eq!(product.path_steps(), dense.path_steps());
     assert_eq!(symbolic.coverage_pattern_words(), &[0x41]); // Original IO and OI.
     assert_eq!(
         symbolic.coverage_pattern_words(),
@@ -522,6 +536,9 @@ fn extended_standard_bag_complete_full_height_build_matches_dense_result() {
     ] {
         assert!(dense.field(key).is_some(), "reference field {key} exists");
         assert_eq!(symbolic.field(key), dense.field(key), "{key}");
+        if key != "packing_candidate_set_digest" {
+            assert_eq!(product.field(key), dense.field(key), "{key}");
+        }
     }
     assert_eq!(symbolic.bool_field("solution_found"), Some(true));
     assert_eq!(symbolic.bool_field("count_complete"), Some(true));

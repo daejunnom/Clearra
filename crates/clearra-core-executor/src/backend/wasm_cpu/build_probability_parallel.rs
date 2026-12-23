@@ -135,18 +135,8 @@ impl CompactBuildProbabilitySession {
                             .candidate_count
                             .checked_add(1)
                             .ok_or_else(contract_error)?;
-                        self.candidate_digest = super::super::mix_digest(
-                            self.candidate_digest,
-                            candidate.identity.bucket_hash(),
-                        );
-                        if self.aggregation.is_tiling_only() && !self.finesse_requested {
-                            self.buildable_tilings
-                                .try_reserve(1)
-                                .map_err(|_| storage_error())?;
-                            self.buildable_tilings.insert(candidate.identity);
-                        } else {
-                            candidates.push((candidate, ordinal));
-                        }
+                        self.record_candidate_digest(&candidate);
+                        candidates.push((candidate, ordinal));
                     }
                     GeometryAdvance::Complete => {
                         finished = true;

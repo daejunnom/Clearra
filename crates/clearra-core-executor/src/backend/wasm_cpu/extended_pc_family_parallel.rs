@@ -31,7 +31,29 @@ use super::{
 
 struct DigestSegment {
     first_ordinal: u128,
+    // Ordinals bind witnesses and prove range coverage even without FNV pages.
+    count: usize,
     values: OrderedCandidateDigest,
+}
+
+impl DigestSegment {
+    fn record(&mut self, digest: Option<u64>) -> Result<(), WasmExactSearchError> {
+        if let Some(value) = digest {
+            self.values
+                .push_reserved(value)
+                .map_err(|_| contract_error())?;
+        }
+        self.count = self.count.checked_add(1).ok_or_else(projection_error)?;
+        Ok(())
+    }
+
+    fn checked_count(&self, retain_digest: bool) -> Result<u128, WasmExactSearchError> {
+        let expected_values = if retain_digest { self.count } else { 0 };
+        if self.values.len() != expected_values {
+            return Err(contract_error());
+        }
+        Ok(self.count as u128)
+    }
 }
 
 struct WorkerResult {
@@ -139,8 +161,10 @@ impl WorkerResult {
     fn checked_auxiliary_retained_bytes<const RETAIN_ROWS: bool>(&self) -> Option<u128> {
         let mut bytes =
             (self.digests.capacity() as u128).checked_mul(size_of::<DigestSegment>() as u128)?;
-        for segment in &self.digests {
-            bytes = bytes.checked_add(segment.values.checked_retained_bytes()? as u128)?;
+        if self.engine.problem.candidate_digest_requested() {
+            for segment in &self.digests {
+                bytes = bytes.checked_add(segment.values.checked_retained_bytes()? as u128)?;
+            }
         }
         if RETAIN_ROWS {
             bytes = bytes.checked_add(self.bounded_rows.as_ref()?.retained)?;
@@ -245,6 +269,7 @@ impl WorkerResult {
             .map_err(|_| storage_error())?;
         self.digests.push(DigestSegment {
             first_ordinal: branch.first_ordinal,
+            count: 0,
             values: OrderedCandidateDigest::default(),
         });
         Ok(self.digests.len() - 1)
@@ -275,15 +300,20 @@ impl WorkerResult {
         };
         let ordinal = branch
             .first_ordinal
-            .checked_add(self.digests[digest_index].values.len() as u128)
+            .checked_add(self.digests[digest_index].count as u128)
             .and_then(|ordinal| u64::try_from(ordinal).ok())
             .ok_or_else(projection_error)?;
-        // Cooperative row transfer still needs its exact lookup probe.
-        let discard = !RETAIN_ROWS && self.engine.digest_only(&candidate);
-        let values = &mut self.digests[digest_index].values;
-        let growth = values
-            .checked_next_growth_bytes()
-            .ok_or_else(projection_error)?;
+        // A stalled candidate cannot produce a row in either mode.
+        let discard = self.engine.can_discard_candidate(&candidate);
+        let retain_digest = self.engine.problem.candidate_digest_requested();
+        let growth = if retain_digest {
+            self.digests[digest_index]
+                .values
+                .checked_next_growth_bytes()
+                .ok_or_else(projection_error)?
+        } else {
+            0
+        };
         let stack = branch.private_retained_bytes();
         // A rejected leaf that fits in the charged stack and page has no
         // allocation and changes no owner credit. Avoid two request-wide
@@ -305,7 +335,12 @@ impl WorkerResult {
                 .ok_or_else(contract_error)?
                 .ensure(peak)
                 .map_err(WasmExactSearchError::resource_admission)?;
-            values.try_reserve_next().map_err(|_| storage_error())?;
+            if growth != 0 {
+                self.digests[digest_index]
+                    .values
+                    .try_reserve_next()
+                    .map_err(|_| storage_error())?;
+            }
         }
         if discard {
             let verify = SearchStageSpan::begin_scaled(
@@ -313,11 +348,11 @@ impl WorkerResult {
                 scale,
             );
             let digest = self.engine.record_discarded(candidate, control)?;
-            values.push_reserved(digest).map_err(|_| contract_error())?;
+            self.digests[digest_index].record(digest)?;
             verify.finish(0);
             if growth != 0 || stack != before_stack {
                 let retained = self
-                    .checked_retained_bytes::<false>()
+                    .checked_retained_bytes::<RETAIN_ROWS>()
                     .and_then(|bytes| bytes.checked_add(stack as u128))
                     .ok_or_else(projection_error)?;
                 self.memory_owner()?
@@ -327,7 +362,7 @@ impl WorkerResult {
             }
             // Preserve the per-candidate heartbeat for observers that may
             // request cancellation even during a long run of rejections.
-            if control.progress_sink.is_some() {
+            if !RETAIN_ROWS && control.progress_sink.is_some() {
                 control.report_progress("buildup", progress.load(Ordering::Relaxed) as u64, None);
             }
             return Ok(true);
@@ -373,10 +408,7 @@ impl WorkerResult {
                 .and_then(|bytes| bytes.checked_add(branch.private_retained_bytes() as u128))
                 .ok_or_else(projection_error)?;
         }
-        self.digests[digest_index]
-            .values
-            .push_reserved(digest)
-            .map_err(|_| contract_error())?;
+        self.digests[digest_index].record(digest)?;
         self.engine.ensure_memory_bound(0)?;
         let retained = self
             .checked_retained_bytes::<RETAIN_ROWS>()
@@ -668,6 +700,7 @@ impl ExtendedBuildProbabilitySession {
         segments.sort_unstable_by_key(|segment| segment.first_ordinal);
         let mut ordinal = 0_u128;
         self.candidate_digest = 0;
+        let retain_digest = self.problem.candidate_digest_requested();
         for segment in segments {
             if segment.first_ordinal != ordinal {
                 return Err(contract_error());
@@ -676,7 +709,7 @@ impl ExtendedBuildProbabilitySession {
                 self.candidate_digest = mix_digest(self.candidate_digest, *value);
             }
             ordinal = ordinal
-                .checked_add(segment.values.len() as u128)
+                .checked_add(segment.checked_count(retain_digest)?)
                 .ok_or_else(projection_error)?;
         }
         if ordinal != plan.candidate_count {
@@ -2090,7 +2123,8 @@ pub(in crate::backend::wasm_cpu) mod cooperative {
                         .binary_search_by_key(&segment.first_ordinal, |range| range.first)
                         .map_err(|_| contract_error())?;
                     let range = &mut self.ranges[index];
-                    let n = segment.values.len() as u128;
+                    let n =
+                        segment.checked_count(self.root.problem.candidate_digest_requested())?;
                     if range.returned.is_some() || range.count != n {
                         return Err(contract_error());
                     }
@@ -2182,6 +2216,17 @@ pub(in crate::backend::wasm_cpu) mod cooperative {
                         .ok_or_else(projection_error)?;
                     self.fold_offset += 1;
                 } else {
+                    if !self.root.problem.candidate_digest_requested() {
+                        // Binding checked the complete range. With no page to
+                        // consume, advance over that range in one owner step.
+                        if range.first != self.folded_candidates {
+                            return Err(contract_error());
+                        }
+                        self.folded_candidates = range
+                            .first
+                            .checked_add(range.count)
+                            .ok_or_else(projection_error)?;
+                    }
                     drop(range.returned.take());
                     self.fold_range += 1;
                     self.fold_offset = 0;

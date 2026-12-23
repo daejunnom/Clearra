@@ -138,17 +138,7 @@ impl WasmExactSearchSession {
                             .packing_candidate_count
                             .checked_add(1)
                             .ok_or_else(contract_error)?;
-                        self.packing_candidate_digest = if self.order_independent_candidate_digest {
-                            mix_order_independent_candidate_digest(
-                                self.packing_candidate_digest,
-                                candidate.identity.bucket_hash(),
-                            )
-                        } else {
-                            mix_digest(
-                                self.packing_candidate_digest,
-                                candidate.identity.bucket_hash(),
-                            )
-                        };
+                        self.record_candidate_digest(&candidate.identity);
                         if candidate.physical_prefix_impossible() {
                             self.realization_feasibility_rejected_candidates += 1;
                         } else {
@@ -304,7 +294,7 @@ impl WasmExactSearchSession {
                     .ok_or_else(contract_error)?;
                 let (candidate, ordinal) = candidates[index];
                 if let Some(advance) =
-                    self.apply_verified_candidate(candidate, ordinal, result, 0)?
+                    self.apply_verified_candidate(candidate, ordinal, result, 0, None)?
                 {
                     return match advance {
                         ExactSearchAdvance::Completed(result) => Ok(result),

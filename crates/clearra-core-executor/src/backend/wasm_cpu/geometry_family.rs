@@ -183,6 +183,29 @@ impl GeometrySolutionFamily {
         }
     }
 
+    /// Publish immutable nodes only. The compiler keeps the interning index,
+    /// residual memo and all mutable capacity private.
+    #[cfg(feature = "parallel")]
+    pub fn traversal_snapshot(&self) -> Option<Self> {
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(self.chunks.len()).ok()?;
+        for source in &self.chunks {
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(source.len()).ok()?;
+            chunk.extend_from_slice(source);
+            chunks.push(chunk);
+        }
+        Some(Self {
+            chunks,
+            node_count: self.node_count,
+            intern_slots: Vec::new(),
+            intern_count: 0,
+            interning_disabled: true,
+            retained_limit_bytes: None,
+            refused_retained_bytes: None,
+        })
+    }
+
     pub fn checkpoint(&self) -> FamilyCheckpoint {
         FamilyCheckpoint {
             node_count: self.node_count,

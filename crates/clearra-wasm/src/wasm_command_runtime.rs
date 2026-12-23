@@ -1232,7 +1232,7 @@ impl WasmSearchReport {
                 .to_owned(),
             packing_candidate_set_digest: result
                 .field("packing_candidate_set_digest")
-                .unwrap_or("0000000000000000")
+                .unwrap_or("not-calculated")
                 .to_owned(),
             packing_candidate_keys: if solution_set_materialized {
                 result.packing_candidate_keys().to_vec()
@@ -3364,7 +3364,7 @@ fn try_build_search_report(
         packing_candidate_set_digest: try_owned_string(
             result
                 .field("packing_candidate_set_digest")
-                .unwrap_or("0000000000000000"),
+                .unwrap_or("not-calculated"),
             ledger,
         )?,
         packing_candidate_keys,
@@ -4048,7 +4048,8 @@ impl WasmCommandRuntime {
             command_text,
             self.host_capabilities.logical_processor_count(),
         )
-        .map_err(WasmCommandRuntimeError::from_cli_command)?;
+        .map_err(WasmCommandRuntimeError::from_cli_command)?
+        .without_candidate_digest();
         #[cfg(test)]
         let request = if self.preserve_build_height_for_test {
             match request.build_probability_input().cloned() {

@@ -67,7 +67,8 @@ test("real runner prepares the complete original P7P4 request at eight declared 
     const runner = new ClearraCommandRunner(configuration(), {
       readOomKillCount: async () => null,
       spawn(file, argv, options) {
-        captured = { file, argv, expectedVcpus: options.env.CLEARRA_EXPECTED_VCPUS };
+        captured = { file, argv, expectedVcpus: options.env.CLEARRA_EXPECTED_VCPUS,
+          skipDigest: options.env.CLEARRA_SKIP_CANDIDATE_DIGEST };
         const child = new EventEmitter();
         child.stdout = new PassThrough(); child.stderr = new PassThrough();
         child.exitCode = null; child.signalCode = null; child.kill = () => true;
@@ -79,6 +80,7 @@ test("real runner prepares the complete original P7P4 request at eight declared 
       deadlineUnixMs: Date.now() + 10000, maxOutputBytes: 4 * 1024 * 1024 });
     assert.deepEqual(captured.argv, prepareClearraArguments(fixture.arguments, workerPolicy));
     assert.equal(captured.expectedVcpus, "8");
+    assert.equal(captured.skipDigest, "1");
     assert.equal(result.failureStage, "execute");
   }
 });

@@ -112,10 +112,22 @@ pub(super) fn execute_if_worthwhile(
     }
 
     let plan_span = SearchStageSpan::begin(ExecutorSearchStage::WasmParallelPlan);
+    // Path requires every raw candidate. It may still use the same immutable
+    // batch handoff because its terminal evidence binds to shared targets.
+    // Keep ordinal windows, failed-queue commitments and ordered diagnostics
+    // on their original routes.
+    let stream = !problem.candidate_digest_requested()
+        && (geometry.physical_prefix_mode() == super::geometry::PhysicalPrefixMode::SkipSubtrees
+            || problem
+                .pc_chance_evidence_policy()
+                .retains_pc_path_v2_evidence());
+    #[cfg(feature = "local-search-ab")]
+    let stream = stream && std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() != Ok("1");
     let (plan, balanced_workers) = match geometry.prepare_parallel(
         &catalog,
         &control,
         requested_workers,
+        stream,
         parallel_worker_count_for_candidates,
     )? {
         ParallelGeometryPreparation::Ready {
@@ -195,7 +207,8 @@ mod tests {
         let control = ExecutionControl::default();
         let run = || WasmCpuSearchBackend::execute_with_control(&problem, &control);
 
-        let baseline = run().expect("native parallel baseline");
+        let baseline = super::super::with_pc_placement_dependency_reference(run)
+            .expect("native parallel baseline");
         assert_eq!(baseline.bool_field("cpu_parallel_execution"), Some(true));
         assert_eq!(baseline.usize_field("workers_used"), Some(2));
         assert_eq!(baseline.usize_field("packing_candidate_count"), Some(2260));
@@ -229,7 +242,8 @@ mod tests {
         assert_eq!(strict.usize_field("coverage_pattern_count"), Some(5040));
         assert_eq!(strict.usize_field("covered_pattern_count"), Some(5040));
 
-        let warm_reference = run().expect("concrete scope restored");
+        let warm_reference = super::super::with_pc_placement_dependency_reference(run)
+            .expect("concrete scope restored");
         assert_eq!(
             warm_reference.solution_coverages(),
             baseline.solution_coverages()
@@ -284,7 +298,8 @@ mod tests {
             );
             (result, rows)
         };
-        let (reference_capture, reference_rows) = capture_arm();
+        let (reference_capture, reference_rows) =
+            super::super::with_pc_placement_dependency_reference(capture_arm);
         let reference_capture = reference_capture.expect("ordinary no-replay capture");
         let ((strict_capture, strict_rows), capture_report) =
             with_strict_parallel_prefix_experiment(capture_arm);
@@ -457,7 +472,11 @@ fn execute_plan(
     let initialize_span = SearchStageSpan::begin(ExecutorSearchStage::WasmParallelInitialize);
     let _ = cpu_warmup_requested;
     let control = control.with_parallelism_if_unbound(requested_workers);
-    let workers_used = control.parallelism().min(plan.searches.len()).max(1);
+    let workers_used = if plan.producer.is_some() {
+        control.parallelism()
+    } else {
+        control.parallelism().min(plan.searches.len()).max(1)
+    };
     let pattern_count = problem
         .piece_source()
         .materialized_universe()
@@ -513,7 +532,11 @@ fn execute_plan(
         catalog,
         targets: plan.targets,
         control,
-        queue: ParallelBranchQueue::new(branch_tasks(plan.searches)),
+        queue: ParallelBranchQueue::from_plan(
+            branch_tasks(plan.searches),
+            plan.producer,
+            plan.shared_family_bytes,
+        ),
         coverage,
         request: shared_request,
     });
@@ -540,6 +563,8 @@ fn execute_plan(
     // Capture request TLS on the submitting thread. Pool threads have no
     // active profile until this token installs the request's accumulator.
     let worker_profile = WorkerSearchProfile::capture();
+    #[cfg(test)]
+    let reference = super::PC_PLACEMENT_DEPENDENCY_REFERENCE.get();
     clearra_core_domain::parallel_work::try_for_each_chunk(
         &inputs.control,
         workers_used,
@@ -550,11 +575,18 @@ fn execute_plan(
                 let profile = worker_profile.clone();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     profile.measure(|| {
-                        run_branch_worker(
-                            &inputs,
-                            #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
-                            memory_probe.as_deref().map(|probe| (probe, _worker_index)),
-                        )
+                        let run = || {
+                            run_branch_worker(
+                                &inputs,
+                                #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
+                                memory_probe.as_deref().map(|probe| (probe, _worker_index)),
+                            )
+                        };
+                        #[cfg(test)]
+                        if reference {
+                            return super::with_pc_placement_dependency_reference(run);
+                        }
+                        run()
                     })
                 }))
                 .map_err(|_| WasmExactSearchError::InvalidProblem("wasm_parallel_worker_panicked"))
@@ -597,6 +629,7 @@ fn execute_plan(
     if let Some(probe) = &memory_probe {
         probe.coordinator(CoordinatorStorage::Merging);
     }
+    let dispatch = inputs.queue.dispatch_totals()?;
     let mut outcome = merge_results(
         &inputs.problem,
         &inputs.catalog,
@@ -606,9 +639,8 @@ fn execute_plan(
         &inputs.request,
         worker_results,
         plan.group_pattern_index_bytes,
-        plan.shared_family_bytes,
+        dispatch,
         workers_used,
-        branch_count,
     )?;
     #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
     if let Some(request) = &inputs.request.strict_prefix {
@@ -667,9 +699,8 @@ fn merge_results(
     shared_request: &SharedWorkerRequest,
     worker_results: Vec<ParallelWorkerResult>,
     group_pattern_index_bytes: usize,
-    shared_family_bytes: usize,
+    dispatch: super::parallel_worker::DispatchTotals,
     workers_used: usize,
-    expected_branch_count: usize,
 ) -> Result<ParallelSearchOutcome, WasmExactSearchError> {
     let active_workers = worker_results
         .iter()
@@ -687,6 +718,9 @@ fn merge_results(
         .max()
         .unwrap_or(0);
     let mut branch_outcomes = Vec::new();
+    if let Some(summary) = dispatch.summary {
+        branch_outcomes.push(*summary);
+    }
     let mut merged = WorkerAggregate {
         count_complete: true,
         ..WorkerAggregate::default()
@@ -696,7 +730,7 @@ fn merge_results(
         merged.merge(worker.aggregate)?;
     }
     branch_outcomes.sort_unstable_by_key(|branch| branch.canonical_index);
-    if branch_outcomes.len() != expected_branch_count
+    if branch_outcomes.len() != dispatch.count
         || branch_outcomes
             .iter()
             .enumerate()
@@ -747,7 +781,7 @@ fn merge_results(
     let mut geometry = GeometrySearch::from_parallel_searches(
         &searches,
         group_pattern_index_bytes,
-        shared_family_bytes,
+        dispatch.peak_family_bytes,
     );
     if problem
         .pc_chance_evidence_policy()

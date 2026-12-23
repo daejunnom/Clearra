@@ -1176,7 +1176,7 @@ impl ExtendedBuildProbabilitySession {
                 ExtendedGeometryAdvance::Pending => work += 1,
                 ExtendedGeometryAdvance::Candidate(candidate) => {
                     let ordinal = self.geometry.candidate_count().saturating_sub(1) as u64;
-                    if self.digest_only(&candidate) {
+                    if self.can_discard_candidate(&candidate) {
                         self.record_discarded(candidate, control)?;
                     } else {
                         self.process_candidate(candidate, Some(ordinal), None, control)?;
@@ -1196,9 +1196,22 @@ impl ExtendedBuildProbabilitySession {
         Ok(BuildProbabilityAdvance::Pending)
     }
 
+    // Extended PC and Build historically report a digest for every output
+    // policy. Only an explicit opt-out suppresses this diagnostic.
+    fn candidate_digest_field(&self) -> String {
+        if self.problem.candidate_digest_requested() {
+            format!("{:016x}", self.candidate_digest)
+        } else {
+            "not-calculated".to_owned()
+        }
+    }
+
     // No physical graph or solution row can be emitted for a stalled
     // prefix. Raw tilings and full-draw validation still need the verifier.
-    fn digest_only(&self, candidate: &super::extended_geometry::ExtendedGeometryCandidate) -> bool {
+    fn can_discard_candidate(
+        &self,
+        candidate: &super::extended_geometry::ExtendedGeometryCandidate,
+    ) -> bool {
         if candidate.dependency_stall != Some(true)
             || self.aggregation.is_tiling_only()
             || self.full_draw_required_piece_counts.is_some()
@@ -1219,18 +1232,23 @@ impl ExtendedBuildProbabilitySession {
         &mut self,
         candidate: super::extended_geometry::ExtendedGeometryCandidate,
         control: &ExecutionControl,
-    ) -> Result<u64, WasmExactSearchError> {
+    ) -> Result<Option<u64>, WasmExactSearchError> {
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
-        let digest = ExtendedTilingKey::discarded_digest(&self.catalog, candidate);
+        let digest = self
+            .problem
+            .candidate_digest_requested()
+            .then(|| ExtendedTilingKey::discarded_digest(&self.catalog, candidate));
         self.record_identity(digest);
         Ok(digest)
     }
 
-    fn record_identity(&mut self, digest: u64) {
+    fn record_identity(&mut self, digest: Option<u64>) {
         self.processed_candidate_count = self.processed_candidate_count.saturating_add(1);
-        self.candidate_digest = mix_digest(self.candidate_digest, digest);
+        if let Some(digest) = digest {
+            self.candidate_digest = mix_digest(self.candidate_digest, digest);
+        }
     }
 
     fn process_candidate(
@@ -1239,7 +1257,7 @@ impl ExtendedBuildProbabilitySession {
         external_ordinal: Option<u64>,
         row_probe: Option<&ExtendedTilingKey>,
         control: &ExecutionControl,
-    ) -> Result<u64, WasmExactSearchError> {
+    ) -> Result<Option<u64>, WasmExactSearchError> {
         // Candidate identities and their optional score/spin string clones
         // coexist with the graph builder. Keep their bounded credit present
         // until the complete candidate has transferred or dropped them.
@@ -1263,7 +1281,10 @@ impl ExtendedBuildProbabilitySession {
             Some(key) => Cow::Borrowed(key),
             None => Cow::Owned(ExtendedTilingKey::from_candidate(&self.catalog, &candidate)),
         };
-        let digest = tiling.digest();
+        let digest = self
+            .problem
+            .candidate_digest_requested()
+            .then(|| tiling.digest());
         let result = self.process_candidate_with_identity_credit(
             candidate,
             external_ordinal,
@@ -1280,7 +1301,7 @@ impl ExtendedBuildProbabilitySession {
         candidate: super::extended_geometry::ExtendedGeometryCandidate,
         external_ordinal: Option<u64>,
         tiling: Cow<'_, ExtendedTilingKey>,
-        tiling_digest: u64,
+        tiling_digest: Option<u64>,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
         self.record_identity(tiling_digest);
@@ -1361,7 +1382,9 @@ impl ExtendedBuildProbabilitySession {
         .then(|| tiling.canonical_key(self.catalog.initial_board(), self.field.height()));
         let spin_candidate = execution_evidence_requested.then(|| {
             (
-                tiling_digest,
+                // Scoring and replay graphs still require a concrete ID even
+                // when the aggregate raw candidate diagnostic is omitted.
+                tiling_digest.unwrap_or_else(|| tiling.digest()),
                 candidate_key
                     .as_ref()
                     .expect("requested execution evidence has a candidate key")
@@ -2000,6 +2023,8 @@ impl ExtendedBuildProbabilitySession {
                     &mut memory_guard,
                 )?;
                 let ordinal = self.geometry.candidate_count().saturating_sub(1) as u64;
+                // The producer always binds its distributed completion
+                // summary, independently of the public diagnostic.
                 let tiling = ExtendedTilingKey::from_candidate(&self.catalog, &candidate);
                 self.candidate_digest = mix_digest(self.candidate_digest, tiling.digest());
                 Ok(WasmCandidateProducerAdvance::Candidate(
@@ -3519,7 +3544,7 @@ impl ExtendedBuildProbabilitySession {
             ),
             field(
                 "packing_candidate_set_digest",
-                format!("{:016x}", self.candidate_digest),
+                self.candidate_digest_field(),
             ),
             field("unique_solution_count", normalized_keys.len()),
             field(
@@ -4226,10 +4251,7 @@ impl ExtendedBuildProbabilitySession {
                     || !policy_requested && probability_complete && count_complete,
             ),
             field("packing_candidate_count", self.geometry.candidate_count()),
-            field(
-                "packing_candidate_digest",
-                format!("{:016x}", self.candidate_digest),
-            ),
+            field("packing_candidate_digest", self.candidate_digest_field()),
             field("searched_geometry_nodes", self.geometry.expanded_nodes()),
             field("searched_build_nodes", self.searched_build_nodes),
             field(
@@ -6033,7 +6055,7 @@ mod tests {
                         let digest = session
                             .process_candidate(candidate, Some(ordinal), row_probe, &control)
                             .unwrap();
-                        assert_eq!(digest, probe.digest());
+                        assert_eq!(digest, Some(probe.digest()));
                     }
                     ExtendedGeometryAdvance::Complete => return session,
                     ExtendedGeometryAdvance::ResourceIncomplete(reason) => {

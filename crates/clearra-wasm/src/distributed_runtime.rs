@@ -5306,6 +5306,7 @@ pub(crate) mod scoped_compact_pc2 {
             )
             .and_then(|parsed| {
                 parsed
+                    .without_candidate_digest()
                     .with_workers(1)
                     .with_worker_hardware_limit(1)
                     .with_use_all_logical_processors(false)

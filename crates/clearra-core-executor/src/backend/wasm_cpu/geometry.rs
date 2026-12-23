@@ -34,6 +34,9 @@ mod prefix_pruning;
 #[cfg(test)]
 #[path = "geometry_prefix_pruning_tests.rs"]
 pub(super) mod prefix_pruning_tests;
+#[cfg(feature = "parallel")]
+#[path = "geometry_stream.rs"]
+mod stream;
 
 const PHYSICAL_PREFIX_WORK_QUANTUM: usize = 4_096;
 const PREFIX_DEPENDENCY_VERIFIED: u8 = 1;
@@ -1051,6 +1054,9 @@ struct CompileFrame {
     component_entry_end: usize,
     component_scratch_checkpoint: usize,
     domain: DomainPropagation,
+    // A streamed prefix whose completed children were already consumed cannot
+    // supply an exact suffix to another occurrence of this residual.
+    complete_residual: bool,
     union_levels: [u32; UNION_LEVEL_COUNT],
 }
 
@@ -1086,6 +1092,7 @@ impl CompileFrame {
             component_entry_end: 0,
             component_scratch_checkpoint,
             domain: DomainPropagation::empty(),
+            complete_residual: true,
             union_levels: [FAMILY_INVALID; UNION_LEVEL_COUNT],
         }
     }
@@ -1536,7 +1543,7 @@ impl FamilyCompiler {
         let frame = self.stack.pop().expect("geometry compile frame exists");
         self.component_entries
             .truncate(frame.component_scratch_checkpoint);
-        if memoize {
+        if memoize && frame.complete_residual {
             self.residual_memo
                 .insert_after_miss(frame.key, suffix_family);
         }
@@ -3738,6 +3745,7 @@ impl SharedTargetGroups {
 pub(super) struct ParallelGeometryPlan {
     pub targets: Arc<[TargetGroup]>,
     pub searches: Vec<GeometrySearch>,
+    pub producer: Option<Box<GeometrySearch>>,
     pub group_pattern_index_bytes: usize,
     pub shared_family_bytes: usize,
 }
@@ -4731,6 +4739,7 @@ impl GeometrySearch {
         catalog: &GeometryCatalog,
         control: &clearra_core_domain::execution_cancellation::ExecutionControl,
         requested_workers: usize,
+        stream: bool,
         balance_workers: impl FnOnce(u128, usize) -> usize,
     ) -> Result<ParallelGeometryPreparation, WasmExactSearchError> {
         use crate::performance::{ExecutorSearchStage, SearchStageSpan};
@@ -4763,6 +4772,28 @@ impl GeometrySearch {
                     self.publish_parallel_preparation_memory(probe);
                 }
                 diagnostic_ticks = diagnostic_ticks.wrapping_add(1);
+            }
+            if let Some(compiler) = self
+                .compiler
+                .as_ref()
+                .filter(|compiler| stream && !compiler.resource_authoritative)
+            {
+                let targets = Arc::clone(&compiler.targets);
+                if let Some(span) = family_span {
+                    span.finish(0);
+                }
+                // Hand off the single compiler. The first free pool worker
+                // produces the first batch, then participates in verification.
+                return Ok(ParallelGeometryPreparation::Ready {
+                    balanced_workers: requested_workers,
+                    plan: ParallelGeometryPlan {
+                        group_pattern_index_bytes: self.group_pattern_index_bytes,
+                        targets,
+                        searches: Vec::new(),
+                        producer: Some(Box::new(self)),
+                        shared_family_bytes: 0,
+                    },
+                });
             }
             match self.advance_internal(catalog, None, Some(&mut path_counts)) {
                 GeometryAdvance::Pending => {}
@@ -4937,6 +4968,7 @@ impl GeometrySearch {
             });
         }
         Ok(ParallelGeometryPlan {
+            producer: None,
             targets,
             searches,
             group_pattern_index_bytes: self.group_pattern_index_bytes,
@@ -4962,37 +4994,40 @@ impl GeometrySearch {
         geometry.parallel_family_dispatch_bytes = shared_family_bytes;
         geometry.candidate_family_count = Some(0);
         for search in searches {
-            let prefix = search.prefix_summary();
-            geometry.prefix.mode = prefix.mode;
-            geometry.prefix.stats.add(prefix.stats);
-            geometry.prefix.raw_candidates = geometry
-                .prefix
-                .raw_candidates
-                .saturating_add(prefix.raw_candidates);
-            geometry.expanded_nodes = geometry
-                .expanded_nodes
-                .saturating_add(search.expanded_nodes);
-            geometry.peak_frontier = geometry.peak_frontier.max(search.peak_frontier);
-            geometry.domain_pruned_states = geometry
-                .domain_pruned_states
-                .saturating_add(search.domain_pruned_states);
-            geometry.hall_pruned_states = geometry
-                .hall_pruned_states
-                .saturating_add(search.hall_pruned_states);
-            geometry.column_pruned_states = geometry
-                .column_pruned_states
-                .saturating_add(search.column_pruned_states);
-            geometry.component_compositions = geometry
-                .component_compositions
-                .saturating_add(search.component_compositions);
-            geometry.tablebase_pruned_states = geometry
-                .tablebase_pruned_states
-                .saturating_add(search.tablebase_pruned_states);
-            geometry.candidate_family_count = geometry
-                .candidate_family_count
-                .and_then(|total| search.candidate_family_count?.checked_add(total));
+            geometry.add_parallel_branch(search);
         }
         geometry
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(super) fn add_parallel_branch(&mut self, search: &GeometrySearch) {
+        let prefix = search.prefix_summary();
+        self.prefix.mode = prefix.mode;
+        self.prefix.stats.add(prefix.stats);
+        self.prefix.raw_candidates = self
+            .prefix
+            .raw_candidates
+            .saturating_add(prefix.raw_candidates);
+        self.expanded_nodes = self.expanded_nodes.saturating_add(search.expanded_nodes);
+        self.peak_frontier = self.peak_frontier.max(search.peak_frontier);
+        self.domain_pruned_states = self
+            .domain_pruned_states
+            .saturating_add(search.domain_pruned_states);
+        self.hall_pruned_states = self
+            .hall_pruned_states
+            .saturating_add(search.hall_pruned_states);
+        self.column_pruned_states = self
+            .column_pruned_states
+            .saturating_add(search.column_pruned_states);
+        self.component_compositions = self
+            .component_compositions
+            .saturating_add(search.component_compositions);
+        self.tablebase_pruned_states = self
+            .tablebase_pruned_states
+            .saturating_add(search.tablebase_pruned_states);
+        self.candidate_family_count = self
+            .candidate_family_count
+            .and_then(|total| search.candidate_family_count?.checked_add(total));
     }
 
     fn observe_compiler_metrics(&mut self) {

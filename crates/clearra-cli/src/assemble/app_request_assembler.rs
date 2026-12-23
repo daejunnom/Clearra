@@ -201,7 +201,13 @@ impl CliAppRequestAssembler {
             }
             ParsedCliCommand::Product(tokens) => {
                 let request = clearra_cli_command::CliCommandParser::parse_tokens(&tokens)
-                    .and_then(|request| request.to_app_request())
+                    .and_then(|request| {
+                        if super::execution_policy_assembler::skip_candidate_digest() {
+                            request.without_candidate_digest().to_app_request()
+                        } else {
+                            request.to_app_request()
+                        }
+                    })
                     .map_err(|error| {
                         CliOutput::error(
                             CliErrorCode::CliInvalidValue,

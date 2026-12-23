@@ -321,6 +321,31 @@ mod case_percent_compiles_to_coverage_summary {
     use super::*;
 
     #[test]
+    fn candidate_digest_opt_out_survives_output_policy_changes() {
+        let query = OpeningPcSearchQuery::new(PcTarget::two_lines());
+        let direct = ProblemCompiler::compile_opening_pc(&query).unwrap();
+        assert!(direct.candidate_digest_requested());
+        assert!(direct.retains_candidate_digest());
+        let direct = direct.with_output_policy(SearchOutputPolicy::CoverageSummary);
+        assert!(direct.candidate_digest_requested());
+        assert!(!direct.retains_candidate_digest());
+        let direct = direct
+            .without_candidate_digest()
+            .with_output_policy(SearchOutputPolicy::Trace);
+        assert!(!direct.candidate_digest_requested());
+        assert!(!direct.retains_candidate_digest());
+        assert!(direct.output_policy().retains_solution_set());
+        assert!(direct.output_policy().retains_representative_trace());
+
+        let policy = query.execution_policy().clone().without_candidate_digest();
+        let product = ProblemCompiler::compile_opening_pc(&query.with_execution_policy(policy))
+            .unwrap()
+            .with_output_policy(SearchOutputPolicy::Trace);
+        assert!(!product.retains_candidate_digest());
+        assert_eq!(product.problem_id(), direct.problem_id());
+    }
+
+    #[test]
     fn percent_does_not_request_solution_set_or_trace_evidence() {
         let query = PcScenarioQuery::new(
             PcScenarioBoard::standard_10(2, 0x3f0),

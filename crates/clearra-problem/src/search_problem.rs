@@ -449,6 +449,23 @@ mod execution_accessors {
             self.output_policy = output_policy;
             self
         }
+
+        /// Whether the caller requested raw candidate diagnostics, before
+        /// applying the engine's output policy.
+        pub fn candidate_digest_requested(&self) -> bool {
+            self.backend_policy().candidate_digest_requested()
+        }
+
+        pub fn retains_candidate_digest(&self) -> bool {
+            self.candidate_digest_requested() && self.output_policy().retains_candidate_digest()
+        }
+
+        /// Omit raw candidate diagnostics independently of solution identities
+        /// and trace evidence, including across later output policy changes.
+        pub fn without_candidate_digest(mut self) -> Self {
+            self.backend_policy = self.backend_policy.without_candidate_digest();
+            self
+        }
     }
     impl SearchProblem {
         pub fn pc_chance_evidence_policy(&self) -> PcChanceEvidencePolicy {

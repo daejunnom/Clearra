@@ -730,7 +730,7 @@ pub struct WasmPcRootProducer {
 
 /// PC result merger paired with compact per-root geometry summaries. Worker
 /// result packets carry buildability evidence; each root summary carries the
-/// exact candidate count, multiset digest, and geometry metrics without moving
+/// exact candidate count, optional multiset digest, and geometry metrics without moving
 /// the complete candidate stream through the coordinator.
 pub struct WasmPcRootResultMerger {
     merger: WasmDistributedResultMerger,
@@ -955,7 +955,7 @@ impl WasmPcRootProducer {
         let partition_count = root_partition_count(root_order.len(), workers)?;
         let task_count = partitioned_root_count(root_order.len(), partition_count)?;
         let digest = PcRootDigestAccumulator::new(task_count)?;
-        let check_worker_digest = problem.output_policy().retains_candidate_digest();
+        let check_worker_digest = problem.retains_candidate_digest();
         let merger = WasmDistributedResultMerger::from_session(
             session
                 .into_distributed_finalizer()
@@ -1484,10 +1484,13 @@ impl WasmTilingRootWorker {
                                     .pc_candidate_count
                                     .checked_add(1)
                                     .ok_or("wasm_pc_root_candidate_count_overflow")?;
-                                active.pc_candidate_digest = mix_order_independent_candidate_digest(
-                                    active.pc_candidate_digest,
-                                    candidate.identity.bucket_hash(),
-                                );
+                                if self.problem.retains_candidate_digest() {
+                                    active.pc_candidate_digest =
+                                        mix_order_independent_candidate_digest(
+                                            active.pc_candidate_digest,
+                                            candidate.identity.bucket_hash(),
+                                        );
+                                }
                                 ordinal
                             } else {
                                 let packed_rows = pack_canonical_tiling_row_ids(
@@ -1503,10 +1506,16 @@ impl WasmTilingRootWorker {
                                             "wasm_tiling_root_identity_storage_unavailable"
                                         })?;
                                 }
-                                active.identities.push(WasmPackedTilingIdentity::new(
-                                    candidate.identity.bucket_hash(),
-                                    packed_rows,
-                                ));
+                                // The wire format keeps a fixed-width hash slot;
+                                // exact identity and replay checks use packed rows.
+                                let hash = if self.problem.retains_candidate_digest() {
+                                    candidate.identity.bucket_hash()
+                                } else {
+                                    0
+                                };
+                                active
+                                    .identities
+                                    .push(WasmPackedTilingIdentity::new(hash, packed_rows));
                                 0
                             };
                             RootGeometryStep::Candidate {
@@ -1809,6 +1818,7 @@ mod tests {
                 completed += chunk.completed_roots();
                 family_count += chunk.candidate_family_count().unwrap();
                 for identity in chunk.identities() {
+                    assert_eq!(identity.bucket_hash(), 0, "TilingOnly omits the digest");
                     assert!(identities.insert(identity.packed_rows()), "windows overlap");
                 }
                 producer.absorb(&chunk).unwrap();
@@ -1867,7 +1877,7 @@ mod tests {
 
     #[test]
     fn pc_root_windows_preserve_filtered_ordinal_and_physical_results() {
-        for filtered_empty in [false, true] {
+        for (filtered_empty, omit_digest) in [(false, false), (true, false), (false, true)] {
             // The PC root path requires Standard7Bag coverage. This existing
             // one-lock fixture has seven natural roots and only the O cavity
             // is buildable; N=8 splits each root into two ordinal windows.
@@ -1880,6 +1890,11 @@ mod tests {
             assert!(WasmPcRootProducer::supports(&problem));
             let control = ExecutionControl::default();
             let reference = WasmCpuSearchBackend::execute_with_control(&problem, &control).unwrap();
+            let problem = if omit_digest {
+                problem.without_candidate_digest()
+            } else {
+                problem
+            };
             let expected_count = if filtered_empty { "0" } else { "1" };
             assert_eq!(
                 reference.field("packing_candidate_count"),
@@ -1907,6 +1922,9 @@ mod tests {
                     let mut worker = WasmTilingRootWorker::new_for_pc_unique(&problem).unwrap();
                     worker.enqueue_packets(&[packet]).unwrap();
                     for chunk in drain_worker(&mut worker) {
+                        if omit_digest {
+                            assert_eq!(chunk.pc_candidate_summary().unwrap().1, 0);
+                        }
                         producer.absorb(&chunk).unwrap();
                         producer
                             .absorb(&chunk)
@@ -1919,9 +1937,17 @@ mod tests {
                     merger.absorb(&result).unwrap();
                 }
                 let result = merger.finish(&summary, workers).unwrap();
+                let expected_digest = if omit_digest {
+                    Some("not-calculated")
+                } else {
+                    reference.field("packing_candidate_set_digest")
+                };
+                assert_eq!(
+                    result.field("packing_candidate_set_digest"),
+                    expected_digest
+                );
                 for field in [
                     "packing_candidate_count",
-                    "packing_candidate_set_digest",
                     "unique_solution_count",
                     "normalized_solution_set_hash",
                 ] {

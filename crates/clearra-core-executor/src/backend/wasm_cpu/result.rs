@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     fmt::Write as _,
     hash::{Hash, Hasher},
@@ -893,7 +894,7 @@ pub(super) enum DistributedGeometryAdvance {
     Candidate {
         target_index: u32,
         row_ids: Vec<u32>,
-        identity_hash: u64,
+        identity_hash: Option<u64>,
     },
     Complete,
     ResourceIncomplete(&'static str),
@@ -965,7 +966,7 @@ fn physical_pc_prefix_mode(
     // Both predicates prove physical impossibility before supply/Hold, kick,
     // or scoring tests. They never stand in for a successful build witness.
     // Keep the raw leaf stream whenever the public result promises its digest.
-    if problem.output_policy().retains_candidate_digest() {
+    if problem.retains_candidate_digest() {
         PhysicalPrefixMode::MarkCandidates
     } else {
         PhysicalPrefixMode::SkipSubtrees
@@ -1836,6 +1837,17 @@ impl WasmExactSearchSession {
             } else {
                 mode
             };
+            // Strict A/B evidence requires a verifier record for every raw leaf.
+            #[cfg(all(
+                feature = "parallel",
+                feature = "local-search-ab",
+                not(target_family = "wasm")
+            ))]
+            let mode = if super::strict_parallel_prefix_requested() {
+                PhysicalPrefixMode::Disabled
+            } else {
+                mode
+            };
             geometry.enable_physical_prefix_pruning(mode);
         }
         geometry_span.finish(geometry.targets().map_or(0, |targets| targets.len()) as u64);
@@ -2113,6 +2125,12 @@ impl WasmExactSearchSession {
         }
         #[cfg(not(target_family = "wasm"))]
         if native_candidate_window_accounting(&self.problem) {
+            // The strict diagnostic requires the branch pool to install its
+            // verifier. The ordinal-window executor has no such worker scope.
+            #[cfg(feature = "local-search-ab")]
+            if super::strict_parallel_prefix_requested() {
+                return Ok(None);
+            }
             return self.execute_candidate_windows(worker_count, control);
         }
         if self
@@ -2519,14 +2537,8 @@ impl WasmExactSearchSession {
             match geometry_advance {
                 GeometryAdvance::Pending => {}
                 GeometryAdvance::Candidate(candidate) => {
-                    if self.geometry.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
-                        self.packing_candidate_count = self
-                            .geometry
-                            .last_original_candidate_ordinal()
-                            .ok_or(WasmExactSearchError::InvalidProblem(
-                                "physical_prefix_candidate_ordinal_missing",
-                            ))?;
-                    }
+                    self.packing_candidate_count =
+                        self.current_candidate_ordinal(self.packing_candidate_count)?;
                     processed_candidates += 1;
                     if let Some(outcome) = self.process_candidate(candidate, control)? {
                         return Ok(outcome);
@@ -2560,6 +2572,21 @@ impl WasmExactSearchSession {
         Ok(ExactSearchAdvance::Pending)
     }
 
+    // A skipped subtree consumes original ordinals without emitting packets.
+    // Both serial and distributed representatives use the original rank.
+    pub(super) fn current_candidate_ordinal(
+        &self,
+        emitted_count: usize,
+    ) -> Result<usize, WasmExactSearchError> {
+        if self.geometry.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
+            self.geometry.last_original_candidate_ordinal().ok_or(
+                WasmExactSearchError::InvalidProblem("physical_prefix_candidate_ordinal_missing"),
+            )
+        } else {
+            Ok(emitted_count)
+        }
+    }
+
     pub(super) fn advance_distributed_geometry(
         &mut self,
         produced_candidate_count: usize,
@@ -2584,19 +2611,23 @@ impl WasmExactSearchSession {
         Ok(match self.geometry.advance(&self.catalog) {
             GeometryAdvance::Pending => DistributedGeometryAdvance::Pending,
             GeometryAdvance::Candidate(candidate) => {
-                if self
+                let failed_queue_rows = self
                     .problem
                     .pc_chance_evidence_policy()
                     .pc_failed_queue_example_limit()
-                    .is_some()
-                    && !self.problem.allows_solution_identity(&candidate.identity)
+                    .is_some();
+                if failed_queue_rows && !self.problem.allows_solution_identity(&candidate.identity)
                 {
                     DistributedGeometryAdvance::Pending
                 } else {
                     DistributedGeometryAdvance::Candidate {
                         target_index: candidate.target_index,
                         row_ids: candidate.row_ids().to_vec(),
-                        identity_hash: candidate.identity.bucket_hash(),
+                        // Failed queues commit to the ordinal and identity even
+                        // when the result omits raw candidate diagnostics.
+                        identity_hash: (failed_queue_rows
+                            || self.problem.retains_candidate_digest())
+                        .then(|| candidate.identity.bucket_hash()),
                     }
                 }
             }
@@ -3293,10 +3324,14 @@ impl WasmExactSearchSession {
             }
         }
         self.validate_canonical_tiling_allocation()?;
-        for packed in chunk.identities().iter().copied() {
-            self.packing_candidate_count = self.packing_candidate_count.saturating_add(1);
-            self.packing_candidate_digest =
-                mix_digest(self.packing_candidate_digest, packed.bucket_hash());
+        self.packing_candidate_count = self
+            .packing_candidate_count
+            .saturating_add(chunk.identities().len());
+        if self.problem.retains_candidate_digest() {
+            for packed in chunk.identities().iter().copied() {
+                self.packing_candidate_digest =
+                    mix_digest(self.packing_candidate_digest, packed.bucket_hash());
+            }
         }
         self.peak_cpu_bytes = self
             .peak_cpu_bytes
@@ -3403,6 +3438,19 @@ impl WasmExactSearchSession {
         self.process_candidate_ranked(candidate, None, control)
     }
 
+    fn record_candidate_digest(&mut self, identity: &StandardBoard64TilingIdentity) -> Option<u64> {
+        if !self.problem.retains_candidate_digest() {
+            return None;
+        }
+        let hash = identity.bucket_hash();
+        self.packing_candidate_digest = if self.order_independent_candidate_digest {
+            mix_order_independent_candidate_digest(self.packing_candidate_digest, hash)
+        } else {
+            mix_digest(self.packing_candidate_digest, hash)
+        };
+        Some(hash)
+    }
+
     fn process_candidate_ranked(
         &mut self,
         candidate: GeometryCandidate,
@@ -3414,17 +3462,7 @@ impl WasmExactSearchSession {
         }
         let candidate_ordinal = external_ordinal.unwrap_or(self.packing_candidate_count as u64);
         self.packing_candidate_count += 1;
-        self.packing_candidate_digest = if self.order_independent_candidate_digest {
-            mix_order_independent_candidate_digest(
-                self.packing_candidate_digest,
-                candidate.identity.bucket_hash(),
-            )
-        } else {
-            mix_digest(
-                self.packing_candidate_digest,
-                candidate.identity.bucket_hash(),
-            )
-        };
+        let mut identity_hash = self.record_candidate_digest(&candidate.identity);
         if self.problem.objective().kind() == ObjectiveKind::Tiling {
             return self.observe_tiling_candidate(candidate, candidate_ordinal);
         }
@@ -3458,7 +3496,7 @@ impl WasmExactSearchSession {
                     compact_pc_failed_queue::mix_candidate_commitment(
                         self.compact_failed_queue_worker_commitment,
                         ordinal,
-                        candidate.identity.bucket_hash(),
+                        *identity_hash.get_or_insert_with(|| candidate.identity.bucket_hash()),
                     );
             }
         }
@@ -3519,7 +3557,13 @@ impl WasmExactSearchSession {
             }
             Err(error) => return Err(error),
         };
-        self.apply_verified_candidate(candidate, candidate_ordinal, result, profile_scale)
+        self.apply_verified_candidate(
+            candidate,
+            candidate_ordinal,
+            result,
+            profile_scale,
+            identity_hash,
+        )
     }
 
     fn apply_verified_candidate(
@@ -3528,6 +3572,7 @@ impl WasmExactSearchSession {
         candidate_ordinal: u64,
         result: CandidateBuildResult,
         profile_scale: u64,
+        mut identity_hash: Option<u64>,
     ) -> Result<Option<ExactSearchAdvance>, WasmExactSearchError> {
         let solution_coverage_required = self.problem.solution_probability_policy().requested()
             || self.problem.objective().kind() == ObjectiveKind::MinimumCover
@@ -3653,18 +3698,25 @@ impl WasmExactSearchSession {
             self.mark_truncated("memory_budget_exceeded");
             return self.complete().map(Some);
         }
-        // A hash identifies physical placements for the ordinary chance path,
-        // but it is not proof of unique native failed-queue row ownership.
-        // This producer is a whole serial execution; use the actual visited
-        // candidate ordinal as its nonzero collision-free row ID.
+        // Ordinary aggregate coverage needs neither a row ID nor a retained
+        // bitset. Reuse the digest hash only where an identity is required.
+        let mut candidate_hash =
+            || *identity_hash.get_or_insert_with(|| candidate.identity.bucket_hash());
         let coverage_row_id = if failed_queue_rows {
-            candidate_ordinal
-                .checked_add(1)
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_compact_failed_queue_candidate_ordinal_overflow",
-                ))?
+            // Failed-queue evidence requires a collision-free nonzero ordinal.
+            let id =
+                candidate_ordinal
+                    .checked_add(1)
+                    .ok_or(WasmExactSearchError::InvalidProblem(
+                        "wasm_compact_failed_queue_candidate_ordinal_overflow",
+                    ))?;
+            self.pc_chance_coverage_evidence_available.then_some(id)
+        } else if self.pc_chance_coverage_evidence_available
+            && (result.covered_patterns.is_some() || result.symbolic_coverage_root.is_some())
+        {
+            Some(candidate_hash())
         } else {
-            candidate.identity.bucket_hash()
+            None
         };
         let mut solution_coverage = None;
         #[cfg(any(test, feature = "local-search-ab"))]
@@ -3682,7 +3734,7 @@ impl WasmExactSearchSession {
             if solution_coverage_required {
                 solution_coverage = Some(candidate_coverage.clone());
             }
-            self.record_build_coverage_row(coverage_row_id, candidate_coverage.clone())?;
+            self.record_build_coverage_row(coverage_row_id, Cow::Borrowed(candidate_coverage))?;
         }
         if let Some(root) = result.symbolic_coverage_root {
             let materialized = (solution_coverage_required
@@ -3706,7 +3758,9 @@ impl WasmExactSearchSession {
             if self.pc_chance_coverage_evidence_available {
                 self.record_build_coverage_row(
                     coverage_row_id,
-                    materialized.expect("chance evidence requested symbolic materialization"),
+                    Cow::Owned(
+                        materialized.expect("chance evidence requested symbolic materialization"),
+                    ),
                 )?;
             }
             self.buildup_workspace.merge_standard_bag_coverage(root)?;
@@ -3750,7 +3804,10 @@ impl WasmExactSearchSession {
             if retains_buildable_identity_evidence(&self.problem)
                 || self.solution_coverage_capture_retains_identities()
             {
-                let identity = TilingIdentityEntry::new(candidate.identity);
+                let identity = TilingIdentityEntry {
+                    bucket_hash: candidate_hash(),
+                    identity: candidate.identity,
+                };
                 if !self.buildable_identities.contains(&identity)
                     && self.buildable_identities.try_reserve(1).is_err()
                 {
@@ -3772,7 +3829,7 @@ impl WasmExactSearchSession {
                 self.representative_path = result.representative_path;
                 self.representative_rank = Some(candidate_ordinal);
                 self.representative_identity = Some(candidate.identity);
-                self.representative_candidate_id = Some(candidate.identity.bucket_hash());
+                self.representative_candidate_id = Some(candidate_hash());
                 self.representative_pattern_id = result.witness_pattern_id.or_else(|| {
                     result
                         .covered_patterns
@@ -3898,15 +3955,15 @@ impl WasmExactSearchSession {
 
     fn record_build_coverage_row(
         &mut self,
-        candidate_id: u64,
-        coverage: PatternBitSet,
+        candidate_id: Option<u64>,
+        coverage: Cow<'_, PatternBitSet>,
     ) -> Result<(), WasmExactSearchError> {
         self.covered_patterns.union_with(&coverage).map_err(|_| {
             WasmExactSearchError::InvalidProblem("wasm_pc_chance_coverage_universe_mismatch")
         })?;
-        if !self.pc_chance_coverage_evidence_available {
+        let Some(candidate_id) = candidate_id else {
             return Ok(());
-        }
+        };
         self.coverage_rows.try_reserve(1).map_err(|_| {
             WasmExactSearchError::InvalidProblem("wasm_pc_chance_coverage_row_storage_unavailable")
         })?;
@@ -3923,7 +3980,7 @@ impl WasmExactSearchSession {
             source.id().get(),
             universe.pattern_universe_id(),
             universe.pattern_weight_model_id(),
-            coverage,
+            coverage.into_owned(),
         ));
         Ok(())
     }
@@ -4387,7 +4444,12 @@ impl WasmExactSearchSession {
         summary: &WasmDistributedGeometrySummary,
         workers_used: usize,
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
-        self.packing_candidate_count = summary.candidate_count;
+        // The transport summary counts packets. The coordinator's geometry
+        // also accounts for leaves rejected before packet construction.
+        self.packing_candidate_count = self
+            .geometry
+            .raw_candidate_progress()
+            .unwrap_or(summary.candidate_count);
         self.packing_candidate_digest = summary.candidate_digest;
         self.workers_used = workers_used.max(1);
         if self.parallel_minimum_worker_candidates == usize::MAX {
@@ -5585,7 +5647,7 @@ impl WasmExactSearchSession {
             ),
             field(
                 "packing_candidate_set_digest",
-                if self.problem.output_policy().retains_candidate_digest() {
+                if self.problem.retains_candidate_digest() {
                     format!("{:016x}", self.packing_candidate_digest)
                 } else {
                     "not-calculated".to_owned()
@@ -5593,7 +5655,7 @@ impl WasmExactSearchSession {
             ),
             field(
                 "packing_candidate_set_digest_calculated",
-                self.problem.output_policy().retains_candidate_digest(),
+                self.problem.retains_candidate_digest(),
             ),
             field("packing_count_complete", count_complete),
             field(
@@ -9010,41 +9072,41 @@ mod tests {
         );
     }
 
-    fn execute_terminal_supply_p0_distributed(
+    pub(super) fn execute_distributed_candidates(
         problem: &clearra_problem::SearchProblem,
     ) -> CoreExecutionResult {
         let control = ExecutionControl::default();
-        let mut producer = WasmCpuCandidateProducer::new(problem).expect("P0 producer");
+        let mut producer = WasmCpuCandidateProducer::new(problem).expect("candidate producer");
         assert!(producer.verification_required());
         let mut verifiers = [
-            WasmDistributedVerifier::new(problem).expect("P0 verifier zero"),
-            WasmDistributedVerifier::new(problem).expect("P0 verifier one"),
+            WasmDistributedVerifier::new(problem).expect("verifier zero"),
+            WasmDistributedVerifier::new(problem).expect("verifier one"),
         ];
         let mut packet_count = 0usize;
         let summary = loop {
-            match producer.advance(&control).expect("P0 producer advance") {
+            match producer.advance(&control).expect("producer advance") {
                 WasmCandidateProducerAdvance::Pending => {}
                 WasmCandidateProducerAdvance::Candidate(packet) => {
                     let verifier_index = packet_count % verifiers.len();
                     verifiers[verifier_index]
                         .consume(&packet, &control)
-                        .expect("P0 distributed verify");
+                        .expect("distributed verify");
                     packet_count = packet_count.saturating_add(1);
                 }
                 WasmCandidateProducerAdvance::Completed(summary) => break summary,
-                WasmCandidateProducerAdvance::Cancelled => panic!("P0 producer cancelled"),
+                WasmCandidateProducerAdvance::Cancelled => panic!("producer cancelled"),
             }
         };
         assert_eq!(packet_count, summary.candidate_count);
 
-        let mut merger = producer.into_merger().expect("P0 merger");
+        let mut merger = producer.into_merger().expect("candidate merger");
         for verifier in &mut verifiers {
-            let result = verifier.finish().expect("P0 verifier finish");
-            merger.absorb(&result).expect("P0 merge worker result");
+            let result = verifier.finish().expect("verifier finish");
+            merger.absorb(&result).expect("merge worker result");
         }
         merger
             .finish(&summary, verifiers.len())
-            .expect("P0 distributed finish")
+            .expect("distributed finish")
     }
 
     #[test]
@@ -9061,7 +9123,7 @@ mod tests {
             &ExecutionControl::default(),
         )
         .expect("P0 generic serial");
-        let distributed = execute_terminal_supply_p0_distributed(&generic_problem);
+        let distributed = execute_distributed_candidates(&generic_problem);
         let expected_identities = terminal_supply_p0_expected_identities();
 
         for result in [&fixed, &generic, &distributed] {

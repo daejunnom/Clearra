@@ -282,7 +282,7 @@ fn physical_prefix_parallel_seeds_preserve_ordinals_and_release_shared_counts() 
     let (_, marked) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::MarkCandidates);
     let (_, skipped) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
     let prepare = |search: GeometrySearch| match search
-        .prepare_parallel(&catalog, &ExecutionControl::default(), 2, |_, _| 2)
+        .prepare_parallel(&catalog, &ExecutionControl::default(), 2, false, |_, _| 2)
         .unwrap()
     {
         ParallelGeometryPreparation::Ready { plan, .. } => plan,
@@ -629,5 +629,61 @@ fn p1p7p7_completed_subtree_diagnostic() {
             "compared_raw_leaves": compare,
             "ordered_survivors_compared": compared_survivors
         })
+    );
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn streamed_snapshots_and_repeated_drains_preserve_the_exact_family() {
+    let (catalog, mut reference) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
+    let mut expected: Vec<_> = collect(&mut reference, &catalog)
+        .into_iter()
+        .map(|((_, target, identity, _), rejected)| (target, identity, rejected))
+        .collect();
+    expected.sort_unstable();
+    let control = ExecutionControl::default();
+    let (_, search) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
+    let ParallelGeometryPreparation::Ready { mut plan, .. } = search
+        .prepare_parallel(&catalog, &control, 2, true, |_, _| {
+            panic!("compiled the full root")
+        })
+        .unwrap()
+    else {
+        panic!("fixture must admit parallel streaming")
+    };
+    assert_eq!(plan.shared_family_bytes, 0);
+    let mut actual = Vec::new();
+    let mut producer = plan.producer.take().unwrap();
+    let mut batches = 0;
+    while producer.has_pending_compiler() {
+        let batch = producer.compile_batch(&catalog, &control, 2, 3).unwrap();
+        batches += 1;
+        for mut branch in batch.searches {
+            let records = collect(&mut branch, &catalog);
+            let total = branch.raw_candidate_progress().unwrap();
+            for ((ordinal, target, identity, _), rejected) in records {
+                assert!(ordinal < total);
+                actual.push((target, identity, rejected));
+            }
+            assert_eq!(branch.candidate_family_count(), Some(total as u128));
+            assert!(branch.enumerator.is_none());
+            plan.searches.push(branch);
+        }
+    }
+    assert!(batches > 1);
+    actual.sort_unstable();
+    assert_eq!(expected, actual);
+    let merged = GeometrySearch::from_parallel_searches(&plan.searches, 0, 0);
+    assert_eq!(
+        merged.raw_candidate_progress(),
+        reference.raw_candidate_progress()
+    );
+    assert_eq!(
+        merged.candidate_family_count(),
+        reference.candidate_family_count()
+    );
+    assert_eq!(
+        merged.physical_prefix_stats().skipped_candidates,
+        reference.physical_prefix_stats().skipped_candidates
     );
 }
