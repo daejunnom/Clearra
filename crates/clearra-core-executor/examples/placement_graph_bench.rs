@@ -1078,6 +1078,7 @@ mod run {
         });
         let mut process_configuration = json!({
             "CLEARRA_AB_PRODUCT_OUTPUT": std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").ok(),
+            "CLEARRA_AB_GROUNDED_CUT": std::env::var("CLEARRA_AB_GROUNDED_CUT").ok(),
             "CLEARRA_AB_FULL_GEOMETRY": std::env::var("CLEARRA_AB_FULL_GEOMETRY").ok(),
             "CLEARRA_STANDARD_BAG_MEMO": std::env::var("CLEARRA_STANDARD_BAG_MEMO").ok(),
             "CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT": std::env::var("CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT").ok(),

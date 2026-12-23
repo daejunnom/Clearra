@@ -10,13 +10,27 @@ use super::*;
 type Record = (usize, u32, StandardBoard64TilingIdentity, Vec<u32>);
 
 fn mixed_fixture(initial: u64, mode: PhysicalPrefixMode) -> (GeometryCatalog, GeometrySearch) {
-    let locks = (40 - initial.count_ones()) as usize / 4;
+    geometry_fixture(
+        4,
+        initial,
+        clearra_rules::profile::builtin_rules::srs_plus(),
+        mode,
+    )
+}
+
+fn geometry_fixture(
+    height: u16,
+    initial: u64,
+    rule: clearra_rules::profile::rule_profile::RuleProfile,
+    mode: PhysicalPrefixMode,
+) -> (GeometryCatalog, GeometrySearch) {
+    let locks = (10 * u32::from(height) - initial.count_ones()) as usize / 4;
     let query = PcScenarioQuery::new(
-        PcScenarioBoard::standard_10(4, initial),
+        PcScenarioBoard::standard_10(height, initial),
         PcQueueInput::standard_7_bag(),
         PieceWindow::new(locks),
     )
-    .with_rule(clearra_rules::profile::builtin_rules::srs_plus())
+    .with_rule(rule)
     .with_allow_hold(true)
     .with_exact_pieces(Some(locks))
     .with_supply_window_size(SupplyWindowSize::new(7))
@@ -420,9 +434,12 @@ fn p1p7p7_completed_subtree_diagnostic() {
     use super::super::{
         buildup::{verify_candidate, BuildUpWorkspace, CandidateWitnessMode},
         coverage_product::CoverageProductEvaluator,
+        grounded_cut::{decide, Decision},
         packing_hold_projection,
+        supply_cut::SupplyCut,
     };
     let verify = setting("CLEARRA_P1P7P7_VERIFY", 0);
+    let cut_budget = setting("CLEARRA_P1P7P7_CUT_BUDGET", 128);
     let problem = p1p7p7_problem();
     let catalog = GeometryCatalog::compile(&problem).unwrap();
     let universe = problem.piece_source().materialized_universe().unwrap();
@@ -509,6 +526,17 @@ fn p1p7p7_completed_subtree_diagnostic() {
     let mut rejected_leaves = [0_usize; 2];
     let mut largest_rejection = [0_usize; 2];
     let mut compared_survivors = 0;
+    let cut = SupplyCut::for_problem(&problem).unwrap();
+    let mut cut_time = std::time::Duration::ZERO;
+    let mut cut_rejected = 0;
+    let mut cut_unknown = 0;
+    let mut checked_rejected = 0;
+    let cross_check = setting("CLEARRA_P1P7P7_CHECK_REFERENCE", 0) != 0;
+    let mut reference_time = std::time::Duration::ZERO;
+    let mut reference_graph_nodes = 0;
+    let mut reference_words = 0;
+    let mut reference_workspace = BuildUpWorkspace::default();
+    let mut reference_evaluator = CoverageProductEvaluator::default();
     loop {
         // A single task step exposes exactly which production check rejected
         // the current subtree and how many original leaves it represented.
@@ -526,6 +554,11 @@ fn p1p7p7_completed_subtree_diagnostic() {
             largest_rejection[reason] = largest_rejection[reason].max(rejected);
         }
         if let FamilyEnumerationAdvance::Candidate(candidate) = &step {
+            let timer = Instant::now();
+            let (decision, _) = decide(&catalog, candidate, cut, false, cut_budget);
+            cut_time += timer.elapsed();
+            cut_rejected += usize::from(decision == Decision::Impossible);
+            cut_unknown += usize::from(decision == Decision::Unknown);
             if checked < verify {
                 let timer = Instant::now();
                 let target = &marked.targets[candidate.target_index as usize];
@@ -543,6 +576,45 @@ fn p1p7p7_completed_subtree_diagnostic() {
                 )
                 .unwrap();
                 verification += timer.elapsed();
+                if decision == Decision::Impossible {
+                    assert!(!result.buildable);
+                    checked_rejected += 1;
+                }
+                if cross_check {
+                    // Undecorated rows exercise the original full verifier
+                    // without a reused certificate or any inventory filter.
+                    assert!(candidate.ilc_dependency_checked());
+                    let mut original = *candidate;
+                    original.ilc_dependency_checked = false;
+                    let timer = Instant::now();
+                    let baseline = verify_candidate(
+                        &problem,
+                        &catalog,
+                        &original,
+                        target,
+                        &mut reference_workspace,
+                        &mut reference_evaluator,
+                        CandidateWitnessMode::Disabled,
+                        false,
+                        0,
+                        &control,
+                    )
+                    .unwrap();
+                    reference_time += timer.elapsed();
+                    reference_graph_nodes += baseline.graph_nodes;
+                    reference_words += baseline.coverage_product_words;
+                    assert_eq!(result.buildable, baseline.buildable);
+                    assert_eq!(result.witness_pattern_id, baseline.witness_pattern_id);
+                    assert_eq!(result.count_complete, baseline.count_complete);
+                    assert_eq!(
+                        result.symbolic_covered_pattern_count,
+                        baseline.symbolic_covered_pattern_count
+                    );
+                    assert!(
+                        result.covered_patterns.as_ref().map(|p| p.words())
+                            == baseline.covered_patterns.as_ref().map(|p| p.words())
+                    );
+                }
                 checked += 1;
                 found += usize::from(result.buildable);
                 graph_nodes += result.graph_nodes;
@@ -576,7 +648,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
             break;
         }
     }
-    let check = checking.elapsed() - verification;
+    let check = checking.elapsed() - verification - reference_time - cut_time;
     let stats = skipped.prefix.stats;
     assert_eq!(skipped.prefix.raw_candidates, raw);
     assert_eq!(stats.skipped_candidates + stats.emitted_candidates, raw);
@@ -613,6 +685,15 @@ fn p1p7p7_completed_subtree_diagnostic() {
             "instrumented_stream_check_ms": check.as_secs_f64() * 1000.0,
             "target_nested_bytes": bytes,
             "sample_raw_leaves": raw,
+            "grounded_cut": {
+                "budget":cut_budget, "candidates":stats.emitted_candidates, "rejected":cut_rejected,
+                "unknown":cut_unknown, "rejected_in_verified_sample":checked_rejected,
+                "elapsed_ms":cut_time.as_secs_f64()*1000.0
+            },
+            "reference": {
+                "enabled":cross_check, "elapsed_ms":reference_time.as_secs_f64()*1000.0,
+                "graph_nodes":reference_graph_nodes, "coverage_product_words":reference_words
+            },
             "verification": {
                 "first_survivors":checked, "buildable":found, "elapsed_ms":verification.as_secs_f64()*1000.0,
                 "graph_nodes":graph_nodes,"coverage_product_words":product_words
@@ -633,6 +714,24 @@ fn p1p7p7_completed_subtree_diagnostic() {
 }
 
 #[cfg(feature = "parallel")]
+fn streaming_plan(
+    search: GeometrySearch,
+    catalog: &GeometryCatalog,
+    control: &ExecutionControl,
+) -> ParallelGeometryPlan {
+    let ParallelGeometryPreparation::Ready { plan, .. } = search
+        .prepare_parallel(catalog, control, 2, true, |_, _| {
+            panic!("compiled the full root")
+        })
+        .unwrap()
+    else {
+        panic!("fixture must admit parallel streaming")
+    };
+    assert_eq!(plan.shared_family_bytes, 0);
+    plan
+}
+
+#[cfg(feature = "parallel")]
 #[test]
 fn streamed_snapshots_and_repeated_drains_preserve_the_exact_family() {
     let (catalog, mut reference) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
@@ -643,15 +742,7 @@ fn streamed_snapshots_and_repeated_drains_preserve_the_exact_family() {
     expected.sort_unstable();
     let control = ExecutionControl::default();
     let (_, search) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
-    let ParallelGeometryPreparation::Ready { mut plan, .. } = search
-        .prepare_parallel(&catalog, &control, 2, true, |_, _| {
-            panic!("compiled the full root")
-        })
-        .unwrap()
-    else {
-        panic!("fixture must admit parallel streaming")
-    };
-    assert_eq!(plan.shared_family_bytes, 0);
+    let mut plan = streaming_plan(search, &catalog, &control);
     let mut actual = Vec::new();
     let mut producer = plan.producer.take().unwrap();
     let mut batches = 0;
@@ -686,4 +777,84 @@ fn streamed_snapshots_and_repeated_drains_preserve_the_exact_family() {
         merged.physical_prefix_stats().skipped_candidates,
         reference.physical_prefix_stats().skipped_candidates
     );
+}
+
+#[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+#[test]
+fn streamed_candidate_keeps_a_t_kick_unlocked_by_placing_o_first() {
+    use super::super::{
+        grounded_cut::{decide, Decision},
+        supply_cut::SupplyCut,
+        symbolic_prefix_orders::SymbolicPrefixOrders,
+    };
+    use crate::reachability_reference::reference_spawn_lock_anchors;
+    use clearra_rules::{kicks::KickTableProfileId, profile::builtin_rules::srs};
+    use PieceKind::{L, O, T};
+
+    // O supplies (1,1), blocking Right -> Zero's first kick. (4,1) blocks
+    // the second. The third lands T at (2,0), clearing row zero before L.
+    let initial = 0x3e0f_c3e3;
+    let o_cells = 0x0030_0c00;
+    let profile = KickTableProfileId::Srs90;
+    for (board, reachable) in [(initial, false), (initial | o_cells, true)] {
+        let anchors = reference_spawn_lock_anchors(10, 3, board, T, profile).unwrap();
+        assert_eq!(anchors[0] & (1 << 2) != 0, reachable);
+    }
+    let (catalog, search) = geometry_fixture(3, initial, srs(), PhysicalPrefixMode::SkipSubtrees);
+    let mut expected = [(O, o_cells), (T, 0x201c), (L, 0x01c0_1000)]
+        .map(|(piece, mask)| catalog.skeleton_id(piece, mask).unwrap());
+    expected.sort_unstable();
+    let control = ExecutionControl::default();
+    let mut producer = streaming_plan(search, &catalog, &control).producer.unwrap();
+    let mut found = 0;
+    while producer.has_pending_compiler() {
+        let batch = producer.compile_batch(&catalog, &control, 2, 1).unwrap();
+        for mut branch in batch.searches {
+            loop {
+                let candidate = match branch.advance(&catalog) {
+                    GeometryAdvance::Pending => continue,
+                    GeometryAdvance::Candidate(c) if c.row_ids() == expected => c,
+                    GeometryAdvance::Candidate(_) => continue,
+                    GeometryAdvance::Complete => break,
+                    GeometryAdvance::ResourceIncomplete(reason) => panic!("{reason}"),
+                };
+                assert!(producer.has_pending_compiler(), "expected an early batch");
+                assert!(!candidate.physical_prefix_impossible());
+                // Exercise the same relaxation at a miniature bag boundary.
+                // Both a small budget and a feasible relaxed order must admit
+                // this candidate to exact kick verification.
+                let cut = SupplyCut::distinct(2);
+                assert_eq!(
+                    decide(&catalog, &candidate, cut, true, 1).0,
+                    Decision::Unknown
+                );
+                assert_eq!(
+                    decide(&catalog, &candidate, cut, true, 128).0,
+                    Decision::Possible
+                );
+                let orders = SymbolicPrefixOrders::compile_product_with_workspace(
+                    &catalog,
+                    &candidate,
+                    profile,
+                    &control,
+                    &mut Default::default(),
+                    &mut Default::default(),
+                    0,
+                )
+                .unwrap();
+                assert!(!orders.live_operations_after(0).any(|(_, p)| p == T));
+                let mut prefix = 0;
+                for piece in [O, T, L] {
+                    let (op, _) = orders
+                        .live_operations_after(prefix)
+                        .find(|&(_, p)| p == piece)
+                        .unwrap();
+                    prefix |= 1 << op;
+                }
+                assert_eq!(prefix, orders.terminal_prefix());
+                found += 1;
+            }
+        }
+    }
+    assert_eq!(found, 1);
 }

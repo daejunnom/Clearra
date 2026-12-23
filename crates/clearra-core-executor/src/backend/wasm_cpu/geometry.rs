@@ -289,7 +289,6 @@ impl GeometryCandidate {
         self.physically_impossible
     }
 
-    #[cfg(any(test, feature = "placement-dependency-pc"))]
     pub const fn ilc_dependency_checked(&self) -> bool {
         self.ilc_dependency_checked
     }

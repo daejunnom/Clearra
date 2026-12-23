@@ -123,6 +123,7 @@ pub(crate) enum ExecutorSearchStage {
     WasmGeometryAdvance,
     WasmCandidateProjection,
     WasmCandidateFeasibility,
+    WasmCandidateGroundedCut,
     WasmBuildOrderReachability,
     WasmCoverageLanguageProduct,
     #[cfg(feature = "placement-dependency-pc")]
@@ -247,6 +248,7 @@ impl ExecutorSearchStage {
         Self::WasmGeometryAdvance,
         Self::WasmCandidateProjection,
         Self::WasmCandidateFeasibility,
+        Self::WasmCandidateGroundedCut,
         Self::WasmBuildOrderReachability,
         Self::WasmCoverageLanguageProduct,
         #[cfg(feature = "placement-dependency-pc")]
@@ -364,6 +366,7 @@ impl ExecutorSearchStage {
             Self::WasmGeometryAdvance => "wasm.geometry.advance",
             Self::WasmCandidateProjection => "wasm.candidate.projection",
             Self::WasmCandidateFeasibility => "wasm.candidate.feasibility",
+            Self::WasmCandidateGroundedCut => "wasm.candidate.grounded_cut",
             Self::WasmBuildOrderReachability => "wasm.candidate.build_order_reachability",
             Self::WasmCoverageLanguageProduct => "wasm.candidate.coverage_language_product",
             #[cfg(feature = "placement-dependency-pc")]

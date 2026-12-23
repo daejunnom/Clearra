@@ -543,6 +543,7 @@ mod run {
             ));
         }
         report["candidate_digest_requested"] = json!(problem.candidate_digest_requested());
+        report["grounded_cut_override"] = json!(std::env::var("CLEARRA_AB_GROUNDED_CUT").ok());
         report["force_full_geometry"] =
             json!(std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() == Ok("1"));
         report["cpu"]["compiled_requested_workers"] = json!(problem.backend_policy().workers());

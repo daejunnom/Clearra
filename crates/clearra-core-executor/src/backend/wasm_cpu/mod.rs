@@ -68,6 +68,7 @@ mod pc_chance_constraints;
 mod piece_order_language;
 #[cfg(feature = "local-search-ab")]
 pub use piece_order_language::{count_distinct_no_hold_one_bag_poset, DistinctNoHoldOneBagCount};
+mod grounded_cut;
 mod movement_topology;
 #[cfg(feature = "parallel")]
 mod ordered_candidate_digest;
@@ -104,6 +105,7 @@ mod structural_graph_probability_tests;
 #[cfg(any(test, feature = "local-search-ab"))]
 mod structural_order;
 mod subset_node_index;
+mod supply_cut;
 #[cfg(any(
     test,
     feature = "placement-dependency-pc",

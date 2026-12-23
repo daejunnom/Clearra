@@ -386,6 +386,10 @@ impl CompactRelationAdapter<'_> {
                         .realization_feasibility
                         .permitted_operation_mask(proof, subset)
                 });
+        let permitted_operations = match self.projection.inventory.as_ref() {
+            Some(inventory) => inventory.permitted(subset as u16, permitted_operations),
+            None => permitted_operations,
+        };
         Ok(RelationSubsetStart::Expand(RelationSubset {
             subset: subset as u64,
             node_index,
@@ -2072,6 +2076,7 @@ impl BuildUpWorkspace {
 }
 
 pub(super) struct CandidateProjection {
+    inventory: Option<super::grounded_cut::Inventory>,
     #[cfg(any(test, feature = "local-search-ab"))]
     shared_row_conditions: Option<super::placement_conditions::GroupedClearConditions>,
     operation_cells: [u64; super::MAX_BOARD64_PIECES],
@@ -2270,6 +2275,7 @@ impl CandidateProjection {
             state_generations,
             generation: workspace.projection_generation,
             all_placed,
+            inventory: None,
         })
     }
 
@@ -2747,6 +2753,23 @@ fn verify_candidate_for_completion_mode(
             profile_scale,
         );
     }
+    let inventory = if candidate.ilc_dependency_checked()
+        && matches!(completion, BuildCompletion::ClearToEmpty)
+        && !retain_trace
+        && !finesse_requested
+        && !finesse_spin_coverage_requested
+    {
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        let (decision, inventory) = super::grounded_cut::screen(problem, catalog, candidate);
+        if decision == super::grounded_cut::Decision::Impossible {
+            return Ok(infeasible_candidate_result(0));
+        }
+        inventory
+    } else {
+        None
+    };
     // This Boolean route owns only contracts admitted by SearchProblem.
     // Score, B2B, CountAll, finesse, observation policies and exact Build
     // completion continue through their existing concrete producer below.
@@ -2782,7 +2805,9 @@ fn verify_candidate_for_completion_mode(
     }
     #[cfg(all(test, feature = "placement-dependency-pc"))]
     record_product_verifier(false);
-    if RealizationFeasibilityWorkspace::dependency_relaxation_is_infeasible(catalog, candidate) {
+    if !candidate.ilc_dependency_checked()
+        && RealizationFeasibilityWorkspace::dependency_relaxation_is_infeasible(catalog, candidate)
+    {
         return Ok(infeasible_candidate_result(0));
     }
     let movement_proofs = CandidateMovementProofs::default();
@@ -2856,6 +2881,7 @@ fn verify_candidate_for_completion_mode(
     let projection_span =
         SearchStageSpan::begin_scaled(ExecutorSearchStage::WasmCandidateProjection, profile_scale);
     let mut projection = CandidateProjection::compile(catalog, candidate, workspace, completion)?;
+    projection.inventory = inventory;
     projection_span.finish(projection.state_count() as u64);
     let result = verify_candidate_with_projection(
         problem,
