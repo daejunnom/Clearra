@@ -103,6 +103,15 @@ impl PhysicalPrefixStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhysicalPrefixSummary {
+    #[cfg(all(
+        test,
+        feature = "local-search-ab",
+        feature = "parallel",
+        feature = "placement-dependency-pc",
+        target_pointer_width = "64",
+        not(target_family = "wasm")
+    ))]
+    trial: prefix_pruning_tests::probe::Trial,
     dependencies: prefix_pruning::Dependencies,
     mode: PhysicalPrefixMode,
     stats: PhysicalPrefixStats,
@@ -2673,6 +2682,17 @@ impl FamilyEnumerator {
                 self.grounding.truncate(task.depth);
             }
             loop {
+                #[cfg(all(
+                    test,
+                    feature = "local-search-ab",
+                    feature = "parallel",
+                    feature = "placement-dependency-pc",
+                    target_pointer_width = "64",
+                    not(target_family = "wasm")
+                ))]
+                if SKIP && self.prefix.trial.finished(self.prefix.raw_candidates) {
+                    return Ok(FamilyEnumerationAdvance::Complete);
+                }
                 if YIELD {
                     if work >= work_budget.max(1) {
                         self.active_task = Some(task);
@@ -2710,10 +2730,20 @@ impl FamilyEnumerator {
                         }
                         task.physical_prefix_state |= PREFIX_DEPENDENCY_VERIFIED;
                     }
-                    if task.physical_prefix_state
+                    let check_grounding = task.physical_prefix_state
                         & (PREFIX_IMPOSSIBLE | PREFIX_FIRST_CLEAR_VERIFIED)
-                        == 0
-                    {
+                        == 0;
+                    #[cfg(all(
+                        test,
+                        feature = "local-search-ab",
+                        feature = "parallel",
+                        feature = "placement-dependency-pc",
+                        target_pointer_width = "64",
+                        not(target_family = "wasm")
+                    ))]
+                    let check_grounding =
+                        check_grounding && !(SKIP && self.prefix.trial.defer(&self.family, &task));
+                    if check_grounding {
                         self.prefix.stats.first_clear_checks += 1;
                         if self
                             .grounding
@@ -2723,6 +2753,24 @@ impl FamilyEnumerator {
                             self.prefix.stats.negative_prefixes += 1;
                         }
                         task.physical_prefix_state |= PREFIX_FIRST_CLEAR_VERIFIED;
+                    }
+                    #[cfg(all(
+                        test,
+                        feature = "local-search-ab",
+                        feature = "parallel",
+                        feature = "placement-dependency-pc",
+                        target_pointer_width = "64",
+                        not(target_family = "wasm")
+                    ))]
+                    if SKIP
+                        && self.prefix.trial.rejects_branch(
+                            &self.family,
+                            &mut task,
+                            catalog,
+                            &self.rows,
+                        )
+                    {
+                        task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
                     }
                 }
                 if SKIP && task.physical_prefix_state & PREFIX_IMPOSSIBLE != 0 {
@@ -2783,9 +2831,8 @@ impl FamilyEnumerator {
                         task.depth += 1;
                         task.family = node.left;
                         if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
-                            task.physical_prefix_state &= !PREFIX_FIRST_CLEAR_VERIFIED;
+                            task.physical_prefix_state = 0;
                             self.prefix.dependencies.append(catalog, &self.rows);
-                            task.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
                         }
                     }
                     FamilyNodeKind::Union => {

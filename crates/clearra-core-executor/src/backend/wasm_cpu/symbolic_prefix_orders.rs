@@ -16,6 +16,15 @@ mod source_pruning;
 #[path = "symbolic_prefix_sparse.rs"]
 mod sparse;
 pub(super) use source_pruning::SourcePrefixConstraint;
+#[cfg(all(
+    test,
+    feature = "local-search-ab",
+    feature = "parallel",
+    feature = "placement-dependency-pc",
+    target_pointer_width = "64",
+    not(target_family = "wasm")
+))]
+pub(super) use sparse::full_rows_10;
 
 use super::{
     catalog::{GeometryCatalog, InstantiatedRealization},

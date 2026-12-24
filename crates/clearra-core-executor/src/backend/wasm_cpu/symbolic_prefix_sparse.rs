@@ -181,7 +181,7 @@ impl PlacementOrder {
 // positions 9 + 10*y move to 54 + y by shifts 45 - 9*y. Other products
 // fall outside this six-bit window and no pair lands on the same bit.
 #[inline]
-fn full_rows_10(board: u64) -> u16 {
+pub(in super::super) fn full_rows_10(board: u64) -> u16 {
     const STARTS: u64 = 1 | (1 << 10) | (1 << 20) | (1 << 30) | (1 << 40) | (1 << 50);
     const ENDS: u64 = STARTS << 9;
     const PACK: u64 = 1 | (1 << 9) | (1 << 18) | (1 << 27) | (1 << 36) | (1 << 45);

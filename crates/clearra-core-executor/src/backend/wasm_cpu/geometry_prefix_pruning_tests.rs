@@ -1047,4 +1047,4 @@ fn streamed_candidate_keeps_a_t_kick_unlocked_by_placing_o_first() {
     not(target_family = "wasm")
 ))]
 #[path = "geometry_membership_probe.rs"]
-mod probe;
+pub(super) mod probe;
