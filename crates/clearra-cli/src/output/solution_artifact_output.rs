@@ -1411,6 +1411,39 @@ mod tests {
             .collect()
     }
 
+    // These tests enter AppContext directly, bypassing registration in main.
+    // Keep the two-worker route and isolate recovery from user journals.
+    #[cfg(feature = "wasm-cpu-runtime")]
+    fn register_build_test_host() {
+        use clearra_app::{
+            register_native_build_probability_host, NativeBuildProbabilityHostRegistration,
+            SystemNativeBuildProbabilityAdmissionProvider,
+        };
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let boot = format!(
+                "{:08x}-{:04x}-4000-8000-{:012x}",
+                std::process::id(),
+                (nonce >> 48) & 0xffff,
+                nonce & 0xffff_ffff_ffff
+            );
+            let root = std::env::current_exe()
+                .unwrap()
+                .with_file_name(format!("build-artifact-journals-{boot}"));
+            let host = NativeBuildProbabilityHostRegistration::new(
+                SystemNativeBuildProbabilityAdmissionProvider,
+                root,
+                boot,
+            )
+            .expect("isolated Build test host");
+            register_native_build_probability_host(host).expect("verified native Build test host");
+        });
+    }
+
     fn build_v2_artifact_document() -> String {
         let mut cells = vec![Ctk3Color::Empty; 40];
         cells[0..4].fill(Ctk3Color::Piece(Ctk3Piece::I));
@@ -1471,6 +1504,8 @@ mod tests {
     fn direct_build_products_materialize_only_authorized_solution_artifacts_in_every_encoding() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();
+        #[cfg(feature = "wasm-cpu-runtime")]
+        register_build_test_host();
         let app = AppContext::new(
             AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
         );
@@ -1557,6 +1592,8 @@ mod tests {
     fn explicit_build_score_portfolio_keeps_its_colored_key_authority_in_every_encoding() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();
+        #[cfg(feature = "wasm-cpu-runtime")]
+        register_build_test_host();
         let document = build_v2_artifact_document();
         let source = format!(
             "clearra build setup-cover-score --target-format ctk3 --target-document {document} --queue I --no-hold --objective max-score-cover --score-profile tetrio --initial-b2b 0 --workers 2"

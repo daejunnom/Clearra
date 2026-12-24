@@ -56,7 +56,7 @@ use super::{
         exact_solution_probabilities_requested, exact_usize_field, mark_build_constraints_filtered,
         solution_coverage_union_matches_global, validate_distributed_coverage_aggregation_surface,
         validate_distributed_coverage_authority, validate_worker_partial_probability_surface,
-        BuildProbabilityAdvance, FinesseSearchMaterial,
+        BuildConstraintEvidence, BuildProbabilityAdvance, FinesseSearchMaterial,
     },
     buildup::{representative_pattern_path, BuildOrderGraph, PreparedFinesseLanguage},
     coverage_product::CoverageProductEvaluator,
@@ -2530,29 +2530,18 @@ impl ExtendedBuildProbabilitySession {
             "wasm_extended_distributed_solution_count_invalid",
         )?;
         if self.build_constraints_materialized()
-            && (result.unique_field("search_kind") != Some("build-probability")
-                || result.unique_field("execution_constraint_preserve_b2b") != Some("true")
-                || result.unique_field("execution_constraint_materialized") != Some("true")
-                || result.unique_field("b2b_preservation_evaluation_basis")
-                    != Some("filtered-build-order-language")
-                || result.unique_field("b2b_preservation_selection") != Some("existential")
-                || result.unique_field("b2b_preservation_denominator_semantics")
-                    != Some("original-materialized-queue")
-                || result.unique_field("b2b_preservation_path_multiplicity_counted")
-                    != Some("false")
-                || result.unique_field("execution_constraint_spin_profile")
-                    != Some(
-                        self.problem
-                            .objective()
-                            .execution_constraints()
-                            .spin_profile()
-                            .as_str(),
-                    )
-                || exact_usize_field(
-                    result,
-                    "b2b_preserving_solution_count",
-                    "wasm_extended_distributed_filtered_constraint_count_invalid",
-                )? != worker_solution_count
+            && (!BuildConstraintEvidence::BuildOrder.matches_partition(
+                result,
+                self.problem
+                    .objective()
+                    .execution_constraints()
+                    .spin_profile()
+                    .as_str(),
+            ) || exact_usize_field(
+                result,
+                "b2b_preserving_solution_count",
+                "wasm_extended_distributed_filtered_constraint_count_invalid",
+            )? != worker_solution_count
                 || exact_usize_field(
                     result,
                     "b2b_preservation_pattern_universe_count",
@@ -2567,11 +2556,7 @@ impl ExtendedBuildProbabilitySession {
                     result,
                     "b2b_preservation_probability_complete",
                     "wasm_extended_distributed_filtered_constraint_probability_invalid",
-                )? != probability_complete
-                || result.unique_field("b2b_preserving_pattern_count")
-                    != result.unique_field("covered_pattern_count")
-                || result.unique_field("b2b_preservation_probability")
-                    != result.unique_field("coverage_probability"))
+                )? != probability_complete)
         {
             return Err(WasmExactSearchError::InvalidProblem(
                 "wasm_extended_distributed_filtered_constraint_mismatch",
@@ -3751,7 +3736,7 @@ impl ExtendedBuildProbabilitySession {
             .with_coverage_pattern_words(self.covered_patterns.to_owned_words())
             .with_spin_coverage_execution_batch(spin_batch);
         let result = if self.build_constraints_materialized() {
-            mark_build_constraints_filtered(result)?
+            mark_build_constraints_filtered(result, BuildConstraintEvidence::BuildOrder)?
         } else {
             result
         };

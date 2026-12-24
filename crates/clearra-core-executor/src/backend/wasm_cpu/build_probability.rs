@@ -1042,16 +1042,29 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
             "wasm_build_probability_symmetry_pass_mismatch",
         ));
     }
+    // Compact workers can filter replay evidence before submission. Never
+    // allow a filtered primary pass to suppress replay for a raw mirror.
+    let compact_filtered = |result: &CoreExecutionResult| {
+        result.unique_field("execution_constraint_materialized") == Some("true")
+            && result.unique_field("execution_constraint_preserve_b2b") == Some("true")
+            && result.unique_field("build_probability_aggregation")
+                == Some(BuildProbabilityAggregation::Buildability.as_str())
+            && result.unique_field("board_storage") != Some("board256-canonical")
+    };
+    let candidate_patterns_filtered = compact_filtered(&results[0]);
     let constraints_filtered = results.iter().all(|result| {
         result.unique_field("execution_constraint_materialized") == Some("true")
             && result.unique_field("b2b_preservation_evaluation_basis")
                 == Some("filtered-build-order-language")
     });
-    if !constraints_filtered
-        && results.iter().any(|result| {
-            result.unique_field("b2b_preservation_evaluation_basis")
-                == Some("filtered-build-order-language")
-        })
+    if results[1..]
+        .iter()
+        .any(|result| compact_filtered(result) != candidate_patterns_filtered)
+        || !constraints_filtered
+            && results.iter().any(|result| {
+                result.unique_field("b2b_preservation_evaluation_basis")
+                    == Some("filtered-build-order-language")
+            })
     {
         return Err(WasmExactSearchError::InvalidProblem(
             "wasm_build_probability_symmetry_constraint_authority_mismatch",
@@ -1780,18 +1793,54 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
         merged = merged.with_tiling_solution_page_store(store);
     }
     if constraints_filtered {
-        mark_build_constraints_filtered(merged)
+        mark_build_constraints_filtered(merged, BuildConstraintEvidence::BuildOrder)
+    } else if candidate_patterns_filtered {
+        mark_build_constraints_filtered(merged, BuildConstraintEvidence::CandidatePatterns)
     } else {
         Ok(merged)
     }
 }
 
-/// The producer has applied the exact B2B lock-edge policy before composing
-/// its physical language with the original supply. Publish that same coverage
-/// authority without rebuilding execution graphs or materializing every queue.
-/// Only the filtered family is evaluated; pre-filter audit counts stay unknown.
+/// Both filters publish the same coverage contract. Only the lock-edge
+/// filter discards pre-filter audit checkpoints and reports build-order proof.
+#[derive(Clone, Copy)]
+pub(super) enum BuildConstraintEvidence {
+    BuildOrder,
+    CandidatePatterns,
+}
+
+impl BuildConstraintEvidence {
+    fn basis(self) -> &'static str {
+        match self {
+            Self::BuildOrder => "filtered-build-order-language",
+            Self::CandidatePatterns => "candidate-pattern-existence",
+        }
+    }
+
+    pub(super) fn matches_partition(
+        self,
+        result: &CoreExecutionResult,
+        spin_profile: &str,
+    ) -> bool {
+        result.unique_field("search_kind") == Some("build-probability")
+            && result.unique_field("execution_constraint_materialized") == Some("true")
+            && result.unique_field("execution_constraint_preserve_b2b") == Some("true")
+            && result.unique_field("execution_constraint_spin_profile") == Some(spin_profile)
+            && result.unique_field("b2b_preservation_evaluation_basis") == Some(self.basis())
+            && result.unique_field("b2b_preservation_selection") == Some("existential")
+            && result.unique_field("b2b_preservation_denominator_semantics")
+                == Some("original-materialized-queue")
+            && result.unique_field("b2b_preservation_path_multiplicity_counted") == Some("false")
+            && result.unique_field("b2b_preserving_pattern_count")
+                == result.unique_field("covered_pattern_count")
+            && result.unique_field("b2b_preservation_probability")
+                == result.unique_field("coverage_probability")
+    }
+}
+
 pub(super) fn mark_build_constraints_filtered(
     result: CoreExecutionResult,
+    evidence: BuildConstraintEvidence,
 ) -> Result<CoreExecutionResult, WasmExactSearchError> {
     let count_complete = exact_bool_field(
         &result,
@@ -1810,7 +1859,34 @@ pub(super) fn mark_build_constraints_filtered(
                 "wasm_build_filtered_constraint_evidence_missing",
             ))
     };
-    let fields = vec![
+    let candidate_pattern_count = match evidence {
+        BuildConstraintEvidence::BuildOrder => text("witnessed_pattern_count")?.to_owned(),
+        BuildConstraintEvidence::CandidatePatterns => {
+            // Worker partitions and mirrored passes may overlap. Count each
+            // pair once, using the merged probability reports when present.
+            let rows = result.normalized_solution_coverages();
+            if rows.len() != result.normalized_solution_keys().len()
+                || Some(rows.len()) != result.usize_field("unique_solution_count")
+            {
+                return Err(WasmExactSearchError::InvalidProblem(
+                    "wasm_build_probability_distributed_constraint_rows_incomplete",
+                ));
+            }
+            let reports = result.solution_probabilities();
+            let pairs = if reports.len() == rows.len() {
+                reports
+                    .iter()
+                    .map(|report| report.covered_pattern_count() as u128)
+                    .sum::<u128>()
+            } else {
+                rows.iter()
+                    .map(|row| u128::from(row.covered_patterns().count_ones()))
+                    .sum::<u128>()
+            };
+            pairs.to_string()
+        }
+    };
+    let mut fields = vec![
         field("execution_constraint_materialized", true),
         field("b2b_preservation_selection", "existential"),
         field(
@@ -1840,13 +1916,15 @@ pub(super) fn mark_build_constraints_filtered(
         ),
         field(
             "b2b_preserving_candidate_pattern_count",
-            text("witnessed_pattern_count")?,
+            candidate_pattern_count,
         ),
-        field(
-            "b2b_preservation_evaluation_basis",
-            "filtered-build-order-language",
-        ),
+        field("b2b_preservation_evaluation_basis", evidence.basis()),
         field("b2b_preservation_path_multiplicity_counted", false),
+    ];
+    if matches!(evidence, BuildConstraintEvidence::CandidatePatterns) {
+        return Ok(result.with_replaced_fields(fields));
+    }
+    fields.extend([
         field("objective_complete", count_complete && probability_complete),
         field(
             "objective_incomplete_reason",
@@ -1856,7 +1934,7 @@ pub(super) fn mark_build_constraints_filtered(
                 "search-incomplete"
             },
         ),
-    ];
+    ]);
     Ok(result
         .with_replaced_fields(fields)
         .with_pre_b2b_produced_solution_audit_checkpoint(SolutionAuditCheckpoint::unknown(
@@ -3166,8 +3244,10 @@ impl CompactBuildProbabilitySession {
         self.parallel_minimum_worker_candidates = usize::MAX;
         self.parallel_maximum_worker_candidates = 0;
         self.parallel_decision_reason = "browser-worker-build-probability-pipeline";
+        // An empty target has no lock-edge proof. Leave its vacuous
+        // constraint evidence to the same App path used by serial execution.
         self.distributed_execution_constraint_materialized =
-            self.problem.objective().execution_constraints().requested();
+            self.target_cells != 0 && self.problem.objective().execution_constraints().requested();
     }
 
     pub(super) fn process_external_candidate(
@@ -3570,6 +3650,29 @@ impl CompactBuildProbabilitySession {
             "unique_solution_count",
             "wasm_build_probability_distributed_solution_count_invalid",
         )?;
+        // A raw worker still needs the coordinator's graph filter. A worker
+        // claiming a completed filter must bind it to this request and to
+        // the coverage/count evidence validated below before we skip replay.
+        let constraints = self.problem.objective().execution_constraints();
+        if constraints.requested()
+            && self.aggregation == BuildProbabilityAggregation::Buildability
+            && result.bool_field("execution_constraint_materialized") == Some(true)
+            && self.target_cells != 0
+            && (!BuildConstraintEvidence::CandidatePatterns
+                .matches_partition(result, constraints.spin_profile().as_str())
+                || result.unique_field("b2b_preserving_solution_count")
+                    != result.unique_field("unique_solution_count")
+                || result.unique_field("b2b_preservation_pattern_universe_count")
+                    != result.unique_field("coverage_pattern_count")
+                || result.unique_field("b2b_preservation_count_complete")
+                    != result.unique_field("count_complete")
+                || result.unique_field("b2b_preservation_probability_complete")
+                    != result.unique_field("probability_complete"))
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_build_probability_distributed_constraint_mismatch",
+            ));
+        }
         let build_variant_count = exact_u128_field(
             result,
             "build_variant_count",
@@ -7146,6 +7249,7 @@ mod finesse_integration_tests {
                 field("coverage_probability", "1"),
                 field("witnessed_pattern_count", 1),
             ]),
+            BuildConstraintEvidence::BuildOrder,
         )
         .expect("filtered constraint authority");
         let error = merge_symmetry_results(
@@ -7174,6 +7278,7 @@ mod finesse_integration_tests {
                     ])
                     .with_normalized_solution_keys(vec![key.to_owned()])
                     .with_normalized_solution_coverages(Vec::new()),
+                BuildConstraintEvidence::BuildOrder,
             )
             .expect("filtered constraint authority")
         };

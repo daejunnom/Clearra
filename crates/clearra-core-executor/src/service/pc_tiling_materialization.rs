@@ -9,8 +9,7 @@ use clearra_core_domain::{
     },
 };
 use clearra_core_ffi::PackingCandidateIdentityError;
-use clearra_objectives::policy::objective_policy::ObjectivePolicy;
-use clearra_problem::{SearchOutputPolicy, SearchProblem};
+use clearra_problem::SearchProblem;
 
 use crate::{packing::PackingRunResult, tiling_solution_store::TilingSolutionPageStore};
 
@@ -79,8 +78,9 @@ impl PcTilingMaterialization {
         observer: &mut impl FnMut(&'static str, usize, usize),
     ) -> Result<Self, PcTilingMaterializationError> {
         let poll_stride = poll_stride.max(1);
-        let canonical_tiling_objective = problem.output_policy() == SearchOutputPolicy::TilingOnly
-            && problem.objective() == ObjectivePolicy::tiling();
+        let objective_issue =
+            super::pc_summary_builder::tiling_objective_incomplete_reason(problem);
+        let canonical_tiling_objective = objective_issue.is_none();
         poll_cancellation(
             control,
             observer,
@@ -192,8 +192,8 @@ impl PcTilingMaterialization {
         let packing_source_raw_geometry = packing.candidate_provenance().is_raw_geometry();
         let memory_admission_accounted =
             identity_memory_admitted && store_memory_admitted && page_memory_admitted;
-        let incomplete_reason = if !canonical_tiling_objective {
-            "noncanonical-tiling-objective"
+        let incomplete_reason = if let Some(reason) = objective_issue {
+            reason
         } else if !packing_source_raw_geometry {
             "packing-source-not-raw-geometry"
         } else if let Some(reason) = packing.truncation_reason() {

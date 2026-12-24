@@ -13,6 +13,9 @@
   Keep the original kick indices for replay and spin scoring.
 - Count packed solutions directly for scoring, minimum covers and Build
   results. Prepare replay data only when the scoring path needs it.
+- Keep B2B coverage evidence when merging parallel Build results. Report
+  generic tiling aliases as incomplete while preserving raw packing progress.
+  Use `pc tiling` to request the complete geometry family.
 - Retire WebGPU search, GPU postprocessing and adapter warmup. Legacy GPU
   requests still report CPU fallback or an unavailable backend according to
   the requested policy. Hybrid requests select CPU.

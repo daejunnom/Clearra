@@ -1245,6 +1245,41 @@ mod tests {
     }
 
     #[test]
+    fn native_ready_worker_keeps_b2b_evidence_without_finesse_replay() {
+        let _resource_guard =
+            crate::execution_resource_test_support::execution_resource_test_guard();
+        // A single candidate leaves one verifier empty. Its result must not
+        // replace the populated verifier's B2B coverage or clear completeness.
+        let result = run_native_build_probability_with_workers(
+            AppCoreExecutorService::wasm_cpu(),
+            &one_piece_probability_problem(3),
+            one_piece_field(),
+            BuildProbabilityAggregation::Buildability,
+            FinesseMetric::Off,
+            FinessePatternKnowledge::Both,
+            BuildSolutionProbabilityPolicy::Include,
+            3,
+            &ExecutionControl::default(),
+        )
+        .expect("parallel B2B");
+        for (key, expected) in [
+            ("execution_constraint_materialized", "true"),
+            (
+                "b2b_preservation_evaluation_basis",
+                "candidate-pattern-existence",
+            ),
+            ("b2b_preservation_count_complete", "true"),
+            ("b2b_preservation_probability_complete", "true"),
+            ("b2b_preserving_candidate_pattern_count", "1"),
+            ("b2b_preserving_solution_count", "1"),
+            ("b2b_preserving_pattern_count", "1"),
+            ("b2b_preservation_probability", "1"),
+        ] {
+            assert_eq!(result.unique_field(key), Some(expected), "{key}");
+        }
+    }
+
+    #[test]
     fn native_ready_worker_path_matches_serial_per_solution_probability_reports() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();

@@ -7,6 +7,34 @@ use crate::{error::CliErrorCode, exit::ExitCode};
 use clearra_output::fumen_like::{FumenLikeReader, FumenLikeTrace, FumenLikeWriter};
 
 use super::*;
+use clearra_pc_graph::request::{
+    PcContinuationToken, PcContinuationTokenCodec, PcCountPolicy, PcHoldPolicy, PcQueueInput,
+};
+
+// The public summary reports the result. Check input semantics directly on
+// the assembled query, including repeated pieces and the hold policy.
+fn run_fixed_pc<const N: usize>(args: [&str; N], expected_queue: &str) -> CliOutput {
+    let crate::args::ParsedCliCommand::Pc(pc) =
+        CliParser::parse(args).expect("parse PC").into_command()
+    else {
+        panic!("expected the fixed PC request");
+    };
+    let query = crate::assemble::PcQueryAssembler::assemble(&pc).expect("assemble PC");
+    assert_eq!(query.target().lines(), 2);
+    assert_eq!(query.hold_policy(), PcHoldPolicy::Disabled);
+    let PcQueueInput::FixedSequence(queue) = query.queue() else {
+        panic!("expected a fixed sequence");
+    };
+    assert_eq!(
+        queue
+            .pieces()
+            .iter()
+            .map(|piece| piece.as_ascii())
+            .collect::<String>(),
+        expected_queue
+    );
+    run_with_args(args)
+}
 
 fn fixture_path(relative_path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,20 +56,24 @@ mod case_run_with_args_routes_pc_command_through_validation {
 
     #[test]
     fn run_with_args_routes_pc_command_through_validation() {
-        let output = run_with_args([
-            "clearra",
-            "pc",
-            "--lines",
-            "2",
-            "--queue",
+        let output = run_fixed_pc(
+            [
+                "clearra",
+                "pc",
+                "--lines",
+                "2",
+                "--queue",
+                "IJLOO",
+                "--fixed",
+                "--no-hold",
+            ],
             "IJLOO",
-            "--fixed",
-            "--no-hold",
-        ]);
+        );
 
         assert_eq!(output.exit_code(), ExitCode::Success);
-        assert!(output.stdout().contains("lines: 2"));
-        assert!(output.stdout().contains("queue_len: 5"));
+        assert!(output.stdout().contains("kind: pc"));
+        assert!(output.stdout().contains("unique_solution_count: 3"));
+        assert!(output.stdout().contains("count_complete: true"));
         assert!(!output.stdout().contains("executor_flow"));
         assert!(!output.stdout().contains("compact_problem_descriptor"));
         assert!(!output.stdout().contains("gpu_backend_scope"));
@@ -136,27 +168,30 @@ mod case_run_with_args_selects_json_output_format {
 
     #[test]
     fn run_with_args_selects_json_output_format() {
-        let output = run_with_args([
-            "clearra",
-            "--format",
-            "json",
-            "pc",
-            "--lines",
-            "2",
-            "--queue",
+        let output = run_fixed_pc(
+            [
+                "clearra",
+                "--format",
+                "json",
+                "pc",
+                "--lines",
+                "2",
+                "--queue",
+                "IJLOO",
+                "--fixed",
+                "--no-hold",
+            ],
             "IJLOO",
-            "--fixed",
-            "--no-hold",
-        ]);
+        );
 
         assert_eq!(output.exit_code(), ExitCode::Success);
-        assert!(output.stdout().contains("\"schema_version\":2"));
-        assert!(output.stdout().contains("\"kind\":\"pc\""));
-        assert!(output.stdout().contains("\"summary\":{"));
-        assert!(output.stdout().contains("\"contract\":{\"command\""));
-        assert!(output.stdout().contains("\"lines\":2"));
-        assert!(output.stdout().contains("\"queue_mode\":\"fixed\""));
-        assert!(output.stdout().contains("\"actual_backend\":\"wasm-cpu\""));
+        let value: serde_json::Value = serde_json::from_str(output.stdout()).expect("pc JSON");
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["kind"], "pc");
+        assert_eq!(value["contract"]["command"]["kind"], "pc");
+        assert_eq!(value["summary"]["source_sequence_length"], 5);
+        assert_eq!(value["summary"]["normalized_unique_solution_count"], 3);
+        assert_eq!(value["summary"]["actual_backend"], "wasm-cpu");
     }
 }
 
@@ -539,24 +574,28 @@ mod case_run_with_args_routes_pc_queue_hold_and_objective {
 
     #[test]
     fn run_with_args_routes_pc_queue_hold_and_objective() {
-        let output = run_with_args([
-            "clearra",
-            "--verbose",
-            "pc",
-            "--lines",
-            "2",
-            "--queue",
-            "I,I,O,O,O",
-            "--fixed",
-            "--no-hold",
-            "--objective",
-            "unique",
-        ]);
+        let output = run_fixed_pc(
+            [
+                "clearra",
+                "--verbose",
+                "pc",
+                "--lines",
+                "2",
+                "--queue",
+                "I,I,O,O,O",
+                "--fixed",
+                "--no-hold",
+                "--objective",
+                "unique",
+            ],
+            "IIOOO",
+        );
 
         assert_eq!(output.exit_code(), ExitCode::Success);
-        assert!(output.stdout().contains("queue_mode: fixed"));
-        assert!(output.stdout().contains("queue_len: 5"));
-        assert!(output.stdout().contains("hold_enabled: false"));
+        assert!(output.stdout().contains("source_sequence_length: 5"));
+        assert!(output
+            .stdout()
+            .contains("normalized_unique_solution_count: 4"));
         assert!(output.stdout().contains("objective: unique"));
         assert!(output.stdout().contains("actual_backend: wasm-cpu"));
     }
@@ -567,7 +606,7 @@ mod case_run_with_args_routes_pc_scenario_fixture {
 
     #[test]
     fn run_with_args_routes_pc_scenario_fixture() {
-        let output = run_with_args([
+        let args = [
             "clearra".to_owned(),
             "pc-scenario".to_owned(),
             "--fixture".to_owned(),
@@ -577,17 +616,28 @@ mod case_run_with_args_routes_pc_scenario_fixture {
             "--verify-expected".to_owned(),
             "--format".to_owned(),
             "json".to_owned(),
-        ]);
-
+        ];
+        let crate::args::ParsedCliCommand::PcScenario(pc) = CliParser::parse(args.iter().cloned())
+            .expect("parse fixture")
+            .into_command()
+        else {
+            panic!("expected scenario fixture");
+        };
+        let assembly =
+            crate::assemble::PcScenarioQueryAssembler::assemble(&pc).expect("assemble fixture");
+        let query = assembly.query();
+        assert_eq!(query.exact_pieces(), Some(1));
+        assert_eq!(query.min_remaining_queue(), 0);
+        assert!(query.allow_hold());
+        assert_eq!(query.count_policy(), PcCountPolicy::CountAll);
+        assert_eq!(query.retained_trace_limit(), 1);
+        let output = run_with_args(args);
         assert_eq!(output.exit_code(), ExitCode::Success);
         assert!(output.stdout().contains("\"kind\":\"pc-scenario\""));
         assert!(output.stdout().contains("\"expected_checked\":true"));
         assert!(output.stdout().contains("\"expected_match\":true"));
-        assert!(output.stdout().contains("\"exact_pieces\":1"));
-        assert!(output.stdout().contains("\"min_remaining_queue\":0"));
-        assert!(output.stdout().contains("\"allow_hold\":true"));
-        assert!(output.stdout().contains("\"count_policy\":\"count-all\""));
-        assert!(output.stdout().contains("\"retained_trace_limit\":1"));
+        assert!(output.stdout().contains("\"source_sequence_length\":1"));
+        assert!(output.stdout().contains("\"retained_trace_count\":1"));
         assert!(output.stdout().contains("\"solution_found\":true"));
         assert!(output
             .stdout()
@@ -601,22 +651,27 @@ mod case_run_with_args_accepts_duplicate_opening_fixed_sequence {
 
     #[test]
     fn run_with_args_accepts_duplicate_opening_fixed_sequence() {
-        let output = run_with_args([
-            "clearra",
-            "pc",
-            "--lines",
-            "2",
-            "--queue",
+        let output = run_fixed_pc(
+            [
+                "clearra",
+                "pc",
+                "--lines",
+                "2",
+                "--queue",
+                "IIOOO",
+                "--fixed",
+                "--no-hold",
+                "--format",
+                "json",
+            ],
             "IIOOO",
-            "--fixed",
-            "--no-hold",
-            "--format",
-            "json",
-        ]);
+        );
 
         assert_eq!(output.exit_code(), ExitCode::Success);
-        assert!(output.stdout().contains("\"queue_mode\":\"fixed\""));
-        assert!(output.stdout().contains("\"queue_len\":5"));
+        assert!(output.stdout().contains("\"source_sequence_length\":5"));
+        assert!(output
+            .stdout()
+            .contains("\"normalized_unique_solution_count\":4"));
         assert!(output.stdout().contains("\"solution_found\":true"));
     }
 }
@@ -643,11 +698,11 @@ mod case_run_with_args_selects_command_local_output_format {
         let decoded = FumenLikeReader::read(output.stdout()).expect("fumen-like output");
         assert_eq!(decoded.pages().len(), 1);
         assert!(decoded.pages()[0].contains("kind=pc"));
-        assert!(decoded.pages()[0].contains("status=searched"));
-        assert!(decoded.pages()[0].contains("actual_backend=wasm-cpu"));
+        assert!(decoded.pages()[0].contains("solution_found=true"));
+        assert!(decoded.pages()[0].contains("backend_selected=wasm-cpu"));
         assert!(decoded.pages()[0].contains("normalized_unique_solution_count=4"));
         assert!(decoded.pages()[0].contains("count_complete=true"));
-        assert!(decoded.pages()[0].contains("probability_complete=true"));
+        assert!(decoded.pages()[0].contains("supply_probability_complete=true"));
     }
 }
 
@@ -805,18 +860,21 @@ mod case_run_with_args_routes_continue_command_without_prompting {
 
     #[test]
     fn run_with_args_routes_continue_command_without_prompting() {
-        let output = run_with_args([
-            "clearra",
-            "continue",
-            "pc2:l2:bdstandard-10:psstandard-tetrominoes:bgstandard-7-bag:rsrs-plus:oall:e0:hnone:qIIOOO",
-        ]);
+        let token = "pc2:l2:bdstandard-10:psstandard-tetrominoes:bgstandard-7-bag:rsrs-plus:oall:e0:hnone:qIIOOO";
+        let PcContinuationToken::Opening(query) =
+            PcContinuationTokenCodec::parse(token).expect("opening token")
+        else {
+            panic!("opening continuation");
+        };
+        assert!(matches!(query.queue(), PcQueueInput::FixedSequence(q) if q.len() == 5));
+        let output = run_with_args(["clearra", "continue", token]);
 
         assert_eq!(output.exit_code(), ExitCode::Success);
         assert!(output.stdout().contains("kind: continue"));
         assert!(output.stdout().contains("status: continued-searched"));
         assert!(output.stdout().contains("interactive_prompt: false"));
-        assert!(output.stdout().contains("queue_mode: fixed"));
-        assert!(output.stdout().contains("queue_len: 5"));
+        assert!(output.stdout().contains("continuation_kind: opening"));
+        assert!(output.stdout().contains("unique_solution_count: 4"));
         assert!(output.stdout().contains("rule_profile: srs-plus"));
         assert!(output.stdout().contains("objective: all"));
     }
@@ -827,20 +885,23 @@ mod case_run_with_args_routes_scenario_continue_token_without_prompting {
 
     #[test]
     fn run_with_args_routes_scenario_continue_token_without_prompting() {
-        let output = run_with_args([
-            "clearra",
-            "--verbose",
-            "continue",
-            "sc2:w10:v2:m0x00000000000003f0:psstandard-tetrominoes:bgstandard-7-bag:rsrs-plus:hnone:qI:p1:x1:n0:a1:z0:gclear-to-empty:ccount-all:t1",
-        ]);
+        let token = "sc2:w10:v2:m0x00000000000003f0:psstandard-tetrominoes:bgstandard-7-bag:rsrs-plus:hnone:qI:p1:x1:n0:a1:z0:gclear-to-empty:ccount-all:t1";
+        let PcContinuationToken::Scenario(query) =
+            PcContinuationTokenCodec::parse(token).expect("scenario token")
+        else {
+            panic!("scenario continuation");
+        };
+        assert_eq!(query.exact_pieces(), Some(1));
+        assert_eq!(query.retained_trace_limit(), 1);
+        let output = run_with_args(["clearra", "--verbose", "continue", token]);
 
         assert_eq!(output.exit_code(), ExitCode::Success);
         assert!(output
             .stdout()
             .contains("status: scenario-continued-searched"));
         assert!(output.stdout().contains("interactive_prompt: false"));
-        assert!(output.stdout().contains("exact_pieces: 1"));
-        assert!(output.stdout().contains("retained_trace_limit: 1"));
+        assert!(output.stdout().contains("continuation_kind: scenario"));
+        assert!(output.stdout().contains("retained_trace_count: 1"));
     }
 }
 
@@ -929,12 +990,18 @@ mod case_run_with_args_reports_unsupported_mvp_command {
     #[test]
     fn run_with_args_reports_unsupported_mvp_command() {
         let command = "inspect";
-        let output = run_with_args(["clearra", command]);
+        let output = run_with_args(["clearra", "--lang", "en", command]);
 
         assert_eq!(output.exit_code(), ExitCode::Unsupported);
         assert!(output
             .stderr()
             .contains(CliErrorCode::CliCommandUnsupported.as_str()));
+        assert!(output
+            .stderr()
+            .contains("the requested operation is not supported"));
+        assert!(!output.stderr().contains(command));
+        let output = run_with_args(["clearra", "--lang", "en", "--verbose", command]);
+        assert_eq!(output.exit_code(), ExitCode::Unsupported);
         assert!(output.stderr().contains(command));
         assert!(output
             .stderr()

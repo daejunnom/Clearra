@@ -5249,7 +5249,12 @@ impl WasmExactSearchSession {
             None
         };
         let tiling_only = self.problem.objective().kind() == ObjectiveKind::Tiling;
-        let canonical_tiling = self.problem.output_policy() == SearchOutputPolicy::TilingOnly;
+        let tiling_objective_issue = if tiling_only {
+            crate::service::pc_summary_builder::tiling_objective_incomplete_reason(&self.problem)
+        } else {
+            None
+        };
+        let canonical_tiling = tiling_only && tiling_objective_issue.is_none();
         let solution_set_materialized = self.problem.output_policy().retains_solution_set()
             || self.solution_coverage_capture_retains_identities();
         let tiling_solution_store = if tiling_only {
@@ -5294,9 +5299,11 @@ impl WasmExactSearchSession {
         };
         let probability_complete =
             !tiling_only && universe.complete() && self.truncated_reason.is_none();
-        let count_complete = self.truncated_reason.is_none()
+        // Preserve raw packing progress separately from the product contract.
+        let packing_count_complete = self.truncated_reason.is_none()
             && self.count_complete
             && (!tiling_only || self.tiling_supply_projection_complete);
+        let count_complete = packing_count_complete && tiling_objective_issue.is_none();
         let source_solution_count = tiling_solution_store
             .as_ref()
             .or(pc_store.as_ref())
@@ -5863,7 +5870,7 @@ impl WasmExactSearchSession {
                 "packing_candidate_set_digest_calculated",
                 self.problem.retains_candidate_digest(),
             ),
-            field("packing_count_complete", count_complete),
+            field("packing_count_complete", packing_count_complete),
             field(
                 "packing_truncation_reason",
                 self.truncated_reason.unwrap_or("none"),
@@ -5881,6 +5888,7 @@ impl WasmExactSearchSession {
             field(
                 "solution_keys_complete",
                 solution_set_materialized
+                    && tiling_objective_issue.is_none()
                     && tiling_solution_store
                         .as_ref()
                         .is_none_or(|store| store.len() == normalized_keys.len()),
@@ -5983,6 +5991,7 @@ impl WasmExactSearchSession {
             field(
                 "count_truncated_reason",
                 self.truncated_reason
+                    .or(tiling_objective_issue)
                     .or_else(|| (!universe.complete()).then_some("supply_universe_incomplete"))
                     .unwrap_or("none"),
             ),
@@ -6206,7 +6215,9 @@ impl WasmExactSearchSession {
                 } else if minimum_cover_requested {
                     minimum_cover_reason
                 } else {
-                    self.truncated_reason.unwrap_or("none")
+                    self.truncated_reason
+                        .or(tiling_objective_issue)
+                        .unwrap_or("none")
                 },
             ),
             field("postprocess_scoring_requested", score_policy.requested()),
@@ -6747,7 +6758,7 @@ impl WasmExactSearchSession {
         if let Some(store) = tiling_solution_store {
             result = result.with_tiling_solution_page_store(store);
         }
-        if self.canonical_tiling_terminal_authorized() {
+        if canonical_tiling && self.canonical_tiling_terminal_authorized() {
             result = result.with_pc_tiling_memory_admission_evidence(
                 PcTilingMemoryAdmissionEvidence::WasmTerminalAuthority,
             );
@@ -9213,6 +9224,14 @@ mod tests {
         assert_eq!(
             result.bool_field("resource_probability_complete"),
             Some(false)
+        );
+        assert_eq!(result.bool_field("packing_count_complete"), Some(true));
+        assert_eq!(result.bool_field("count_complete"), Some(false));
+        assert_eq!(result.bool_field("objective_complete"), Some(false));
+        assert_eq!(result.bool_field("solution_keys_complete"), Some(false));
+        assert_eq!(
+            result.field("count_truncated_reason"),
+            Some("noncanonical-tiling-objective")
         );
         assert!(result.field("actual_solution_set_contract").is_none());
         assert!(result.field("packing_source_raw_geometry").is_none());

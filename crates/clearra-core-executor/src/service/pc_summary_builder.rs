@@ -1,10 +1,19 @@
-use clearra_problem::SearchProblem;
+use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+use clearra_problem::{SearchOutputPolicy, SearchProblem};
 
 use crate::{buildup::BuildUpRunResult, packing::PackingRunResult, service::field};
 
 use super::pc_tiling_materialization::{
     PcTilingMaterialization, ACTUAL_TILING_SOLUTION_SET_CONTRACT,
 };
+
+/// Geometry may finish for a generic Trace request. Only the dedicated
+/// TilingOnly policy paired with the exact objective certifies its family.
+pub(crate) fn tiling_objective_incomplete_reason(problem: &SearchProblem) -> Option<&'static str> {
+    (problem.output_policy() != SearchOutputPolicy::TilingOnly
+        || problem.objective() != ObjectivePolicy::tiling())
+    .then_some("noncanonical-tiling-objective")
+}
 
 pub(crate) fn result_count_fields(
     problem: &SearchProblem,
