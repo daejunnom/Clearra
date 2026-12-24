@@ -6,6 +6,7 @@ use super::super::{
     grounded_cut::{original_row_support, Inventory},
     placement_poset::ValidatedPlacements,
     prefix_dependency::DependencyCatalog,
+    reachability::FutureEntry,
     MAX_BOARD64_PIECES,
 };
 use super::{
@@ -203,11 +204,33 @@ fn compact_board(mut board: u64, mut deleted: u16, width: u32) -> u64 {
     board
 }
 
+// A gap-free lock has an unobstructed predecessor on the empty board.
+// A split lock may already be sealed by the owners of its required clears.
+// Check these before either sparse traversal allocates its subset state.
+fn blocked_before_search(
+    catalog: &GeometryCatalog,
+    candidate: &GeometryCandidate,
+    workspace: &mut ReachabilityWorkspace,
+    cut: &FutureEntry,
+    control: &ExecutionControl,
+) -> Result<bool, SymbolicPrefixRefusal> {
+    for op in set_bit_indices(u64::from(cut.gapped)) {
+        if control.is_cancelled() {
+            return Err(Cancelled);
+        }
+        if workspace.future_blocked(catalog, candidate.row_ids()[op], cut, 0, 0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The same edge relation as the bulk compiler, consumed existentially.
 /// A visited set that has failed all its successors stays dead regardless of
 /// the order used to reach it. A live suffix needs a separate legal entry
 /// from each immediate parent. No path, row or rank is retained.
 struct Membership<'a> {
+    future: Option<FutureEntry>,
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
     geometry: &'a ValidatedPlacements,
@@ -238,7 +261,14 @@ pub(super) fn has_order(
     };
     #[cfg(not(feature = "local-search-ab"))]
     let suffix_first = true;
+    let future = FutureEntry::new(catalog, candidate.row_ids());
+    if let Some(cut) = &future {
+        if blocked_before_search(catalog, candidate, workspace, cut, control)? {
+            return Ok(false);
+        }
+    }
     Membership {
+        future,
         catalog,
         candidate,
         geometry,
@@ -321,6 +351,19 @@ impl Membership<'_> {
                 .next()
                 .is_some());
             if shadow & cells != 0 {
+                // Reject this whole subset only if no entry can ever
+                // exist, even after further clears and extra blockers.
+                if let Some(cut) = &self.future {
+                    if self.workspace.future_blocked(
+                        self.catalog,
+                        self.candidate.row_ids()[op],
+                        cut,
+                        board,
+                        deleted,
+                    ) {
+                        return Ok(false);
+                    }
+                }
                 obstructed |= bit;
                 continue;
             }
@@ -438,6 +481,20 @@ impl SparseRelation {
     ) -> Result<Self, SymbolicPrefixRefusal> {
         let upper_span =
             SearchStageSpan::begin_scaled(ExecutorSearchStage::StrictPrefixUpper, profile_scale);
+        // Before source saturation the consumer needs every successful
+        // order. Only a proof ruling out the entire candidate can bypass it.
+        if inventory.is_some() && candidate.ilc_dependency_checked() {
+            if let Some(cut) = FutureEntry::new(catalog, candidate.row_ids()) {
+                if blocked_before_search(catalog, candidate, workspace, &cut, control)? {
+                    upper_span.finish(0);
+                    return Ok(Self {
+                        index: Vec::new(),
+                        subsets: Vec::new(),
+                        outgoing: Vec::new(),
+                    });
+                }
+            }
+        }
         let count = 1_usize << geometry.pieces().len();
         let full = (count - 1) as u16;
         let mut index = Vec::new();
@@ -639,7 +696,10 @@ impl SparseRelation {
     }
 
     pub(super) fn allowed(&self, subset: u16) -> u16 {
-        let index = self.index[usize::from(subset)] as usize;
+        let Some(&index) = self.index.get(usize::from(subset)) else {
+            return 0;
+        };
+        let index = index as usize;
         if self.subsets.get(index) == Some(&subset) {
             self.outgoing[index]
         } else {

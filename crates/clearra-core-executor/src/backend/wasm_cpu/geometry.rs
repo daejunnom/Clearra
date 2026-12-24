@@ -1520,6 +1520,9 @@ impl FamilyCompiler {
                     &self.targets,
                     &self.admissible_prefixes,
                     feasible_piece_mask,
+                    self.stack[top_index]
+                        .active_support
+                        .then_some(&self.domain_support_cache),
                     &mut self.family,
                 ) {
                     ComponentPlanResult::NotApplicable => {}

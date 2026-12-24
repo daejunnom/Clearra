@@ -287,6 +287,10 @@ impl DomainSupportCache {
         (pivot, false)
     }
 
+    pub fn active_words(&self, depth: u8, remaining: u64, allowed: u8) -> Option<&[u64]> {
+        self.active.active_words(depth, remaining, allowed)
+    }
+
     pub fn active_support(&self, depth: u8) -> &[u32] {
         self.active.support(depth)
     }

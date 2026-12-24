@@ -2233,6 +2233,20 @@ pub(super) fn checked_candidate_verification_peak_upper_bound(
         catalog.height(),
         problem.kick_profile().profile_id(),
     )?;
+    // Only the certified, trace-free PC membership path can populate
+    // this cache. In particular, scoring never has to reserve it.
+    #[cfg(feature = "placement-dependency-pc")]
+    let reachability_bytes = if !retain_trace
+        && candidate.ilc_dependency_checked()
+        && super::uses_pc_placement_dependency(problem)
+    {
+        reachability_bytes
+            .checked_add(
+                super::reachability::FutureEntry::cache_bound(catalog, operation_count) as u128,
+            )?
+    } else {
+        reachability_bytes
+    };
     let standard_bag_cursor_bytes =
         StandardBagCoverage::checked_cursor_transition_retained_bytes(universe)?;
     #[cfg(any(test, feature = "local-search-ab"))]

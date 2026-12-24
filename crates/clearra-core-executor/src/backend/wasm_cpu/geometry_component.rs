@@ -1,7 +1,7 @@
 use super::{
     catalog::GeometryCatalog,
     geometry::{pack_piece_counts, TargetGroup},
-    geometry_domain::row_feasible,
+    geometry_domain::{row_feasible, DomainSupportCache},
     geometry_family::{GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID},
     piece_index, MAX_BOARD64_PIECES,
 };
@@ -48,6 +48,7 @@ pub(super) fn compile_component_plan(
     targets: &[TargetGroup],
     admissible_prefixes: &[u32],
     feasible_piece_mask: u8,
+    active: Option<&DomainSupportCache>,
     family: &mut GeometrySolutionFamily,
 ) -> ComponentPlanResult {
     if remaining.count_ones() < 8 || !component_analysis_should_run(catalog, remaining, depth) {
@@ -68,7 +69,16 @@ pub(super) fn compile_component_plan(
             }
         }
     }
-    let Some(components) = decompose(catalog, remaining, feasible_piece_mask) else {
+    #[cfg(feature = "local-search-ab")]
+    let active = active.filter(|_| {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_ACTIVE_COMPONENTS").as_deref() != Ok("0"))
+    });
+    let mut ids = [0; 128];
+    let rows = active
+        .and_then(|cache| cache.active_words(depth, remaining, feasible_piece_mask))
+        .and_then(|words| ComponentRows::collect(words, feasible_piece_mask, &mut ids));
+    let Some(components) = decompose(catalog, remaining, feasible_piece_mask, rows) else {
         return ComponentPlanResult::Impossible;
     };
     if components.len() <= 1 {
@@ -87,17 +97,8 @@ pub(super) fn compile_component_plan(
         return ComponentPlanResult::NotApplicable;
     }
 
-    let mut compiler = ComponentCompiler {
-        catalog,
-        admissible_prefixes,
-        base_used_counts: used_counts,
-        local_counts: [0; 7],
-        rows: [0; MAX_BOARD64_PIECES],
-        entries: Vec::new(),
-        expanded_nodes: 0,
-        aborted: false,
-        storage_unavailable: false,
-    };
+    let mut compiler = component_compiler(catalog, admissible_prefixes, used_counts);
+    compiler.active = rows;
     compiler.enumerate(component, 0, family);
     if compiler.storage_unavailable {
         return ComponentPlanResult::StorageUnavailable;
@@ -145,7 +146,49 @@ fn canonical_composition_owner(remaining: u64, components: &[u64]) -> Option<(u6
     (owner != 0 && remainder != 0 && owner & remainder == 0).then_some((owner, remainder))
 }
 
+// A short-lived ordered list shared by the connectivity flood and the
+// component search. The latter may remove cells or kinds, so it still
+// filters each row. A broader custom prefix domain needs the full catalog.
+#[derive(Clone, Copy)]
+struct ComponentRows<'a> {
+    ids: &'a [u32],
+    allowed: u8,
+}
+
+impl<'a> ComponentRows<'a> {
+    fn collect(words: &[u64], allowed: u8, buffer: &'a mut [u32]) -> Option<Self> {
+        let mut n = 0;
+        for (index, &word) in words.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                // Overflow simply selects the original support lists.
+                *buffer.get_mut(n)? = index as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                n += 1;
+            }
+        }
+        Some(Self {
+            ids: &buffer[..n],
+            allowed,
+        })
+    }
+}
+
+fn supporting<'a>(
+    catalog: &'a GeometryCatalog,
+    active: Option<ComponentRows<'a>>,
+    cell: u8,
+    allowed: u8,
+) -> impl Iterator<Item = u32> + 'a {
+    let active = active.filter(|rows| allowed & !rows.allowed == 0);
+    let rows = active.map_or_else(|| catalog.support(cell), |rows| rows.ids);
+    rows.iter()
+        .copied()
+        .filter(move |&id| active.is_none() || catalog.skeleton(id).cells & (1 << cell) != 0)
+}
+
 struct ComponentCompiler<'a> {
+    active: Option<ComponentRows<'a>>,
     catalog: &'a GeometryCatalog,
     admissible_prefixes: &'a [u32],
     base_used_counts: [u8; 7],
@@ -175,10 +218,12 @@ impl ComponentCompiler<'_> {
             return;
         }
         let feasible_piece_mask = self.feasible_piece_mask();
-        let Some(pivot) = minimum_domain_cell(self.catalog, remaining, feasible_piece_mask) else {
+        let Some(pivot) =
+            minimum_domain_cell(self.catalog, remaining, feasible_piece_mask, self.active)
+        else {
             return;
         };
-        for row_id in self.catalog.support(pivot).iter().copied() {
+        for row_id in supporting(self.catalog, self.active, pivot, feasible_piece_mask) {
             if !row_feasible(self.catalog, row_id, remaining, feasible_piece_mask) {
                 continue;
             }
@@ -255,16 +300,14 @@ fn minimum_domain_cell(
     catalog: &GeometryCatalog,
     remaining: u64,
     feasible_piece_mask: u8,
+    active: Option<ComponentRows<'_>>,
 ) -> Option<u8> {
     let mut best = None;
     let mut cells = remaining;
     while cells != 0 {
         let cell = cells.trailing_zeros() as u8;
         cells &= cells - 1;
-        let count = catalog
-            .support(cell)
-            .iter()
-            .copied()
+        let count = supporting(catalog, active, cell, feasible_piece_mask)
             .filter(|row_id| row_feasible(catalog, *row_id, remaining, feasible_piece_mask))
             .count();
         if count == 0 {
@@ -281,6 +324,7 @@ fn decompose(
     catalog: &GeometryCatalog,
     remaining: u64,
     feasible_piece_mask: u8,
+    active: Option<ComponentRows<'_>>,
 ) -> Option<Vec<u64>> {
     // The same hypergraph as the placement catalog. Flood only cells
     // reached in this residual. A connecting hyperedge proves support for
@@ -295,7 +339,7 @@ fn decompose(
         while frontier != 0 && unseen != 0 {
             let cell = frontier.trailing_zeros() as u8;
             frontier &= frontier - 1;
-            for &id in catalog.support(cell) {
+            for id in supporting(catalog, active, cell, feasible_piece_mask) {
                 let cells = catalog.skeleton(id).cells;
                 let added = cells & unseen;
                 if added == 0 || !row_feasible(catalog, id, remaining, feasible_piece_mask) {
@@ -429,6 +473,7 @@ fn component_compiler<'a>(
     used_counts: [u8; 7],
 ) -> ComponentCompiler<'a> {
     ComponentCompiler {
+        active: None,
         catalog,
         admissible_prefixes,
         base_used_counts: used_counts,
@@ -514,9 +559,44 @@ fn component_flood_uses_actual_gapped_cells_and_respects_piece_exhaustion() {
     let left = 3 | (3 << 30);
     let right = (3 << 8) | (3 << 18);
     let both = left | right;
-    assert_eq!(decompose(&catalog, both, only_o), Some(vec![left, right]));
-    assert_eq!(decompose(&catalog, both | (1 << 39), only_o), None);
-    assert_eq!(decompose(&catalog, both, 0), None);
+    assert_eq!(
+        decompose(&catalog, both, only_o, None),
+        Some(vec![left, right])
+    );
+    assert_eq!(decompose(&catalog, both | (1 << 39), only_o, None), None);
+    assert_eq!(decompose(&catalog, both, 0, None), None);
     let strip = 0xff | (0xff << 10);
-    assert_eq!(decompose(&catalog, strip, only_o), Some(vec![strip]));
+    assert_eq!(decompose(&catalog, strip, only_o, None), Some(vec![strip]));
+
+    let mut cache = DomainSupportCache::default();
+    for remaining in [both, strip] {
+        let (_, enabled) = cache.minimum(&catalog, remaining, only_o, false, 0);
+        // The full-catalog A/B switch may deliberately bypass active rows.
+        if !enabled {
+            continue;
+        }
+        let words = cache.active_words(0, remaining, only_o).unwrap();
+        let mut ids = [0; 128];
+        let active = Some(ComponentRows::collect(words, only_o, &mut ids).unwrap());
+        assert_eq!(
+            decompose(&catalog, remaining, only_o, active),
+            decompose(&catalog, remaining, only_o, None)
+        );
+        assert!(ComponentRows::collect(words, only_o, &mut []).is_none());
+        assert!(cache.active_words(0, remaining, 0x7f).is_none());
+        for allowed in [only_o, 0x7f, 0] {
+            assert_eq!(
+                minimum_domain_cell(&catalog, remaining, allowed, active),
+                minimum_domain_cell(&catalog, remaining, allowed, None)
+            );
+            for cell in 0..40 {
+                let ids = |rows| {
+                    supporting(&catalog, rows, cell, allowed)
+                        .filter(|&id| row_feasible(&catalog, id, remaining, allowed))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(ids(active), ids(None));
+            }
+        }
+    }
 }

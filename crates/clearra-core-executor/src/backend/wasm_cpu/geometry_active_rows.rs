@@ -160,6 +160,13 @@ impl ActiveRows {
         Some((DomainStatus::Supported, result))
     }
 
+    // Reuse this exact minimum-domain result for component analysis.
+    // Never serve an ancestor or a stale sibling from the same level.
+    pub(super) fn active_words(&self, depth: u8, remaining: u64, allowed: u8) -> Option<&[u64]> {
+        let level = self.levels.get(usize::from(depth) + 1)?;
+        (level.remaining == remaining && level.allowed == allowed).then_some(&level.active)
+    }
+
     pub(super) fn support(&self, depth: u8) -> &[u32] {
         &self.levels[usize::from(depth) + 1].support
     }

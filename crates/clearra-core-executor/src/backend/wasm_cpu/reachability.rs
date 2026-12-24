@@ -23,6 +23,12 @@ use crate::conditioned_local_relation::{solver_local_relation_windows, LocalRela
 use crate::conditioned_local_source::{PreparedRelationContext, RelationSource};
 use crate::conditioned_reachability::ConditionedReachabilityEntryPose;
 
+#[cfg(feature = "placement-dependency-pc")]
+#[path = "reachability_future_entry.rs"]
+mod future_entry;
+#[cfg(feature = "placement-dependency-pc")]
+pub(super) use future_entry::FutureEntry;
+
 #[path = "reachability_local_relation.rs"]
 mod local_relation;
 pub(crate) use local_relation::exact_local_relation;
@@ -670,6 +676,8 @@ pub(super) struct ReachabilityMetrics {
 /// stage. Templates are immutable after first use; mutable scratch and cache
 /// never escape the query session.
 pub(super) struct ReachabilityWorkspace {
+    #[cfg(feature = "placement-dependency-pc")]
+    future_sources: future_entry::SourceCache,
     local_import: Option<super::compact_kick_authority::CompactKickAuthority>,
     #[cfg(any(test, feature = "local-search-ab"))]
     placement_dependencies: dependency_cache::PlacementDependencyCache,
@@ -755,6 +763,8 @@ fn conditioned_context_frame_capacity(height: u8) -> Option<u128> {
 impl Default for ReachabilityWorkspace {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "placement-dependency-pc")]
+            future_sources: future_entry::SourceCache::default(),
             local_import: None,
             #[cfg(any(test, feature = "local-search-ab"))]
             placement_dependencies: dependency_cache::PlacementDependencyCache::default(),
@@ -1896,6 +1906,8 @@ impl ReachabilityWorkspace {
             )
         )))]
         let symbolic_reverse_bytes = 0;
+        #[cfg(feature = "placement-dependency-pc")]
+        let prototype_bytes = prototype_bytes + self.future_sources.retained_bytes();
         self.cache.retained_bytes()
             + prototype_bytes
             + import_bytes
@@ -2120,6 +2132,10 @@ impl ReachabilityWorkspace {
     }
 
     fn clear_cache_preserving_policy(&mut self) {
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            self.future_sources = future_entry::SourceCache::default();
+        }
         #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
         self.symbolic_reverse_scratch.clear_entries();
         #[cfg(any(test, feature = "local-search-ab"))]
