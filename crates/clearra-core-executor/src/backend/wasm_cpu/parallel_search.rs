@@ -52,6 +52,7 @@ pub(super) struct ParallelSearchOutcome {
     pub covered_patterns: PatternBitSet,
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
     pub row_runs: Vec<Vec<crate::tiling_solution_store::PackedTilingRows>>,
+    pub single_inventory: bool,
     pub solution_coverage: Vec<SolutionCoverage>,
     pub failed_queue_rows: Vec<CoverageRow>,
     pub packing_candidate_count: usize,
@@ -851,6 +852,7 @@ fn merge_results(
         geometry,
         covered_patterns,
         row_runs,
+        single_inventory: targets.len() == 1,
         buildable_identities: merged.buildable_identities,
         solution_coverage: merged
             .solution_coverage

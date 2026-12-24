@@ -753,6 +753,56 @@ fn tiling_catalog_rows(
     Ok(catalog_rows)
 }
 
+#[cfg(feature = "parallel")]
+fn assemble_worker_rows(
+    initial_board: u64,
+    catalog: Vec<PiecePlacementMask>,
+    runs: Vec<Vec<PackedTilingRows>>,
+    total: usize,
+    single_inventory: bool,
+    control: &ExecutionControl,
+) -> Result<TilingSolutionPageStore, WasmExactSearchError> {
+    // Geometry assigns IDs by (piece code, mask). With one inventory every
+    // position in every sorted solution has a fixed piece, so CTK1 compares
+    // only masks at the first differing position. Across inventories a
+    // different piece can occur there and its ASCII rank is essential.
+    let collect = SearchStageSpan::begin(ExecutorSearchStage::WasmPackedRowCollect);
+    let (catalog, ranks) = if single_inventory {
+        (catalog, None)
+    } else {
+        let (catalog, ranks) =
+            canonicalize_catalog_rows(catalog).map_err(WasmExactSearchError::InvalidProblem)?;
+        (catalog, Some(ranks))
+    };
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(total).map_err(|_| {
+        WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
+    })?;
+    for run in runs {
+        for chunk in run.chunks(1024) {
+            if control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            if let Some(ranks) = &ranks {
+                for row in chunk {
+                    rows.push(
+                        crate::tiling_solution_store::remap_packed_rows(row, ranks)
+                            .map_err(WasmExactSearchError::InvalidProblem)?,
+                    );
+                }
+            } else {
+                rows.extend_from_slice(chunk);
+            }
+        }
+    }
+    collect.finish(total as u64);
+    let finalize = SearchStageSpan::begin(ExecutorSearchStage::WasmPackedRowFinalize);
+    let store = TilingSolutionPageStore::from_canonical_rows(initial_board, catalog, rows)
+        .map_err(WasmExactSearchError::InvalidProblem)?;
+    finalize.finish(store.len() as u64);
+    Ok(store)
+}
+
 #[derive(Default)]
 struct TerminalIdentities {
     ids: Vec<StandardBoard64TilingIdentity>,
@@ -2265,29 +2315,55 @@ impl WasmExactSearchSession {
             && outcome.buildable_identities.is_empty()
             && saved_slots > catalog_cost
         {
-            let (catalog, ranks) = canonicalize_catalog_rows(tiling_catalog_rows(&self.catalog)?)
-                .map_err(WasmExactSearchError::InvalidProblem)?;
-            let mut rows = Vec::new();
-            rows.try_reserve_exact(total).map_err(|_| {
-                WasmExactSearchError::InvalidProblem("wasm_parallel_solution_storage_unavailable")
-            })?;
-            for run in runs {
-                for (i, row) in run.into_iter().enumerate() {
-                    if i.is_multiple_of(1024) && self.execution_control.is_cancelled() {
-                        return Err(WasmExactSearchError::Cancelled);
+            #[cfg(all(test, feature = "local-search-ab"))]
+            if outcome.single_inventory
+                && std::env::var("CLEARRA_PROBE_ASSEMBLY").as_deref() == Ok("1")
+            {
+                assert_eq!(
+                    std::env::var("CLEARRA_RUNTIME_SUPERVISED").as_deref(),
+                    Ok("1")
+                );
+                assert_eq!(
+                    std::env::var("CLEARRA_RUNTIME_PROFILE").as_deref(),
+                    Ok("benchmark-search")
+                );
+                let mut expected = None;
+                for pair in 0..10 {
+                    for direct in [pair % 2 != 0, pair % 2 == 0] {
+                        let input = runs.clone();
+                        let catalog = tiling_catalog_rows(&self.catalog)?;
+                        let clock = std::time::Instant::now();
+                        let output = assemble_worker_rows(
+                            self.catalog.initial_board(),
+                            catalog,
+                            input,
+                            total,
+                            direct,
+                            &self.execution_control,
+                        )?;
+                        let elapsed = clock.elapsed();
+                        let key = (output.len(), output.normalized_hash().to_string());
+                        assert_eq!(expected.get_or_insert_with(|| key.clone()), &key);
+                        eprintln!(
+                            "ASSEMBLY pair={pair} direct={direct} rows={total} us={} cts={}",
+                            elapsed.as_micros(),
+                            key.1
+                        );
                     }
-                    rows.push(
-                        crate::tiling_solution_store::remap_packed_rows(&row, &ranks)
-                            .map_err(WasmExactSearchError::InvalidProblem)?,
-                    );
                 }
             }
-            let store = TilingSolutionPageStore::from_canonical_rows(
+            let single_inventory = outcome.single_inventory;
+            #[cfg(feature = "local-search-ab")]
+            let single_inventory =
+                single_inventory && std::env::var("CLEARRA_AB_REMAP_ROWS").as_deref() != Ok("1");
+            let store = assemble_worker_rows(
                 self.catalog.initial_board(),
-                catalog,
-                rows,
-            )
-            .map_err(WasmExactSearchError::InvalidProblem)?;
+                tiling_catalog_rows(&self.catalog)?,
+                runs,
+                total,
+                single_inventory,
+                &self.execution_control,
+            )?;
             if self.execution_control.is_cancelled() {
                 return Err(WasmExactSearchError::Cancelled);
             }
@@ -6901,6 +6977,49 @@ mod tests {
         let required = availability.required_memory_bytes().unwrap();
         assert!(required > 256 && required < u128::MAX);
         assert!(!report.execution_started());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn packed_worker_rows_preserve_one_inventory_and_rank_mixed_inventories() {
+        use PieceKind::{J, O};
+
+        let catalog = [
+            PiecePlacementMask::new(O, 0x33),
+            PiecePlacementMask::new(O, 0xcc),
+            PiecePlacementMask::new(J, 0x7100),
+            PiecePlacementMask::new(J, 0x8e00),
+        ];
+        let a = pack_tiling_row_ids(&[0, 3]).unwrap();
+        let b = pack_tiling_row_ids(&[1, 2]).unwrap();
+        let c = pack_tiling_row_ids(&[2, 3]).unwrap();
+        let control = ExecutionControl::default();
+        let assemble = |single, third| {
+            super::assemble_worker_rows(
+                0,
+                catalog.to_vec(),
+                vec![vec![b, a], vec![third]],
+                3,
+                single,
+                &control,
+            )
+        };
+        let direct = assemble(true, a).unwrap();
+        let ranked = assemble(false, a).unwrap();
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct.normalized_hash(), ranked.normalized_hash());
+        assert_eq!(direct.page_keys(0, 2), ranked.page_keys(0, 2));
+        // J precedes O in ASCII, while the source catalog puts O first.
+        let mixed = assemble(false, c).unwrap();
+        let jj =
+            StandardBoard64TilingIdentity::from_placements(0, [catalog[2], catalog[3]]).unwrap();
+        assert_eq!(mixed.first_identity().unwrap(), Some(jj));
+        assert_eq!(mixed.page_keys(1, 2), direct.page_keys(0, 2));
+        control.cancellation.handle().cancel();
+        assert!(matches!(
+            assemble(true, a),
+            Err(super::WasmExactSearchError::Cancelled)
+        ));
     }
 
     #[cfg(feature = "parallel")]

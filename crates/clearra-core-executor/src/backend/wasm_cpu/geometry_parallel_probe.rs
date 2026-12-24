@@ -114,9 +114,14 @@ fn parallel_completed_subtree_probe() {
     // timing. The iteration streams even packed output without expanding it.
     let mut ids = Sha256::new();
     let mut visited = 0;
+    let mut reference = clearra_core_domain::solution::normalized_tiling_solution::NormalizedTilingSolutionSetHasher::default();
     result
         .for_each_normalized_identity(0, solutions, |id| {
             assert_eq!(id.placement_count(), 15);
+            reference.update_canonical_placements(
+                id.initial_board_mask(),
+                (0..id.placement_count()).map(|i| id.placement(i).unwrap()),
+            );
             ids.update(id.initial_board_mask().to_le_bytes());
             ids.update(id.packed_piece_codes().to_le_bytes());
             for &mask in id.placement_masks() {
@@ -126,6 +131,11 @@ fn parallel_completed_subtree_probe() {
         })
         .unwrap();
     assert_eq!(visited, solutions);
+    let normalized_hash = reference.finish();
+    assert_eq!(
+        result.field("normalized_solution_set_hash"),
+        Some(normalized_hash.as_str())
+    );
     let mut union = Sha256::new();
     let mut covered = 0;
     for &word in result.coverage_pattern_words() {
@@ -143,10 +153,12 @@ fn parallel_completed_subtree_probe() {
             "workers":count("workers_used"), "active":count("parallel_active_workers"),
             "checks":count("physical_prefix_dependency_checks"),"negative":count("physical_prefix_negative_prefixes"),
             "raw":raw, "emitted":emitted,"ground":count("physical_prefix_first_clear_checks"),
-            "solutions":solutions, "covered":covered, "build_nodes":count("total_build_order_nodes"),
+            "catalog":count("geometry_skeleton_count"), "cts1":normalized_hash, "solutions":solutions, "covered":covered, "build_nodes":count("total_build_order_nodes"),
             "solution_sha":format!("{:x}",ids.finalize()), "union_sha":format!("{:x}",union.finalize()),
             "setup_ms":setup.as_secs_f64()*1e3,"compile_seal_ms":(prepared-setup).as_secs_f64()*1e3,
             "dispatch_to_result_ms":(total-prepared).as_secs_f64()*1e3, "total_ms":total.as_secs_f64()*1e3,
+            "collect_ms":ms("wasm.parallel.packed_rows.collect"),
+            "finalize_ms":ms("wasm.parallel.packed_rows.finalize"),
             "work_ms":ms("wasm.parallel.work_and_wait"),"merge_ms":ms("wasm.parallel.merge"),
             "lazy_calls":metric("wasm.candidate.lazy_membership").map_or(0,|s|s.invocation_count),
             "lazy_states":items("wasm.candidate.lazy_subsets"),"lazy_reverse":items("wasm.candidate.lazy_reverse"),

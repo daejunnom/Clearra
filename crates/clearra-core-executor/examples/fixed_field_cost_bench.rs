@@ -363,6 +363,7 @@ mod run {
             "CLEARRA_AB_ENTRY_GUARD",
             "CLEARRA_AB_FOLD_INVENTORY",
             "CLEARRA_AB_ROW_ORDERS",
+            "CLEARRA_AB_REMAP_ROWS",
             "CLEARRA_AB_FAMILY_INDEX",
             "CLEARRA_AB_LEAF_ILC",
             "CLEARRA_AB_NO_DIGEST_ONLY",

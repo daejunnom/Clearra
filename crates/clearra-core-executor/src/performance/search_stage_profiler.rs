@@ -113,6 +113,10 @@ pub(crate) enum ExecutorSearchStage {
     WasmParallelWorkAndWait,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     WasmParallelMerge,
+    #[cfg(feature = "parallel")]
+    WasmPackedRowCollect,
+    #[cfg(feature = "parallel")]
+    WasmPackedRowFinalize,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     WasmSharedCoveragePublish,
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -272,6 +276,10 @@ impl ExecutorSearchStage {
         Self::WasmParallelInitialize,
         Self::WasmParallelWorkAndWait,
         Self::WasmParallelMerge,
+        #[cfg(feature = "parallel")]
+        Self::WasmPackedRowCollect,
+        #[cfg(feature = "parallel")]
+        Self::WasmPackedRowFinalize,
         Self::WasmSharedCoveragePublish,
         Self::WasmSharedCoverageRetire,
         #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
@@ -418,6 +426,10 @@ impl ExecutorSearchStage {
             Self::WasmParallelInitialize => "wasm.parallel.initialize",
             Self::WasmParallelWorkAndWait => "wasm.parallel.work_and_wait",
             Self::WasmParallelMerge => "wasm.parallel.merge",
+            #[cfg(feature = "parallel")]
+            Self::WasmPackedRowCollect => "wasm.parallel.packed_rows.collect",
+            #[cfg(feature = "parallel")]
+            Self::WasmPackedRowFinalize => "wasm.parallel.packed_rows.finalize",
             Self::WasmSharedCoveragePublish => "wasm.parallel.shared_coverage_publish",
             Self::WasmSharedCoverageRetire => "wasm.parallel.shared_coverage_retire",
             #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
