@@ -303,6 +303,8 @@ pub(super) struct GeometryCandidate {
     // Issued only by this catalog's enumerator for these immutable rows.
     // This is a nonstalling necessary closure, never physical success.
     ilc_dependency_checked: bool,
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) clear_frames: u64,
 }
 
 impl GeometryCandidate {
@@ -356,6 +358,8 @@ impl GeometryCandidate {
             physically_impossible: false,
             // Reconstructed/external candidates carry no prior proof.
             ilc_dependency_checked: false,
+            #[cfg(feature = "placement-dependency-pc")]
+            clear_frames: 0,
         })
     }
 }
@@ -2939,6 +2943,15 @@ impl FamilyEnumerator {
                             task.physical_prefix_state & PREFIX_IMPOSSIBLE != 0;
                         candidate.ilc_dependency_checked = !candidate.physically_impossible
                             && task.physical_prefix_state & PREFIX_DEPENDENCY_VERIFIED != 0;
+                        #[cfg(feature = "placement-dependency-pc")]
+                        if SKIP
+                            && count == 15
+                            && candidate.ilc_dependency_checked
+                            && (catalog.width(), catalog.height(), catalog.initial_board())
+                                == (10, 6, 0)
+                        {
+                            candidate.clear_frames = self.grounding.clear_frames(count);
+                        }
                         self.prefix.last_original_ordinal = Some(self.prefix.raw_candidates);
                         self.prefix.raw_candidates =
                             self.prefix.raw_candidates.checked_add(1).ok_or(())?;

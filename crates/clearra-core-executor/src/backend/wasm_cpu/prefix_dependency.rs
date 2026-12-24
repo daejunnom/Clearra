@@ -12,6 +12,32 @@ use super::{
 
 const MAX_OPERATIONS: usize = 60;
 
+#[cfg(feature = "placement-dependency-pc")]
+#[inline]
+pub(super) fn deletion_supersets(rows: u16) -> u64 {
+    // Bit d stands for the board after deleting exactly the original rows d.
+    // Each column of this table marks all deletion sets containing that row.
+    const CONTAINING: [u64; 6] = [
+        0xaaaa_aaaa_aaaa_aaaa,
+        0xcccc_cccc_cccc_cccc,
+        0xf0f0_f0f0_f0f0_f0f0,
+        0xff00_ff00_ff00_ff00,
+        0xffff_0000_ffff_0000,
+        0xffff_ffff_0000_0000,
+    ];
+
+    const TABLE: [u64; 64] = {
+        let mut table = [u64::MAX; 64];
+        let mut mask = 1usize;
+        while mask < table.len() {
+            table[mask] = table[mask & (mask - 1)] & CONTAINING[mask.trailing_zeros() as usize];
+            mask += 1;
+        }
+        table
+    };
+    TABLE[usize::from(rows)]
+}
+
 #[cfg(test)]
 pub(super) fn selected_compact_prefix_stalls(catalog: &GeometryCatalog, rows: &[u32]) -> bool {
     compact_dependency_stalls(catalog, rows, Some(catalog.completed_rows()))

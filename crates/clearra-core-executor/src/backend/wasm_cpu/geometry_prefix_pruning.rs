@@ -134,6 +134,9 @@ impl Dependencies {
 /// are cumulative so a sibling can discard the old suffix in constant time.
 #[derive(Clone, Copy, Debug, Default)]
 struct Level {
+    // Bit d rules out having cleared exactly the six-bit row set d.
+    #[cfg(feature = "placement-dependency-pc")]
+    forbidden: u64,
     selected: u64,
     support: u64,
     grounded: u64,
@@ -152,6 +155,18 @@ pub(super) struct Grounding {
 }
 
 impl Grounding {
+    // Zero is reserved for a path without a complete dependency record.
+    // The empty deletion set is always allowed. The intersection is
+    // independent of the order in which the leaf's ids will be sorted.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn clear_frames(&self, depth: usize) -> u64 {
+        if self.depth == depth && self.levels[depth].passed {
+            !self.levels[depth].forbidden
+        } else {
+            0
+        }
+    }
+
     pub fn truncate(&mut self, depth: u8) {
         self.depth = self.depth.min(usize::from(depth));
     }
@@ -222,6 +237,8 @@ impl Grounding {
                 && gaps == 0
                 && (anchored || support & (catalog.required_cells() & !selected) != 0);
             let mut level = Level {
+                #[cfg(feature = "placement-dependency-pc")]
+                forbidden: previous.forbidden,
                 selected,
                 support,
                 grounded: if anchored { fixed | row.cells } else { fixed },
@@ -242,6 +259,14 @@ impl Grounding {
             };
             if gaps != 0 {
                 level.gapped |= 1 << self.depth;
+                #[cfg(feature = "placement-dependency-pc")]
+                if height == 6 && width == 10 {
+                    use super::super::prefix_dependency::deletion_supersets;
+                    // A deleted owned row implies a placed lock, hence
+                    // every gap of that lock must have cleared already.
+                    let unplaced = deletion_supersets(level.occupied).reverse_bits();
+                    level.forbidden |= !(unplaced | deletion_supersets(level.required));
+                }
                 // Skip mandatory gaps from top to bottom, even consecutive
                 // ones. A real supporter may be lower if other rows cleared,
                 // but each such intervening row must have been filled first.
@@ -458,6 +483,31 @@ mod tests {
             assert!(!selected_prefix_stalls(&catalog, selected));
             assert!(!first_clear_only(&catalog, selected));
             assert!(Grounding::default().grounded_closure_stalls(&catalog, selected));
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    #[test]
+    fn clear_frames_match_all_deletion_sets_after_branch_replacement() {
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 6, 0, (1_u64 << 60) - 1)
+                .unwrap();
+        let mut path = Grounding::default();
+        let common = catalog.skeleton_id(O, 3 | (3 << 20)).unwrap();
+        for top in [5, 1, 3, 2] {
+            let next = catalog.skeleton_id(O, 12 | (12 << (10 * top))).unwrap();
+            path.truncate(1);
+            assert_eq!(path.clear_frames(2), 0);
+            assert!(!path.grounded_closure_stalls(&catalog, &[common, next]));
+            let actual = path.clear_frames(2);
+            for d in 0..64u16 {
+                let legal = [2, top].into_iter().all(|hi| {
+                    // These O locks occupy the floor and row hi.
+                    let gaps = (1 << hi) - 2;
+                    d & (1 | (1 << hi)) == 0 || d & gaps == gaps
+                });
+                assert_eq!(actual & (1 << d) != 0, legal, "top={top}, d={d}");
+            }
         }
     }
 

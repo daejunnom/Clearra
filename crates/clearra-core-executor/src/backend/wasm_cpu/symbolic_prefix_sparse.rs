@@ -113,26 +113,32 @@ impl Frame {
 /// gaps restores their exact shape, with any deletions below acting
 /// only as a vertical translation. No movement is certified here.
 ///
-/// The experiment partitions available operations between two halves
-/// without changing any inventory or subset bit numbers.
+/// Four 16-bit lanes preserve subset and inventory indices. Try the
+/// lowest straight drops first, before higher locks can cover their path.
 struct PlacementOrder {
-    #[cfg(not(feature = "local-search-ab"))]
-    blocked: [u16; 16],
-    #[cfg(feature = "local-search-ab")]
-    ordered: [u32; 16],
+    ordered: [u64; 16],
 }
 
 impl PlacementOrder {
+    const COPIES: u64 = 0x0001_0001_0001_0001;
+
     fn new(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> Self {
-        let mut requiring = [0_u16; 4];
+        let low_first = FutureEntry::cache_bound(catalog, candidate.row_ids().len()) != 0;
         #[cfg(feature = "local-search-ab")]
-        let mut lower = 0_u16;
+        let low_first = low_first && {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_LOW_FIRST").as_deref() != Ok("0"))
+        };
+        let mut requiring = [0_u16; 4];
+        let mut lanes = 0u64;
         for (op, &id) in candidate.row_ids().iter().enumerate() {
-            let (_occupied, gaps) = catalog.deletion_edges(id);
-            #[cfg(feature = "local-search-ab")]
-            if _occupied & 0b11 != 0 {
-                lower |= 1 << op;
-            }
+            let (occupied, gaps) = catalog.deletion_edges(id);
+            let lane = if low_first {
+                occupied.trailing_zeros().min(3)
+            } else {
+                0
+            };
+            lanes |= 1u64 << (op as u32 + 16 * lane);
             debug_assert_eq!(gaps & !0b011110, 0);
             let mut rows = gaps >> 1;
             while rows != 0 {
@@ -140,40 +146,18 @@ impl PlacementOrder {
                 rows &= rows - 1;
             }
         }
-        let mut blocked = [0; 16];
+        let mut blocked = [0u16; 16];
         for live in 1_usize..16 {
             blocked[live] = blocked[live & (live - 1)] | requiring[live.trailing_zeros() as usize];
         }
-        #[cfg(not(feature = "local-search-ab"))]
-        {
-            Self { blocked }
-        }
-        #[cfg(feature = "local-search-ab")]
-        {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_LOW_FIRST").as_deref() == Ok("1"))
-            {
-                lower = u16::MAX;
-            }
-            // Multiplication copies a 16-bit mask to both halves without
-            // carry. Store one copy of each gap-free operation in its tier.
-            let order = u32::from(lower) | (u32::from(!lower) << 16);
-            Self {
-                ordered: blocked.map(|mask| order & (u32::from(!mask) * 0x1_0001)),
-            }
+        Self {
+            ordered: blocked.map(|mask| lanes & (u64::from(!mask) * Self::COPIES)),
         }
     }
 
-    #[cfg(not(feature = "local-search-ab"))]
     #[inline]
-    fn queue(&self, deleted: u16, pending: u16) -> u16 {
-        pending & !self.blocked[usize::from((!deleted >> 1) & 15)]
-    }
-
-    #[cfg(feature = "local-search-ab")]
-    #[inline]
-    fn queue(&self, deleted: u16, pending: u16) -> u32 {
-        self.ordered[usize::from((!deleted >> 1) & 15)] & (u32::from(pending) * 0x1_0001)
+    fn queue(&self, deleted: u16, pending: u16) -> u64 {
+        self.ordered[usize::from((!deleted >> 1) & 15)] & (u64::from(pending) * Self::COPIES)
     }
 }
 
@@ -197,14 +181,14 @@ fn blocked_before_search(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
     workspace: &mut ReachabilityWorkspace,
-    cut: &FutureEntry,
+    cut: &mut FutureEntry,
     control: &ExecutionControl,
 ) -> Result<bool, SymbolicPrefixRefusal> {
     for op in set_bit_indices(u64::from(cut.gapped)) {
         if control.is_cancelled() {
             return Err(Cancelled);
         }
-        if workspace.future_blocked(catalog, candidate.row_ids()[op], cut, 0, 0) {
+        if !cut.refresh(catalog, candidate.row_ids(), workspace, op, 0, 0) {
             return Ok(true);
         }
     }
@@ -247,10 +231,19 @@ pub(super) fn has_order(
     };
     #[cfg(not(feature = "local-search-ab"))]
     let suffix_first = true;
-    let future = FutureEntry::new(catalog, candidate.row_ids());
-    if let Some(cut) = &future {
+    let mut future = FutureEntry::new(catalog, candidate);
+    if let Some(cut) = &mut future {
         if blocked_before_search(catalog, candidate, workspace, cut, control)? {
             return Ok(false);
+        }
+        #[cfg(feature = "local-search-ab")]
+        {
+            static WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*WATCH
+                .get_or_init(|| std::env::var("CLEARRA_AB_WATCH_SPLITS").as_deref() != Ok("0"))
+            {
+                cut.gapped = 0;
+            }
         }
     }
     Membership {
@@ -268,7 +261,7 @@ pub(super) fn has_order(
         dead: [0; (1 << MAX_BOARD64_PIECES) / 64],
         full: (1 << geometry.pieces().len()) - 1,
     }
-    .visit(0, catalog.initial_board(), 0)
+    .visit(0, catalog.initial_board(), 0, 0)
 }
 
 impl Membership<'_> {
@@ -277,6 +270,7 @@ impl Membership<'_> {
         subset: u16,
         board: u64,
         blocked: u16,
+        delta: u64,
     ) -> Result<bool, SymbolicPrefixRefusal> {
         if subset == self.full {
             return Ok(true);
@@ -295,6 +289,19 @@ impl Membership<'_> {
                 super::super::extended_board::ExtendedBoard::from_words([board, 0, 0, 0]),
             ) as u16
         };
+        if let Some(cut) = &mut self.future {
+            if !cut.viable(
+                self.catalog,
+                self.candidate.row_ids(),
+                self.workspace,
+                subset,
+                board,
+                deleted,
+                delta,
+            ) {
+                return Ok(false);
+            }
+        }
         let (support, mut shadow) = original_row_support(board, deleted, width);
         // Compacting the live rows preserves strict vertical order. Spread
         // each live cell down its original column, skipping no intervening
@@ -310,15 +317,12 @@ impl Membership<'_> {
             self.inventory.as_ref().map_or(self.full & !subset, |i| i
                 .permitted(subset, self.full & !subset))
         );
-        // The opt-in experiment prioritizes straight drops touching
-        // the bottom two original rows. Keep the exact blocked-entry pass
+        // Only straight drops use the tiers. Keep the exact blocked-entry pass
         // in the old order, including every slide and ordered kick.
         let mut queue = self.order.queue(deleted, pending);
         let mut obstructed = 0;
         while queue != 0 {
-            let op = queue.trailing_zeros() as usize;
-            #[cfg(feature = "local-search-ab")]
-            let op = op & 15;
+            let op = queue.trailing_zeros() as usize & 15;
             queue &= queue - 1;
             let bit = 1_u16 << op;
             let cells = self.geometry.cells[op];
@@ -340,13 +344,15 @@ impl Membership<'_> {
                 // Reject this whole subset only if no entry can ever
                 // exist, even after further clears and extra blockers.
                 if let Some(cut) = &self.future {
-                    if self.workspace.future_blocked(
-                        self.catalog,
-                        self.candidate.row_ids()[op],
-                        cut,
-                        board,
-                        deleted,
-                    ) {
+                    if cut.gapped & bit == 0
+                        && self.workspace.future_blocked(
+                            self.catalog,
+                            self.candidate.row_ids()[op],
+                            cut,
+                            board,
+                            deleted,
+                        )
+                    {
                         return Ok(false);
                     }
                 }
@@ -398,7 +404,7 @@ impl Membership<'_> {
                 blocked,
             )
         });
-        let found = self.visit(subset, board, next_blocked)?;
+        let found = self.visit(subset, board, next_blocked, self.geometry.cells[op])?;
         if found {
             self.live[word] |= bit;
         } else {
@@ -470,8 +476,8 @@ impl SparseRelation {
         // Before source saturation the consumer needs every successful
         // order. Only a proof ruling out the entire candidate can bypass it.
         if inventory.is_some() && candidate.ilc_dependency_checked() {
-            if let Some(cut) = FutureEntry::new(catalog, candidate.row_ids()) {
-                if blocked_before_search(catalog, candidate, workspace, &cut, control)? {
+            if let Some(mut cut) = FutureEntry::new(catalog, candidate) {
+                if blocked_before_search(catalog, candidate, workspace, &mut cut, control)? {
                     upper_span.finish(0);
                     return Ok(Self {
                         index: Vec::new(),
@@ -776,6 +782,35 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_tiers_preserve_each_pending_operation_once() {
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(10, 6, 0, (1_u64 << 60) - 1)
+                .unwrap();
+        let ids: Vec<_> = (0..6)
+            .step_by(2)
+            .flat_map(|y| {
+                (0..10)
+                    .step_by(2)
+                    .map(move |x| (3 | (3u64 << 10)) << (10 * y + x))
+            })
+            .map(|cells| catalog.skeleton_id(PieceKind::O, cells).unwrap())
+            .collect();
+        let candidate = GeometryCandidate::from_rows(&catalog, 0, &ids).unwrap();
+        let order = PlacementOrder::new(&catalog, &candidate);
+        for pending in 0..(1u16 << 15) {
+            let mut queue = order.queue(0, pending);
+            let mut remaining = pending;
+            while queue != 0 {
+                let bit = 1u16 << (queue.trailing_zeros() & 15);
+                assert_ne!(remaining & bit, 0);
+                remaining ^= bit;
+                queue &= queue - 1;
+            }
+            assert_eq!(remaining, 0);
         }
     }
 

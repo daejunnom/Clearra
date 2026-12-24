@@ -2,38 +2,28 @@
 //! A negative excludes every extension of the current subset. A surviving
 //! source never proves the move: the normal ordered search still owns that.
 
-use super::super::{catalog::Realization, prefix_dependency::DependencyCatalog};
+use super::super::{
+    catalog::Realization,
+    geometry::GeometryCandidate,
+    prefix_dependency::{deletion_supersets as supersets, DependencyCatalog},
+};
 use super::*;
-
-/// Bit d stands for the board after deleting exactly the original rows d.
-/// Each column of this table marks all deletion sets containing that row.
-const CONTAINING: [u64; 6] = [
-    0xaaaa_aaaa_aaaa_aaaa,
-    0xcccc_cccc_cccc_cccc,
-    0xf0f0_f0f0_f0f0_f0f0,
-    0xff00_ff00_ff00_ff00,
-    0xffff_0000_ffff_0000,
-    0xffff_ffff_0000_0000,
-];
-
-#[inline]
-fn supersets(mut rows: u16) -> u64 {
-    let mut sets = u64::MAX;
-    while rows != 0 {
-        sets &= CONTAINING[rows.trailing_zeros() as usize];
-        rows &= rows - 1;
-    }
-    sets
-}
 
 pub(in super::super) struct FutureEntry {
     allowed: u64,
     pub(in super::super) gapped: u16,
     vacant: [u64; 60],
+    // One possible entrance per split lock. These belong to this cover
+    // alone, unlike the shared catalog of possible source poses.
+    watch: [Source; 15],
+    watch_cells: u64,
 }
 
 impl FutureEntry {
-    pub(in super::super) fn new(catalog: &GeometryCatalog, rows: &[u32]) -> Option<Self> {
+    pub(in super::super) fn new(
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+    ) -> Option<Self> {
         #[cfg(feature = "local-search-ab")]
         {
             static ON: OnceLock<bool> = OnceLock::new();
@@ -41,10 +31,11 @@ impl FutureEntry {
                 return None;
             }
         }
+        let rows = candidate.row_ids();
         if Self::cache_bound(catalog, rows.len()) == 0 {
             return None;
         }
-        Some(Self::from_rows(catalog, rows))
+        Some(Self::prepare(catalog, rows, candidate.clear_frames))
     }
 
     pub(in super::super) fn cache_bound(catalog: &GeometryCatalog, operations: usize) -> usize {
@@ -61,37 +52,104 @@ impl FutureEntry {
         }
     }
 
+    #[cfg(test)]
     fn from_rows(catalog: &GeometryCatalog, rows: &[u32]) -> Self {
+        Self::prepare(catalog, rows, 0)
+    }
+
+    fn prepare(catalog: &GeometryCatalog, rows: &[u32], clear_frames: u64) -> Self {
         let mut cut = Self {
-            allowed: u64::MAX,
+            allowed: if clear_frames == 0 {
+                u64::MAX
+            } else {
+                clear_frames
+            },
             gapped: 0,
             vacant: [u64::MAX; 60],
+            watch: [Source::default(); 15],
+            watch_cells: 0,
         };
         for (op, &id) in rows.iter().enumerate() {
             let (occupied, gaps) = catalog.deletion_edges(id);
+            // Reversing bit indices maps d to its six-bit complement.
+            let unplaced = supersets(occupied as u16).reverse_bits();
             if gaps != 0 {
                 cut.gapped |= 1 << op;
+                // Replayed and externally constructed covers have no DFS state.
+                if clear_frames == 0 {
+                    cut.allowed &= unplaced | supersets(gaps as u16);
+                }
             }
-            // Reversing the set of bits maps d to its six-bit complement.
-            // If even one owned row has cleared, this operation was already
-            // placed and every one of its gap rows had to clear first.
-            let unplaced = supersets(occupied as u16).reverse_bits();
-            cut.allowed &= unplaced | supersets(gaps as u16);
             let mut cells = catalog.skeleton(id).cells;
             while cells != 0 {
                 cut.vacant[cells.trailing_zeros() as usize] = unplaced;
                 cells &= cells - 1;
             }
         }
+
         cut
     }
 
-    #[inline]
-    fn permits(&self, source: Source, board: u64, future: u64) -> bool {
-        if source.empty & board != 0 {
+    pub(in super::super) fn refresh(
+        &mut self,
+        catalog: &GeometryCatalog,
+        rows: &[u32],
+        workspace: &mut ReachabilityWorkspace,
+        op: usize,
+        board: u64,
+        deleted: u16,
+    ) -> bool {
+        let Some(source) = workspace.future_source(catalog, rows[op], self, board, deleted) else {
             return false;
+        };
+        self.watch_cells |= source.empty;
+        self.watch[op] = source;
+        true
+    }
+
+    // Board cells in the original frame and deleted rows only accumulate.
+    // A replacement valid at a descendant is also valid at every ancestor
+    // where this lock is pending. Backtracking needs no snapshot. The union
+    // may keep obsolete cells but can only trigger an extra check.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pass the added cells directly so each visit can skip unaffected entrances without saving parent boards."
+    )]
+    pub(in super::super) fn viable(
+        &mut self,
+        catalog: &GeometryCatalog,
+        rows: &[u32],
+        workspace: &mut ReachabilityWorkspace,
+        subset: u16,
+        board: u64,
+        deleted: u16,
+        added: u64,
+    ) -> bool {
+        if deleted == 0 && added & self.watch_cells == 0 {
+            return true;
         }
-        let mut possible = source.frames & future;
+        let mut pending = self.gapped & !subset;
+        let frames = supersets(deleted);
+        while pending != 0 {
+            let op = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let source = self.watch[op];
+            if source.empty & board == 0 && source.frames & frames != 0 {
+                continue;
+            }
+            if !self.refresh(catalog, rows, workspace, op, board, deleted) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn possible_frames(&self, source: Source, board: u64) -> u64 {
+        if source.empty & board != 0 {
+            return 0;
+        }
+        let mut possible = source.frames & self.allowed;
         // A clear of any row belonging to a cell's owner also forces
         // that owner to occupy this cell, even if it is not yet placed.
         let mut cells = source.empty;
@@ -99,7 +157,7 @@ impl FutureEntry {
             possible &= self.vacant[cells.trailing_zeros() as usize];
             cells &= cells - 1;
         }
-        possible != 0
+        possible
     }
 }
 
@@ -149,8 +207,25 @@ impl ReachabilityWorkspace {
         board: u64,
         deleted: u16,
     ) -> bool {
+        self.future_source(catalog, row, cut, board, deleted)
+            .is_none()
+    }
+
+    fn future_source(
+        &mut self,
+        catalog: &GeometryCatalog,
+        row: u32,
+        cut: &FutureEntry,
+        board: u64,
+        deleted: u16,
+    ) -> Option<Source> {
+        // Missing evidence must leave this lock unrestricted.
+        let any = Some(Source {
+            empty: 0,
+            frames: u64::MAX,
+        });
         if self.local_import.is_some() {
-            return false;
+            return any;
         }
         let index = row as usize;
         if self
@@ -160,22 +235,29 @@ impl ReachabilityWorkspace {
             .is_none_or(Option::is_none)
             && self.compile_sources(catalog, row).is_none()
         {
-            return false;
+            return any;
         }
         let Some(entry) = &self.future_sources.entries[index] else {
-            return false;
+            return any;
         };
         // A row number only indexes the cache. Compare the full piece,
         // cells, rotation, anchor and gap data in case a workspace is reused.
         if entry.profile != self.kick_profile_id
             || entry.poses[..entry.count] != *catalog.realizations(row)
         {
-            return false;
+            return any;
         }
-        let future = cut.allowed & supersets(deleted);
-        !self.future_sources.sources[entry.range.clone()]
-            .iter()
-            .any(|&s| cut.permits(s, board, future))
+        let sets = supersets(deleted);
+        for &s in &self.future_sources.sources[entry.range.clone()] {
+            let possible = cut.possible_frames(s, board);
+            if possible & sets != 0 {
+                return Some(Source {
+                    empty: s.empty,
+                    frames: possible,
+                });
+            }
+        }
+        None
     }
 
     #[cold]

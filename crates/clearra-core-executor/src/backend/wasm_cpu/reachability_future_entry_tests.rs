@@ -69,6 +69,51 @@ fn future_entry_rejects_sealed_o_only_when_roof_cannot_clear_first() {
 }
 
 #[test]
+fn watched_split_matches_fresh_search_across_siblings_and_clears() {
+    let catalog = catalog();
+    let mut w = ReachabilityWorkspace::default();
+    w.configure_kick_profile(KickTableProfileId::Jstris180, false);
+    let id = |piece, cells| catalog.skeleton_id(piece, cells).unwrap();
+    // Without the other split, the lid could clear before the target.
+    let rows = [
+        id(PieceKind::O, 3 | (3 << 20)),
+        id(PieceKind::O, 48 | (48 << 30)),
+        id(PieceKind::O, 12 | (12 << 20)),
+        id(PieceKind::I, 15 << 30),
+    ];
+    let mut cut = FutureEntry::from_rows(&catalog, &rows);
+    for op in [0, 1, 2] {
+        assert!(cut.refresh(&catalog, &rows, &mut w, op, 0, 0));
+    }
+    let mut seen = [false; 2];
+    for deleted in [0, 2, 0] {
+        let base = if deleted == 0 { 0 } else { 1023 << 10 };
+        for (a, b) in [(2, 3), (3, 2)] {
+            let mut board = base;
+            let mut subset = 0;
+            for op in [a, b] {
+                let added = catalog.skeleton(rows[op]).cells;
+                board |= added;
+                subset |= 1 << op;
+                let expected = (0..3).all(|i| {
+                    subset & (1 << i) != 0
+                        || !w.future_blocked(&catalog, rows[i], &cut, board, deleted)
+                });
+                seen[usize::from(expected)] = true;
+                assert_eq!(
+                    cut.viable(&catalog, &rows, &mut w, subset, board, deleted, added),
+                    expected
+                );
+                if !expected {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(seen.into_iter().all(|v| v));
+}
+
+#[test]
 fn future_entry_accounts_for_owners_that_must_fill_a_gap() {
     let catalog = catalog();
     let mut w = ReachabilityWorkspace::default();

@@ -365,6 +365,7 @@ mod run {
             "CLEARRA_AB_ROW_ORDERS",
             "CLEARRA_AB_ACTIVE_COMPONENTS",
             "CLEARRA_AB_SEAL",
+            "CLEARRA_AB_WATCH_SPLITS",
             "CLEARRA_AB_LEAF_SCREEN",
             "CLEARRA_AB_REMAP_ROWS",
             "CLEARRA_AB_FAMILY_INDEX",
