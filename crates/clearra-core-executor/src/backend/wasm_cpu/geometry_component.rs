@@ -8,6 +8,9 @@ use super::{
 
 const COMPONENT_ENUMERATION_NODE_LIMIT: usize = 8_192;
 const COMPONENT_MAX_CELLS: u32 = 16;
+// On an empty board the component compiler enumerates only the smallest
+// of at least two parts. Each operation covers four cells.
+pub(super) const EMPTY_COMPONENT_MAX_PIECES: u8 = (COMPONENT_MAX_CELLS / 8) as u8;
 const SEPARATOR_JOIN_MAX_CELLS: u32 = 24;
 const SEPARATOR_JOIN_MAX_RESIDUAL_CELLS: u32 = COMPONENT_MAX_CELLS;
 const SEPARATOR_JOIN_MAX_PATHS: u128 = 1_000_000;

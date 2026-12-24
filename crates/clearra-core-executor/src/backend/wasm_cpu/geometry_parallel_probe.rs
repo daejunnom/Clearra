@@ -38,6 +38,7 @@ fn prepare_sample(session: &mut WasmExactSearchSession, budget: usize) -> usize 
     let raw = usize::try_from(weight.expect("exact sample count")).unwrap();
     assert!(raw > 1, "choose a larger partial compile budget");
     enumerator.prefix.mode = geometry.prefix.mode;
+    enumerator.prepare_order_pruning(catalog);
     enumerator.prefix_counts = Some(Arc::new(counts.unwrap()));
     geometry.candidate_family_count = weight;
     geometry.enumerator = Some(enumerator);
@@ -140,6 +141,7 @@ fn parallel_completed_subtree_probe() {
         serde_json::json!({
             "case":source, "scope":"sealed-descendants", "expanded":budget,
             "workers":count("workers_used"), "active":count("parallel_active_workers"),
+            "checks":count("physical_prefix_dependency_checks"),"negative":count("physical_prefix_negative_prefixes"),
             "raw":raw, "emitted":emitted,"ground":count("physical_prefix_first_clear_checks"),
             "solutions":solutions, "covered":covered, "build_nodes":count("total_build_order_nodes"),
             "solution_sha":format!("{:x}",ids.finalize()), "union_sha":format!("{:x}",union.finalize()),

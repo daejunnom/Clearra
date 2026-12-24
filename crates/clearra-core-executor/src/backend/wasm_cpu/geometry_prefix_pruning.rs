@@ -32,6 +32,30 @@ impl Default for Dependencies {
 
 impl Dependencies {
     #[inline]
+    pub(super) fn restore_orders(&mut self, catalog: &GeometryCatalog, rows: &[u32], depth: u8) {
+        self.closure[0] = u64::from(super::ALL_ORDERS);
+        self.depth = self.depth.min(usize::from(depth));
+        while self.depth < usize::from(depth) {
+            self.append_order(catalog, rows[self.depth]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn append_order(&mut self, catalog: &GeometryCatalog, row: u32) {
+        let choices = super::row_orders(
+            u32::from(catalog.skeleton_occupied_rows(row)),
+            catalog.completed_rows(),
+        );
+        self.closure[self.depth + 1] = self.closure[self.depth] & u64::from(choices);
+        self.depth += 1;
+    }
+
+    #[inline]
+    pub(super) fn orders(&self) -> u32 {
+        self.closure[self.depth] as u32
+    }
+
+    #[inline]
     fn packed(catalog: &GeometryCatalog) -> bool {
         #[cfg(feature = "local-search-ab")]
         {

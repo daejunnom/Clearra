@@ -21,7 +21,8 @@ use super::{
         hall_impossible, DomainPropagation, DomainStatus, DomainSupportCache, SameTileParentMode,
     },
     geometry_family::{
-        FamilyNodeKind, GeometrySolutionFamily, PathCounts, FAMILY_EMPTY, FAMILY_INVALID,
+        row_orders, FamilyNodeKind, GeometrySolutionFamily, PathCounts, ALL_ORDERS, FAMILY_EMPTY,
+        FAMILY_INVALID,
     },
     geometry_projection::ProjectionReachabilityCache,
     piece_index, WasmExactSearchError, MAX_BOARD64_PIECES,
@@ -32,6 +33,9 @@ const RESIDUAL_ENTRY_CHUNK_CAPACITY: usize = 4096;
 const UNION_LEVEL_COUNT: usize = 32;
 const AVAILABLE_ROW_CACHE_MAX_ROWS: usize = 8 * 1024 * 1024;
 const TARGET_PATTERN_SCAN_WORK_BUDGET: usize = 8_192;
+
+#[path = "geometry_residual_equivalence.rs"]
+mod residual_equivalence;
 
 #[path = "geometry_prefix_pruning.rs"]
 mod prefix_pruning;
@@ -1172,6 +1176,7 @@ enum CompileAdvance {
 
 #[derive(Debug)]
 struct FamilyCompiler {
+    equivalent_inventory: Option<residual_equivalence::EquivalentInventory>,
     targets: Arc<[TargetGroup]>,
     admissible_prefixes: Vec<u32>,
     next_piece_masks: Vec<u8>,
@@ -1203,7 +1208,15 @@ struct FamilyCompiler {
 impl FamilyCompiler {
     fn new(required_cells: u64, targets: Arc<[TargetGroup]>) -> Self {
         let admissible_prefixes = compile_admissible_prefixes(&targets);
-        Self::new_with_admissible_prefixes(required_cells, targets, admissible_prefixes)
+        let mut compiler =
+            Self::new_with_admissible_prefixes(required_cells, targets, admissible_prefixes);
+        #[cfg(feature = "local-search-ab")]
+        if std::env::var("CLEARRA_AB_FOLD_INVENTORY").as_deref() == Ok("0") {
+            return compiler;
+        }
+        compiler.equivalent_inventory =
+            residual_equivalence::EquivalentInventory::compile(&compiler.targets);
+        compiler
     }
 
     fn try_new(
@@ -1222,6 +1235,7 @@ impl FamilyCompiler {
             })?;
         stack.push(CompileFrame::root(required_cells));
         Ok(Self {
+            equivalent_inventory: None,
             targets,
             admissible_prefixes,
             next_piece_masks: Vec::new(),
@@ -1258,6 +1272,7 @@ impl FamilyCompiler {
     ) -> Self {
         let target_depth = targets.first().map_or(0, |target| target.key.total_count());
         Self {
+            equivalent_inventory: None,
             targets,
             next_piece_masks: compile_next_piece_masks(&admissible_prefixes),
             admissible_prefixes,
@@ -1296,6 +1311,7 @@ impl FamilyCompiler {
         let target_depth = targets.first().map_or(0, |target| target.key.total_count());
         let depth = used_counts.iter().copied().sum();
         Self {
+            equivalent_inventory: None,
             targets,
             admissible_prefixes: state.geometry_prefixes,
             next_piece_masks: Vec::new(),
@@ -1342,9 +1358,12 @@ impl FamilyCompiler {
         let top_index = self.stack.len() - 1;
         if !self.stack[top_index].entered {
             let remaining = self.stack[top_index].remaining;
+            let packed_counts = pack_piece_counts(self.used_counts);
             let key = ResidualKey {
                 remaining,
-                packed_counts: pack_piece_counts(self.used_counts),
+                packed_counts: self.equivalent_inventory.map_or(packed_counts, |domain| {
+                    domain.memo_key(self.used_counts, packed_counts)
+                }),
             };
             self.stack[top_index].key = key;
             if let Some(family) = self.residual_memo.lookup(key) {
@@ -1367,7 +1386,7 @@ impl FamilyCompiler {
                 return self.finish_top(catalog, FAMILY_INVALID, true);
             }
 
-            let feasible_piece_mask = self.feasible_piece_mask(key.packed_counts);
+            let feasible_piece_mask = self.feasible_piece_mask(packed_counts);
             if ProjectionReachabilityCache::cheap_residual_impossible(
                 catalog.projection_catalog(),
                 &self.targets,
@@ -1754,6 +1773,25 @@ impl FamilyCompiler {
         };
         self.family.set_retained_limit_bytes(Some(family_limit));
         self.retained_bytes() as u128 <= limit
+    }
+
+    // In a single inventory an ordinary successful family fixes its
+    // remaining cells and the piece multiset. Its unique parent expansion
+    // is already interned by the residual memo. Only component enumeration
+    // can also construct those nodes outside the owning residual.
+    fn select_node_index(&mut self, catalog: &GeometryCatalog) {
+        if self.targets.len() != 1
+            || self.resource_authoritative
+            || self.residual_memo.insertion_disabled
+            || catalog.initial_board() != 0
+        {
+            return;
+        }
+        #[cfg(feature = "local-search-ab")]
+        if std::env::var("CLEARRA_AB_FAMILY_INDEX").as_deref() == Ok("1") {
+            return;
+        }
+        self.family.index_only_components();
     }
 
     fn into_enumerator(
@@ -2438,6 +2476,23 @@ struct FamilyEnumerator {
 }
 
 impl FamilyEnumerator {
+    fn prepare_order_pruning(&mut self, catalog: &GeometryCatalog) {
+        if self.prefix.mode != PhysicalPrefixMode::SkipSubtrees || catalog.height() > 6 {
+            return;
+        }
+        #[cfg(feature = "local-search-ab")]
+        if std::env::var("CLEARRA_AB_ROW_ORDERS").as_deref() == Ok("0")
+            || std::env::var_os("CLEARRA_AB_RESCAN_PREFIX").is_some()
+        {
+            return;
+        }
+        // Only a count that fits the traversal ordinal qualifies for
+        // subtree skipping. Annotate after that decision and before sharing.
+        if let Some(family) = Arc::get_mut(&mut self.family) {
+            family.annotate_orders(catalog);
+        }
+    }
+
     /// The unbounded handoff queries the root once. Its value is returned to
     /// the search for reporting/admission, including an already-observed
     /// None (overflow/allocation failure). The bounded constructor does not
@@ -2679,6 +2734,7 @@ impl FamilyEnumerator {
             self.prefix_counts = None;
             return Ok(FamilyEnumerationAdvance::Complete);
         }
+        let use_orders = SKIP && self.family.has_orders();
         let mut work = 0_usize;
         while let Some(mut task) = if YIELD {
             self.active_task.take().or_else(|| self.tasks.pop())
@@ -2686,9 +2742,15 @@ impl FamilyEnumerator {
             self.tasks.pop()
         } {
             if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
-                self.prefix
-                    .dependencies
-                    .restore(catalog, &self.rows, task.depth);
+                if use_orders {
+                    self.prefix
+                        .dependencies
+                        .restore_orders(catalog, &self.rows, task.depth);
+                } else {
+                    self.prefix
+                        .dependencies
+                        .restore(catalog, &self.rows, task.depth);
+                }
                 self.grounding.truncate(task.depth);
             }
             loop {
@@ -2734,7 +2796,21 @@ impl FamilyEnumerator {
                 if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
                     if task.physical_prefix_state & PREFIX_DEPENDENCY_VERIFIED == 0 {
                         self.prefix.stats.dependency_checks += 1;
-                        if self.prefix.dependencies.stalled() {
+                        let impossible = if use_orders {
+                            // Union children may narrow the remaining orders
+                            // even when the chosen prefix does not change.
+                            let mut orders =
+                                self.prefix.dependencies.orders() & self.family.orders(task.family);
+                            for &pending in
+                                &task.continuations[..usize::from(task.continuation_count)]
+                            {
+                                orders &= self.family.orders(pending);
+                            }
+                            orders == 0
+                        } else {
+                            self.prefix.dependencies.stalled()
+                        };
+                        if impossible {
                             task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
                             self.prefix.stats.negative_prefixes += 1;
                         }
@@ -2842,10 +2918,19 @@ impl FamilyEnumerator {
                         task.family = node.left;
                         if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
                             task.physical_prefix_state = 0;
-                            self.prefix.dependencies.append(catalog, &self.rows);
+                            if use_orders {
+                                // Append and Product preserve the same intersection.
+                                self.prefix.dependencies.append_order(catalog, node.row_id);
+                                task.physical_prefix_state = PREFIX_DEPENDENCY_VERIFIED;
+                            } else {
+                                self.prefix.dependencies.append(catalog, &self.rows);
+                            }
                         }
                     }
                     FamilyNodeKind::Union => {
+                        if use_orders {
+                            task.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
+                        }
                         let mut right = task;
                         right.family = node.right;
                         self.push_task(right)?;
@@ -4800,6 +4885,12 @@ impl GeometrySearch {
                     "geometry_solution_family_memory_capacity_exceeded",
                 );
             }
+            if compiler.expanded_nodes == 0
+                && internal_limit.is_none()
+                && self.prefix.mode == PhysicalPrefixMode::SkipSubtrees
+            {
+                compiler.select_node_index(catalog);
+            }
             let compile_advance = compiler.advance(catalog);
             if internal_limit.is_some_and(|limit| compiler.retained_bytes() as u128 > limit) {
                 return GeometryAdvance::ResourceIncomplete(
@@ -4849,6 +4940,7 @@ impl GeometrySearch {
                         if enumerator.prefix.mode == PhysicalPrefixMode::SkipSubtrees {
                             enumerator.prefix_counts = serial_prefix_counts.map(Arc::new);
                         }
+                        enumerator.prepare_order_pruning(catalog);
                         self.prefix = enumerator.prefix;
                         self.candidate_family_count = root_count;
                         self.enumerator = Some(enumerator);

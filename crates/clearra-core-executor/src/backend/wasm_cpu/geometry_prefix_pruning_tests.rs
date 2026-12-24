@@ -105,6 +105,32 @@ fn single_inventory_without_node_index_preserves_raw_weight_and_candidate_set() 
         false,
         super::super::packing_hold_projection(&problem),
     );
+    // Checking the sorted output alone would miss a changed root, a
+    // duplicated component or a different node order after partitioning.
+    let compile = |small_only: bool| {
+        let (targets, _) = compile_target_groups(universe, &family, false).unwrap();
+        let mut compiler = FamilyCompiler::new(catalog.required_cells(), targets.into());
+        if small_only {
+            compiler.family.index_only_components();
+        }
+        loop {
+            match compiler.advance(&catalog) {
+                CompileAdvance::Pending => {}
+                CompileAdvance::Complete => break,
+                CompileAdvance::ResourceIncomplete => panic!("small fixture refused"),
+            }
+        }
+        (compiler.root_family, compiler.family)
+    };
+    let (root, full) = compile(false);
+    let (other, compact) = compile(true);
+    assert_eq!(root, other);
+    assert_eq!(full.node_count(), compact.node_count());
+    assert!(compact.indexed_nodes() < full.indexed_nodes());
+    for id in 2..full.node_count() + 2 {
+        assert_eq!(full.node(id), compact.node(id));
+    }
+
     let run = |omit| {
         let mut search =
             GeometrySearch::new(universe, &family, catalog.required_cells(), false).unwrap();
@@ -547,6 +573,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
     .unwrap();
     assert_eq!(targets.len(), if fixed { 1 } else { 7 });
     let mut compiler = FamilyCompiler::new(catalog.required_cells(), targets.into());
+    compiler.select_node_index(&catalog);
     let depth = compiler.target_depth;
     assert_eq!(depth, 15);
     let setup = start.elapsed();
@@ -578,9 +605,10 @@ fn p1p7p7_completed_subtree_diagnostic() {
             digest.update(n.row_id.to_le_bytes());
         }
         eprintln!(
-            "DAG root={} sha={:x}",
+            "DAG root={} sha={:x} indexed={}",
             compiler.root_family,
-            digest.finalize()
+            digest.finalize(),
+            compiler.family.indexed_nodes()
         );
     }
     let open_frames = compiler.stack.len();

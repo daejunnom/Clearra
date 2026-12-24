@@ -6,6 +6,63 @@ const FAMILY_INTERN_MIN_CAPACITY: usize = 4096;
 const FAMILY_INTERN_LOAD_NUMERATOR: u64 = 7;
 const FAMILY_INTERN_LOAD_DENOMINATOR: u64 = 10;
 
+pub(super) const ALL_ORDERS: u32 = (1 << 24) - 1;
+
+// Only gaps have to clear before other rows. The two extreme rows can
+// never be gaps, so any feasible dependency order has a linear extension
+// with both extremes last. The four interior positions give 4! orders.
+// Shorter boards just leave unused positions unconstrained.
+const ROW_ORDERS: [(u32, u32); 64] = {
+    let mut table = [(0, ALL_ORDERS); 64];
+    let mut occupied = 1_u32;
+    while occupied < 64 {
+        let span = u32::MAX >> occupied.leading_zeros();
+        let gaps = span & !(occupied - 1) & !occupied;
+        let mut allowed = 0_u32;
+        let mut bit = 1_u32;
+        // Enumerate permutations as four distinct base-four digits.
+        let mut code = 0_u32;
+        while code < 256 {
+            let mut deleted = 0_u32;
+            let mut legal = true;
+            let mut i = 0;
+            while i < 4 {
+                let row = 2_u32 << ((code >> (2 * i)) & 3);
+                if deleted & row != 0 {
+                    break;
+                }
+                if row & occupied != 0 && gaps & !deleted != 0 {
+                    legal = false;
+                }
+                deleted |= row;
+                i += 1;
+            }
+            if deleted == 0b011110 {
+                if legal {
+                    allowed |= bit;
+                }
+                bit <<= 1;
+            }
+            code += 1;
+        }
+        table[occupied as usize] = (gaps, allowed);
+        occupied += 1;
+    }
+    table
+};
+
+#[inline]
+pub(super) fn row_orders(occupied: u32, completed: u32) -> u32 {
+    let Some(&(gaps, allowed)) = ROW_ORDERS.get(occupied as usize) else {
+        return ALL_ORDERS;
+    };
+    if gaps & !completed == 0 {
+        allowed
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(super) enum FamilyNodeKind {
@@ -29,6 +86,9 @@ struct StoredNode {
     left: u32,
     right_or_row: u32,
     kind: FamilyNodeKind,
+    // Before sealing, partial interning uses byte zero for the capped
+    // placement count. Afterwards the same space holds the order mask.
+    metadata: [u8; 3],
 }
 
 const _: () = assert!(core::mem::size_of::<StoredNode>() == 12);
@@ -63,7 +123,10 @@ pub(super) struct GeometrySolutionFamily {
     chunks: Vec<Vec<StoredNode>>,
     node_count: u32,
     intern_slots: Vec<u32>,
+    indexed: u32,
+    small_only: bool,
     interning_disabled: bool,
+    annotated: bool,
     retained_limit_bytes: Option<u128>,
     refused_retained_bytes: Option<u128>,
 }
@@ -87,6 +150,9 @@ impl GeometrySolutionFamily {
             node_count: 0,
             intern_slots,
             interning_disabled,
+            small_only: false,
+            indexed: 0,
+            annotated: false,
             retained_limit_bytes: None,
             refused_retained_bytes: None,
         }
@@ -112,6 +178,7 @@ impl GeometrySolutionFamily {
             left: suffix,
             right_or_row: row_id,
             kind: FamilyNodeKind::Append,
+            metadata: [0xff; 3],
         })
     }
 
@@ -129,6 +196,7 @@ impl GeometrySolutionFamily {
             left,
             right_or_row: right,
             kind: FamilyNodeKind::Union,
+            metadata: [0xff; 3],
         })
     }
 
@@ -149,7 +217,54 @@ impl GeometrySolutionFamily {
             left,
             right_or_row: right,
             kind: FamilyNodeKind::Product,
+            metadata: [0xff; 3],
         })
+    }
+
+    pub(super) fn has_orders(&self) -> bool {
+        self.annotated
+    }
+
+    /// A bit means at least one descendant admits the given order under
+    /// the gap constraints alone. Alternatives may choose different paths,
+    /// while both halves of a product must admit the *same* order.
+    pub(super) fn annotate_orders(&mut self, catalog: &super::catalog::GeometryCatalog) {
+        if catalog.height() > 6 {
+            return;
+        }
+        debug_assert!(self.interning_disabled);
+        let completed = catalog.completed_rows();
+        for index in 0..self.node_count as usize {
+            // Children always precede their parent, including shared nodes.
+            let chunk = index / FAMILY_NODE_CHUNK_CAPACITY;
+            let offset = index % FAMILY_NODE_CHUNK_CAPACITY;
+            let node = self.chunks[chunk][offset];
+            let left = self.orders(node.left);
+            let mask = match node.kind {
+                FamilyNodeKind::Append => {
+                    let id = node.right_or_row;
+                    if (id as usize) < catalog.skeleton_count() {
+                        left & row_orders(u32::from(catalog.skeleton_occupied_rows(id)), completed)
+                    } else {
+                        ALL_ORDERS
+                    }
+                }
+                FamilyNodeKind::Union => left | self.orders(node.right_or_row),
+                FamilyNodeKind::Product => left & self.orders(node.right_or_row),
+            };
+            let [a, b, c, _] = mask.to_le_bytes();
+            self.chunks[chunk][offset].metadata = [a, b, c];
+        }
+        self.annotated = true;
+    }
+
+    #[inline]
+    pub(super) fn orders(&self, reference: u32) -> u32 {
+        let Some(node) = self.stored(reference) else {
+            return ALL_ORDERS;
+        };
+        let [a, b, c] = node.metadata;
+        u32::from_le_bytes([a, b, c, 0])
     }
 
     pub fn node(&self, reference: u32) -> Option<FamilyNode> {
@@ -267,6 +382,9 @@ impl GeometrySolutionFamily {
             node_count: self.node_count,
             intern_slots: Vec::new(),
             interning_disabled: true,
+            small_only: false,
+            indexed: 0,
+            annotated: self.annotated,
             retained_limit_bytes: None,
             refused_retained_bytes: None,
         })
@@ -297,13 +415,55 @@ impl GeometrySolutionFamily {
         self.index_nodes();
     }
 
-    fn intern(&mut self, node: StoredNode) -> Option<u32> {
+    #[cfg(test)]
+    pub(super) fn indexed_nodes(&self) -> u32 {
+        self.indexed
+    }
+
+    pub(super) fn index_only_components(&mut self) {
+        debug_assert_eq!(self.node_count, 0);
+        self.small_only = true;
+    }
+
+    fn reference_mask(&self) -> u32 {
+        // A sparse slot may point arbitrarily far into the arena. Use all
+        // 32 bits for the reference, keeping hash tags only in a full index.
+        if self.small_only {
+            u32::MAX
+        } else {
+            (self.intern_slots.len() - 1) as u32
+        }
+    }
+
+    fn intern(&mut self, mut node: StoredNode) -> Option<u32> {
         if self.interning_disabled {
             return self.push_node(node);
         }
+        if self.small_only {
+            use super::geometry_component::EMPTY_COMPONENT_MAX_PIECES as LIMIT;
+            let size = |id| {
+                if id == FAMILY_EMPTY {
+                    Some(0)
+                } else {
+                    self.stored(id).map(|n| n.metadata[0])
+                }
+            };
+            let left = size(node.left)?;
+            // Both children of a Union cover the same cells.
+            let pieces = match node.kind {
+                FamilyNodeKind::Append => left.saturating_add(1),
+                FamilyNodeKind::Union => left,
+                FamilyNodeKind::Product => left.saturating_add(size(node.right_or_row)?),
+            };
+            node.metadata[0] = pieces;
+            if pieces > LIMIT {
+                return self.push_node(node);
+            }
+        }
         let hash = node_hash(node);
         let mask = self.intern_slots.len() - 1;
-        let tag = intern_tag(hash, mask);
+        let references = self.reference_mask();
+        let tag = intern_tag(hash, references as usize);
         let mut slot = hash as usize & mask;
         loop {
             let entry = self.intern_slots[slot];
@@ -312,21 +472,22 @@ impl GeometrySolutionFamily {
             }
             // Only a matching tag warrants loading a distant DAG chunk.
             // Interning always requires equality of both operands and kind.
-            let reference = entry & mask as u32;
-            if entry & !(mask as u32) == tag && self.stored(reference) == Some(node) {
+            let reference = entry & references;
+            if entry & !references == tag && self.stored(reference) == Some(node) {
                 return Some(reference);
             }
             slot = (slot + 1) & mask;
         }
 
         let reference = self.push_node(node)?;
-        if u64::from(self.node_count) * FAMILY_INTERN_LOAD_DENOMINATOR
+        self.indexed += 1;
+        if u64::from(self.indexed) * FAMILY_INTERN_LOAD_DENOMINATOR
             >= self.intern_slots.len() as u64 * FAMILY_INTERN_LOAD_NUMERATOR
         {
             // The new node is already in the arena. Growth indexes it too.
             self.grow_index();
         } else {
-            debug_assert_eq!(reference & !(mask as u32), 0);
+            debug_assert_eq!(reference & !references, 0);
             self.intern_slots[slot] = reference | tag;
         }
         Some(reference)
@@ -451,19 +612,27 @@ impl GeometrySolutionFamily {
         self.index_nodes();
     }
 
-    // Every node is indexed exactly once while interning remains enabled.
+    // Rebuild only the live index, including after a checkpoint rewind.
     // Scan the contiguous arena in reference order on growth or rewind.
     fn index_nodes(&mut self) {
         let mask = self.intern_slots.len() - 1;
+        let references = self.reference_mask();
+        self.indexed = 0;
         for (index, &node) in self.chunks.iter().flatten().enumerate() {
+            if self.small_only
+                && node.metadata[0] > super::geometry_component::EMPTY_COMPONENT_MAX_PIECES
+            {
+                continue;
+            }
+            self.indexed += 1;
             let hash = node_hash(node);
             let mut slot = hash as usize & mask;
             while self.intern_slots[slot] != FAMILY_INVALID {
                 slot = (slot + 1) & mask;
             }
             let reference = index as u32 + 2;
-            debug_assert_eq!(reference & !(mask as u32), 0);
-            self.intern_slots[slot] = reference | intern_tag(hash, mask);
+            debug_assert_eq!(reference & !references, 0);
+            self.intern_slots[slot] = reference | intern_tag(hash, references as usize);
         }
     }
 
@@ -495,7 +664,96 @@ fn node_hash(node: StoredNode) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID};
+    use super::{row_orders, GeometrySolutionFamily, ALL_ORDERS, FAMILY_EMPTY, FAMILY_INVALID};
+
+    #[test]
+    fn interior_orders_match_closure_for_every_six_row_triple() {
+        use super::super::prefix_dependency::{DependencyCatalog, PrefixDependencies};
+
+        struct Rows;
+        impl DependencyCatalog for Rows {
+            fn occupied(&self, id: u32) -> u32 {
+                id
+            }
+            fn completable(&self) -> u32 {
+                63
+            }
+        }
+        for a in 1..64 {
+            let first = row_orders(a, 63);
+            assert_ne!(first, 0);
+            let (_, gaps) = Rows.deletion_edges(a);
+            for completed in 0..64 {
+                assert_eq!(row_orders(a, completed) == 0, gaps & !completed != 0);
+            }
+            for b in 1..64 {
+                let pair = first & row_orders(b, 63);
+                for c in 1..64 {
+                    let mut reference = PrefixDependencies::default();
+                    reference.restore(&Rows, &[a, b, c], 3);
+                    assert_eq!(pair & row_orders(c, 63) == 0, reference.stalled());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn family_orders_keep_exact_weights_for_impossible_products_and_shared_children() {
+        use super::super::catalog::GeometryCatalog;
+        use clearra_core_domain::piece::piece_kind::PieceKind::O;
+
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(6, 4, 0, 0xff_ffff).unwrap();
+        let mut family = GeometrySolutionFamily::new();
+        let [a, b, c] = [3 | (3 << 12), (12 << 6) | (12 << 18), 48 | (48 << 6)]
+            .map(|cells| catalog.skeleton_id(O, cells).unwrap());
+        let left = family.append(a, FAMILY_EMPTY).unwrap();
+        let right = family.append(b, FAMILY_EMPTY).unwrap();
+        let both = family.product(left, right).unwrap();
+        let chain = family.append(a, right).unwrap();
+        let free = family.append(c, FAMILY_EMPTY).unwrap();
+        let choices = family.union(right, free).unwrap();
+        let root = family.product(left, choices).unwrap();
+        family.disable_interning();
+        let bytes = family.retained_bytes();
+        assert!(!family.has_orders());
+        assert_eq!(family.orders(both), ALL_ORDERS);
+        family.annotate_orders(&catalog);
+        assert!(family.has_orders());
+        assert_eq!(family.retained_bytes(), bytes);
+        assert_eq!(family.orders(FAMILY_EMPTY), ALL_ORDERS);
+        assert_eq!(family.orders(FAMILY_INVALID), ALL_ORDERS);
+        assert_eq!(family.orders(left).count_ones(), 12);
+        assert_eq!(family.orders(both), 0);
+        assert_eq!(family.orders(chain), 0);
+        assert_eq!(family.orders(choices), ALL_ORDERS);
+        assert_eq!(family.orders(root), family.orders(left));
+        assert_eq!(family.path_count(both), Some(1));
+        assert_eq!(family.path_count(root), Some(2));
+    }
+
+    #[test]
+    fn component_index_handles_sparse_references_growth_and_rewind() {
+        let mut family = GeometrySolutionFamily::new();
+        family.index_only_components();
+        let one = family.append(1, FAMILY_EMPTY).unwrap();
+        let two = family.append(2, one).unwrap();
+        for r in 3..10003 {
+            family.append(r, two).unwrap();
+        }
+        assert_eq!(family.indexed, 2);
+        let late = family.append(10_005, FAMILY_EMPTY).unwrap();
+        let checkpoint = family.checkpoint();
+        for r in 10_006..16_006 {
+            family.append(r, one).unwrap();
+        }
+        assert_eq!(family.append(10_005, FAMILY_EMPTY), Some(late));
+        assert_eq!(family.append(2, one), Some(two));
+        family.rewind(checkpoint);
+        assert_eq!(family.indexed, 3);
+        assert_eq!(family.append(10_005, FAMILY_EMPTY), Some(late));
+        assert_eq!(family.append(10_006, one), Some(late + 1));
+    }
 
     #[test]
     fn intern_growth_and_rewind_preserve_references_across_chunk_boundaries() {
