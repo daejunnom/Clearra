@@ -200,43 +200,8 @@ struct AnchoredRow {
     piece: u8,
 }
 
-// The minimum over an empty-origin board depends on the set of eligible
-// kinds, not on their remaining multiplicities. Distinct residual-memo keys
-// can therefore share one exact pivot within this immutable catalog.
-#[derive(Clone, Copy, Debug, Default)]
-struct MinimumPivot {
-    remaining: u64,
-    count: u32,
-    allowed: u8,
-    cell: u8,
-    pieces: u8,
-}
-
-impl MinimumPivot {
-    fn index(remaining: u64, allowed: u8, slots: usize) -> usize {
-        let key = remaining ^ u64::from(allowed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mixed = (key ^ (key >> 32)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (mixed >> 32) as usize & (slots - 1)
-    }
-
-    fn restore(self) -> (DomainStatus, DomainPropagation) {
-        let status = if self.count == 0 {
-            DomainStatus::Empty
-        } else {
-            DomainStatus::Supported
-        };
-        (
-            status,
-            DomainPropagation {
-                pivot_cell: self.cell,
-                pivot_required_cells: 1_u64 << self.cell,
-                pivot_support_count: self.count as usize,
-                pivot_piece_mask: self.pieces,
-                ..DomainPropagation::empty()
-            },
-        )
-    }
-}
+#[path = "geometry_active_rows.rs"]
+mod active_rows;
 
 /// Exact full-parent cell summaries along one geometry compiler's DFS, over
 /// the same immutable catalog as its residual memo. These snapshots are
@@ -246,8 +211,7 @@ pub(super) struct DomainSupportCache {
     ancestors: Vec<DomainSupportSnapshot>,
     anchors: Vec<AnchoredRow>,
     offsets: Vec<usize>,
-    pivots: Vec<MinimumPivot>,
-    minimum_visits: usize,
+    active: active_rows::ActiveRows,
     #[cfg(any(feature = "local-search-ab", test))]
     reused_support_cells: u32,
 }
@@ -290,56 +254,41 @@ impl DomainSupportCache {
         true
     }
 
+    /// The flag marks a pivot whose exact, ordered row IDs are available
+    /// until this frame returns. Bounded searches account for each catalog
+    /// incidence and must retain the original cursor granularity.
     pub fn minimum(
         &mut self,
         catalog: &GeometryCatalog,
         remaining: u64,
         allowed: u8,
         bounded: bool,
-    ) -> (DomainStatus, DomainPropagation) {
+        depth: u8,
+    ) -> ((DomainStatus, DomainPropagation), bool) {
         #[cfg(feature = "local-search-ab")]
         let bounded = bounded || {
             static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *REFERENCE.get_or_init(|| std::env::var_os("CLEARRA_AB_SCAN_INCIDENCES").is_some())
         };
-        if bounded || !self.prepare_anchors(catalog) {
-            return DomainPropagation::compile_minimum(catalog, remaining, allowed);
+        if bounded {
+            return (
+                DomainPropagation::compile_minimum(catalog, remaining, allowed),
+                false,
+            );
         }
-        if remaining == 0 || catalog.initial_board() != 0 {
-            return self.scan_minimum(catalog, remaining, allowed);
+        if let Some(pivot) = self.active.minimum(catalog, remaining, allowed, depth) {
+            return (pivot, true);
         }
-        // Defer the optional table until the compiler has seen enough
-        // work. A failed reservation simply leaves the original scan.
-        const SLOTS: usize = 1 << 17;
-        if self.pivots.is_empty() {
-            self.minimum_visits = self.minimum_visits.saturating_add(1);
-            if self.minimum_visits == 4096 {
-                #[cfg(feature = "local-search-ab")]
-                if std::env::var_os("CLEARRA_AB_NO_PIVOT_CACHE").is_some() {
-                    return self.scan_minimum(catalog, remaining, allowed);
-                }
-                if self.pivots.try_reserve_exact(SLOTS).is_err() {
-                    return self.scan_minimum(catalog, remaining, allowed);
-                }
-                self.pivots.resize(SLOTS, MinimumPivot::default());
-            } else {
-                return self.scan_minimum(catalog, remaining, allowed);
-            }
-        }
-        let index = MinimumPivot::index(remaining, allowed, self.pivots.len());
-        let old = self.pivots[index];
-        if old.remaining == remaining && old.allowed == allowed {
-            return old.restore();
-        }
-        let (status, result) = self.scan_minimum(catalog, remaining, allowed);
-        self.pivots[index] = MinimumPivot {
-            remaining,
-            allowed,
-            count: result.pivot_support_count as u32,
-            cell: result.pivot_cell,
-            pieces: result.pivot_piece_mask,
+        let pivot = if self.prepare_anchors(catalog) {
+            self.scan_minimum(catalog, remaining, allowed)
+        } else {
+            DomainPropagation::compile_minimum(catalog, remaining, allowed)
         };
-        (status, result)
+        (pivot, false)
+    }
+
+    pub fn active_support(&self, depth: u8) -> &[u32] {
+        self.active.support(depth)
     }
 
     fn scan_minimum(
@@ -432,7 +381,7 @@ impl DomainSupportCache {
         self.ancestors.capacity() * core::mem::size_of::<DomainSupportSnapshot>()
             + self.anchors.capacity() * core::mem::size_of::<AnchoredRow>()
             + self.offsets.capacity() * core::mem::size_of::<usize>()
-            + self.pivots.capacity() * core::mem::size_of::<MinimumPivot>()
+            + self.active.retained_bytes()
     }
 
     #[cfg(any(feature = "local-search-ab", test))]
@@ -1392,25 +1341,46 @@ mod tests {
     }
 
     #[test]
-    fn minimum_domain_reuses_only_identical_boards_and_kind_masks() {
-        let full = 0xfffff;
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, full).unwrap();
-        // A single slot forces collisions on every change of either key.
-        let mut cache = DomainSupportCache {
-            pivots: vec![MinimumPivot::default()],
-            ..Default::default()
-        };
-        for remaining in [full, full & !LEFT_O, LEFT_O, 0, full] {
-            for allowed in [ALL_STANDARD_PIECES, 0, 1, 2, ALL_STANDARD_PIECES] {
-                let reference =
-                    DomainPropagation::compile_minimum_reference(&catalog, remaining, allowed);
-                for _ in 0..2 {
-                    assert_eq!(
-                        cache.minimum(&catalog, remaining, allowed, false),
-                        reference
-                    );
-                }
+    fn active_rows_restore_siblings_and_keep_parent_order() {
+        let full = (1u64 << 60) - 1;
+        let catalog = GeometryCatalog::compile_build_stage(6, 0, full).unwrap();
+        let mut cache = DomainSupportCache::default();
+        let (_, active) = cache.minimum(&catalog, full, ALL_STANDARD_PIECES, true, 0);
+        assert!(!active);
+        assert_eq!(cache.retained_bytes(), 0);
+        let mut check = |depth, remaining, allowed| {
+            let (reference_status, reference) =
+                DomainPropagation::compile_minimum_reference(&catalog, remaining, allowed);
+            let ((status, pivot), cached) =
+                cache.minimum(&catalog, remaining, allowed, false, depth);
+            assert_eq!((status, pivot), (reference_status, reference));
+            if !cached {
+                assert!(
+                    cfg!(feature = "local-search-ab")
+                        && std::env::var_os("CLEARRA_AB_SCAN_INCIDENCES").is_some()
+                );
+                return Vec::new();
             }
+            let expected: Vec<_> = catalog
+                .support(reference.pivot_cell)
+                .iter()
+                .copied()
+                .filter(|&id| reference.row_allowed(&catalog, id, remaining, allowed))
+                .collect();
+            assert_eq!(cache.active_support(depth), expected);
+            expected
+        };
+        let root = check(0, full, ALL_STANDARD_PIECES);
+        // A restricted parent can be stale after a component jump. Restore
+        // both missing kinds and cells before considering a different child.
+        for mask in 0..=ALL_STANDARD_PIECES {
+            check(1, full & !LEFT_O, mask);
+            check(4, full & !(LEFT_O | RIGHT_O), mask);
+            check(4, full & !RIGHT_O, ALL_STANDARD_PIECES ^ mask);
+            check(2, LEFT_O | (1 << 4), mask);
+        }
+        if !root.is_empty() {
+            assert_eq!(cache.active_support(0), root);
         }
     }
 
@@ -1423,7 +1393,7 @@ mod tests {
             for piece_mask in 0..=ALL_STANDARD_PIECES {
                 let reference = exhaustive_minimum_on_empty_board(&catalog, remaining, piece_mask);
                 assert_eq!(
-                    cache.minimum(&catalog, remaining, piece_mask, false),
+                    cache.minimum(&catalog, remaining, piece_mask, false, 0).0,
                     reference
                 );
                 let (status, pivot, _) = DomainPropagation::compile_minimum_profiled(
@@ -1504,12 +1474,12 @@ mod tests {
                     }
                     // Restricting supply, exhausting it, then restoring it
                     // must not leave a prior count or piece mask in the next
-                    // pivot decision. No support state is retained here.
+                    // pivot decision, even when a depth slot is reused.
                     for piece_mask in supply_masks {
                         let reference = DomainPropagation::compile_minimum_reference(
                             &catalog, remaining, piece_mask,
                         );
-                        let product = cache.minimum(&catalog, remaining, piece_mask, false);
+                        let product = cache.minimum(&catalog, remaining, piece_mask, false, 0).0;
                         let cutoff = DomainPropagation::compile_minimum_cutoff(
                             &catalog, remaining, piece_mask,
                         );

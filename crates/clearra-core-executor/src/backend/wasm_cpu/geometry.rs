@@ -130,7 +130,7 @@ fn minimum_domain_modes() -> (bool, bool) {
     static MODES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     *MODES.get_or_init(|| {
         (
-            // Unset and explicit 0 use the product's full scan. Only explicit
+            // Unset and explicit 0 use the product path. Only explicit
             // 1 opts into the exact pivot-cutoff experiment.
             std::env::var("CLEARRA_MINIMUM_DOMAIN_CUTOFF").as_deref() == Ok("1"),
             std::env::var("CLEARRA_MINIMUM_DOMAIN_WORK").as_deref() == Ok("1"),
@@ -1107,7 +1107,7 @@ struct CompileFrame {
     component_cells: u64,
     component_remainder: u64,
     key: ResidualKey,
-    support_cell: u8,
+    active_support: bool,
     support_cursor: usize,
     support_end: usize,
     feasible_piece_mask: u8,
@@ -1145,7 +1145,7 @@ impl CompileFrame {
                 remaining,
                 packed_counts: 0,
             },
-            support_cell: 0,
+            active_support: false,
             support_cursor: 0,
             support_end: 0,
             feasible_piece_mask: 0,
@@ -1419,7 +1419,7 @@ impl FamilyCompiler {
                 )
             } else {
                 #[cfg(any(feature = "local-search-ab", test))]
-                let (status, propagation) = {
+                let experiment = {
                     self.domain_metrics
                         .record_minimum(self.resource_authoritative, self.target_depth);
                     let (cutoff, profile_work) = minimum_domain_modes();
@@ -1436,29 +1436,30 @@ impl FamilyCompiler {
                         totals.minimum_incidence_rows_scanned += work.incidence_rows_scanned;
                         totals.minimum_incidence_rows_skipped += work.incidence_rows_skipped;
                         totals.minimum_cells_cut_off += work.cells_cut_off;
-                        (status, propagation)
+                        Some((status, propagation))
                     } else if cutoff {
-                        DomainPropagation::compile_minimum_cutoff(
+                        Some(DomainPropagation::compile_minimum_cutoff(
                             catalog,
                             remaining,
                             feasible_piece_mask,
-                        )
+                        ))
                     } else {
-                        self.domain_support_cache.minimum(
-                            catalog,
-                            remaining,
-                            feasible_piece_mask,
-                            self.resource_authoritative,
-                        )
+                        None
                     }
                 };
                 #[cfg(not(any(feature = "local-search-ab", test)))]
-                let (status, propagation) = self.domain_support_cache.minimum(
-                    catalog,
-                    remaining,
-                    feasible_piece_mask,
-                    self.resource_authoritative,
-                );
+                let experiment = None;
+                let ((status, propagation), active) = match experiment {
+                    Some(pivot) => (pivot, false),
+                    None => self.domain_support_cache.minimum(
+                        catalog,
+                        remaining,
+                        feasible_piece_mask,
+                        self.resource_authoritative,
+                        depth,
+                    ),
+                };
+                self.stack[top_index].active_support = active;
                 (status, propagation, [0; 64])
             };
             if domain_status == DomainStatus::Empty {
@@ -1542,9 +1543,12 @@ impl FamilyCompiler {
                 }
             }
             let frame = &mut self.stack[top_index];
-            frame.support_cell = domain.pivot_cell;
             frame.support_cursor = 0;
-            frame.support_end = catalog.support(domain.pivot_cell).len();
+            frame.support_end = if frame.active_support {
+                domain.pivot_support_count
+            } else {
+                catalog.support(domain.pivot_cell).len()
+            };
             frame.feasible_piece_mask = feasible_piece_mask;
             frame.domain = domain;
             frame.entered = true;
@@ -1577,18 +1581,24 @@ impl FamilyCompiler {
             // descend or run out of rows. Rejected incidences change no
             // solver state and need no round trip through plan accounting.
             // Preserve the original step granularity for bounded searches.
-            let support = catalog.support(frame.support_cell);
+            let support = if frame.active_support {
+                self.domain_support_cache.active_support(frame.depth)
+            } else {
+                catalog.support(frame.domain.pivot_cell)
+            };
             for (offset, &row_id) in support[frame.support_cursor..frame.support_end]
                 .iter()
                 .enumerate()
             {
                 let cursor = frame.support_cursor + offset;
-                if !frame.domain.row_allowed(
-                    catalog,
-                    row_id,
-                    frame.remaining,
-                    frame.feasible_piece_mask,
-                ) {
+                if !frame.active_support
+                    && !frame.domain.row_allowed(
+                        catalog,
+                        row_id,
+                        frame.remaining,
+                        frame.feasible_piece_mask,
+                    )
+                {
                     if self.resource_authoritative {
                         self.stack[top_index].support_cursor = cursor + 1;
                         return CompileAdvance::Pending;

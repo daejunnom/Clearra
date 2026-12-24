@@ -444,13 +444,11 @@ pub(in super::super) fn p1p7p7_problem() -> clearra_problem::SearchProblem {
     full_bag_problem("P1P7P7")
 }
 
-fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
-    use clearra_pc_graph::request::{
-        PcExecutionPolicy, PcSolutionProbabilityPolicy, RequestedSearchBackend,
-    };
+fn full_bag_query(expression: &str) -> PcScenarioQuery {
+    use clearra_pc_graph::request::PcSolutionProbabilityPolicy;
     use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
     let queue = QueuePatternExpression::parse(expression, 7 * 5040 * 5040).unwrap();
-    let query = PcScenarioQuery::new(
+    PcScenarioQuery::new(
         PcScenarioBoard::standard_10(6, 0),
         PcQueueInput::pattern_expression(queue),
         PieceWindow::new(15),
@@ -460,7 +458,11 @@ fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
     .with_exact_pieces(Some(15))
     .with_count_policy(PcCountPolicy::CountUnique)
     .with_solution_probability_policy(PcSolutionProbabilityPolicy::Omit)
-    .with_execution_policy(
+}
+
+fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
+    use clearra_pc_graph::request::{PcExecutionPolicy, RequestedSearchBackend};
+    let query = full_bag_query(expression).with_execution_policy(
         PcExecutionPolicy::mvp_default()
             .with_requested_backend(RequestedSearchBackend::Cpu)
             .with_tablebase_requested(false)
@@ -469,6 +471,24 @@ fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
     ProblemCompiler::compile_scenario_pc(&query)
         .unwrap()
         .with_output_policy(clearra_problem::SearchOutputPolicy::Summary)
+}
+
+#[cfg(feature = "local-search-ab")]
+fn seal_completed_children(compiler: &mut FamilyCompiler, catalog: &GeometryCatalog) -> u32 {
+    // Fold only returned branches. Do not advance support/component cursors,
+    // memoize partial suffixes, or publish a completed-root telemetry event.
+    while compiler.stack.len() > 1 {
+        let suffix = compiler.finalize_union(compiler.stack.len() - 1).unwrap();
+        assert!(matches!(
+            compiler.finish_top(catalog, suffix, false),
+            CompileAdvance::Pending
+        ));
+    }
+    if compiler.stack.is_empty() {
+        compiler.root_family
+    } else {
+        compiler.finalize_union(0).unwrap()
+    }
 }
 
 /// Opt-in geometry diagnostic. Run this test alone with --ignored --nocapture.
@@ -546,22 +566,26 @@ fn p1p7p7_completed_subtree_diagnostic() {
         }
     }
     let compile = compiling.elapsed();
+    if compile_only {
+        // Outside the compile timer, include every node and both child links.
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for id in 2..compiler.family.node_count() + 2 {
+            let n = compiler.family.node(id).unwrap();
+            digest.update([n.kind as u8]);
+            digest.update(n.left.to_le_bytes());
+            digest.update(n.right.to_le_bytes());
+            digest.update(n.row_id.to_le_bytes());
+        }
+        eprintln!(
+            "DAG root={} sha={:x}",
+            compiler.root_family,
+            digest.finalize()
+        );
+    }
     let open_frames = compiler.stack.len();
     let sealing = Instant::now();
-    // Fold only returned branches. Do not advance support/component cursors,
-    // memoize partial suffixes, or publish a completed-root telemetry event.
-    while compiler.stack.len() > 1 {
-        let suffix = compiler.finalize_union(compiler.stack.len() - 1).unwrap();
-        assert!(matches!(
-            compiler.finish_top(&catalog, suffix, false),
-            CompileAdvance::Pending
-        ));
-    }
-    let root = if compiler.stack.is_empty() {
-        compiler.root_family
-    } else {
-        compiler.finalize_union(0).unwrap()
-    };
+    let root = seal_completed_children(&mut compiler, &catalog);
     if compile_only {
         assert_eq!(open_frames, 0);
         let expanded = compiler.expanded_nodes;
@@ -1048,3 +1072,14 @@ fn streamed_candidate_keeps_a_t_kick_unlocked_by_placing_o_first() {
 ))]
 #[path = "geometry_membership_probe.rs"]
 pub(super) mod probe;
+
+#[cfg(all(
+    feature = "local-search-ab",
+    feature = "parallel",
+    feature = "placement-dependency-pc",
+    feature = "wasm-stage-profiling",
+    target_pointer_width = "64",
+    not(target_family = "wasm")
+))]
+#[path = "geometry_parallel_probe.rs"]
+mod parallel_probe;

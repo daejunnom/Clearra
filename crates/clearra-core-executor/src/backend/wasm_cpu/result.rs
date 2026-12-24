@@ -1143,6 +1143,20 @@ impl WasmExactSearchSession {
             .checked_add(tablebase_retained_bytes as u128)
     }
 
+    #[cfg(all(
+        test,
+        feature = "local-search-ab",
+        feature = "parallel",
+        feature = "placement-dependency-pc",
+        feature = "wasm-stage-profiling",
+        target_pointer_width = "64",
+        not(target_family = "wasm")
+    ))]
+    pub(super) fn subtree_probe_inputs(&mut self) -> (&GeometryCatalog, &mut GeometrySearch) {
+        assert!(!self.finished && self.packing_candidate_count == 0);
+        (&self.catalog, &mut self.geometry)
+    }
+
     pub fn new(problem: &SearchProblem) -> Result<Self, WasmExactSearchError> {
         Self::new_with_external_geometry(problem, false)
     }
