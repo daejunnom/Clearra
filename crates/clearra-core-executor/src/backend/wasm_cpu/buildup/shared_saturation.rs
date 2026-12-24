@@ -157,31 +157,39 @@ impl BuildUpWorkspace {
     }
 
     /// Invoked only after capture/materialization, local union, and aggregate
-    /// acceptance. Each eligible local owner publishes its exact Ω once.
+    /// acceptance. Partial unions become Boolean authority only through the
+    /// same request-bound full-bitmap proof used at worker retirement.
     pub fn publish_early_standard_bag_saturation(
         &mut self,
+        allow_partial: bool,
         destination: &SharedCoverage,
         control: &ExecutionControl,
     ) -> Result<bool, WasmExactSearchError> {
         if !self.shared_saturation_owner_enabled() || self.shared_standard_bag_request.is_none() {
             return Ok(false);
         }
-        let owner = self.standard_bag_coverage.as_mut().expect("enabled owner");
-        if !owner.needs_early_shared_publication() {
+        let owner = self.standard_bag_coverage.as_ref().expect("enabled owner");
+        if !owner.needs_early_shared_publication()
+            && (!allow_partial
+                || !owner.partial_publication_due()
+                || destination.standard_bag_complete_proof().is_some())
+        {
             return Ok(false);
         }
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
         let span = SearchStageSpan::begin(ExecutorSearchStage::WasmSharedCoveragePublish);
-        // needs_early_shared_publication requires an exact local proof of Ω.
-        // Publish that interval through the same request check as retirement.
-        let all = owner.complete_interval().expect("complete local coverage");
-        destination.union_for_request(self.shared_standard_bag_request.as_ref(), &all)?;
+        // Flush only the pending union. Keep the decision and product caches
+        // live and lend the existing ordinal words to the shared accumulator.
+        self.publish_worker_standard_bag_coverage(destination)?;
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
-        owner.record_early_shared_publication();
+        let owner = self.standard_bag_coverage.as_mut().expect("enabled owner");
+        if owner.global_is_complete() {
+            owner.record_early_shared_publication();
+        }
         span.finish(1);
         Ok(true)
     }

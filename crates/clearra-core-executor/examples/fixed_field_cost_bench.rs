@@ -1,8 +1,8 @@
-//! Bounded diagnostics for fixed-field PC route and representation boundaries.
+//! Supervised diagnostics for fixed-field PC route and representation boundaries.
 //! Build with parallel,local-search-ab,wasm-stage-profiling, then run under the
 //! repository's benchmark-search supervisor. Each process executes one fixed
 //! queue source. Long runs can include a full Geometry compilation before
-//! validation. The supervisor remains the hard time and memory boundary.
+//! validation. Only archive runs can opt out of the internal deadline.
 //! Preparation, execution and cleanup share one budgeted compute owner; the
 //! requesting thread only admits the request, waits and prints its JSON.
 //! JSON is diagnostic evidence, not a count/probability or timing-adoption proof.
@@ -76,7 +76,7 @@ mod run {
 
     const MAX_CANCEL_MS: u64 = 1_800_000;
     const DEFAULT_CANCEL_MS: u64 = 5_000;
-    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7|op7p7|held-o-p7p7] [--cancel-after-ms 1..1800000]\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
+    const USAGE: &str = "fixed_field_cost_bench [--case h5-i10|h6-i11|h6-i12|h7-i14|h8-i15|h8-i16|h9-i18|steps-i14|steps-i15|steps-i16|p1p7p7|op7p7|held-o-p7p7] [--rule jstris-180|srs-plus] [--cancel-after-ms 1..1800000|none] (none requires a supervised OP7P7 archive)\nDefaults: --case h5-i10 --cancel-after-ms 5000. Requires the benchmark-search supervisor.";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Fixture {
@@ -247,7 +247,7 @@ mod run {
             }
         }
 
-        fn report(self) -> Value {
+        fn report(self, jstris: bool) -> Value {
             let (initial, required) = self.masks();
             json!({
                 "width": 10, "height": self.height(), "mino_count": self.pieces(),
@@ -258,7 +258,7 @@ mod run {
                 "cell_index": "y * 10 + x; y=0 is bottom; x=0 is left",
                 "initial_layout": if self.mixed() { "empty" } else if self.stepped() { "x=3..6 bottom (17 - mino_count) rows; x=7..9 bottom four rows" } else { "x=0,1 in every row; optionally x=2,3,4,5 in the top row" },
                 "top_row_extra_initial_cells": self.top_extra(),
-                "goal": "clear-to-empty", "rule": if self.mixed() { "jstris180" } else { "srs+" }, "hold": self.mixed(),
+                "goal": "clear-to-empty", "rule": if jstris { "jstris180" } else { "srs+" }, "hold": self.mixed(),
                 "initial_hold": (self == Self::HeldOP7P7).then_some("O"), "queue": self.queue(), "queue_count": self.patterns(),
                 "exact_pieces": self.pieces(), "count_policy": "unique",
                 "output_policy": "summary", "solution_probability_policy": "omit",
@@ -270,7 +270,8 @@ mod run {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct Options {
         fixture: Fixture,
-        cancel_ms: u64,
+        jstris: bool,
+        cancel_ms: Option<u64>,
     }
 
     fn parse_cancel_ms(value: &str) -> Result<u64, String> {
@@ -289,6 +290,7 @@ mod run {
         }
         let mut fixture = None;
         let mut cancel_ms = None;
+        let mut jstris = None;
         let mut index = 0;
         while index < args.len() {
             let flag = args[index].as_str();
@@ -298,15 +300,32 @@ mod run {
             match flag {
                 "--case" if fixture.is_none() => fixture = Some(Fixture::parse(value)?),
                 "--cancel-after-ms" if cancel_ms.is_none() => {
-                    cancel_ms = Some(parse_cancel_ms(value)?);
+                    cancel_ms = Some(if value == "none" {
+                        None
+                    } else {
+                        Some(parse_cancel_ms(value)?)
+                    });
+                }
+                "--rule" if jstris.is_none() => {
+                    jstris = Some(match value.as_str() {
+                        "srs-plus" => false,
+                        "jstris-180" => true,
+                        _ => return Err(format!("unknown rule {value}")),
+                    });
                 }
                 _ => return Err(format!("unknown or duplicate option {flag:?}; {USAGE}")),
             }
             index += 2;
         }
+        let fixture = fixture.unwrap_or(Fixture::H5I10);
+        let cancel_ms = cancel_ms.unwrap_or(Some(DEFAULT_CANCEL_MS));
+        if cancel_ms.is_none() && fixture != Fixture::OP7P7 {
+            return Err("untimed runs require the OP7P7 archive".into());
+        }
         Ok(Some(Options {
-            fixture: fixture.unwrap_or(Fixture::H5I10),
-            cancel_ms: cancel_ms.unwrap_or(DEFAULT_CANCEL_MS),
+            fixture,
+            jstris: jstris.unwrap_or(fixture.mixed()),
+            cancel_ms,
         }))
     }
 
@@ -465,6 +484,9 @@ mod run {
         options.fixture.validate()?;
         let configuration = product_configuration()?;
         let archive = archive_runs();
+        if !archive && options.cancel_ms.is_none() {
+            return Err("untimed runs require archive output".into());
+        }
         if archive {
             if options.fixture != Fixture::OP7P7
                 || std::env::var("CLEARRA_AB_COVERAGE_ONLY").as_deref() == Ok("1")
@@ -492,7 +514,7 @@ mod run {
             "diagnostic_only": true, "archive_all_buildable_runs":archive, "search_result_validated": false,
             "solution_parity_checked": false, "timing_adoption_authority": false,
             "search_status": "not-started", "execution_error": null,
-            "case": options.fixture.name(), "fixture": options.fixture.report(),
+            "case": options.fixture.name(), "fixture": options.fixture.report(options.jstris),
             "binary_sha256": binary_sha,
             "compiled_source_commit": option_env!("CLEARRA_SOURCE_COMMIT"),
             "supervisor_run_id": std::env::var("CLEARRA_RUNTIME_RUN_ID").ok(),
@@ -512,7 +534,7 @@ mod run {
             "process_configuration": configuration,
             "cancel_after_ms": options.cancel_ms,
             "cancellation_requested": false,
-            "cancellation_scope": "timer starts immediately before memory observation and backend execution; cooperative cancellation is not a hard deadline; the supervisor supplies the hard bound",
+            "cancellation_scope": if options.cancel_ms.is_some() { "timer starts before memory observation; the supervisor supplies the hard bound" } else { "no solver deadline; supervisor timeout policy applies" },
             "cpu": {
                 "available_parallelism": std::thread::available_parallelism().map(usize::from).ok(),
                 "recommended_parallelism": capacity.recommended_parallelism(),
@@ -565,7 +587,7 @@ mod run {
             PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I; fixture.pieces()]))
         };
         let query = PcScenarioQuery::new(board, queue, PieceWindow::new(fixture.pieces()))
-            .with_rule(if mixed {
+            .with_rule(if options.jstris {
                 clearra_rules::profile::builtin_rules::jstris_180()
             } else {
                 srs_plus()
@@ -627,7 +649,11 @@ mod run {
         });
         let profile = ExecutorSearchProfileSession::start()
             .map_err(|error| format!("cannot start search stage profile: {error:?}"))?;
-        let timer = match DiagnosticCancellation::arm(control, options.cancel_ms) {
+        let timer = match options
+            .cancel_ms
+            .map(|ms| DiagnosticCancellation::arm(control, ms))
+            .transpose()
+        {
             Ok(timer) => timer,
             Err(error) => {
                 let (caller, workers) = profile.finish_partitioned();
@@ -658,7 +684,7 @@ mod run {
             execute();
             Ok(json!({ "available": false, "reason": "native memory observer requires Linux" }))
         };
-        let timer_result = timer.finish();
+        let timer_result = timer.map_or(Ok(false), DiagnosticCancellation::finish);
         let (caller, workers) = profile.finish_partitioned();
         report["stage_profile"] = stage_report(caller, workers);
         if let (Some(started), Some(finished)) = (backend_started, backend_finished) {
@@ -999,7 +1025,7 @@ mod run {
         }
 
         #[test]
-        fn cancellation_deadline_is_always_finite_and_strictly_parsed() {
+        fn finite_deadlines_and_untimed_archives_are_strictly_parsed() {
             assert_eq!(parse_cancel_ms("1"), Ok(1));
             assert_eq!(parse_cancel_ms("1800000"), Ok(1_800_000));
             for value in [
@@ -1025,7 +1051,8 @@ mod run {
                 parse_args(&[]),
                 Ok(Some(Options {
                     fixture: Fixture::H5I10,
-                    cancel_ms: DEFAULT_CANCEL_MS
+                    jstris: false,
+                    cancel_ms: Some(DEFAULT_CANCEL_MS)
                 }))
             );
             assert!(
@@ -1033,6 +1060,27 @@ mod run {
             );
             assert!(parse_args(&args(&["--case", "h6-i12", "--case", "h6-i11"])).is_err());
             assert!(parse_args(&args(&["--case", "p7p7"])).is_err());
+            assert!(parse_args(&args(&["--cancel-after-ms", "none"])).is_err());
+            let opts = parse_args(&args(&[
+                "--case",
+                "op7p7",
+                "--rule",
+                "srs-plus",
+                "--cancel-after-ms",
+                "none",
+            ]))
+            .unwrap()
+            .unwrap();
+            assert_eq!(opts.cancel_ms, None);
+            assert!(!opts.jstris);
+            assert_eq!(opts.fixture.report(opts.jstris)["rule"], "srs+");
+            assert!(
+                parse_args(&args(&["--case", "op7p7"]))
+                    .unwrap()
+                    .unwrap()
+                    .jstris
+            );
+            assert!(parse_args(&args(&["--rule", "unrecognized"])).is_err());
         }
     }
 }

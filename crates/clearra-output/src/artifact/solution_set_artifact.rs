@@ -62,6 +62,15 @@ pub struct SolutionSetArtifact {
 }
 
 impl SolutionSetArtifact {
+    /// Check the exact output count before materializing a complete artifact.
+    /// A source total before filtering or selecting a page is not sufficient.
+    pub fn validate_entry_count(count: usize) -> Result<(), SolutionSetArtifactError> {
+        if count > MAX_ARTIFACT_ENTRIES {
+            return Err(SolutionSetArtifactError::EntryLimitExceeded);
+        }
+        Ok(())
+    }
+
     pub fn try_new(
         source_solution_set_contract: impl Into<String>,
         normalized_key_algorithm: impl Into<String>,
@@ -70,9 +79,7 @@ impl SolutionSetArtifact {
         expected_solution_count: usize,
         mut entries: Vec<SolutionArtifactEntry>,
     ) -> Result<Self, SolutionSetArtifactError> {
-        if entries.len() > MAX_ARTIFACT_ENTRIES {
-            return Err(SolutionSetArtifactError::EntryLimitExceeded);
-        }
+        Self::validate_entry_count(entries.len())?;
         if entries.len() != expected_solution_count {
             return Err(SolutionSetArtifactError::SolutionCountMismatch);
         }

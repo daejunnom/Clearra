@@ -92,6 +92,29 @@ impl StandardBagCoverage {
             && self.can_use_first_pattern_witness()
     }
 
+    /// A partial last bag has no 7! block publisher. Workers often prove
+    /// complementary sets long before any single worker proves all ranks.
+    /// Amortize a shared bitmap pass over at least 256 merges, allowing
+    /// at most 128 words per merge (1,024 merges per pass for P7P4).
+    pub fn partial_publication_due(&self) -> bool {
+        if !self.global_merge_calls.is_multiple_of(256)
+            || self.epoch_global_root == super::REJECT
+            || self.tail.slots != 0
+            || self.resource_boundary.is_some()
+            || self.resource_owner.is_some()
+            || self.materialized_pattern_count > u32::MAX as usize
+            || self.has_shared_boolean_saturation()
+            || self.global_is_complete()
+        {
+            return false;
+        }
+        let words = self.materialized_pattern_count.div_ceil(64);
+        let stride = words.div_ceil(128).next_power_of_two();
+        self.global_merge_calls.is_multiple_of(stride)
+            && (!self.global_words.is_empty()
+                || self.local_live_bytes() >= words * core::mem::size_of::<u64>())
+    }
+
     pub fn record_early_shared_publication(&mut self) {
         self.shared_saturation.early_publications =
             self.shared_saturation.early_publications.saturating_add(1);

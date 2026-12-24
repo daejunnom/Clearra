@@ -550,6 +550,7 @@ export const japaneseWorkspaceMessages = Object.freeze({
   copyAllSolutions: 'すべての解法を1つの複数ページ文書としてコピー',
   solutionCopyFailed: '解法をコピーできませんでした。',
   solutionDownloadFailed: '解法のファイルをダウンロードできませんでした。',
+  solutionDownloadTooLarge: 'CTK3ファイル1つに保存できる解法は最大{limit}件です。',
   solutionCopyTooLarge: '解法の数が多すぎるため、一度にコピーできません。',
   fumenCopyHeightUnsupported: 'Fumenが対応するブロックは下から23段までです。より高い結果にはCTKを選択してください。',
   fumenExportPageLimit: 'Fumenは最大4,096ページまで書き出せます。CTKを選択するか、コピーする解法を減らしてください。',

@@ -92,6 +92,58 @@ fn shared_saturation_reverifies_the_representative_with_a_fresh_owner() {
     }
 }
 
+#[test]
+fn partial_publication_needs_the_other_workers_exact_complement() {
+    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let control = ExecutionControl::default();
+    let request = Arc::new(SharedStandardBagRequest::default());
+    let shared = SharedCoverage::for_standard_bag_request(5_040, Arc::clone(&request));
+    let (mut worker, _, partial) = initialized_workspace(&problem, &request, false);
+    let root = partial.symbolic_coverage_root.unwrap();
+    let expected = worker.materialize_standard_bag_root(root).unwrap();
+    for _ in 1..256 {
+        worker.merge_standard_bag_coverage(root).unwrap();
+        assert!(!worker
+            .publish_early_standard_bag_saturation(true, &shared, &control)
+            .unwrap());
+    }
+    assert!(shared.to_bitset().unwrap().is_empty());
+    worker.merge_standard_bag_coverage(root).unwrap();
+    assert!(!worker
+        .publish_early_standard_bag_saturation(false, &shared, &control)
+        .unwrap());
+    assert!(shared.to_bitset().unwrap().is_empty());
+    assert!(worker
+        .publish_early_standard_bag_saturation(true, &shared, &control)
+        .unwrap());
+    assert_eq!(shared.to_bitset().unwrap(), expected);
+    assert!(!worker
+        .publish_early_standard_bag_saturation(true, &shared, &control)
+        .unwrap());
+    assert!(!worker
+        .adopt_shared_standard_bag_saturation(&shared, &control)
+        .unwrap());
+    let all = PatternBitSet::all(5_040);
+    let missing = (0..5_040usize.div_ceil(64))
+        .map(|i| all.word_at(i) & !expected.word_at(i))
+        .collect();
+    shared
+        .union_for_request(
+            Some(&request),
+            &PatternBitSet::from_words(5_040, missing).unwrap(),
+        )
+        .unwrap();
+    assert!(worker
+        .adopt_shared_standard_bag_saturation(&shared, &control)
+        .unwrap());
+    assert!(worker.shared_boolean_saturation_available());
+    assert!(!worker.can_use_first_pattern_witness());
+    assert_eq!(
+        worker.materialize_standard_bag_coverage().unwrap().unwrap(),
+        expected
+    );
+}
+
 fn check_shared_representative(problem: SearchProblem) {
     assert!(BuildUpWorkspace::shared_saturation_request_eligible(
         &problem, false
@@ -114,7 +166,7 @@ fn check_shared_representative(problem: SearchProblem) {
         .unwrap()
         .unwrap();
     assert!(!publisher
-        .publish_early_standard_bag_saturation(&shared, &control)
+        .publish_early_standard_bag_saturation(true, &shared, &control)
         .unwrap());
     assert!(!receiver
         .adopt_shared_standard_bag_saturation(&shared, &control)
@@ -123,10 +175,10 @@ fn check_shared_representative(problem: SearchProblem) {
         .merge_standard_bag_coverage(full.symbolic_coverage_root.unwrap())
         .unwrap();
     assert!(publisher
-        .publish_early_standard_bag_saturation(&shared, &control)
+        .publish_early_standard_bag_saturation(true, &shared, &control)
         .unwrap());
     assert!(!publisher
-        .publish_early_standard_bag_saturation(&shared, &control)
+        .publish_early_standard_bag_saturation(true, &shared, &control)
         .unwrap());
     assert_eq!(
         publisher
@@ -358,7 +410,7 @@ fn shared_summary_bridge_disables_both_directions_and_propagates_cancelled_publi
             owner.set_shared_saturation_enabled_for_test(enabled);
         }
         assert!(!publisher
-            .publish_early_standard_bag_saturation(&shared, &control)
+            .publish_early_standard_bag_saturation(false, &shared, &control)
             .unwrap());
         assert!(!receiver
             .adopt_shared_standard_bag_saturation(&shared, &control)
@@ -373,7 +425,7 @@ fn shared_summary_bridge_disables_both_directions_and_propagates_cancelled_publi
     let cancelled = ExecutionControl::default();
     cancelled.cancellation.handle().cancel();
     assert!(matches!(
-        publisher.publish_early_standard_bag_saturation(&shared, &cancelled),
+        publisher.publish_early_standard_bag_saturation(false, &shared, &cancelled),
         Err(WasmExactSearchError::Cancelled)
     ));
     assert!(shared.to_bitset().unwrap().is_empty());
@@ -384,7 +436,7 @@ fn shared_summary_bridge_disables_both_directions_and_propagates_cancelled_publi
         0
     );
     publisher
-        .publish_early_standard_bag_saturation(&shared, &control)
+        .publish_early_standard_bag_saturation(false, &shared, &control)
         .unwrap();
     assert!(matches!(
         receiver.adopt_shared_standard_bag_saturation(&shared, &cancelled),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { decoder as fumenDecoder, encoder as fumenEncoder, Field } from 'tetris-fumen';
 
-import { decodeCtk3 } from '../src/lib/workspace/ctk3Codec';
+import { CTK3_MAX_BUNDLE_PAGES, decodeCtk3 } from '../src/lib/workspace/ctk3Codec';
 import { operationCells } from '../src/lib/workspace/ctkOperationGeometry';
 import {
   encodeColoredFumenPages,
@@ -14,6 +14,7 @@ import {
   type SolutionPiece
 } from '../src/lib/workspace/solutionExport';
 import {
+  encodeSolutionKeySource,
   encodeSolutionKeySourceForClipboard,
   encodeSolutionKeysForClipboard,
   encodeSolutionPagesForClipboard
@@ -146,37 +147,29 @@ materializedIdentity = 'new-result';
 await assert.rejects(async () => materializedSource.readKeys(0, 1), /replaced by a newer search/);
 
 const p7p4TilingCount = 10_117_860;
-let oversizedCtkReads = 0;
+const op7p7UniqueCounts = [228_223_750, 228_553_316]; // Jstris 180 and SRS+
+let sourceReads = 0;
+function stopAtRead(): never {
+  sourceReads++;
+  throw new Error('first-export-page');
+}
+for (const keyCount of [CTK3_MAX_BUNDLE_PAGES + 1, p7p4TilingCount, ...op7p7UniqueCounts]) {
+  const source = { keyCount, readKeys: stopAtRead };
+  for (const format of ['ctk', 'fumen'] as const) {
+    await assert.rejects(encodeSolutionKeySourceForClipboard(source, format), isClipboardSizeError);
+    await assert.rejects(encodeSolutionKeySource(source, format), isClipboardSizeError);
+  }
+}
+assert.equal(sourceReads, 0);
+// A full bundle fits the download contract despite the lower clipboard cap.
+const fullBundle = { keyCount: CTK3_MAX_BUNDLE_PAGES, readKeys: stopAtRead };
 await assert.rejects(
-  encodeSolutionKeySourceForClipboard(
-    {
-      keyCount: p7p4TilingCount,
-      readKeys() {
-        oversizedCtkReads += 1;
-        return [];
-      }
-    },
-    'ctk'
-  ),
+  encodeSolutionKeySourceForClipboard(fullBundle, 'ctk'),
   isClipboardSizeError
 );
-assert.equal(oversizedCtkReads, 0);
-
-let oversizedFumenReads = 0;
-await assert.rejects(
-  encodeSolutionKeySourceForClipboard(
-    {
-      keyCount: p7p4TilingCount,
-      readKeys() {
-        oversizedFumenReads += 1;
-        return [];
-      }
-    },
-    'fumen'
-  ),
-  isClipboardSizeError
-);
-assert.equal(oversizedFumenReads, 0);
+assert.equal(sourceReads, 0);
+await assert.rejects(encodeSolutionKeySource(fullBundle, 'ctk'), /first-export-page/);
+assert.equal(sourceReads, 1);
 
 const originalWorker = globalThis.Worker;
 let terminatedWorkers = 0;

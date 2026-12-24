@@ -91,7 +91,7 @@ impl SolutionArtifactOutputRequest {
         &self,
         response: &AppResponse,
     ) -> Result<PreparedSolutionArtifact, SolutionArtifactOutputError> {
-        let artifact = materialize_response(response)?;
+        let artifact = materialize_response(response, self.format)?;
         Ok(PreparedSolutionArtifact {
             target: self.target.clone(),
             format: self.format,
@@ -118,7 +118,7 @@ pub(crate) fn encode_response_document(
     response: &AppResponse,
     format: SolutionArtifactOutputFormat,
 ) -> Result<String, SolutionArtifactOutputError> {
-    let artifact = materialize_response(response)?;
+    let artifact = materialize_response(response, format)?;
     encode_artifact_document(&artifact, format)
 }
 
@@ -492,6 +492,7 @@ struct ArtifactSourceView<'a> {
 
 fn materialize_response(
     response: &AppResponse,
+    format: SolutionArtifactOutputFormat,
 ) -> Result<SolutionSetArtifact, SolutionArtifactOutputError> {
     let resource = response.resource_report();
     let execution = resource.execution_availability();
@@ -556,6 +557,7 @@ fn materialize_response(
                 result.normalized_solution_keys(),
                 &fields,
                 family,
+                format,
             );
         }
     }
@@ -594,6 +596,13 @@ fn materialize_response(
         return Err(SolutionArtifactOutputError::IdentityMetadataMismatch);
     }
 
+    // The complete output count is now bound to the actual key slice. If the
+    // entries alone exceed the model budget, even a key scan is unnecessary.
+    if format == SolutionArtifactOutputFormat::Ctk3
+        && base_model_bytes(expected_solution_count)? > MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES
+    {
+        return Err(SolutionArtifactOutputError::ArtifactModelCapacityExceeded);
+    }
     let view = ArtifactSourceView {
         source_contract,
         key_algorithm,
@@ -602,7 +611,7 @@ fn materialize_response(
         expected_solution_count,
         keys: result.normalized_solution_keys(),
     };
-    materialize_artifact(
+    materialize_artifact_with_limit(
         view,
         || {
             result
@@ -624,6 +633,8 @@ fn materialize_response(
                     complete: entry.score_complete(),
                 })
         },
+        format,
+        MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES,
     )
 }
 
@@ -777,6 +788,7 @@ fn materialize_pc_tiling_family(
     initial_page_keys: &[String],
     fields: &ArtifactFields<'_>,
     family: &PcTilingFamilyV1Result,
+    format: SolutionArtifactOutputFormat,
 ) -> Result<SolutionSetArtifact, SolutionArtifactOutputError> {
     let count = family.normalized_solution_count();
     let initial_count = count.min(family.initial_page_limit());
@@ -808,19 +820,49 @@ fn materialize_pc_tiling_family(
         return Err(SolutionArtifactOutputError::IdentityMetadataMismatch);
     }
 
+    // A complete PC tiling family has one board height and an exact piece
+    // count. Its canonical masks are fixed width, including extended boards.
+    let ctk3_key_bytes = match format {
+        SolutionArtifactOutputFormat::Ctk3 => initial_page_keys.first().map(String::len),
+        _ => None,
+    };
     materialize_paged_pc_tiling_family_with_limit(
         count,
         family.normalized_solution_set_hash(),
         family.initial_page_limit(),
+        ctk3_key_bytes,
         MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES,
         |offset, limit| family.page_keys(offset, limit),
     )
+}
+
+fn preflight_ctk3_model(
+    count: usize,
+    model_bytes: u64,
+    maximum_model_bytes: u64,
+) -> Result<(), SolutionArtifactOutputError> {
+    // Preserve the byte-budget error that precedes SolutionSetArtifact::try_new.
+    if model_bytes > maximum_model_bytes {
+        return Err(SolutionArtifactOutputError::ArtifactModelCapacityExceeded);
+    }
+    SolutionSetArtifact::validate_entry_count(count)
+        .map_err(|_| SolutionArtifactOutputError::ArtifactModelInvalid)
+}
+
+fn base_model_bytes(count: usize) -> Result<u64, SolutionArtifactOutputError> {
+    let entry_storage = count
+        .checked_mul(size_of::<SolutionArtifactEntry>())
+        .ok_or(SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
+    let header = u64::try_from(size_of::<SolutionSetArtifact>())
+        .map_err(|_| SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
+    checked_model_add(header, entry_storage)
 }
 
 fn materialize_paged_pc_tiling_family_with_limit<Page>(
     expected_solution_count: usize,
     set_hash: &str,
     page_limit: usize,
+    ctk3_key_bytes: Option<usize>,
     maximum_model_bytes: u64,
     mut page_keys: Page,
 ) -> Result<SolutionSetArtifact, SolutionArtifactOutputError>
@@ -830,12 +872,7 @@ where
     if page_limit == 0 {
         return Err(SolutionArtifactOutputError::SolutionSetContractInvalid);
     }
-    let entry_storage = expected_solution_count
-        .checked_mul(size_of::<SolutionArtifactEntry>())
-        .ok_or(SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
-    let mut model_bytes = u64::try_from(size_of::<SolutionSetArtifact>())
-        .map_err(|_| SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
-    model_bytes = checked_model_add(model_bytes, entry_storage)?;
+    let mut model_bytes = base_model_bytes(expected_solution_count)?;
     for value in [
         NORMALIZED_TILING_SOURCE_CONTRACT,
         NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM,
@@ -844,7 +881,16 @@ where
     ] {
         model_bytes = checked_model_add(model_bytes, value.len())?;
     }
-    if model_bytes > maximum_model_bytes {
+    if let Some(key_bytes) = ctk3_key_bytes {
+        let keys_bytes = expected_solution_count
+            .checked_mul(key_bytes)
+            .ok_or(SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
+        preflight_ctk3_model(
+            expected_solution_count,
+            checked_model_add(model_bytes, keys_bytes)?,
+            maximum_model_bytes,
+        )?;
+    } else if model_bytes > maximum_model_bytes {
         return Err(SolutionArtifactOutputError::ArtifactModelCapacityExceeded);
     }
 
@@ -889,29 +935,11 @@ where
     .map_err(|_| SolutionArtifactOutputError::ArtifactModelInvalid)
 }
 
-fn materialize_artifact<'a, ProbabilityRows, ScoreRows, ProbabilityIter, ScoreIter>(
-    source: ArtifactSourceView<'a>,
-    probability_rows: ProbabilityRows,
-    score_rows: ScoreRows,
-) -> Result<SolutionSetArtifact, SolutionArtifactOutputError>
-where
-    ProbabilityRows: Fn() -> ProbabilityIter,
-    ScoreRows: Fn() -> ScoreIter,
-    ProbabilityIter: Iterator<Item = ArtifactMetricView<'a>>,
-    ScoreIter: Iterator<Item = ArtifactMetricView<'a>>,
-{
-    materialize_artifact_with_limit(
-        source,
-        probability_rows,
-        score_rows,
-        MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES,
-    )
-}
-
 fn materialize_artifact_with_limit<'a, ProbabilityRows, ScoreRows, ProbabilityIter, ScoreIter>(
     source: ArtifactSourceView<'a>,
     probability_rows: ProbabilityRows,
     score_rows: ScoreRows,
+    format: SolutionArtifactOutputFormat,
     maximum_model_bytes: u64,
 ) -> Result<SolutionSetArtifact, SolutionArtifactOutputError>
 where
@@ -927,7 +955,9 @@ where
     validate_metric_sequence(source.keys, probability_rows())?;
     validate_metric_sequence(source.keys, score_rows())?;
     let model_bytes = planned_materialized_model_bytes(source, probability_rows(), score_rows())?;
-    if model_bytes > maximum_model_bytes {
+    if format == SolutionArtifactOutputFormat::Ctk3 {
+        preflight_ctk3_model(source.keys.len(), model_bytes, maximum_model_bytes)?;
+    } else if model_bytes > maximum_model_bytes {
         return Err(SolutionArtifactOutputError::ArtifactModelCapacityExceeded);
     }
 
@@ -1022,14 +1052,7 @@ fn planned_materialized_model_bytes<'a>(
     probability_rows: impl Iterator<Item = ArtifactMetricView<'a>>,
     score_rows: impl Iterator<Item = ArtifactMetricView<'a>>,
 ) -> Result<u64, SolutionArtifactOutputError> {
-    let entry_storage = source
-        .keys
-        .len()
-        .checked_mul(size_of::<SolutionArtifactEntry>())
-        .ok_or(SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
-    let mut bytes = u64::try_from(size_of::<SolutionSetArtifact>())
-        .map_err(|_| SolutionArtifactOutputError::ArtifactModelCapacityExceeded)?;
-    bytes = checked_model_add(bytes, entry_storage)?;
+    let mut bytes = base_model_bytes(source.keys.len())?;
     for value in [
         source.source_contract,
         source.key_algorithm,
@@ -1352,10 +1375,12 @@ mod tests {
         }
 
         fn artifact(&self) -> Result<SolutionSetArtifact, SolutionArtifactOutputError> {
-            materialize_artifact(
+            materialize_artifact_with_limit(
                 self.view(),
                 || self.probabilities.iter().map(TestMetricRow::view),
                 || self.scores.iter().map(TestMetricRow::view),
+                SolutionArtifactOutputFormat::Ctk3,
+                MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES,
             )
         }
     }
@@ -1526,7 +1551,7 @@ mod tests {
 
             if !solution_bearing {
                 assert_eq!(
-                    materialize_response(&response),
+                    materialize_response(&response, SolutionArtifactOutputFormat::Ctk3),
                     Err(SolutionArtifactOutputError::SolutionSetSurfaceUnavailable),
                     "{source}"
                 );
@@ -1825,6 +1850,7 @@ mod tests {
             source.view(),
             || source.probabilities.iter().map(TestMetricRow::view),
             || source.scores.iter().map(TestMetricRow::view),
+            SolutionArtifactOutputFormat::Ctk3,
             planned - 1,
         );
         assert_eq!(
@@ -1877,6 +1903,31 @@ mod tests {
     }
 
     #[test]
+    fn ctk3_preflight_preserves_entry_and_byte_limits_without_fetching_pages() {
+        use SolutionArtifactOutputError::{ArtifactModelCapacityExceeded, ArtifactModelInvalid};
+
+        let budget = MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES;
+        assert_eq!(preflight_ctk3_model(1_048_576, budget, budget), Ok(()));
+        // Five- and fifteen-piece CTK1 keys have lengths 135 and 325.
+        for (count, key_bytes, error) in [
+            (1_048_577, 135, ArtifactModelInvalid),
+            (1_048_576, 325, ArtifactModelCapacityExceeded),
+            (200_000_000, 325, ArtifactModelCapacityExceeded),
+            (228_553_316, 325, ArtifactModelCapacityExceeded),
+        ] {
+            let result = materialize_paged_pc_tiling_family_with_limit(
+                count,
+                "hash:complete",
+                100,
+                Some(key_bytes),
+                budget,
+                |_, _| panic!("oversized CTK3 must not request a page"),
+            );
+            assert_eq!(result, Err(error));
+        }
+    }
+
+    #[test]
     fn typed_tiling_family_pages_more_than_one_hundred_keys_in_exact_order() {
         const SOLUTION_COUNT: usize = 137;
         const PAGE_LIMIT: usize = 19;
@@ -1904,6 +1955,7 @@ mod tests {
             SOLUTION_COUNT,
             &set_hash,
             PAGE_LIMIT,
+            Some(keys[0].len()),
             MAX_MATERIALIZED_ARTIFACT_MODEL_BYTES,
             |offset, limit| {
                 assert_eq!(offset, next_offset.get());

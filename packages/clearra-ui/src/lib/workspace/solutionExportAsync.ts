@@ -62,7 +62,6 @@ export async function encodeSolutionKeySourceForClipboard(
 ): Promise<string> {
   throwIfAborted(options.signal);
   validateKeySource(source);
-  if (format === 'fumen') assertFumenPageCount(source.keyCount);
   await requireClipboardSizedSource(source, format, options.signal);
   return encodeSolutionKeySource(source, format, options);
 }
@@ -74,7 +73,6 @@ export async function encodeSolutionKeySource(
 ): Promise<string> {
   throwIfAborted(options.signal);
   validateKeySource(source);
-  if (format === 'fumen') assertFumenPageCount(source.keyCount);
   if (source.keyCount < WORKER_THRESHOLD) {
     const keys = await readSourceKeys(
       source,
@@ -142,7 +140,7 @@ export async function encodeSolutionPagesForClipboard(
 ): Promise<string> {
   throwIfAborted(options.signal);
   if (!pages.length) throw new Error('invalid-page');
-  if (format === 'fumen') assertFumenPageCount(pages.length);
+  assertBundlePageCount(pages.length);
   if (pages.length < WORKER_THRESHOLD || typeof Worker !== 'function') {
     const encoded = format === 'fumen'
       ? encodeFumenPagesWithoutWorker(pages, options.signal)
@@ -187,7 +185,7 @@ export async function encodeSolutionKeysForClipboard(
 ): Promise<string> {
   throwIfAborted(options.signal);
   if (!keys.length) throw new Error('invalid-page');
-  if (format === 'fumen') assertFumenPageCount(keys.length);
+  assertBundlePageCount(keys.length);
   if (format === 'ctk') {
     if (keys.length <= CTK_SOLUTION_SEGMENT_SIZE) {
       const encoded = encodeCtkSolutionKeySegment(keys);
@@ -266,7 +264,9 @@ function encodeBoundedFumenDocuments<T>(
   return documents.join('\n');
 }
 
-function assertFumenPageCount(count: number): void {
+// Both formats cap a single exported bundle. Reject before reading lazy
+// pages or starting workers, including for a CTK3 file download.
+function assertBundlePageCount(count: number): void {
   if (count > CTK3_MAX_BUNDLE_PAGES) {
     throw new SolutionExportError('clipboard-output-too-large');
   }
@@ -743,6 +743,7 @@ function validateKeySource(source: SolutionExportKeySource): void {
   if (!Number.isSafeInteger(source.keyCount) || source.keyCount < 1) {
     throw new RangeError('Solution export key count is out of range.');
   }
+  assertBundlePageCount(source.keyCount);
 }
 
 async function requireClipboardSizedSource(
@@ -750,10 +751,7 @@ async function requireClipboardSizedSource(
   format: SolutionCopyFormat,
   signal?: AbortSignal
 ): Promise<void> {
-  if (
-    source.keyCount > (format === 'fumen' ? CTK3_MAX_BUNDLE_PAGES : MAX_SAFE_CLIPBOARD_PAGES) ||
-    (format === 'ctk' && source.keyCount > CTK3_MAX_BUNDLE_PAGES)
-  ) {
+  if (format === 'ctk' && source.keyCount > MAX_SAFE_CLIPBOARD_PAGES) {
     throw new SolutionExportError('clipboard-output-too-large');
   }
   if (source.keyCount <= CLIPBOARD_ESTIMATE_SAMPLE_SIZE) return;

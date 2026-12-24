@@ -996,7 +996,7 @@ enum SearchProblemRetention {
     },
 }
 
-fn physical_pc_prefix_mode(
+pub(super) fn physical_pc_prefix_mode(
     problem: &SearchProblem,
     catalog: &GeometryCatalog,
 ) -> PhysicalPrefixMode {
@@ -1004,6 +1004,19 @@ fn physical_pc_prefix_mode(
     use clearra_pc_graph::request::PcCountPolicy;
     use clearra_problem::{goal::SearchGoal, SearchProblemKind, SearchProblemPreset};
 
+    #[cfg(any(test, feature = "local-search-ab"))]
+    if std::env::var("CLEARRA_PHYSICAL_PREFIX_PRUNING").as_deref() == Ok("0") {
+        return PhysicalPrefixMode::Disabled;
+    }
+    // Strict A/B evidence requires a verifier record for every raw leaf.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "local-search-ab",
+        not(target_family = "wasm")
+    ))]
+    if super::strict_parallel_prefix_requested() {
+        return PhysicalPrefixMode::Disabled;
+    }
     let backend = problem.backend_request();
     let cells = u32::from(catalog.width()) * u32::from(catalog.height());
     if cells == 0 || cells > 64 || catalog.height() > 16 {
@@ -1934,23 +1947,6 @@ impl WasmExactSearchSession {
         }
         if !external_geometry && !parent_authorized {
             let mode = physical_pc_prefix_mode(problem.as_ref(), &catalog);
-            #[cfg(any(test, feature = "local-search-ab"))]
-            let mode = if std::env::var("CLEARRA_PHYSICAL_PREFIX_PRUNING").as_deref() == Ok("0") {
-                PhysicalPrefixMode::Disabled
-            } else {
-                mode
-            };
-            // Strict A/B evidence requires a verifier record for every raw leaf.
-            #[cfg(all(
-                feature = "parallel",
-                feature = "local-search-ab",
-                not(target_family = "wasm")
-            ))]
-            let mode = if super::strict_parallel_prefix_requested() {
-                PhysicalPrefixMode::Disabled
-            } else {
-                mode
-            };
             geometry.enable_physical_prefix_pruning(mode);
             if catalog.initial_board() == 0
                 && problem.output_policy() == SearchOutputPolicy::CoverageSummary
@@ -2008,7 +2004,13 @@ impl WasmExactSearchSession {
             problem_retention,
             catalog,
             geometry,
-            buildup_workspace: BuildUpWorkspace::default(),
+            buildup_workspace: if external_geometry
+                && super::tiling_parallel::WasmPcRootProducer::supports(&problem)
+            {
+                BuildUpWorkspace::for_pc_root_workers(problem.backend_policy().workers())
+            } else {
+                BuildUpWorkspace::default()
+            },
             coverage_evaluator: CoverageProductEvaluator::default(),
             covered_patterns,
             coverage_rows: Vec::new(),
@@ -3599,6 +3601,44 @@ impl WasmExactSearchSession {
         Ok(Some(Arc::new(store)))
     }
 
+    pub(super) fn pc_root_catalog(&self) -> &Arc<GeometryCatalog> {
+        &self.catalog
+    }
+
+    fn begin_distributed_candidate(
+        &mut self,
+        control: &ExecutionControl,
+    ) -> Result<(), WasmExactSearchError> {
+        self.execution_control = control.clone();
+        if self.finished {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_search_session_already_finished",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn process_local_pc_root_candidate(
+        &mut self,
+        catalog: &Arc<GeometryCatalog>,
+        mut candidate: GeometryCandidate,
+        family_index: u32,
+        ordinal: u64,
+        control: &ExecutionControl,
+    ) -> Result<Option<ExactSearchAdvance>, WasmExactSearchError> {
+        self.begin_distributed_candidate(control)?;
+        // The root enumerator owns exactly one group. Only its index changes
+        // in the full universe. Prefix certificates belong to these exact
+        // immutable rows and this catalog, never to a received row list.
+        if !Arc::ptr_eq(catalog, &self.catalog) || candidate.target_index != 0 {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_pc_root_candidate_origin_invalid",
+            ));
+        }
+        candidate.target_index = family_index;
+        self.process_candidate_ranked(candidate, Some(ordinal), control)
+    }
+
     pub(super) fn process_external_candidate_with_ordinal(
         &mut self,
         target_index: u32,
@@ -3606,12 +3646,7 @@ impl WasmExactSearchSession {
         ordinal: u64,
         control: &ExecutionControl,
     ) -> Result<Option<ExactSearchAdvance>, WasmExactSearchError> {
-        self.execution_control = control.clone();
-        if self.finished {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_search_session_already_finished",
-            ));
-        }
+        self.begin_distributed_candidate(control)?;
         let candidate = GeometryCandidate::from_rows(&self.catalog, target_index, row_ids).ok_or(
             WasmExactSearchError::InvalidProblem("wasm_distributed_geometry_candidate_invalid"),
         )?;

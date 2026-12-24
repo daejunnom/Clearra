@@ -1313,6 +1313,15 @@ pub(super) struct BuildUpWorkspace {
 }
 
 impl BuildUpWorkspace {
+    /// Distributed PC verifiers own isolated memories. Divide only the
+    /// logical cache allowance, never the coverage or the search budget.
+    pub(super) fn for_pc_root_workers(workers: usize) -> Self {
+        Self {
+            shared_symbolic_workers: workers.max(1),
+            ..Self::default()
+        }
+    }
+
     pub(super) const fn candidate_ilc_work(&self) -> CandidateIlcWork {
         self.candidate_ilc_work
     }
@@ -1824,12 +1833,13 @@ impl BuildUpWorkspace {
             // graphs in every worker. Share the existing cache allowance
             // across this request. Eviction flushes the exact union and
             // never limits geometry expansion or candidate verification.
-            if self.shared_standard_bag_request.is_some()
-                && self
-                    .standard_bag_coverage
-                    .as_ref()
-                    .is_some_and(StandardBagCoverage::independent_permutations)
+            if !self
+                .standard_bag_coverage
+                .as_ref()
+                .is_some_and(StandardBagCoverage::independent_permutations)
             {
+                self.shared_symbolic_workers = 1;
+            } else if self.shared_standard_bag_request.is_some() {
                 self.shared_symbolic_workers = control.parallelism();
             }
             self.standard_bag_coverage_initialized = true;

@@ -7,6 +7,7 @@
     sharedBrowserHostCapabilitySnapshot,
     type HostCapabilitySnapshot
   } from '../wasm/hostCapabilitySnapshot';
+  import { CTK3_MAX_BUNDLE_PAGES } from './ctk3Codec';
   import { saveCtk3Source } from './ctk3File';
   import type { SolutionExportPage } from './solutionExport';
   import {
@@ -32,6 +33,7 @@
   let state: 'idle' | 'loading' | 'saved' | 'failed' = 'idle';
   let failureKey:
     | 'solutionDownloadFailed'
+    | 'solutionDownloadTooLarge'
     | 'fumenCommentTooLong'
     | 'invalidFumenComment' = 'solutionDownloadFailed';
   const operation = createSolutionExportOperation({
@@ -51,6 +53,9 @@
     key: Parameters<typeof workspaceMessage>[1],
     values: Record<string, string | number> = {}
   ) => workspaceMessage(language, key, values);
+  $: buttonLabel = state === 'failed'
+    ? label(failureKey, { limit: CTK3_MAX_BUNDLE_PAGES.toLocaleString(language) })
+    : label('downloadCtk3File');
 
   onMount(() => operation.bindPageHide(window));
   onDestroy(operation.destroy);
@@ -83,6 +88,7 @@
 
   function solutionDownloadFailureKey(error: unknown): typeof failureKey {
     const code = error instanceof Error ? error.message : '';
+    if (code === 'clipboard-output-too-large') return 'solutionDownloadTooLarge';
     if (code === 'fumen-comment-too-long') return 'fumenCommentTooLong';
     if (code === 'invalid-fumen-comment') return 'invalidFumenComment';
     return 'solutionDownloadFailed';
@@ -93,7 +99,7 @@
   type="button"
   disabled={!available || state === 'loading'}
   aria-busy={state === 'loading'}
-  title={state === 'failed' ? label(failureKey) : label('downloadCtk3File')}
+  title={buttonLabel}
   on:click={downloadAll}
 >
   {#if state === 'loading'}
@@ -105,7 +111,7 @@
   {:else}
     <Download size={14} />
   {/if}
-  <span>{label(state === 'failed' ? 'solutionDownloadFailed' : 'downloadCtk3File')}</span>
+  <span>{buttonLabel}</span>
 </button>
 
 <style>

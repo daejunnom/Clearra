@@ -615,7 +615,38 @@ fn mix_order_independent_candidate_digest(digest: u64, value: u64) -> u64 {
     digest.wrapping_add(contribution)
 }
 
+/// A root receipt has 32-bit local ordinals. The empty 4L P7P4 family has
+/// 29,856,840 raw candidates across all roots. Larger boards and different
+/// supplies do not inherit this bound. Keep their original producer, as
+/// well as any consumer of the expression's order-sensitive raw digest.
+fn supports_digest_free_p7p4(problem: &clearra_problem::SearchProblem) -> bool {
+    if problem.retains_candidate_digest()
+        || problem.initial_board().width() != 10
+        || problem.visible_height() != 4
+        || problem.initial_board().occupied_mask() != 0
+        || problem.exact_pieces() != Some(10)
+        || !problem.initial_hold().hold_empty()
+        || !problem.supply().hold_enabled()
+        || !supports_independent_pc_coverage(problem)
+    {
+        return false;
+    }
+    problem
+        .piece_source()
+        .materialized_universe()
+        .and_then(|u| u.canonical_bag_permutations())
+        == Some((11, (1 << 6) | (1 << 10)))
+}
+
 fn uses_order_independent_pc_candidate_digest(problem: &clearra_problem::SearchProblem) -> bool {
+    // The public digest predates symbolic expression support. A factorized
+    // source still needs its original order whenever a digest was requested.
+    problem.piece_source().materialized_universe().is_some_and(|u| {
+        matches!(u.structure(), clearra_supply::pattern_universe::materialized_pattern_universe::MaterializedPatternUniverseStructure::Standard7BagLexicographic { .. })
+    }) && supports_independent_pc_coverage(problem)
+}
+
+fn supports_independent_pc_coverage(problem: &clearra_problem::SearchProblem) -> bool {
     let Some(universe) = problem.piece_source().materialized_universe() else {
         return false;
     };
@@ -629,8 +660,5 @@ fn uses_order_independent_pc_candidate_digest(problem: &clearra_problem::SearchP
             .queue_observation_policy()
             .requires_observation_policy()
         && !problem.backend_policy().tablebase_requested()
-        // The public digest format predates symbolic factorized coverage.
-        // Keep its original choice even when the supply evaluator changes.
-        && matches!(universe.structure(), clearra_supply::pattern_universe::materialized_pattern_universe::MaterializedPatternUniverseStructure::Standard7BagLexicographic { .. })
         && standard_bag_coverage::StandardBagCoverage::supports(universe, problem.initial_hold())
 }

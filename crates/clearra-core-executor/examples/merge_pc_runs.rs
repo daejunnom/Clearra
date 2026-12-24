@@ -107,7 +107,7 @@ fn main() -> Result<()> {
     let manifest = json!({
         "schema": "clearra.op7p7.ctk1-archive.v1",
         "complete": true,
-        "case": "OP7P7", "rule": "Jstris180",
+        "case": "OP7P7", "rule": archive_rule(&evidence)?,
         "width": 10, "height": 6, "initial_board": "empty",
         "goal": "clear-to-empty", "exact_pieces": 15, "hold": true, "initial_hold": null,
         "first_draw": "O", "independent_full_bags": 2,
@@ -144,6 +144,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn archive_rule(report: &Value) -> Result<&'static str> {
+    match report["fixture"]["rule"].as_str() {
+        Some("jstris180") => Ok("Jstris180"),
+        Some("srs+") => Ok("SRS+"),
+        _ => Err("unsupported OP7P7 rule".into()),
+    }
+}
+
 fn validate_evidence(run: &str, report: &Value) -> Result<u64> {
     let f = &report["fixture"];
     let fields = &report["completed_backend_fields"];
@@ -156,7 +164,7 @@ fn validate_evidence(run: &str, report: &Value) -> Result<u64> {
         || !report["execution_error"].is_null()
         || report["archive_all_buildable_runs"] != true
         || report["compiled_materialized_pattern_count"] != 25_401_600
-        || f["rule"] != "jstris180"
+        || archive_rule(report).is_err()
         || f["queue"] != "OP7P7"
         || f["hold"] != true
         || !f["initial_hold"].is_null()
@@ -479,7 +487,7 @@ fn merge(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_catalog, validate_evidence};
+    use super::{archive_rule, decode_catalog, validate_evidence};
     use serde_json::{json, Value};
 
     fn completed() -> Value {
@@ -522,6 +530,12 @@ mod tests {
     fn full_queue_coverage_does_not_certify_a_partial_archive() {
         let report = completed();
         assert!(validate_evidence("another-run", &report).is_err());
+        let mut plus = report.clone();
+        plus["fixture"]["rule"] = json!("srs+");
+        assert_eq!(archive_rule(&plus).unwrap(), "SRS+");
+        assert_eq!(validate_evidence("test", &plus).unwrap(), 12);
+        plus["fixture"]["rule"] = json!("unknown");
+        assert!(validate_evidence("test", &plus).is_err());
         for (field, value) in [
             ("/cancellation_requested", json!(true)),
             (

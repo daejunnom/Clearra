@@ -1,7 +1,7 @@
 // SRP rationale: this module has one behavior-level change reason: coordinating bounded,
 // deterministic Geometry-root and Build-probability work over the shared WASM tiling-worker
 // protocol while preserving its canonical merge and progress evidence.
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_coverage::pattern::weighted_pattern_set::WeightedPatternSet;
@@ -20,9 +20,9 @@ use super::{
         WasmDistributedGeometrySummary, WasmDistributedProgress, WasmDistributedResultMerger,
         WasmDistributedVerifier,
     },
-    geometry::{GeometryAdvance, GeometryCandidatePartition, GeometrySearch},
+    geometry::{GeometryAdvance, GeometryCandidatePartition, GeometrySearch, PhysicalPrefixMode},
     mix_order_independent_candidate_digest,
-    result::{canonical_tiling_rank_by_source, WasmExactSearchSession},
+    result::{canonical_tiling_rank_by_source, physical_pc_prefix_mode, WasmExactSearchSession},
     uses_order_independent_pc_candidate_digest,
 };
 
@@ -928,7 +928,8 @@ impl WasmPcRootProducer {
         // every search step. Keep explicitly bounded requests on the existing
         // global producer path instead of silently turning a global cap into
         // one cap per root (or ignoring it altogether).
-        uses_order_independent_pc_candidate_digest(problem)
+        (uses_order_independent_pc_candidate_digest(problem)
+            || super::supports_digest_free_p7p4(problem))
             && problem.budget().max_nodes() == 0
             && problem.backend_request().max_candidates() == 0
             && problem.backend_request().max_frontier_states() == 0
@@ -1203,9 +1204,10 @@ pub struct WasmTilingRootWorker {
 }
 
 struct TilingRootWorkerPass {
-    catalog: GeometryCatalog,
+    catalog: Arc<GeometryCatalog>,
     canonical_rank_by_source: Vec<u32>,
     family: PackingMultisetFamily,
+    mark_pc_prefixes: bool,
 }
 
 impl WasmTilingRootWorker {
@@ -1217,7 +1219,7 @@ impl WasmTilingRootWorker {
         }
         super::ensure_connected_kick_profile(problem).map_err(super::distributed::map_error)?;
         let catalog = GeometryCatalog::compile(problem).map_err(super::distributed::map_error)?;
-        Self::with_catalogs(problem, vec![catalog], None)
+        Self::with_catalogs(problem, vec![Arc::new(catalog)], None)
     }
 
     pub fn new_for_pc_unique(problem: &SearchProblem) -> Result<Self, &'static str> {
@@ -1225,8 +1227,8 @@ impl WasmTilingRootWorker {
             return Err("wasm_pc_root_worker_problem_unsupported");
         }
         super::ensure_connected_kick_profile(problem).map_err(super::distributed::map_error)?;
-        let catalog = GeometryCatalog::compile(problem).map_err(super::distributed::map_error)?;
         let verifier = WasmDistributedVerifier::new(problem)?;
+        let catalog = Arc::clone(verifier.pc_root_catalog());
         Self::with_catalogs(problem, vec![catalog], Some(verifier))
     }
 
@@ -1260,21 +1262,21 @@ impl WasmTilingRootWorker {
             let required_cells = field
                 .compact_target_mask()
                 .ok_or("wasm_tiling_root_compact_target_missing")?;
-            catalogs.push(
+            catalogs.push(Arc::new(
                 GeometryCatalog::compile_for_build_probability_on_board(
                     problem,
                     initial_board,
                     required_cells,
                 )
                 .map_err(super::distributed::map_error)?,
-            );
+            ));
         }
         Self::with_catalogs(problem, catalogs, None)
     }
 
     fn with_catalogs(
         problem: &SearchProblem,
-        catalogs: Vec<GeometryCatalog>,
+        catalogs: Vec<Arc<GeometryCatalog>>,
         pc_verifier: Option<WasmDistributedVerifier>,
     ) -> Result<Self, &'static str> {
         let universe = problem
@@ -1286,8 +1288,13 @@ impl WasmTilingRootWorker {
             .try_reserve_exact(catalogs.len())
             .map_err(|_| "wasm_tiling_root_pass_storage_unavailable")?;
         for catalog in catalogs {
-            let canonical_rank_by_source =
-                canonical_tiling_rank_by_source(&catalog).map_err(super::distributed::map_error)?;
+            let canonical_rank_by_source = if pc_verifier.is_some() {
+                Vec::new()
+            } else {
+                canonical_tiling_rank_by_source(&catalog).map_err(super::distributed::map_error)?
+            };
+            let mark_pc_prefixes = pc_verifier.is_some()
+                && physical_pc_prefix_mode(problem, &catalog) != PhysicalPrefixMode::Disabled;
             let target_piece_count = catalog.required_cells().count_ones() as usize / 4;
             let family = universe.packing_multiset_family_for_execution(
                 target_piece_count,
@@ -1302,6 +1309,7 @@ impl WasmTilingRootWorker {
                 catalog,
                 canonical_rank_by_source,
                 family,
+                mark_pc_prefixes,
             });
         }
         Ok(Self {
@@ -1421,10 +1429,16 @@ impl WasmTilingRootWorker {
                     .piece_source()
                     .materialized_universe()
                     .ok_or("wasm_piece_source_not_materialized")?;
-                let search =
+                let mut search =
                     GeometrySearch::new(universe, &family, pass.catalog.required_cells(), false)
                         .map_err(super::distributed::map_error)?;
                 let partition = if task.partition_count == 1 {
+                    // A PC root receipt counts every raw leaf, even without a
+                    // digest. Windows own their own skip/take state and do
+                    // not support physical prefixes.
+                    if pass.mark_pc_prefixes {
+                        search.enable_physical_prefix_pruning(PhysicalPrefixMode::MarkCandidates);
+                    }
                     None
                 } else {
                     Some(GeometryCandidatePartition::new(
@@ -1442,112 +1456,74 @@ impl WasmTilingRootWorker {
                 });
             }
 
-            enum RootGeometryStep {
-                Pending,
-                Candidate {
-                    task: TilingRootTask,
-                    local_ordinal: u32,
-                    row_ids: Option<Vec<u32>>,
-                },
-                Complete,
-            }
             let pc_root = self.pc_verifier.is_some();
-            let step = {
-                let active = self
-                    .active_root
-                    .as_mut()
-                    .ok_or("wasm_tiling_root_search_missing")?;
-                let pass = self
-                    .passes
-                    .get(usize::from(active.task.pass_index))
-                    .ok_or("wasm_tiling_root_pass_invalid")?;
-                let advance = match active.partition.as_mut() {
-                    Some(partition) => active.search.advance_partitioned(&pass.catalog, partition),
-                    None => active.search.advance(&pass.catalog),
-                };
-                match advance {
-                    GeometryAdvance::Pending => RootGeometryStep::Pending,
-                    GeometryAdvance::Candidate(candidate) => {
-                        // The serial session filters before candidate rank,
-                        // count, and digest are committed. Preserve that exact
-                        // boundary here: otherwise a colored-solution allow-list
-                        // changes the root transcript and shifts every later
-                        // representative rank even though the verifier rejects
-                        // the same candidate.
-                        if pc_root && !self.problem.allows_solution_identity(&candidate.identity) {
-                            RootGeometryStep::Pending
-                        } else {
-                            let local_ordinal = if pc_root {
-                                let ordinal = u32::try_from(active.pc_candidate_count)
-                                    .map_err(|_| "wasm_pc_root_local_ordinal_overflow")?;
-                                active.pc_candidate_count = active
-                                    .pc_candidate_count
-                                    .checked_add(1)
-                                    .ok_or("wasm_pc_root_candidate_count_overflow")?;
-                                if self.problem.retains_candidate_digest() {
-                                    active.pc_candidate_digest =
-                                        mix_order_independent_candidate_digest(
-                                            active.pc_candidate_digest,
-                                            candidate.identity.bucket_hash(),
-                                        );
-                                }
-                                ordinal
-                            } else {
-                                let packed_rows = pack_canonical_tiling_row_ids(
-                                    candidate.row_ids(),
-                                    &pass.canonical_rank_by_source,
-                                )
-                                .ok_or("wasm_tiling_root_identity_invalid")?;
-                                if active.identities.len() == active.identities.capacity() {
-                                    active
-                                        .identities
-                                        .try_reserve(identity_capacity.max(1))
-                                        .map_err(|_| {
-                                            "wasm_tiling_root_identity_storage_unavailable"
-                                        })?;
-                                }
-                                // The wire format keeps a fixed-width hash slot;
-                                // exact identity and replay checks use packed rows.
-                                let hash = if self.problem.retains_candidate_digest() {
-                                    candidate.identity.bucket_hash()
-                                } else {
-                                    0
-                                };
-                                active
-                                    .identities
-                                    .push(WasmPackedTilingIdentity::new(hash, packed_rows));
-                                0
-                            };
-                            RootGeometryStep::Candidate {
-                                task: active.task,
-                                local_ordinal,
-                                row_ids: pc_root.then(|| candidate.row_ids().to_vec()),
-                            }
-                        }
-                    }
-                    GeometryAdvance::Complete => RootGeometryStep::Complete,
-                    GeometryAdvance::ResourceIncomplete(reason) => return Err(reason),
-                }
+            let active = self
+                .active_root
+                .as_mut()
+                .ok_or("wasm_tiling_root_search_missing")?;
+            let pass = self
+                .passes
+                .get(usize::from(active.task.pass_index))
+                .ok_or("wasm_tiling_root_pass_invalid")?;
+            let advance = match active.partition.as_mut() {
+                Some(partition) => active.search.advance_partitioned(&pass.catalog, partition),
+                None => active.search.advance(&pass.catalog),
             };
-            match step {
-                RootGeometryStep::Pending => {}
-                RootGeometryStep::Candidate {
-                    task,
-                    local_ordinal,
-                    row_ids,
-                } => {
+            match advance {
+                GeometryAdvance::Pending => {}
+                GeometryAdvance::ResourceIncomplete(reason) => return Err(reason),
+                GeometryAdvance::Candidate(candidate) => {
                     if let Some(verifier) = self.pc_verifier.as_mut() {
-                        let ordinal = (u64::from(task.ordinal) << PC_ROOT_LOCAL_ORDINAL_BITS)
+                        // Match the serial allow-list boundary before committing
+                        // any rank, candidate count or digest to the receipt.
+                        if !self.problem.allows_solution_identity(&candidate.identity) {
+                            continue;
+                        }
+                        let local_ordinal = u32::try_from(active.pc_candidate_count)
+                            .map_err(|_| "wasm_pc_root_local_ordinal_overflow")?;
+                        active.pc_candidate_count = active
+                            .pc_candidate_count
+                            .checked_add(1)
+                            .ok_or("wasm_pc_root_candidate_count_overflow")?;
+                        if self.problem.retains_candidate_digest() {
+                            active.pc_candidate_digest = mix_order_independent_candidate_digest(
+                                active.pc_candidate_digest,
+                                candidate.identity.bucket_hash(),
+                            );
+                        }
+                        let ordinal = (u64::from(active.task.ordinal)
+                            << PC_ROOT_LOCAL_ORDINAL_BITS)
                             | u64::from(local_ordinal);
-                        verifier.consume(
-                            &WasmCandidatePacket::new(
-                                ordinal,
-                                task.family_index,
-                                row_ids.ok_or("wasm_pc_root_candidate_rows_missing")?,
-                            ),
+                        verifier.consume_local_pc_root(
+                            &pass.catalog,
+                            candidate,
+                            active.task.family_index,
+                            ordinal,
                             control,
                         )?;
                         verified_candidates = verified_candidates.saturating_add(1);
+                    } else {
+                        let packed_rows = pack_canonical_tiling_row_ids(
+                            candidate.row_ids(),
+                            &pass.canonical_rank_by_source,
+                        )
+                        .ok_or("wasm_tiling_root_identity_invalid")?;
+                        if active.identities.len() == active.identities.capacity() {
+                            active
+                                .identities
+                                .try_reserve(identity_capacity.max(1))
+                                .map_err(|_| "wasm_tiling_root_identity_storage_unavailable")?;
+                        }
+                        // The wire format keeps a fixed-width hash slot;
+                        // exact identity and replay checks use packed rows.
+                        let hash = if self.problem.retains_candidate_digest() {
+                            candidate.identity.bucket_hash()
+                        } else {
+                            0
+                        };
+                        active
+                            .identities
+                            .push(WasmPackedTilingIdentity::new(hash, packed_rows));
                     }
                     self.candidate_count = self.candidate_count.saturating_add(1);
                     if pc_root && verified_candidates >= PC_ROOT_VERIFY_CANDIDATE_BUDGET {
@@ -1556,7 +1532,7 @@ impl WasmTilingRootWorker {
                         ));
                     }
                 }
-                RootGeometryStep::Complete => {
+                GeometryAdvance::Complete => {
                     let mut active = self
                         .active_root
                         .take()
@@ -1872,6 +1848,137 @@ mod tests {
                     serial_keys = Some(keys);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pc_root_expression_respects_ordered_digest_and_full_bag_boundaries() {
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+        let policy = PcExecutionPolicy::mvp_default()
+            .with_workers(1)
+            .with_worker_hardware_limit(1)
+            .with_tablebase_requested(false)
+            .with_precompute_build_dependencies(false);
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(4, 0),
+            PcQueueInput::pattern_expression(
+                QueuePatternExpression::parse("P7P4", 4_233_600).unwrap(),
+            ),
+            PieceWindow::new(10),
+        )
+        .with_allow_hold(true)
+        .with_exact_pieces(Some(10))
+        .with_count_policy(PcCountPolicy::CountUnique)
+        .with_execution_policy(policy);
+        let ordered = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        assert!(!WasmPcRootProducer::supports(&ordered));
+        let product = ordered.without_candidate_digest();
+        assert!(WasmPcRootProducer::supports(&product));
+        assert!(!uses_order_independent_pc_candidate_digest(&product));
+        let producer = WasmPcRootProducer::new_with_workers(&product, 7).unwrap();
+        assert!(producer.root_count() >= 7);
+        assert_eq!(producer.root_count(), producer.task_count());
+        // Browser realms do not contend for a single process-local lease.
+        drop(producer);
+        let verifier = WasmTilingRootWorker::new_for_pc_unique(&product).unwrap();
+        assert!(verifier.passes[0].mark_pc_prefixes);
+    }
+
+    #[test]
+    fn pc_root_local_certificate_matches_revalidated_external_packet() {
+        let problem = pc_root_problem(
+            PcExecutionPolicy::mvp_default()
+                .with_workers(1)
+                .with_worker_hardware_limit(1)
+                .with_tablebase_requested(false)
+                .with_precompute_build_dependencies(false),
+            false,
+        )
+        .with_output_policy(clearra_problem::SearchOutputPolicy::Trace);
+        let control = ExecutionControl::default();
+        let mut worker = WasmTilingRootWorker::new_for_pc_unique(&problem).unwrap();
+        let pass = &worker.passes[0];
+        assert!(pass.mark_pc_prefixes);
+        assert!(Arc::ptr_eq(
+            &pass.catalog,
+            worker.pc_verifier.as_ref().unwrap().pc_root_catalog()
+        ));
+
+        // Find the one O cavity in the full family, independently of the
+        // single-group enumerator's remapping of its local target zero.
+        let mut geometry = GeometrySearch::new(
+            problem.piece_source().materialized_universe().unwrap(),
+            &pass.family,
+            pass.catalog.required_cells(),
+            false,
+        )
+        .unwrap();
+        geometry.enable_physical_prefix_pruning(PhysicalPrefixMode::MarkCandidates);
+        let mut leaf = loop {
+            match geometry.advance(&pass.catalog) {
+                GeometryAdvance::Pending => {}
+                GeometryAdvance::Candidate(leaf) => break leaf,
+                _ => panic!("expected the O cavity"),
+            }
+        };
+        assert!(leaf.ilc_dependency_checked());
+        let family = leaf.target_index;
+        leaf.target_index = 0;
+        let ordinal = 3_u64 << PC_ROOT_LOCAL_ORDINAL_BITS;
+        let mut external = WasmDistributedVerifier::new(&problem).unwrap();
+        assert_eq!(
+            external.consume_local_pc_root(&pass.catalog, leaf, family, ordinal, &control),
+            Err("wasm_pc_root_candidate_origin_invalid")
+        );
+        assert_eq!(
+            external.consume(
+                &WasmCandidatePacket::new(ordinal, family, vec![u32::MAX]),
+                &control
+            ),
+            Err("wasm_distributed_geometry_candidate_invalid")
+        );
+        assert_eq!(external.progress().candidates, 0);
+        external
+            .consume(
+                &WasmCandidatePacket::new(ordinal, family, leaf.row_ids().to_vec()),
+                &control,
+            )
+            .unwrap();
+        let reference = external.finish().unwrap();
+        worker.enqueue(&[(0, 3, family)]).unwrap();
+        let chunks = drain_worker(&mut worker);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].pc_candidate_summary().unwrap().0, 1);
+        let local = worker.finish_pc().unwrap();
+        for field in [
+            "packing_candidate_count",
+            "packing_candidate_set_digest",
+            "unique_solution_count",
+            "representative_candidate_ordinal",
+        ] {
+            assert_eq!(local.field(field), reference.field(field), "{field}");
+        }
+        assert_eq!(
+            local.coverage_pattern_words(),
+            reference.coverage_pattern_words()
+        );
+        assert_eq!(
+            local.normalized_solution_identities(),
+            reference.normalized_solution_identities()
+        );
+        assert_eq!(local.path_steps(), reference.path_steps());
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            assert_eq!(reference.usize_field("candidate_ilc_checks"), Some(1));
+            assert_eq!(
+                reference.usize_field("candidate_ilc_reused_prefix_certificates"),
+                Some(0)
+            );
+            assert_eq!(local.usize_field("candidate_ilc_checks"), Some(0));
+            assert_eq!(
+                local.usize_field("candidate_ilc_reused_prefix_certificates"),
+                Some(1)
+            );
         }
     }
 

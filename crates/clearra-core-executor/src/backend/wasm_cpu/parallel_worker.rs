@@ -1123,6 +1123,12 @@ fn run_branch(
     };
     #[cfg(feature = "placement-dependency-pc")]
     let publish_shared = shared_saturation_scope || coverage_only_count.is_some();
+    // No Kick spends a long time collecting complementary queue evidence.
+    // Other profiles can saturate locally before periodic flushes pay off.
+    #[cfg(feature = "placement-dependency-pc")]
+    let publish_partial = shared_saturation_scope
+        && problem.kick_profile().profile_id() == clearra_rules::kicks::KickTableProfileId::NoKick
+        && super::supports_digest_free_p7p4(problem);
     #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
     let mut geometry_advance_calls = 0_usize;
     loop {
@@ -1376,7 +1382,11 @@ fn run_branch(
                 )?;
                 #[cfg(feature = "placement-dependency-pc")]
                 if publish_shared {
-                    workspace.publish_early_standard_bag_saturation(shared_coverage, control)?;
+                    workspace.publish_early_standard_bag_saturation(
+                        publish_partial,
+                        shared_coverage,
+                        control,
+                    )?;
                 }
                 local_ordinal = local_ordinal.saturating_add(1);
                 #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
