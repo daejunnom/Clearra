@@ -15,15 +15,6 @@ mod source_pruning;
 #[cfg(feature = "placement-dependency-pc")]
 #[path = "symbolic_prefix_sparse.rs"]
 mod sparse;
-#[cfg(all(
-    test,
-    feature = "local-search-ab",
-    feature = "parallel",
-    feature = "placement-dependency-pc",
-    target_pointer_width = "64",
-    not(target_family = "wasm")
-))]
-pub(super) use super::grounded_cut::full_rows_10;
 pub(super) use source_pruning::SourcePrefixConstraint;
 
 use super::{

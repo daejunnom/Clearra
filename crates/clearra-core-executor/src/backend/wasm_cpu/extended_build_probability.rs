@@ -621,6 +621,7 @@ impl ExtendedBuildProbabilitySession {
         Ok(verifier)
     }
 
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
     fn new_shared_pc_verifier_with_resources(
         &self,
         memory_bound: ExecutionMemoryBound,

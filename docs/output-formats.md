@@ -192,16 +192,19 @@ addition to the flat summary fields defined by the current schema.
 `gpu_trust_state`, `fallback_reason`, `cpu_confirm_required`, and
 `deterministic_reference_matched`.
 
-Phase 8 backend output nests the GPU worker contract under
+The CPU backend retains the legacy GPU worker contract for compatibility.
+These fields do not indicate an active GPU device or kernel. See
+[CPU execution and legacy GPU requests](gpu-pipeline.md).
+
+The backend output nests the GPU worker contract under
 `backend_report.gpu_worker`. The object includes `state`, `trust_state`,
 `memory_ticket_id`, `fence_epoch`, `cpu_confirm_required`,
 `can_source_exact_probability`, `fallback_reason`, `unavailable_reason`, and
 `backpressure`.
-The final worker `state` is `connected`, `unavailable`, or
-`rejected-mismatch`. A connected result is exact only when its trust state is
+The schema accepts worker `state` values `connected`, `unavailable`, or
+`rejected-mismatch`. A legacy connected result is exact only when its trust state is
 `gpu-computed-cpu-confirmed` or `deterministic-reference-matched`. CPU fallback
-is reported separately through `fallback_reason`; it is never represented as a
-GPU result.
+is reported separately through `fallback_reason`.
 `backpressure` includes `gpu_queue_depth`, `cpu_worker_queue_depth`,
 `readback_pending_batches`, `build_variant_buffer_pressure`,
 `coverage_row_buffer_pressure`, `throttled_backend`, and `throttle_reason`.

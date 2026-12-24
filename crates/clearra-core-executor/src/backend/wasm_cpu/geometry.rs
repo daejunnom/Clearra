@@ -42,9 +42,6 @@ mod prefix_pruning;
 #[cfg(test)]
 #[path = "geometry_prefix_pruning_tests.rs"]
 pub(super) mod prefix_pruning_tests;
-#[cfg(feature = "parallel")]
-#[path = "geometry_stream.rs"]
-mod stream;
 
 const PHYSICAL_PREFIX_WORK_QUANTUM: usize = 4_096;
 const PREFIX_DEPENDENCY_VERIFIED: u8 = 1;
@@ -107,15 +104,6 @@ impl PhysicalPrefixStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhysicalPrefixSummary {
-    #[cfg(all(
-        test,
-        feature = "local-search-ab",
-        feature = "parallel",
-        feature = "placement-dependency-pc",
-        target_pointer_width = "64",
-        not(target_family = "wasm")
-    ))]
-    trial: prefix_pruning_tests::probe::Trial,
     dependencies: prefix_pruning::Dependencies,
     mode: PhysicalPrefixMode,
     stats: PhysicalPrefixStats,
@@ -1137,9 +1125,6 @@ struct CompileFrame {
     component_entry_end: usize,
     component_scratch_checkpoint: usize,
     domain: DomainPropagation,
-    // A streamed prefix whose completed children were already consumed cannot
-    // supply an exact suffix to another occurrence of this residual.
-    complete_residual: bool,
     union_levels: [u32; UNION_LEVEL_COUNT],
 }
 
@@ -1175,7 +1160,6 @@ impl CompileFrame {
             component_entry_end: 0,
             component_scratch_checkpoint,
             domain: DomainPropagation::empty(),
-            complete_residual: true,
             union_levels: [FAMILY_INVALID; UNION_LEVEL_COUNT],
         }
     }
@@ -1671,7 +1655,7 @@ impl FamilyCompiler {
         let frame = self.stack.pop().expect("geometry compile frame exists");
         self.component_entries
             .truncate(frame.component_scratch_checkpoint);
-        if memoize && frame.complete_residual {
+        if memoize {
             self.residual_memo
                 .insert_after_miss(frame.key, suffix_family);
         }
@@ -2703,7 +2687,7 @@ impl FamilyEnumerator {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "local-search-ab"))]
     fn next_physical_candidate(
         &mut self,
         catalog: &GeometryCatalog,
@@ -2782,17 +2766,6 @@ impl FamilyEnumerator {
                 self.grounding.truncate(task.depth);
             }
             loop {
-                #[cfg(all(
-                    test,
-                    feature = "local-search-ab",
-                    feature = "parallel",
-                    feature = "placement-dependency-pc",
-                    target_pointer_width = "64",
-                    not(target_family = "wasm")
-                ))]
-                if SKIP && self.prefix.trial.finished(self.prefix.raw_candidates) {
-                    return Ok(FamilyEnumerationAdvance::Complete);
-                }
                 if YIELD {
                     if work >= work_budget.max(1) {
                         self.active_task = Some(task);
@@ -2847,16 +2820,6 @@ impl FamilyEnumerator {
                     let check_grounding = task.physical_prefix_state
                         & (PREFIX_IMPOSSIBLE | PREFIX_FIRST_CLEAR_VERIFIED)
                         == 0;
-                    #[cfg(all(
-                        test,
-                        feature = "local-search-ab",
-                        feature = "parallel",
-                        feature = "placement-dependency-pc",
-                        target_pointer_width = "64",
-                        not(target_family = "wasm")
-                    ))]
-                    let check_grounding =
-                        check_grounding && !(SKIP && self.prefix.trial.defer(&self.family, &task));
                     if check_grounding {
                         self.prefix.stats.first_clear_checks += 1;
                         if self
@@ -2867,24 +2830,6 @@ impl FamilyEnumerator {
                             self.prefix.stats.negative_prefixes += 1;
                         }
                         task.physical_prefix_state |= PREFIX_FIRST_CLEAR_VERIFIED;
-                    }
-                    #[cfg(all(
-                        test,
-                        feature = "local-search-ab",
-                        feature = "parallel",
-                        feature = "placement-dependency-pc",
-                        target_pointer_width = "64",
-                        not(target_family = "wasm")
-                    ))]
-                    if SKIP
-                        && self.prefix.trial.rejects_branch(
-                            &self.family,
-                            &mut task,
-                            catalog,
-                            &self.rows,
-                        )
-                    {
-                        task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
                     }
                 }
                 if SKIP && task.physical_prefix_state & PREFIX_IMPOSSIBLE != 0 {
@@ -4061,7 +4006,6 @@ impl SharedTargetGroups {
 pub(super) struct ParallelGeometryPlan {
     pub targets: Arc<[TargetGroup]>,
     pub searches: Vec<GeometrySearch>,
-    pub producer: Option<Box<GeometrySearch>>,
     pub group_pattern_index_bytes: usize,
     pub shared_family_bytes: usize,
 }
@@ -5081,7 +5025,6 @@ impl GeometrySearch {
         catalog: &GeometryCatalog,
         control: &clearra_core_domain::execution_cancellation::ExecutionControl,
         requested_workers: usize,
-        stream: bool,
         balance_workers: impl FnOnce(u128, usize) -> usize,
     ) -> Result<ParallelGeometryPreparation, WasmExactSearchError> {
         use crate::performance::{ExecutorSearchStage, SearchStageSpan};
@@ -5114,28 +5057,6 @@ impl GeometrySearch {
                     self.publish_parallel_preparation_memory(probe);
                 }
                 diagnostic_ticks = diagnostic_ticks.wrapping_add(1);
-            }
-            if let Some(compiler) = self
-                .compiler
-                .as_ref()
-                .filter(|compiler| stream && !compiler.resource_authoritative)
-            {
-                let targets = Arc::clone(&compiler.targets);
-                if let Some(span) = family_span {
-                    span.finish(0);
-                }
-                // Hand off the single compiler. The first free pool worker
-                // produces the first batch, then participates in verification.
-                return Ok(ParallelGeometryPreparation::Ready {
-                    balanced_workers: requested_workers,
-                    plan: ParallelGeometryPlan {
-                        group_pattern_index_bytes: self.group_pattern_index_bytes,
-                        targets,
-                        searches: Vec::new(),
-                        producer: Some(Box::new(self)),
-                        shared_family_bytes: 0,
-                    },
-                });
             }
             match self.advance_internal(catalog, None, Some(&mut path_counts)) {
                 GeometryAdvance::Pending => {}
@@ -5328,7 +5249,6 @@ impl GeometrySearch {
             });
         }
         Ok(ParallelGeometryPlan {
-            producer: None,
             targets,
             searches,
             group_pattern_index_bytes: self.group_pattern_index_bytes,

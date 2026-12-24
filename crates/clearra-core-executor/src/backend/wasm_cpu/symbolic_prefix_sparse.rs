@@ -112,27 +112,15 @@ impl Frame {
 /// normalized tetrominoes have consecutive local rows: deleting all
 /// gaps restores their exact shape, with any deletions below acting
 /// only as a vertical translation. No movement is certified here.
-///
-/// The experiment partitions available operations between two halves
-/// without changing any inventory or subset bit numbers.
 struct PlacementOrder {
-    #[cfg(not(feature = "local-search-ab"))]
     blocked: [u16; 16],
-    #[cfg(feature = "local-search-ab")]
-    ordered: [u32; 16],
 }
 
 impl PlacementOrder {
     fn new(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> Self {
         let mut requiring = [0_u16; 4];
-        #[cfg(feature = "local-search-ab")]
-        let mut lower = 0_u16;
         for (op, &id) in candidate.row_ids().iter().enumerate() {
-            let (_occupied, gaps) = catalog.deletion_edges(id);
-            #[cfg(feature = "local-search-ab")]
-            if _occupied & 0b11 != 0 {
-                lower |= 1 << op;
-            }
+            let (_, gaps) = catalog.deletion_edges(id);
             debug_assert_eq!(gaps & !0b011110, 0);
             let mut rows = gaps >> 1;
             while rows != 0 {
@@ -144,36 +132,12 @@ impl PlacementOrder {
         for live in 1_usize..16 {
             blocked[live] = blocked[live & (live - 1)] | requiring[live.trailing_zeros() as usize];
         }
-        #[cfg(not(feature = "local-search-ab"))]
-        {
-            Self { blocked }
-        }
-        #[cfg(feature = "local-search-ab")]
-        {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_LOW_FIRST").as_deref() == Ok("1"))
-            {
-                lower = u16::MAX;
-            }
-            // Multiplication copies a 16-bit mask to both halves without
-            // carry. Store one copy of each gap-free operation in its tier.
-            let order = u32::from(lower) | (u32::from(!lower) << 16);
-            Self {
-                ordered: blocked.map(|mask| order & (u32::from(!mask) * 0x1_0001)),
-            }
-        }
+        Self { blocked }
     }
 
-    #[cfg(not(feature = "local-search-ab"))]
     #[inline]
     fn queue(&self, deleted: u16, pending: u16) -> u16 {
         pending & !self.blocked[usize::from((!deleted >> 1) & 15)]
-    }
-
-    #[cfg(feature = "local-search-ab")]
-    #[inline]
-    fn queue(&self, deleted: u16, pending: u16) -> u32 {
-        self.ordered[usize::from((!deleted >> 1) & 15)] & (u32::from(pending) * 0x1_0001)
     }
 }
 
@@ -310,15 +274,10 @@ impl Membership<'_> {
             self.inventory.as_ref().map_or(self.full & !subset, |i| i
                 .permitted(subset, self.full & !subset))
         );
-        // The opt-in experiment prioritizes straight drops touching
-        // the bottom two original rows. Keep the exact blocked-entry pass
-        // in the old order, including every slide and ordered kick.
         let mut queue = self.order.queue(deleted, pending);
         let mut obstructed = 0;
         while queue != 0 {
             let op = queue.trailing_zeros() as usize;
-            #[cfg(feature = "local-search-ab")]
-            let op = op & 15;
             queue &= queue - 1;
             let bit = 1_u16 << op;
             let cells = self.geometry.cells[op];

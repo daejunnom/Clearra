@@ -210,6 +210,7 @@ impl AppCoreExecutorService {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) const fn product_retention_budget(&self) -> Option<crate::ProductRetentionBudget> {
         self.product_retention_budget
     }

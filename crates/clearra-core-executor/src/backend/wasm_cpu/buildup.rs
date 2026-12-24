@@ -56,10 +56,10 @@ use crate::{
     CorePathStep,
 };
 
+#[cfg(feature = "parallel")]
+use super::reachability::SharedReachabilityTemplates;
 #[cfg(any(feature = "parallel", test))]
-use super::{
-    reachability::SharedReachabilityTemplates, standard_bag_coverage::StandardBagMemoAccounting,
-};
+use super::standard_bag_coverage::StandardBagMemoAccounting;
 
 use super::{
     candidate_row_projection::{CandidateCells, CandidateRowProjection},
@@ -1240,7 +1240,7 @@ impl BuildCompletion {
     }
 }
 
-#[cfg(any(feature = "parallel", test))]
+#[cfg(feature = "parallel")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BuildUpMemoryComponents {
     pub piece_language_bytes: usize,
@@ -1415,7 +1415,7 @@ impl BuildUpWorkspace {
         self.reachability.has_local_import()
     }
 
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn set_shared_reachability_templates(
         &mut self,
         templates: Arc<SharedReachabilityTemplates>,
@@ -1425,7 +1425,7 @@ impl BuildUpWorkspace {
             .map_err(WasmExactSearchError::InvalidProblem)
     }
 
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn set_shared_standard_bag_request(
         &mut self,
         request: Arc<SharedStandardBagRequest>,
@@ -1439,7 +1439,7 @@ impl BuildUpWorkspace {
         Ok(())
     }
 
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn shared_standard_bag_request_retained_bytes(&self) -> usize {
         if self.shared_standard_bag_request.is_none() {
             return 0;
@@ -1450,7 +1450,7 @@ impl BuildUpWorkspace {
     }
 
     /// Final worker snapshot only; no timer or allocation on solver hot paths.
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn memory_components(&self) -> BuildUpMemoryComponents {
         let piece_language_bytes = self.piece_order_languages.retained_bytes();
         let standard_bag_bytes = self
@@ -1495,14 +1495,14 @@ impl BuildUpWorkspace {
             + self.legal_board_query_cache.retained_bytes()
     }
 
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn standard_bag_memo_storage_label(&self) -> &'static str {
         self.standard_bag_coverage
             .as_ref()
             .map_or("not-used", StandardBagCoverage::memo_storage_label)
     }
 
-    #[cfg(any(feature = "parallel", test))]
+    #[cfg(feature = "parallel")]
     pub fn standard_bag_memo_retained_payload_bytes(&self) -> usize {
         self.standard_bag_coverage
             .as_ref()

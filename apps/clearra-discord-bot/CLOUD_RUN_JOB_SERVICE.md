@@ -5,10 +5,10 @@ Discord does not call it. The Oracle Gateway owns slash ACKs, Modals, interactio
 tokens, message edits, `$`/`>` ingress, and bounded GIF rendering; Oracle calls
 this service only through the authenticated `clearra.job.v1` seam.
 
-For cold-start-excluded computation parity, the current v0.8.0 pipeline also
-runs the same immutable CLI binary directly and through the real Job Service
-in an isolated 8-vCPU diagnostic Job before traffic promotion. See
-[the measurement scope and evidence status](../../docs/research/cloud-cli-parity-and-minimum-follow-up-2026-09-07.md).
+The separate [runtime diagnostic](../../.github/workflows/cloud-cli-diagnostic.yml)
+reads bounded operational logs or verifies one public P7P4 solutions request
+against a specified revision. See the [earlier CLI parity study](../../docs/research/cloud-cli-parity-and-minimum-follow-up-2026-09-07.md)
+for its measurement scope.
 Process time, service overhead and HTTP polling time are separate measurements;
 mock/source checks are not evidence of live Cloud performance.
 
@@ -24,14 +24,19 @@ credential, or Discord webhook URL. The job service never calls Discord.
 
 ## Artifact boundary
 
-Two job-service artifacts intentionally remain separate:
+The three job-service images have distinct roles.
 
-- `Dockerfile.current-job-service` and
-  `cloudbuild-current-job-service.yaml` build the Clearra CLI from the current
-  approved source commit. `clearra-current-job` must use this image so
-  post-v0.5.1 fixes, current command syntax, CTK3 output, and worker policy
-  remain aligned with Oracle.
-- `Dockerfile.job-service` and `cloudbuild-job-service.yaml` package the
+- **Production** uses `cloudbuild-accepted-job-service.yaml` and
+  `Dockerfile.accepted-job-service`. The [Discord workflow](../../.github/workflows/discord-deploy.yml)
+  binds the exact source archive, Linux CLI and CTK3 distribution to one
+  accepted commit, run ID and attempt. Cloud Build checks the input manifest
+  and packages those binaries without recompilation. The image build verifies
+  the CLI SHA-256, runtime identity and CTK3 provenance.
+- **Source diagnostics** use `cloudbuild-current-job-service.yaml` and
+  `Dockerfile.current-job-service` to rebuild the CLI from the archived commit
+  with Rust 1.98.1 on Bookworm. Keep the rebuilt image on a separate tag.
+- **Legacy compatibility** uses `Dockerfile.job-service` and
+  `cloudbuild-job-service.yaml` to package the
   released v0.5.1 Linux CLI. That immutable artifact is compatibility-test only
   and must not receive active Oracle traffic. Its build now intentionally fails
   the required finesse capability gate, so it cannot become a healthy service
@@ -127,6 +132,9 @@ if ($LASTEXITCODE -ne 0) { throw "acceptance stage journal append failed" }
 
 ## Build the current-source image
 
+This optional diagnostic rebuild uses a distinct tag. For production
+`clearra-current-job` revisions, use the [accepted packaging workflow](#artifact-boundary).
+
 Build in Tokyo and use an immutable source-revision tag. The build context must
 be a temporary commit-byte archive of the exact commit that passed canonical
 acceptance. The archive helper forces LF export and deterministic modes, rejects
@@ -142,7 +150,7 @@ changes and untracked files are outside the approved source identity.
 $projectId = gcloud config get-value project
 $sourceCommit = "<full-40-character-git-commit>"
 $repository = "daejunnom/Clearra"
-$tag = "source-$sourceCommit"
+$tag = "diagnostic-$sourceCommit"
 $buildServiceAccount = "projects/$projectId/serviceAccounts/clearra-build@$projectId.iam.gserviceaccount.com"
 $archiveRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("clearra-current-job-" + [Guid]::NewGuid().ToString("N"))
 $archivePath = Join-Path $archiveRoot "source.tar.gz"

@@ -295,9 +295,10 @@ curated Clearra arguments, an idempotency key, a deadline, and the separate job
 bearer; it contains no Discord token, interaction token, webhook URL, raw user
 ID, or channel credential.
 
-The current-source and released-v0.5.1 `clearra.job.v1` images remain separate;
-the current-source `clearra-current-job` serves Oracle's active slash and text
-paths.
+[Discord production](../../.github/workflows/discord-deploy.yml) packages the
+Linux CLI and CTK3 distribution from the same accepted commit, run and attempt
+for `clearra-current-job`. The source rebuild and v0.5.1 compatibility images
+serve separate diagnostic purposes.
 The compute artifact, protocol, scaling, and authentication boundary are in
 [CLOUD_RUN_JOB_SERVICE.md](./CLOUD_RUN_JOB_SERVICE.md).
 
@@ -666,12 +667,14 @@ search starts.
 
 ## Tokyo job build and deployment shape
 
-This section is a reference for a future job-service release. The existing job
-revision remains active for Oracle slash and text commands until an independently
-verified compute deployment replaces it.
+Production uses [the accepted image](./CLOUD_RUN_JOB_SERVICE.md#artifact-boundary)
+in Tokyo (`asia-northeast1`). Cloud Build packages the verified Linux CLI and
+CTK3 files with `Dockerfile.accepted-job-service` without recompiling either.
 
-The selected region is Tokyo, `asia-northeast1`. Build the current source with
-the supplied Cloud Build configuration:
+### Optional source rebuild for diagnostics
+
+The following example uses a separate image tag to keep the production
+`source-<commit>` tag bound to the accepted build.
 
 ```powershell
 $projectId = gcloud config get-value project
@@ -714,7 +717,7 @@ try {
     --region=asia-northeast1 `
     --service-account=$buildServiceAccount `
     --config=$buildConfig `
-    --substitutions=_REGION=asia-northeast1,_REPOSITORY=clearra,_IMAGE_NAME=clearra-current-job,_TAG=source-$sourceCommit,_SOURCE_COMMIT=$sourceCommit `
+    --substitutions="_REGION=asia-northeast1,_REPOSITORY=clearra,_IMAGE_NAME=clearra-current-job,_TAG=diagnostic-$sourceCommit,_SOURCE_COMMIT=$sourceCommit" `
     $archivePath
   if ($LASTEXITCODE -ne 0) { throw "Cloud Build submission failed" }
 } finally {
@@ -724,14 +727,15 @@ try {
 }
 ```
 
-The current-job Dockerfile uses the Rust 1.96 Bookworm image and the same
-`wasm-cpu-runtime` features as the Linux CLI release contract. It
-builds the exact archived accepted commit rather than a mutable checkout or the
-downloaded v0.5.1 release binary.
+`Dockerfile.current-job-service` uses Rust 1.98.1 on Bookworm and builds
+`clearra-cli` from the archived commit with the default features and
+`wasm-cpu-runtime`, matching the Linux CLI release recipe.
 The root `.gcloudignore` deliberately reuses root-anchored `.gitignore` rules.
 Do not replace them with global `**/target` or `**/coverage` exclusions:
 `clearra-spin/src/target` and several `src/coverage` directories are tracked
 Rust/C source modules, not generated output.
+
+### Cloud Run service shape
 
 Keep the Cloud Run service shape fixed during initial testing:
 

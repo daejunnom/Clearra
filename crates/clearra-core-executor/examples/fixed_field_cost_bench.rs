@@ -358,7 +358,6 @@ mod run {
         for key in [
             "CLEARRA_AB_ARCHIVE_RUNS",
             "CLEARRA_AB_SUFFIX_FIRST",
-            "CLEARRA_AB_LOW_FIRST",
             "CLEARRA_AB_ENTRY_MEMO",
             "CLEARRA_AB_ENTRY_GUARD",
             "CLEARRA_AB_FOLD_INVENTORY",
@@ -616,8 +615,7 @@ mod run {
         }
         report["candidate_digest_requested"] = json!(problem.candidate_digest_requested());
         report["grounded_cut_override"] = json!(std::env::var("CLEARRA_AB_GROUNDED_CUT").ok());
-        report["force_full_geometry"] =
-            json!(std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() != Ok("0"));
+        report["force_full_geometry"] = json!(true);
         report["cpu"]["compiled_requested_workers"] = json!(problem.backend_policy().workers());
         report["compiled_materialized_pattern_count"] = json!(patterns);
         report["dispatch_predicates"] = json!({

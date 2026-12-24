@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Use a shared CPU search path for compact and larger perfect clears. Reuse
+  row dependencies and equivalent suffixes, and reject impossible placement
+  orders before checking movement. Tiling-only results still include geometric
+  tilings that cannot be built in play.
+- Share fixed-field search preparation between workers and avoid recording
+  candidate digests when the caller does not request them. Coverage-only
+  searches may finish at full coverage. All-solutions searches keep enumerating.
+- Retire WebGPU search, GPU postprocessing and adapter warmup. Legacy GPU
+  requests still report CPU fallback or an unavailable backend according to
+  the requested policy. Hybrid requests select CPU.
+
 ## 0.9.3 - 2026-11-26
 
 - Apply Build B2B preservation inside the existing exact build-order language

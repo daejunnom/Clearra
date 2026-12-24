@@ -114,24 +114,12 @@ pub(super) fn execute_if_worthwhile(
     }
 
     let plan_span = SearchStageSpan::begin(ExecutorSearchStage::WasmParallelPlan);
-    // Complete one family before dispatch. Rotating the compiler every few
-    // batches discards reusable suffixes and can move most of the work past
-    // the first verified candidate. Retain the old schedule only for local
-    // measurements with the same evidence restrictions.
-    #[cfg(not(feature = "local-search-ab"))]
-    let stream = false;
-    #[cfg(feature = "local-search-ab")]
-    let stream = std::env::var("CLEARRA_AB_FULL_GEOMETRY").as_deref() == Ok("0")
-        && !problem.candidate_digest_requested()
-        && (geometry.physical_prefix_mode() == super::geometry::PhysicalPrefixMode::SkipSubtrees
-            || problem
-                .pc_chance_evidence_policy()
-                .retains_pc_path_v2_evidence());
+    // Compile one shared family before dispatch so every branch can
+    // use the same suffixes and canonical ordinals.
     let (plan, balanced_workers) = match geometry.prepare_parallel(
         &catalog,
         &control,
         requested_workers,
-        stream,
         parallel_worker_count_for_candidates,
     )? {
         ParallelGeometryPreparation::Ready {
@@ -476,11 +464,7 @@ fn execute_plan(
     let initialize_span = SearchStageSpan::begin(ExecutorSearchStage::WasmParallelInitialize);
     let _ = cpu_warmup_requested;
     let control = control.with_parallelism_if_unbound(requested_workers);
-    let workers_used = if plan.producer.is_some() {
-        control.parallelism()
-    } else {
-        control.parallelism().min(plan.searches.len()).max(1)
-    };
+    let workers_used = control.parallelism().min(plan.searches.len()).max(1);
     let pattern_count = problem
         .piece_source()
         .materialized_universe()
@@ -537,11 +521,7 @@ fn execute_plan(
         catalog,
         targets: plan.targets,
         control,
-        queue: ParallelBranchQueue::from_plan(
-            branch_tasks(plan.searches),
-            plan.producer,
-            plan.shared_family_bytes,
-        ),
+        queue: ParallelBranchQueue::new(branch_tasks(plan.searches)),
         coverage,
         request: shared_request,
     });
@@ -634,7 +614,6 @@ fn execute_plan(
     if let Some(probe) = &memory_probe {
         probe.coordinator(CoordinatorStorage::Merging);
     }
-    let dispatch = inputs.queue.dispatch_totals()?;
     let mut outcome = merge_results(
         &inputs.problem,
         &inputs.catalog,
@@ -644,7 +623,8 @@ fn execute_plan(
         &inputs.request,
         worker_results,
         plan.group_pattern_index_bytes,
-        dispatch,
+        branch_count,
+        plan.shared_family_bytes,
         workers_used,
     )?;
     #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
@@ -746,7 +726,8 @@ fn merge_results(
     shared_request: &SharedWorkerRequest,
     worker_results: Vec<ParallelWorkerResult>,
     group_pattern_index_bytes: usize,
-    dispatch: super::parallel_worker::DispatchTotals,
+    branch_count: usize,
+    shared_family_bytes: usize,
     workers_used: usize,
 ) -> Result<ParallelSearchOutcome, WasmExactSearchError> {
     let active_workers = worker_results
@@ -765,9 +746,6 @@ fn merge_results(
         .max()
         .unwrap_or(0);
     let mut branch_outcomes = Vec::new();
-    if let Some(summary) = dispatch.summary {
-        branch_outcomes.push(*summary);
-    }
     let mut merged = WorkerAggregate {
         count_complete: true,
         ..WorkerAggregate::default()
@@ -784,7 +762,7 @@ fn merge_results(
         merged.merge(worker.aggregate)?;
     }
     branch_outcomes.sort_unstable_by_key(|branch| branch.canonical_index);
-    if branch_outcomes.len() != dispatch.count
+    if branch_outcomes.len() != branch_count
         || branch_outcomes
             .iter()
             .enumerate()
@@ -835,7 +813,7 @@ fn merge_results(
     let mut geometry = GeometrySearch::from_parallel_searches(
         &searches,
         group_pattern_index_bytes,
-        dispatch.peak_family_bytes,
+        shared_family_bytes,
     );
     drop(searches);
     // Retire the publication bitmap while all worker rows are still packed.

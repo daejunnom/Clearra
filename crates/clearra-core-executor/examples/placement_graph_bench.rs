@@ -1089,7 +1089,6 @@ mod run {
             "CLEARRA_AB_NO_PACKED_WORKER_ROWS": std::env::var("CLEARRA_AB_NO_PACKED_WORKER_ROWS").ok(),
             "CLEARRA_AB_PRODUCT_OUTPUT": std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").ok(),
             "CLEARRA_AB_GROUNDED_CUT": std::env::var("CLEARRA_AB_GROUNDED_CUT").ok(),
-            "CLEARRA_AB_FULL_GEOMETRY": std::env::var("CLEARRA_AB_FULL_GEOMETRY").ok(),
             "CLEARRA_STANDARD_BAG_MEMO": std::env::var("CLEARRA_STANDARD_BAG_MEMO").ok(),
             "CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT": std::env::var("CLEARRA_STANDARD_BAG_PRODUCT_MEMO_LAYOUT").ok(),
             "CLEARRA_REACHABILITY_VISITED_FIRST": reachability_visited_first_mode,

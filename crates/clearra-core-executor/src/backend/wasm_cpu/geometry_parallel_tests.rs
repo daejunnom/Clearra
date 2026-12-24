@@ -44,7 +44,7 @@ fn assert_serial_and_partitioned_geometry_match(problem: SearchProblem, workers:
         .expect("P7P3 family path count");
 
     let prepared = geometry_for(&problem, &catalog)
-        .prepare_parallel(&catalog, &control, workers, false, |count, requested| {
+        .prepare_parallel(&catalog, &control, workers, |count, requested| {
             assert_eq!(count, serial_count);
             requested.min(count.min(usize::MAX as u128) as usize)
         })

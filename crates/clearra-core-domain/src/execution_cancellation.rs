@@ -240,6 +240,7 @@ pub struct ComputePermit {
 }
 
 impl ComputePermit {
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn budget_identity(&self) -> usize {
         Arc::as_ptr(&self.budget) as usize
     }
