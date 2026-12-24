@@ -144,6 +144,8 @@ pub(crate) enum ExecutorSearchStage {
     #[cfg(feature = "parallel")]
     WasmVisitedRaw,
     #[cfg(feature = "parallel")]
+    WasmLeafRejected,
+    #[cfg(feature = "parallel")]
     WasmVerified,
     #[cfg(feature = "parallel")]
     WasmBuildable,
@@ -301,6 +303,8 @@ impl ExecutorSearchStage {
         #[cfg(feature = "parallel")]
         Self::WasmVisitedRaw,
         #[cfg(feature = "parallel")]
+        Self::WasmLeafRejected,
+        #[cfg(feature = "parallel")]
         Self::WasmVerified,
         #[cfg(feature = "parallel")]
         Self::WasmBuildable,
@@ -450,6 +454,8 @@ impl ExecutorSearchStage {
             Self::WasmFamilyRaw => "wasm.parallel.family_raw",
             #[cfg(feature = "parallel")]
             Self::WasmVisitedRaw => "wasm.parallel.visited_raw",
+            #[cfg(feature = "parallel")]
+            Self::WasmLeafRejected => "wasm.parallel.leaf_rejected",
             #[cfg(feature = "parallel")]
             Self::WasmVerified => "wasm.parallel.verified",
             #[cfg(feature = "parallel")]

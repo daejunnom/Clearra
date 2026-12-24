@@ -348,7 +348,7 @@ fn physical_prefix_single_node_yields_preserve_siblings_and_exact_counts() {
     let mut pending = 0;
     loop {
         match enumerator
-            .next_candidate_impl::<true, true, true>(&catalog, 1)
+            .next_candidate_impl::<true, true, true>(&catalog, 1, None)
             .unwrap()
         {
             FamilyEnumerationAdvance::Pending => pending += 1,
@@ -368,6 +368,57 @@ fn physical_prefix_single_node_yields_preserve_siblings_and_exact_counts() {
     assert_eq!(
         enumerator.prefix.stats.skipped_candidates,
         reference.physical_prefix_stats().skipped_candidates
+    );
+}
+
+#[test]
+fn screened_leaves_preserve_sorted_masks_and_original_ordinals_across_yields() {
+    let (catalog, mut search) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
+    let (_, mut reference) = mixed_fixture(0x3c0f_03c0f, PhysicalPrefixMode::SkipSubtrees);
+    let expected = collect(&mut reference, &catalog);
+    while search.enumerator.is_none() {
+        assert!(matches!(search.advance(&catalog), GeometryAdvance::Pending));
+    }
+    let mut enumerator = search.enumerator.take().unwrap();
+    let mut checked = 0usize;
+    let mut kept = 0usize;
+    loop {
+        let next = enumerator
+            .next_candidate_impl::<true, true, true>(
+                &catalog,
+                1,
+                Some(&mut |rows| {
+                    assert_eq!(rows, expected[checked].0 .3);
+                    checked += 1;
+                    !checked.is_multiple_of(3)
+                }),
+            )
+            .unwrap();
+        match next {
+            FamilyEnumerationAdvance::Pending => {}
+            FamilyEnumerationAdvance::Candidate(c) => {
+                kept += 1;
+                assert_eq!(checked, 3 * kept);
+                assert_eq!(
+                    record(enumerator.prefix.last_original_ordinal.unwrap(), &c),
+                    expected[checked - 1].0
+                );
+            }
+            FamilyEnumerationAdvance::Complete => break,
+        }
+    }
+    assert!(kept > 0);
+    assert_eq!(checked, expected.len());
+    assert_eq!(kept, checked / 3);
+    let prefix = enumerator.prefix;
+    assert_eq!(
+        prefix.raw_candidates,
+        reference.raw_candidate_progress().unwrap()
+    );
+    assert_eq!(prefix.stats.emitted_candidates, kept);
+    assert_eq!(
+        prefix.stats.skipped_candidates,
+        prefix.raw_candidates - kept
     );
 }
 
@@ -710,7 +761,7 @@ fn p1p7p7_completed_subtree_diagnostic() {
         // the current subtree and how many original leaves it represented.
         let before = skipped.prefix.stats;
         let step = skipped
-            .next_candidate_impl::<true, true, true>(&catalog, 1)
+            .next_candidate_impl::<true, true, true>(&catalog, 1, None)
             .unwrap();
         let after = skipped.prefix.stats;
         let rejected = after.skipped_candidates - before.skipped_candidates;

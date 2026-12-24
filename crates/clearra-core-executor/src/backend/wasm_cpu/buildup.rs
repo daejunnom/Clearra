@@ -2764,6 +2764,7 @@ pub(super) fn verify_candidate_for_completion(
         completion,
         false,
         false,
+        None,
         control,
     )
 }
@@ -2796,12 +2797,13 @@ pub(super) fn verify_candidate_for_completion_with_finesse(
         completion,
         true,
         spin_coverage_requested,
+        None,
         control,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_candidate_for_completion_mode(
+pub(super) fn verify_candidate_for_completion_mode(
     problem: &SearchProblem,
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
@@ -2814,6 +2816,7 @@ fn verify_candidate_for_completion_mode(
     completion: BuildCompletion,
     finesse_requested: bool,
     finesse_spin_coverage_requested: bool,
+    screened: Option<super::grounded_cut::Inventory>,
     control: &ExecutionControl,
 ) -> Result<CandidateBuildResult, WasmExactSearchError> {
     let kick_profile_id = problem.kick_profile().profile_id();
@@ -2859,7 +2862,9 @@ fn verify_candidate_for_completion_mode(
             profile_scale,
         );
     }
-    let inventory = if candidate.ilc_dependency_checked()
+    let inventory = if screened.is_some() {
+        screened
+    } else if candidate.ilc_dependency_checked()
         && matches!(completion, BuildCompletion::ClearToEmpty)
         && !retain_trace
         && !finesse_requested

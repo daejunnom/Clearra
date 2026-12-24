@@ -95,3 +95,31 @@ fn future_entry_accounts_for_owners_that_must_fill_a_gap() {
     w.configure_kick_profile(KickTableProfileId::Srs90, false);
     assert_eq!(w.future_sources.retained_bytes(), 0);
 }
+
+#[test]
+fn jstris180_ordered_i_entry_can_differ_across_mirrored_prefixes() {
+    let catalog = catalog();
+    let profile = KickTableProfileId::Jstris180;
+    let mut w = ReachabilityWorkspace::default();
+    w.configure_kick_profile(profile, false);
+    // Hard-drop O at x=6 and a down-facing T at x=0, then mirror both.
+    // On the left, two counterclockwise turns reach the horizontal I.
+    for (board, x, expected) in [(0x31cc2, 2, true), (0xe310c, 4, false)] {
+        let anchors = reference_spawn_lock_anchors(10, 6, board, PieceKind::I, profile).unwrap();
+        assert_eq!((anchors[0] | anchors[2]) & (1_u64 << x) != 0, expected);
+        let row = catalog.skeleton_id(PieceKind::I, 15_u64 << x).unwrap();
+        let locks = catalog.instantiations(row, 0).collect::<Vec<_>>();
+        assert_eq!(locks.len(), 2);
+        let reached = w
+            .compile_prefix_target_board(
+                &catalog,
+                PieceKind::I,
+                board,
+                &locks,
+                &Default::default(),
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert_eq!(reached, Some(expected));
+    }
+}

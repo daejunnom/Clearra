@@ -3,7 +3,7 @@
 //! propagate the grounded upper relation from zero, then pack only its live
 //! unresolved edges into 64-lane reverse pose queries.
 use super::super::{
-    grounded_cut::{original_row_support, Inventory},
+    grounded_cut::{full_rows_10, original_row_support, Inventory},
     placement_poset::ValidatedPlacements,
     prefix_dependency::DependencyCatalog,
     reachability::FutureEntry,
@@ -175,20 +175,6 @@ impl PlacementOrder {
     fn queue(&self, deleted: u16, pending: u16) -> u32 {
         self.ordered[usize::from((!deleted >> 1) & 15)] & (u32::from(pending) * 0x1_0001)
     }
-}
-
-// The prefix already owns the union in original coordinates. Add one
-// independently in the low nine bits of each 10-cell row and test for
-// a carry into an occupied tenth bit. The six isolated high bits at
-// positions 9 + 10*y move to 54 + y by shifts 45 - 9*y. Other products
-// fall outside this six-bit window and no pair lands on the same bit.
-#[inline]
-pub(in super::super) fn full_rows_10(board: u64) -> u16 {
-    const STARTS: u64 = 1 | (1 << 10) | (1 << 20) | (1 << 30) | (1 << 40) | (1 << 50);
-    const ENDS: u64 = STARTS << 9;
-    const PACK: u64 = 1 | (1 << 9) | (1 << 18) | (1 << 27) | (1 << 36) | (1 << 45);
-    let full = ((board & !ENDS) + STARTS) & board & ENDS;
-    ((full.wrapping_mul(PACK) >> 54) & 63) as u16
 }
 
 // Remove full original rows from top to bottom. Deleting a higher row

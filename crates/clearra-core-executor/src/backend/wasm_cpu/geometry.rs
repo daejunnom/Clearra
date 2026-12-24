@@ -289,6 +289,10 @@ pub fn geometry_domain_experiment_totals() -> GeometryDomainExperimentTotals {
     *completed_domain_totals()
 }
 
+// A worker may reject a complete, sorted leaf before constructing its
+// public identity. The filter is borrowed only for this traversal call.
+type LeafFilter<'a> = dyn FnMut(&[u32]) -> bool + 'a;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GeometryCandidate {
     pub identity: StandardBoard64TilingIdentity,
@@ -325,10 +329,19 @@ impl GeometryCandidate {
         let mut row_ids = [0_u32; MAX_BOARD64_PIECES];
         row_ids[..rows.len()].copy_from_slice(rows);
         row_ids[..rows.len()].sort_unstable();
-        for row_id in &row_ids[..rows.len()] {
+        Self::from_sorted(catalog, target_index, row_ids, rows.len())
+    }
+
+    fn from_sorted(
+        catalog: &GeometryCatalog,
+        target_index: u32,
+        row_ids: [u32; MAX_BOARD64_PIECES],
+        count: usize,
+    ) -> Option<Self> {
+        for row_id in &row_ids[..count] {
             catalog.try_skeleton(*row_id)?;
         }
-        let placements = row_ids[..rows.len()].iter().copied().map(|row_id| {
+        let placements = row_ids[..count].iter().copied().map(|row_id| {
             let row = catalog.skeleton(row_id);
             PiecePlacementMask::new(row.piece, row.cells)
         });
@@ -338,7 +351,7 @@ impl GeometryCandidate {
         Some(Self {
             identity,
             row_ids,
-            row_count: rows.len() as u8,
+            row_count: count as u8,
             target_index,
             physically_impossible: false,
             // Reconstructed/external candidates carry no prior proof.
@@ -2683,16 +2696,25 @@ impl FamilyEnumerator {
         &mut self,
         catalog: &GeometryCatalog,
     ) -> Result<Option<GeometryCandidate>, ()> {
-        match self.next_candidate_impl::<false, false, false>(catalog, usize::MAX)? {
+        match self.next_candidate_impl::<false, false, false>(catalog, usize::MAX, None)? {
             FamilyEnumerationAdvance::Candidate(candidate) => Ok(Some(candidate)),
             FamilyEnumerationAdvance::Complete => Ok(None),
             FamilyEnumerationAdvance::Pending => Err(()),
         }
     }
 
+    #[cfg(test)]
     fn next_physical_candidate(
         &mut self,
         catalog: &GeometryCatalog,
+    ) -> Result<FamilyEnumerationAdvance, ()> {
+        self.next_filtered(catalog, None)
+    }
+
+    fn next_filtered(
+        &mut self,
+        catalog: &GeometryCatalog,
+        filter: Option<&mut LeafFilter<'_>>,
     ) -> Result<FamilyEnumerationAdvance, ()> {
         if self.prefix.mode == PhysicalPrefixMode::SkipSubtrees && self.prefix_counts.is_none() {
             let counts = self.family.compact_path_counts().filter(|counts| {
@@ -2712,14 +2734,16 @@ impl FamilyEnumerator {
         }
         match self.prefix.mode {
             PhysicalPrefixMode::Disabled => {
-                self.next_candidate_impl::<false, false, false>(catalog, usize::MAX)
+                self.next_candidate_impl::<false, false, false>(catalog, usize::MAX, None)
             }
             PhysicalPrefixMode::MarkCandidates => {
-                self.next_candidate_impl::<true, false, false>(catalog, usize::MAX)
+                self.next_candidate_impl::<true, false, false>(catalog, usize::MAX, None)
             }
-            PhysicalPrefixMode::SkipSubtrees => {
-                self.next_candidate_impl::<true, true, true>(catalog, PHYSICAL_PREFIX_WORK_QUANTUM)
-            }
+            PhysicalPrefixMode::SkipSubtrees => self.next_candidate_impl::<true, true, true>(
+                catalog,
+                PHYSICAL_PREFIX_WORK_QUANTUM,
+                filter,
+            ),
         }
     }
 
@@ -2727,6 +2751,7 @@ impl FamilyEnumerator {
         &mut self,
         catalog: &GeometryCatalog,
         work_budget: usize,
+        mut filter: Option<&mut LeafFilter<'_>>,
     ) -> Result<FamilyEnumerationAdvance, ()> {
         if self
             .candidate_window
@@ -2886,7 +2911,23 @@ impl FamilyEnumerator {
                     if task.depth != self.target_depth {
                         return Err(());
                     }
-                    let mut candidate = self.candidate(catalog, task.depth).ok_or(())?;
+                    // Never sort the DFS prefix in place. Sibling tasks
+                    // borrow the same prefix at their respective depths.
+                    let count = usize::from(task.depth);
+                    let mut ids = self.rows;
+                    ids[..count].sort_unstable();
+                    if SKIP && filter.as_mut().is_some_and(|reject| reject(&ids[..count])) {
+                        self.prefix.raw_candidates =
+                            self.prefix.raw_candidates.checked_add(1).ok_or(())?;
+                        self.prefix.stats.skipped_candidates = self
+                            .prefix
+                            .stats
+                            .skipped_candidates
+                            .checked_add(1)
+                            .ok_or(())?;
+                        break;
+                    }
+                    let mut candidate = self.candidate(catalog, ids, count).ok_or(())?;
                     if let Some(window) = self.candidate_window.as_mut() {
                         if window.remaining_skip != 0 || window.remaining_take == 0 {
                             return Err(());
@@ -3037,8 +3078,13 @@ impl FamilyEnumerator {
         Ok(())
     }
 
-    fn candidate(&self, catalog: &GeometryCatalog, row_count: u8) -> Option<GeometryCandidate> {
-        let rows = &self.rows[..row_count as usize];
+    fn candidate(
+        &self,
+        catalog: &GeometryCatalog,
+        ids: [u32; MAX_BOARD64_PIECES],
+        count: usize,
+    ) -> Option<GeometryCandidate> {
+        let rows = &ids[..count];
         let mut counts = [0_u8; 7];
         for row_id in rows {
             counts[piece_index(catalog.skeleton(*row_id).piece)] += 1;
@@ -3049,7 +3095,7 @@ impl FamilyEnumerator {
             .binary_search_by_key(&key, |target| target.key)
             .ok()
             .and_then(|index| self.targets.get(index))?;
-        GeometryCandidate::from_rows(catalog, target.pattern_index_id, rows)
+        GeometryCandidate::from_sorted(catalog, target.pattern_index_id, ids, count)
     }
 
     fn retained_bytes(&self) -> usize {
@@ -4960,6 +5006,25 @@ impl GeometrySearch {
             }
         }
 
+        self.advance_leaves(catalog, retained_limit_bytes, None)
+    }
+
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    pub(super) fn advance_screened(
+        &mut self,
+        catalog: &GeometryCatalog,
+        reject: &mut LeafFilter<'_>,
+    ) -> GeometryAdvance {
+        debug_assert!(self.target_preparation.is_none() && self.compiler.is_none());
+        self.advance_leaves(catalog, None, Some(reject))
+    }
+
+    fn advance_leaves(
+        &mut self,
+        catalog: &GeometryCatalog,
+        retained_limit_bytes: Option<u128>,
+        filter: Option<&mut LeafFilter<'_>>,
+    ) -> GeometryAdvance {
         let Some(enumerator) = self.enumerator.as_mut() else {
             return GeometryAdvance::Complete;
         };
@@ -4971,7 +5036,7 @@ impl GeometrySearch {
                     None => FamilyEnumerationAdvance::Complete,
                 })
         } else {
-            enumerator.next_physical_candidate(catalog)
+            enumerator.next_filtered(catalog, filter)
         };
         if matches!(&next, Ok(FamilyEnumerationAdvance::Complete)) {
             // During traversal the enumerator owns the live counters. Copy

@@ -22,8 +22,8 @@ use crate::tiling_solution_store::{
 use super::result::{capture_candidate_solution_coverage, SolutionCoverageCapture};
 use super::{
     buildup::{
-        verify_candidate, BuildUpMemoryComponents, BuildUpWorkspace, CandidateBuildResult,
-        CandidateIlcWork, CandidateWitnessMode,
+        verify_candidate_for_completion_mode, BuildCompletion, BuildUpMemoryComponents,
+        BuildUpWorkspace, CandidateBuildResult, CandidateIlcWork, CandidateWitnessMode,
     },
     catalog::GeometryCatalog,
     coverage_product::CoverageProductEvaluator,
@@ -1178,12 +1178,14 @@ impl Drop for BranchTraversal<'_> {
 // Count only successful verifier returns, including an unfinished branch.
 struct VerificationProgress {
     span: Option<SearchStageSpan>,
+    screened_out: u64,
     verified: u64,
     buildable: u64,
 }
 
 impl Drop for VerificationProgress {
     fn drop(&mut self) {
+        SearchStageSpan::count(ExecutorSearchStage::WasmLeafRejected, self.screened_out);
         SearchStageSpan::count(ExecutorSearchStage::WasmVerified, self.verified);
         SearchStageSpan::count(ExecutorSearchStage::WasmBuildable, self.buildable);
         if let Some(span) = self.span.take() {
@@ -1220,6 +1222,7 @@ fn run_branch(
         span: queue
             .streaming
             .then(|| SearchStageSpan::begin(ExecutorSearchStage::WasmParallelStreamVerify)),
+        screened_out: 0,
         verified: 0,
         buildable: 0,
     };
@@ -1249,6 +1252,29 @@ fn run_branch(
     #[cfg(feature = "placement-dependency-pc")]
     let shared_saturation_scope =
         BuildUpWorkspace::shared_saturation_request_eligible(problem, exact_candidate_coverage);
+    #[cfg(feature = "placement-dependency-pc")]
+    let leaf_cut = if shared_saturation_scope
+        // With multiple inventories the covered draw and verification
+        // workload vary by target. Keep screening after target selection
+        // there: moving it earlier regressed the mixed-inventory probe.
+        && targets.len() == 1
+        && !problem.retains_candidate_digest()
+        && search.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees
+        && super::grounded_cut::screen_mode() == 3
+        && (
+            catalog.width(),
+            catalog.height(),
+            catalog.initial_board(),
+            problem.exact_pieces(),
+        ) == (10, 6, 0, Some(15))
+    {
+        super::supply_cut::SupplyCut::for_problem(problem)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "placement-dependency-pc", feature = "local-search-ab"))]
+    let leaf_cut =
+        leaf_cut.filter(|_| std::env::var("CLEARRA_AB_LEAF_SCREEN").as_deref() != Ok("0"));
     #[cfg(feature = "placement-dependency-pc")]
     #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
     let archive = aggregate.archive.is_some();
@@ -1308,8 +1334,37 @@ fn run_branch(
             ExecutorSearchStage::WasmGeometryAdvance,
             geometry_profile_scale,
         );
-        let advancement = search.advance(catalog);
+        // Reset at each poll. A rejected leaf cannot donate a mask to
+        // its sibling, an interrupted poll or a different worker.
+        #[cfg(feature = "placement-dependency-pc")]
+        let mut screened = None;
+        #[cfg(feature = "placement-dependency-pc")]
+        let advancement = if let Some(cut) = leaf_cut {
+            search.advance_screened(catalog, &mut |rows| {
+                use super::grounded_cut::{screen_rows, Decision};
+                if control.is_cancelled() {
+                    // Leave traversal immediately, then report cancellation
+                    // outside the filter. Cancellation is never a proof.
+                    return false;
+                }
+                let (decision, inventory) = screen_rows(catalog, rows, cut, false);
+                if decision == Decision::Impossible {
+                    progress.screened_out += 1;
+                    return true;
+                }
+                screened = inventory;
+                false
+            })
+        } else {
+            search.advance(catalog)
+        };
+        #[cfg(not(feature = "placement-dependency-pc"))]
+        let (advancement, screened) = (search.advance(catalog), None);
         geometry_span.finish(1);
+        if control.is_cancelled() {
+            queue.abort();
+            return Err(WasmExactSearchError::Cancelled);
+        }
         match advancement {
             GeometryAdvance::Pending => {}
             GeometryAdvance::Complete => {
@@ -1390,7 +1445,7 @@ fn run_branch(
                     } else {
                         witness_mode
                     };
-                let mut result = verify_candidate(
+                let mut result = verify_candidate_for_completion_mode(
                     problem,
                     catalog,
                     &candidate,
@@ -1400,6 +1455,10 @@ fn run_branch(
                     witness_mode,
                     false,
                     profile_sample_scale(local_ordinal.saturating_add(1)),
+                    BuildCompletion::ClearToEmpty,
+                    false,
+                    false,
+                    screened,
                     control,
                 )?;
                 progress.verified += 1;

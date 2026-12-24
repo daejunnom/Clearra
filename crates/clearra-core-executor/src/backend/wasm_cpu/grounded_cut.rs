@@ -12,7 +12,6 @@ const FLOOR: u64 = 0x3ff;
 #[derive(Clone, Copy, Default)]
 struct Operation {
     cells: u64,
-    rows: u16,
     gaps: u16,
     kind: usize,
 }
@@ -118,6 +117,18 @@ pub(super) fn screen(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
 ) -> (Decision, Option<Inventory>) {
+    let mode = screen_mode();
+    if mode == 0 {
+        return (Decision::Unknown, None);
+    }
+    let Some(cut) = SupplyCut::for_problem(problem) else {
+        return (Decision::Unknown, None);
+    };
+    let (decision, inventory) = screen_rows(catalog, candidate.row_ids(), cut, mode == 2);
+    (decision, if mode >= 3 { inventory } else { None })
+}
+
+pub(super) fn screen_mode() -> usize {
     // Local comparison only. 0 bypasses the screen, 1 stops at the
     // bag boundary, 2 also tests grounding to the end. Production (3)
     // stops at the boundary and reuses the inventory in the exact graph.
@@ -133,18 +144,22 @@ pub(super) fn screen(
     };
     #[cfg(not(feature = "local-search-ab"))]
     let mode = 3;
-    if mode == 0 {
-        return (Decision::Unknown, None);
-    }
-    let Some(cut) = SupplyCut::for_problem(problem) else {
-        return (Decision::Unknown, None);
-    };
-    let span = SearchStageSpan::begin(ExecutorSearchStage::WasmCandidateGroundedCut);
-    let (decision, inventory) = decide(catalog, candidate, cut, mode == 2, 128);
-    span.finish(u64::from(decision == Decision::Impossible));
-    (decision, if mode >= 3 { inventory } else { None })
+    mode
 }
 
+pub(super) fn screen_rows(
+    catalog: &GeometryCatalog,
+    rows: &[u32],
+    cut: SupplyCut,
+    complete: bool,
+) -> (Decision, Option<Inventory>) {
+    let span = SearchStageSpan::begin(ExecutorSearchStage::WasmCandidateGroundedCut);
+    let (decision, inventory) = decide_rows(catalog, rows, cut, complete, 128);
+    span.finish(u64::from(decision == Decision::Impossible));
+    (decision, inventory)
+}
+
+#[cfg(test)]
 pub(super) fn decide(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
@@ -152,7 +167,16 @@ pub(super) fn decide(
     complete: bool,
     budget: usize,
 ) -> (Decision, Option<Inventory>) {
-    let rows = candidate.row_ids();
+    decide_rows(catalog, candidate.row_ids(), cut, complete, budget)
+}
+
+fn decide_rows(
+    catalog: &GeometryCatalog,
+    rows: &[u32],
+    cut: SupplyCut,
+    complete: bool,
+    budget: usize,
+) -> (Decision, Option<Inventory>) {
     if catalog.width() != 10 || catalog.height() > 6 || rows.len() > 15 || rows.len() <= cut.depth {
         return (Decision::Unknown, None);
     }
@@ -179,10 +203,9 @@ pub(super) fn decide(
         let kind = piece_index(row.piece);
         totals[kind] += 1;
         prefix.inventory.kinds[kind] |= 1 << index;
-        let (occupied, gaps) = catalog.deletion_edges(id);
+        let (_, gaps) = catalog.deletion_edges(id);
         prefix.operations[index] = Operation {
             cells: row.cells,
-            rows: occupied as u16,
             gaps: gaps as u16,
             kind,
         };
@@ -192,6 +215,20 @@ pub(super) fn decide(
     };
     prefix.inventory.supply = counts;
     (prefix.visit(0, initial, 0, 0, 0), Some(prefix.inventory))
+}
+
+// The prefix already owns the union in original coordinates. Add one
+// independently in the low nine bits of each 10-cell row and test for
+// a carry into an occupied tenth bit. The six isolated high bits at
+// positions 9 + 10*y move to 54 + y by shifts 45 - 9*y. Other products
+// fall outside this six-bit window and no pair lands on the same bit.
+#[inline]
+pub(super) fn full_rows_10(board: u64) -> u16 {
+    const STARTS: u64 = 1 | (1 << 10) | (1 << 20) | (1 << 30) | (1 << 40) | (1 << 50);
+    const ENDS: u64 = STARTS << 9;
+    const PACK: u64 = 1 | (1 << 9) | (1 << 18) | (1 << 27) | (1 << 36) | (1 << 45);
+    let full = ((board & !ENDS) + STARTS) & board & ENDS;
+    ((full.wrapping_mul(PACK) >> 54) & 63) as u16
 }
 
 /// Support in original coordinates. Pass the support directly below each
@@ -246,15 +283,7 @@ impl Prefix {
             let child = used | bit;
             let unavailable = self.inventory.blocked_after(child, op.kind, blocked);
             let next = board | op.cells;
-            let mut lines = deleted;
-            let mut touched = op.rows;
-            while touched != 0 {
-                let row = touched.trailing_zeros();
-                touched &= touched - 1;
-                if (next >> (row * 10)) & FLOOR == FLOOR {
-                    lines |= 1 << row;
-                }
-            }
+            let lines = full_rows_10(next);
             let result = self.visit(child, next, lines, unavailable, depth + 1);
             if result != Decision::Impossible {
                 return result;

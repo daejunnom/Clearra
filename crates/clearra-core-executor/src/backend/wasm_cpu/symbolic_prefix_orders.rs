@@ -15,7 +15,6 @@ mod source_pruning;
 #[cfg(feature = "placement-dependency-pc")]
 #[path = "symbolic_prefix_sparse.rs"]
 mod sparse;
-pub(super) use source_pruning::SourcePrefixConstraint;
 #[cfg(all(
     test,
     feature = "local-search-ab",
@@ -24,7 +23,8 @@ pub(super) use source_pruning::SourcePrefixConstraint;
     target_pointer_width = "64",
     not(target_family = "wasm")
 ))]
-pub(super) use sparse::full_rows_10;
+pub(super) use super::grounded_cut::full_rows_10;
+pub(super) use source_pruning::SourcePrefixConstraint;
 
 use super::{
     catalog::{GeometryCatalog, InstantiatedRealization},

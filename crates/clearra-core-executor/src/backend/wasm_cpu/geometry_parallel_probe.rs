@@ -152,7 +152,7 @@ fn parallel_completed_subtree_probe() {
             "case":source, "scope":"sealed-descendants", "expanded":budget,
             "workers":count("workers_used"), "active":count("parallel_active_workers"),
             "checks":count("physical_prefix_dependency_checks"),"negative":count("physical_prefix_negative_prefixes"),
-            "raw":raw, "emitted":emitted,"ground":count("physical_prefix_first_clear_checks"),
+            "raw":raw, "emitted":emitted,"rejected_before_emission":items("wasm.parallel.leaf_rejected"),"ground":count("physical_prefix_first_clear_checks"),
             "catalog":count("geometry_skeleton_count"), "cts1":normalized_hash, "solutions":solutions, "covered":covered, "build_nodes":count("total_build_order_nodes"),
             "solution_sha":format!("{:x}",ids.finalize()), "union_sha":format!("{:x}",union.finalize()),
             "setup_ms":setup.as_secs_f64()*1e3,"compile_seal_ms":(prepared-setup).as_secs_f64()*1e3,

@@ -1039,8 +1039,10 @@ fn physical_pc_prefix_mode(
     {
         return PhysicalPrefixMode::Disabled;
     }
-    // Both predicates prove physical impossibility before supply/Hold, kick,
-    // or scoring tests. They never stand in for a successful build witness.
+    // Prefix predicates prove physical impossibility without supply or
+    // kicks. In SkipSubtrees a parallel worker may additionally screen a
+    // complete leaf against its supply before emitting it. Both kinds of
+    // skips advance the original ordinal and neither proves success.
     // Keep the raw leaf stream whenever the public result promises its digest.
     if problem.retains_candidate_digest() {
         PhysicalPrefixMode::MarkCandidates
