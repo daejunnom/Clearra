@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+
+#[cfg(feature = "placement-dependency-pc")]
+use std::sync::Arc;
 
 #[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
 use clearra_core_domain::piece::piece_kind::PieceKind;
@@ -88,7 +91,10 @@ pub(super) struct PieceOrderLanguageCache {
     graph_classes: Vec<u32>,
     edge_scratch: Vec<CanonicalPieceEdge>,
     interning_disabled: bool,
-    coverage: HashMap<CoverageCacheKey, Arc<[u64]>>,
+    // Only this owner reads the local words. A hit borrows them just long
+    // enough to expand their original ordinals into an independent result.
+    coverage: HashMap<CoverageCacheKey, Box<[u64]>>,
+    coverage_payload_bytes: usize,
     seen_once: HashMap<CoverageCacheKey, ()>,
     coverage_hits: usize,
     coverage_misses: usize,
@@ -112,8 +118,8 @@ pub(super) struct PieceOrderLanguageCache {
     prefix_frontier_compilations: usize,
 }
 
-pub(super) enum CoverageCacheLookup {
-    Hit(Arc<[u64]>),
+pub(super) enum CoverageCacheLookup<'a> {
+    Hit(&'a [u64]),
     Miss { admit_after_compute: bool },
 }
 
@@ -1040,14 +1046,14 @@ impl PieceOrderLanguageCache {
         &mut self,
         language_id: u32,
         pattern_index_id: u32,
-    ) -> Result<CoverageCacheLookup, WasmExactSearchError> {
+    ) -> Result<CoverageCacheLookup<'_>, WasmExactSearchError> {
         let key = CoverageCacheKey {
             language_id,
             pattern_index_id,
         };
         if let Some(words) = self.coverage.get(&key) {
             self.coverage_hits = self.coverage_hits.saturating_add(1);
-            return Ok(CoverageCacheLookup::Hit(Arc::clone(words)));
+            return Ok(CoverageCacheLookup::Hit(words));
         }
         self.coverage_misses = self.coverage_misses.saturating_add(1);
         let admit_after_compute = self.seen_once.remove(&key).is_some();
@@ -1082,7 +1088,10 @@ impl PieceOrderLanguageCache {
             WasmExactSearchError::InvalidProblem("wasm_piece_language_coverage_words_unavailable")
         })?;
         words.extend_from_slice(local_words);
-        self.coverage.insert(key, words.into());
+        let previous = self.coverage.insert(key, words.into_boxed_slice());
+        let previous_bytes = previous.as_deref().map_or(0, core::mem::size_of_val);
+        self.coverage_payload_bytes =
+            self.coverage_payload_bytes - previous_bytes + core::mem::size_of_val(local_words);
         Ok(())
     }
 
@@ -1142,6 +1151,7 @@ impl PieceOrderLanguageCache {
     }
 
     pub fn clear_coverage_caches(&mut self) {
+        self.coverage_payload_bytes = 0;
         self.coverage.clear();
         self.seen_once.clear();
     }
@@ -1154,13 +1164,9 @@ impl PieceOrderLanguageCache {
             + self.graph_classes.capacity() * core::mem::size_of::<u32>()
             + self.edge_scratch.capacity() * core::mem::size_of::<CanonicalPieceEdge>()
             + self.coverage.capacity()
-                * (core::mem::size_of::<CoverageCacheKey>() + core::mem::size_of::<Arc<[u64]>>())
+                * (core::mem::size_of::<CoverageCacheKey>() + core::mem::size_of::<Box<[u64]>>())
             + self.seen_once.capacity() * core::mem::size_of::<CoverageCacheKey>()
-            + self
-                .coverage
-                .values()
-                .map(|words| words.len() * core::mem::size_of::<u64>())
-                .sum::<usize>();
+            + self.coverage_payload_bytes;
         // The zero-sized identity has only the two Arc reference counters.
         // Bound membership consumers borrow this allocation; count it once
         // with the live arena, not once for every cloned Arc handle.
@@ -1183,7 +1189,7 @@ impl PieceOrderLanguageCache {
             + self.edges.len() * core::mem::size_of::<CanonicalPieceEdge>()
             + self.piece_range_ends.len() * core::mem::size_of::<[u8; 7]>()
             + self.coverage.len()
-                * (core::mem::size_of::<CoverageCacheKey>() + core::mem::size_of::<Arc<[u64]>>())
+                * (core::mem::size_of::<CoverageCacheKey>() + core::mem::size_of::<Box<[u64]>>())
             + self.seen_once.len() * core::mem::size_of::<CoverageCacheKey>()
     }
 
@@ -1198,8 +1204,7 @@ impl PieceOrderLanguageCache {
         self.bucket_heads.fill(EMPTY_REFERENCE);
         self.graph_classes.fill(EMPTY_REFERENCE);
         self.edge_scratch.clear();
-        self.coverage.clear();
-        self.seen_once.clear();
+        self.clear_coverage_caches();
         self.interning_disabled = false;
     }
 

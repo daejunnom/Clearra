@@ -202,14 +202,6 @@ impl StandardBagProductMemo {
         }
     }
 
-    #[inline]
-    pub fn contains_key(&self, key: &StandardBagProductMemoKey) -> bool {
-        match &self.storage {
-            ProductMemoStorage::Flat(memo) => memo.contains_key(&key.packed()),
-            ProductMemoStorage::StateMajor(_) => self.get(key).is_some(),
-        }
-    }
-
     /// A cache admission failure is never a solver failure or a negative proof.
     /// Callers retain the computed exact root and merely forgo this cache entry.
     #[inline]

@@ -30,15 +30,22 @@ impl PcMinimumCoverSourceIdentities {
             return Err("pc minimals deferred source identity evidence count mismatch");
         }
         if problem.visible_height() <= 6 {
-            if result.normalized_solution_identities().len() != keys.len()
+            if result.normalized_identity_count() != keys.len()
                 || result.solution_coverages().len() != keys.len()
             {
                 return Err("pc minimals deferred source identity evidence count mismatch");
             }
+            // Fill the dictionary we must keep directly. Requesting the
+            // compatibility slice here would also expand it in the producer.
+            let mut identities = Vec::new();
+            identities
+                .try_reserve_exact(keys.len())
+                .map_err(|_| "pc minimals source identity allocation failed")?;
+            result.for_each_normalized_identity(0, keys.len(), |id| identities.push(id))?;
             for (((key, row), identity), coverage) in keys
                 .iter()
                 .zip(rows)
-                .zip(result.normalized_solution_identities())
+                .zip(&identities)
                 .zip(result.solution_coverages())
             {
                 let parsed = NormalizedTilingSolutionKey::parse_canonical(key)
@@ -52,12 +59,10 @@ impl PcMinimumCoverSourceIdentities {
                     );
                 }
             }
-            return Ok(Self::Compact(
-                result.normalized_solution_identities().to_vec(),
-            ));
+            return Ok(Self::Compact(identities));
         }
         if !(7..=24).contains(&problem.visible_height())
-            || !result.normalized_solution_identities().is_empty()
+            || result.normalized_identity_count() != 0
             || !result.solution_coverages().is_empty()
             || producer.rows().len() != keys.len()
             || !producer.matches_extended_minimum_source_keys(keys)

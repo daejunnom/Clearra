@@ -111,9 +111,9 @@ pub struct WebCommandRequest {
 }
 
 impl WebCommandRequest {
-    pub fn pc(lines: u8, backend: RequestedSearchBackend) -> Self {
+    fn for_command(kind: &str, lines: u8, backend: RequestedSearchBackend) -> Self {
         Self {
-            command_kind: "pc".to_owned(),
+            command_kind: kind.to_owned(),
             lines,
             backend,
             rule: srs_plus(),
@@ -183,144 +183,76 @@ impl WebCommandRequest {
             virtual_files: Vec::new(),
         }
     }
-}
-impl WebCommandRequest {
+
+    pub fn pc(lines: u8, backend: RequestedSearchBackend) -> Self {
+        Self::for_command("pc", lines, backend)
+    }
+
     pub fn verify(scope: Option<String>) -> Self {
         Self {
-            command_kind: "verify".to_owned(),
-            lines: 0,
-            backend: RequestedSearchBackend::Cpu,
-            rule: srs_plus(),
-            gpu_device: GpuDeviceSelection::Auto,
-            allow_backend_fallback: false,
-            queue: None,
-            patterns: None,
-            hold_enabled: true,
-            supply_window_size: None,
-            count_policy: PcCountPolicy::CountUnique,
-            objective: ObjectivePolicy::unique(),
-            pc_result_projection: PcResultProjection::Standard,
-            pc_minimum_pins: Vec::new(),
-            pc_pinned_drawings: Vec::new(),
-            pc_expected_source_set_hash: None,
-            pc_failed_queue_origin: None,
-            product_capability_contract: None,
-            queue_observation_policy: QueueObservationPolicy::default(),
-            scenario: None,
-            build_probability: None,
-            build_v2: None,
-            setup_score: None,
-            forward_search: None,
-            boundary_recovery: None,
-            recovery_build: None,
-            boundary_recovery_pattern: None,
-            spin_structure: None,
-            spin_structure_product_mode: SpinStructureProductMode::Search,
-            percent_query: None,
-            percent_failed_pattern_limit: 100,
-            setup_remaining: None,
-            setup_queue_based_source: None,
-            setup_next_cycle_remaining_pieces: None,
-            setup_allow_post_cycle_borrow: false,
-            setup_candidate_priority: SetupCandidatePriority::default(),
-            setup_length_preference: SetupLengthPreference::default(),
-            setup_max_pieces: 9,
-            setup_search_mode: SetupSearchMode::default(),
-            setup_path_detail: None,
-            max_patterns: None,
-            max_nodes: None,
-            max_frontier_states: None,
-            max_candidates: None,
-            max_memory_mib: None,
-            workers: None,
-            automatic_worker_limit: None,
-            worker_hardware_limit: clearra_pc_graph::request::WorkerPolicy::hardware_worker_limit(),
-            runtime_webgpu_available: true,
-            candidate_digest_requested: true,
-            use_all_logical_processors: false,
-            cpu_warmup: false,
-            gpu_warmup: false,
-            tablebase_requested: false,
-            precompute_build_dependencies: false,
-            exact_legal_board_enabled: true,
-            conditioned_reachability_enabled: true,
-            solution_probabilities: false,
             verify_scope: scope,
-            continue_token: None,
-            operation_sequence: None,
-            sequence_dependencies: None,
-            parity: None,
-            fumen: None,
-            render: None,
-            field_document_transform: None,
-            request_structural_profiles: RequestStructuralProfiles::STANDARD,
-            virtual_files: Vec::new(),
+            ..Self::for_command("verify", 0, RequestedSearchBackend::Cpu)
         }
     }
-}
-impl WebCommandRequest {
+
     pub(crate) fn continue_search(token: String) -> Self {
-        let mut request = Self::verify(None);
-        request.command_kind = "continue".to_owned();
+        let mut request = Self::for_command("continue", 0, RequestedSearchBackend::Cpu);
         request.continue_token = Some(token);
         request
     }
 
     pub fn operation_sequence(problem: OperationDocumentProblem) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "utility-sequence".to_owned();
+        let mut request = Self::for_command("utility-sequence", 0, RequestedSearchBackend::Cpu);
         request.hold_enabled = false;
         request.operation_sequence = Some(problem);
         request
     }
 
     pub fn sequence_dependencies(problem: OperationDocumentProblem) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "utility-sequence-dependencies".to_owned();
+        let mut request = Self::for_command(
+            "utility-sequence-dependencies",
+            0,
+            RequestedSearchBackend::Cpu,
+        );
         request.hold_enabled = false;
         request.sequence_dependencies = Some(problem);
         request
     }
 
     pub fn parity(command: ParityAppCommand) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "utility-parity".to_owned();
+        let mut request = Self::for_command("utility-parity", 0, RequestedSearchBackend::Cpu);
         request.hold_enabled = false;
         request.parity = Some(command);
         request
     }
 
     pub fn fumen(command: FumenAppCommand) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "utility-fumen".to_owned();
+        let mut request = Self::for_command("utility-fumen", 0, RequestedSearchBackend::Cpu);
         request.hold_enabled = false;
         request.fumen = Some(command);
         request
     }
 
     pub fn render(command: RenderAppCommand) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "utility-render".to_owned();
+        let mut request = Self::for_command("utility-render", 0, RequestedSearchBackend::Cpu);
         request.hold_enabled = false;
         request.render = Some(command);
         request
     }
 
     pub fn field_document_transform(command: FieldDocumentTransformAppCommand) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = match command.transform() {
+        let kind = match command.transform() {
             FieldDocumentTransformKind::ToGray => "utility-to-gray",
             FieldDocumentTransformKind::Mirror => "utility-mirror",
-        }
-        .to_owned();
+        };
+        let mut request = Self::for_command(kind, 0, RequestedSearchBackend::Cpu);
         request.hold_enabled = false;
         request.field_document_transform = Some(command);
         request
     }
 
     pub fn percent(query: PcScenarioQuery, failed_pattern_limit: usize) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "percent".to_owned();
+        let mut request = Self::for_command("percent", 0, RequestedSearchBackend::Cpu);
         request.allow_backend_fallback = false;
         request.percent_query = Some(query);
         request.percent_failed_pattern_limit = failed_pattern_limit;
@@ -334,8 +266,7 @@ impl WebCommandRequest {
     }
 
     pub fn setup(remaining: Vec<PieceKind>, allow_post_cycle_borrow: bool) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "setup".to_owned();
+        let mut request = Self::for_command("setup", 0, RequestedSearchBackend::Cpu);
         request.allow_backend_fallback = false;
         request.setup_remaining = Some(remaining);
         request.setup_allow_post_cycle_borrow = allow_post_cycle_borrow;
@@ -386,8 +317,7 @@ impl WebCommandRequest {
 }
 impl WebCommandRequest {
     pub fn build_probability(input: WebBuildProbabilityInput) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "build-probability".to_owned();
+        let mut request = Self::for_command("build-probability", 0, RequestedSearchBackend::Cpu);
         request.scenario = None;
         request.build_probability = Some(input);
         request.allow_backend_fallback = false;
@@ -395,8 +325,7 @@ impl WebCommandRequest {
     }
 
     pub fn build_v2(input: WebBuildV2Input) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "build-v2".to_owned();
+        let mut request = Self::for_command("build-v2", 0, RequestedSearchBackend::Cpu);
         request.scenario = None;
         request.build_probability = None;
         request.build_v2 = Some(input);
@@ -406,8 +335,7 @@ impl WebCommandRequest {
     }
 
     pub fn setup_score(input: WebSetupScoreInput) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "setup-score".to_owned();
+        let mut request = Self::for_command("setup-score", 0, RequestedSearchBackend::Cpu);
         request.scenario = None;
         request.hold_enabled = input.setup_hold_enabled();
         request.setup_score = Some(input);
@@ -425,16 +353,22 @@ impl WebCommandRequest {
 }
 impl WebCommandRequest {
     pub fn recovery_build(query: clearra_forward_search::RecoveryBuildQuery) -> Self {
-        let mut request = Self::pc(query.fields.height, RequestedSearchBackend::Cpu);
-        request.command_kind = "recovery-build".to_owned();
+        let mut request = Self::for_command(
+            "recovery-build",
+            query.fields.height,
+            RequestedSearchBackend::Cpu,
+        );
         request.allow_backend_fallback = false;
         request.recovery_build = Some(query);
         request
     }
 
     pub fn boundary_recovery(query: BoundaryRecoveryQuery) -> Self {
-        let mut request = Self::pc(query.height, RequestedSearchBackend::Cpu);
-        request.command_kind = "boundary-recovery".to_owned();
+        let mut request = Self::for_command(
+            "boundary-recovery",
+            query.height,
+            RequestedSearchBackend::Cpu,
+        );
         request.allow_backend_fallback = false;
         request.boundary_recovery = Some(query);
         request
@@ -453,8 +387,7 @@ impl WebCommandRequest {
     }
 
     pub fn forward(command_kind: &str, query: ForwardSearchQuery) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = command_kind.to_owned();
+        let mut request = Self::for_command(command_kind, 0, RequestedSearchBackend::Cpu);
         request.allow_backend_fallback = false;
         request.forward_search = Some(query);
         request
@@ -462,8 +395,7 @@ impl WebCommandRequest {
 }
 impl WebCommandRequest {
     pub fn spin_structure(query: SpinStructureQuery) -> Self {
-        let mut request = Self::pc(0, RequestedSearchBackend::Cpu);
-        request.command_kind = "spin-structure".to_owned();
+        let mut request = Self::for_command("spin-structure", 0, RequestedSearchBackend::Cpu);
         request.allow_backend_fallback = false;
         request.spin_structure = Some(query);
         request

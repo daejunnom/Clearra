@@ -24,10 +24,7 @@ pub(super) fn rules_error(code: AppErrorCode, message: impl Into<String>) -> App
     AppResponse::failed(AppStatus::ExecutionFailed, AppError::new(code, message))
 }
 
-pub(super) fn capability_fields(
-    prefix: &str,
-    capability: KickProfileCapability,
-) -> Vec<(String, String)> {
+pub fn capability_fields(prefix: &str, capability: KickProfileCapability) -> Vec<(String, String)> {
     let mut fields = vec![
         (
             format!("{prefix}supports_180"),
@@ -56,7 +53,7 @@ pub(super) fn capability_fields(
     fields
 }
 
-pub(super) fn builtin_kick_profile(profile_id: &str) -> Option<KickTableProfile> {
+pub fn builtin_kick_profile(profile_id: &str) -> Option<KickTableProfile> {
     match KickTableProfileId::parse(profile_id)? {
         KickTableProfileId::Srs90 => Some(SrsKicks::profile()),
         KickTableProfileId::SrsPlus => Some(SrsKicks::srs_plus_profile()),

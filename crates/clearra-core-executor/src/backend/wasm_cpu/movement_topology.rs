@@ -4,18 +4,14 @@
 //! numbering, sky entry, translations and ordered kicks have one compiler;
 //! changing the board representation cannot select different movement rules.
 
-use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
-use clearra_rules::kicks::{normalized_kick_delta, KickTableProfile, KickTransition};
+use clearra_core_domain::piece::rotation::RotationState;
+use clearra_rules::kicks::movement::compile_rotation_ranges;
+pub(super) use clearra_rules::kicks::movement::{
+    normalized_kick_deltas, source_ceiling, state_from_index, state_index, State,
+};
 
 pub(super) const INVALID_STATE_INDEX: u16 = u16::MAX;
 pub(super) const INVALID_STATE_MASK: u64 = u64::MAX;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct State {
-    pub rotation: RotationState,
-    pub x: i8,
-    pub y: i8,
-}
 
 /// Four rotation planes share one anchor numbering. Compact results lend one
 /// word per plane; full-height results lend four, without enlarging compact
@@ -93,93 +89,6 @@ impl PoseValidity<'_> {
     }
 }
 
-pub(super) fn state_index(width: u8, ceiling: i8, state: State) -> Option<usize> {
-    if state.x < 0 || state.x >= width as i8 || state.y < 0 || state.y > ceiling {
-        return None;
-    }
-    Some(
-        (state.rotation.quarter_turns() as usize * (ceiling as usize + 1) + state.y as usize)
-            * width as usize
-            + state.x as usize,
-    )
-}
-
-pub(super) fn state_from_index(width: u8, ceiling: i8, index: usize) -> State {
-    let rotation_stride = (ceiling as usize + 1) * width as usize;
-    let rotation = RotationState::from_quarter_turns((index / rotation_stride) as u8)
-        .expect("compiled reachability rotation is valid");
-    let remainder = index % rotation_stride;
-    State {
-        rotation,
-        x: (remainder % width as usize) as i8,
-        y: (remainder / width as usize) as i8,
-    }
-}
-
-pub(super) fn rotation_transition_index(from: RotationState, transition_slot: usize) -> usize {
-    from.quarter_turns() as usize * 3 + transition_slot
-}
-
-pub(super) fn normalized_kick_deltas(
-    piece: PieceKind,
-    allow_180: bool,
-    profile: &KickTableProfile,
-) -> [Vec<(i8, i8)>; 12] {
-    let mut deltas: [Vec<(i8, i8)>; 12] = std::array::from_fn(|_| Vec::new());
-    for from in RotationState::ALL {
-        for (slot, to) in [
-            from.clockwise(),
-            from.counter_clockwise(),
-            from.rotated_180(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if slot == 2 && !allow_180 {
-                continue;
-            }
-            if let Some(sequence) = profile.sequence_for(KickTransition::new(piece, from, to)) {
-                deltas[rotation_transition_index(from, slot)].extend(
-                    sequence.offsets().iter().map(|offset| {
-                        normalized_kick_delta(piece, from, to, offset.dx(), offset.dy())
-                    }),
-                );
-            }
-        }
-    }
-    deltas
-}
-
-pub(super) fn source_ceiling(
-    height: u8,
-    piece: PieceKind,
-    allow_180: bool,
-    profile: &KickTableProfile,
-) -> i8 {
-    let maximum_downward = profile
-        .entries()
-        .iter()
-        .filter(|entry| entry.transition().piece() == piece)
-        .filter(|entry| allow_180 || !entry.transition().is_180())
-        .flat_map(|entry| {
-            entry.sequence().offsets().iter().map(move |offset| {
-                normalized_kick_delta(
-                    piece,
-                    entry.transition().from(),
-                    entry.transition().to(),
-                    offset.dx(),
-                    offset.dy(),
-                )
-                .1
-            })
-        })
-        .filter(|dy| *dy < 0)
-        .map(|dy| -dy)
-        .max()
-        .unwrap_or(0);
-    height.saturating_add(maximum_downward as u8) as i8
-}
-
 pub(super) fn compile_translations(
     width: u8,
     height: u8,
@@ -228,42 +137,19 @@ pub(super) fn compile_rotations(
     valid: PoseValidity<'_>,
     kick_deltas: &[&[(i8, i8)]; 12],
 ) -> (Vec<u32>, Vec<u16>, Vec<u8>) {
-    let mut offsets = Vec::with_capacity(valid.len() * 3 + 1);
     let mut targets = Vec::new();
     let mut kick_indices = Vec::new();
-    offsets.push(0);
-    for source in 0..valid.len() {
-        let state = state_from_index(width, ceiling, source);
-        for (slot, to) in [
-            state.rotation.clockwise(),
-            state.rotation.counter_clockwise(),
-            state.rotation.rotated_180(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let transition = rotation_transition_index(state.rotation, slot);
-            for (kick_index, &(dx, dy)) in kick_deltas[transition].iter().enumerate() {
-                let candidate = State {
-                    rotation: to,
-                    x: state.x + dx,
-                    y: state.y + dy,
-                };
-                let Some(target) =
-                    state_index(width, ceiling, candidate).filter(|&index| valid.contains(index))
-                else {
-                    continue;
-                };
-                if let Ok(target) = u16::try_from(target) {
-                    targets.push(target);
-                    // Keep the original ordered-table index even when an
-                    // earlier offset points outside the valid pose domain.
-                    kick_indices.push(u8::try_from(kick_index).unwrap_or(u8::MAX));
-                }
-            }
-            offsets.push(targets.len() as u32);
-        }
-    }
+    let offsets = compile_rotation_ranges(
+        width,
+        ceiling,
+        valid.len(),
+        |index| valid.contains(index),
+        kick_deltas,
+        |_, target, rank| {
+            targets.push(target);
+            kick_indices.push(rank);
+        },
+    );
     (offsets, targets, kick_indices)
 }
 

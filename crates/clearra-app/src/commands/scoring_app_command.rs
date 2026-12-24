@@ -184,7 +184,8 @@ fn export_scoring(profile_id: Option<&str>) -> AppResponse {
     ])
 }
 
-fn profile_fields(profile: &ScoreProfile, indexed: Option<usize>) -> Vec<(String, String)> {
+/// Ordered scoring metadata for App responses and the native CLI.
+pub fn profile_fields(profile: &ScoreProfile, indexed: Option<usize>) -> Vec<(String, String)> {
     let prefix = indexed
         .map(|index| format!("profile_{index}_"))
         .unwrap_or_default();

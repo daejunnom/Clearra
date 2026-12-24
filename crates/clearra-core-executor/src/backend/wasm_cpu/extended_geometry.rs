@@ -29,15 +29,14 @@ use super::{
         ExtendedDomainWorkspace,
     },
     extended_inverse_catalog::ExtendedInverseCatalog,
-    geometry_family::{FamilyNodeKind, GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID},
+    geometry_family::{
+        FamilyNodeKind, FamilyUnion, GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID,
+    },
     piece_index, WasmExactSearchError,
 };
 
 const MAX_EXTENDED_PIECES: usize = 60;
 const NO_ROW: u32 = u32::MAX;
-// A family node uses u32 identities, so 32 binary-carry levels can combine
-// every representable branch while keeping the hot DFS frame smaller.
-const UNION_LEVEL_COUNT: usize = 32;
 
 pub(super) struct ExtendedGeometryCandidate {
     rows: [u32; MAX_EXTENDED_PIECES],
@@ -111,7 +110,7 @@ struct CompileFrame {
     entered: bool,
     chosen_row: u32,
     domain: ExtendedDomainPropagation,
-    union_levels: [u32; UNION_LEVEL_COUNT],
+    union_levels: FamilyUnion,
 }
 
 impl CompileFrame {
@@ -133,7 +132,7 @@ impl CompileFrame {
             entered: false,
             chosen_row,
             domain: ExtendedDomainPropagation::empty(),
-            union_levels: [FAMILY_INVALID; UNION_LEVEL_COUNT],
+            union_levels: FamilyUnion::EMPTY,
         }
     }
 }
@@ -457,34 +456,16 @@ impl ExtendedFamilyCompiler {
         self.residual_memo.insert(key, family);
     }
 
-    fn add_branch_to_parent(&mut self, mut branch: u32) -> bool {
-        let Some(parent_index) = self.stack.len().checked_sub(1) else {
-            return false;
-        };
-        for level in 0..UNION_LEVEL_COUNT {
-            let existing = self.stack[parent_index].union_levels[level];
-            if existing == FAMILY_INVALID {
-                self.stack[parent_index].union_levels[level] = branch;
-                return true;
-            }
-            self.stack[parent_index].union_levels[level] = FAMILY_INVALID;
-            let Some(union) = self.family.union(existing, branch) else {
-                return false;
-            };
-            branch = union;
-        }
-        false
+    fn add_branch_to_parent(&mut self, branch: u32) -> bool {
+        self.stack
+            .last_mut()
+            .is_some_and(|parent| parent.union_levels.push(&mut self.family, branch))
     }
 
     fn finalize_union(&mut self, frame_index: usize) -> Option<u32> {
-        let mut result = FAMILY_INVALID;
-        for level in (0..UNION_LEVEL_COUNT).rev() {
-            let branch = self.stack[frame_index].union_levels[level];
-            if branch != FAMILY_INVALID {
-                result = self.family.union(result, branch)?;
-            }
-        }
-        Some(result)
+        self.stack[frame_index]
+            .union_levels
+            .finish(&mut self.family)
     }
 
     fn completed_target(&self) -> Option<&GeometryTarget> {
@@ -745,6 +726,120 @@ pub(super) struct ExtendedGeometrySearch {
     dense_static_geometry: bool,
 }
 
+// All exact symbolic bag inventories can refer to the same membership.
+// Compare the borrowed owner, never equal lengths or population counts.
+// Iterate the same selected groups for both admission and construction.
+fn target_memberships(
+    family: &PackingMultisetFamily,
+    pieces: usize,
+) -> impl Iterator<
+    Item = (
+        [u8; 7],
+        &clearra_coverage::pattern::pattern_bitset::PatternBitSet,
+        bool,
+    ),
+> {
+    let mut previous = None;
+    family.groups().iter().filter_map(move |group| {
+        let counts = group.key().counts();
+        if counts.iter().map(|n| usize::from(*n)).sum::<usize>() != pieces {
+            return None;
+        }
+        let membership = group.pattern_bits();
+        let shared = previous
+            .replace(membership)
+            .is_some_and(|p| std::ptr::eq(p, membership));
+        Some((counts, membership, shared))
+    })
+}
+
+fn compile_targets(
+    universe: &MaterializedPatternUniverse,
+    family: &PackingMultisetFamily,
+    required_piece_count: usize,
+    compile_pattern_indexes: bool,
+) -> Result<(Vec<GeometryTarget>, usize), WasmExactSearchError> {
+    let mut targets = Vec::<GeometryTarget>::new();
+    targets.try_reserve_exact(family.len()).map_err(|_| {
+        WasmExactSearchError::InvalidProblem("wasm_extended_geometry_target_storage_unavailable")
+    })?;
+    let mut pattern_index_bytes = 0usize;
+    for (counts, membership, shared) in target_memberships(family, required_piece_count) {
+        let pattern_index = if !compile_pattern_indexes {
+            None
+        } else if shared {
+            targets
+                .last()
+                .and_then(|target| target.pattern_index.clone())
+        } else {
+            let index = Arc::new(
+                PatternPiecePositionIndex::compile_subset_before(
+                    universe,
+                    membership,
+                    universe.pattern_count(),
+                )
+                .map_err(|_| {
+                    WasmExactSearchError::InvalidProblem(
+                        "wasm_extended_pattern_index_compile_failed",
+                    )
+                })?,
+            );
+            pattern_index_bytes = pattern_index_bytes.saturating_add(index.retained_bytes());
+            Some(index)
+        };
+        targets.push(GeometryTarget {
+            counts,
+            pattern_index,
+        });
+    }
+    targets.sort_unstable_by_key(|target| target.counts);
+    if targets
+        .windows(2)
+        .any(|pair| pair[0].counts == pair[1].counts)
+    {
+        return Err(WasmExactSearchError::InvalidProblem(
+            "wasm_extended_geometry_duplicate_multiset_target",
+        ));
+    }
+    Ok((targets, pattern_index_bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn extended_membership_shares_one_index_across_symbolic_bag_inventories() {
+    use clearra_supply::{
+        hold_automaton::{HoldAutomatonState, SupplyProvenanceId},
+        pattern_universe::PatternUniverseMaterializer,
+        piece_source::PieceSourceId,
+    };
+    // Truncate the supply, not the set of target multisets. All 35 groups
+    // borrow the same selection so that one position index suffices.
+    let universe = PatternUniverseMaterializer::standard_7_bag(10, 64, 17).unwrap();
+    let hold = HoldAutomatonState::new(
+        PieceSourceId::new(17),
+        0,
+        None,
+        0,
+        0,
+        SupplyProvenanceId(17),
+    );
+    let family = universe.packing_multiset_family(10, hold, false);
+    let (targets, bytes) = compile_targets(&universe, &family, 10, true).unwrap();
+    assert_eq!(targets.len(), 35);
+    let first = targets[0].pattern_index.as_ref().unwrap();
+    assert_eq!(bytes, first.retained_bytes());
+    assert!(targets
+        .iter()
+        .all(|t| Arc::ptr_eq(t.pattern_index.as_ref().unwrap(), first)));
+    let (without, bytes) = compile_targets(&universe, &family, 10, false).unwrap();
+    assert_eq!(bytes, 0);
+    assert!(without.iter().all(|t| t.pattern_index.is_none()));
+    assert!(compile_targets(&universe, &family, 9, true)
+        .unwrap()
+        .0
+        .is_empty());
+}
+
 impl ExtendedGeometrySearch {
     pub fn new_bounded(
         universe: &MaterializedPatternUniverse,
@@ -799,22 +894,27 @@ impl ExtendedGeometrySearch {
                     .ok_or_else(memory_projection_error)?,
             )
             .ok_or_else(memory_projection_error)?;
-        for group in family.groups().iter().filter(|_| compile_pattern_indexes) {
-            let local = group.shared_pattern_bits().count_ones() as u128;
-            let index_bytes = local
-                .checked_mul(4)
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        local
-                            .div_ceil(64)
-                            .checked_mul(sequence_len as u128)?
-                            .checked_mul(7 * 8)?,
-                    )
-                })
-                .ok_or_else(memory_projection_error)?;
-            future = future
-                .checked_add(index_bytes)
-                .ok_or_else(memory_projection_error)?;
+        if compile_pattern_indexes {
+            for (_, membership, shared) in target_memberships(family, piece_count) {
+                if shared {
+                    continue;
+                }
+                let local = membership.count_ones() as u128;
+                let index_bytes = local
+                    .checked_mul(4)
+                    .and_then(|bytes| {
+                        bytes.checked_add(
+                            local
+                                .div_ceil(64)
+                                .checked_mul(sequence_len as u128)?
+                                .checked_mul(7 * 8)?,
+                        )
+                    })
+                    .ok_or_else(memory_projection_error)?;
+                future = future
+                    .checked_add(index_bytes)
+                    .ok_or_else(memory_projection_error)?;
+            }
         }
         let bucket_count = match piece_count {
             0..=7 => 1_u128 << 14,
@@ -856,56 +956,12 @@ impl ExtendedGeometrySearch {
     ) -> Result<Self, WasmExactSearchError> {
         let required_cells = catalog.required_cells();
         let required_piece_count = required_cells.count_ones() as usize / 4;
-        let mut targets = Vec::new();
-        targets.try_reserve_exact(family.len()).map_err(|_| {
-            WasmExactSearchError::InvalidProblem(
-                "wasm_extended_geometry_target_storage_unavailable",
-            )
-        })?;
-        let mut pattern_index_bytes = 0usize;
-        for group in family.groups() {
-            let counts = group.key().counts();
-            if counts
-                .iter()
-                .map(|count| usize::from(*count))
-                .sum::<usize>()
-                != required_piece_count
-            {
-                continue;
-            }
-            let pattern_index = if compile_pattern_indexes {
-                let membership = group.shared_pattern_bits();
-                let index = Arc::new(
-                    PatternPiecePositionIndex::compile_subset_before(
-                        universe,
-                        membership.as_ref(),
-                        universe.pattern_count(),
-                    )
-                    .map_err(|_| {
-                        WasmExactSearchError::InvalidProblem(
-                            "wasm_extended_pattern_index_compile_failed",
-                        )
-                    })?,
-                );
-                pattern_index_bytes = pattern_index_bytes.saturating_add(index.retained_bytes());
-                Some(index)
-            } else {
-                None
-            };
-            targets.push(GeometryTarget {
-                counts,
-                pattern_index,
-            });
-        }
-        targets.sort_unstable_by_key(|target| target.counts);
-        if targets
-            .windows(2)
-            .any(|pair| pair[0].counts == pair[1].counts)
-        {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_extended_geometry_duplicate_multiset_target",
-            ));
-        }
+        let (targets, pattern_index_bytes) = compile_targets(
+            universe,
+            family,
+            required_piece_count,
+            compile_pattern_indexes,
+        )?;
         let dense_required = catalog
             .dense_geometry()
             .and_then(|dense| dense.encode(required_cells));

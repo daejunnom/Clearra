@@ -460,7 +460,7 @@ where
     })
 }
 
-fn configured_memory_limit_bytes(problem: &CPackingProblem) -> u128 {
+pub(super) fn configured_memory_limit_bytes(problem: &CPackingProblem) -> u128 {
     if problem.budget.has_max_memory_mib == 0 {
         u128::MAX
     } else {
@@ -468,7 +468,7 @@ fn configured_memory_limit_bytes(problem: &CPackingProblem) -> u128 {
     }
 }
 
-fn buildable_resource_error(resource_report: ResourceReport) -> PackingRunnerError {
+pub(super) fn buildable_resource_error(resource_report: ResourceReport) -> PackingRunnerError {
     PackingRunnerError::Native(NativeCoreError::packing_incomplete(
         PACKING_CAPACITY_EXCEEDED,
         resource_report,
@@ -507,7 +507,7 @@ fn buildable_resource_report(
     ResourceReport::admission_failure(availability)
 }
 
-fn buildable_projection_overflow(search_problem: &SearchProblem) -> PackingRunnerError {
+pub(super) fn buildable_projection_overflow(search_problem: &SearchProblem) -> PackingRunnerError {
     buildable_resource_error(buildable_resource_report(
         search_problem,
         ExecutionAvailabilityReason::PatternCountAddressSpaceExceeded,
@@ -515,7 +515,7 @@ fn buildable_projection_overflow(search_problem: &SearchProblem) -> PackingRunne
     ))
 }
 
-fn buildable_memory_exhausted(
+pub(super) fn buildable_memory_exhausted(
     search_problem: &SearchProblem,
     max_memory_bytes: u128,
 ) -> PackingRunnerError {
@@ -526,7 +526,7 @@ fn buildable_memory_exhausted(
     ))
 }
 
-fn enrich_native_memory_error(
+pub(super) fn enrich_native_memory_error(
     search_problem: &SearchProblem,
     error: NativeCoreError,
 ) -> PackingRunnerError {

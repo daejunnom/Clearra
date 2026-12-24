@@ -222,11 +222,6 @@ impl ExactU64MemoMap {
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &u64) -> bool {
-        self.get(key).is_some()
-    }
-
-    #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         match &mut self.storage {
             MemoStorage::Reference(entries) => entries.try_reserve(additional),
@@ -337,8 +332,8 @@ mod tests {
         assert_eq!(compact.capacity(), capacity);
         assert_eq!(compact.len(), 0);
         for key in keys {
-            assert!(!reference.contains_key(&key));
-            assert!(!compact.contains_key(&key));
+            assert!(reference.get(&key).is_none());
+            assert!(compact.get(&key).is_none());
         }
         for key in [0, u64::MAX] {
             assert_eq!(

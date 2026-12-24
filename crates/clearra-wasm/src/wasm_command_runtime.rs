@@ -883,6 +883,165 @@ impl WasmSearchReport {
 }
 
 impl WasmSearchReport {
+    // Both projections share scalar and publication rules. Read the borrowed
+    // fields in reverse so the first producer entry wins, including malformed
+    // values, exactly as it does for CoreExecutionResult::field. Keep owned
+    // data in the caller so finite requests still authorize every allocation.
+    fn core_metrics(result: &CoreExecutionResult) -> Self {
+        let availability = result.execution_report().solution_set_availability();
+        let valid = availability.contract_valid()
+            && availability.materialized_key_count_matches(result.normalized_solution_keys().len())
+            && (result.field("search_output_policy") != Some("tiling-only")
+                || wasm_pc_tiling_publication_contract_is_valid(result));
+        let mut report = Self {
+            workers_used: 1,
+            buildability_verified: true,
+            coverage_calculated: true,
+            probability_calculated: true,
+            solution_count_calculated: valid && availability.solution_count_calculated(),
+            solution_set_materialized: valid && availability.solution_set_materialized(),
+            solution_keys_materialized_count: if valid {
+                availability.solution_keys_materialized_count()
+            } else {
+                0
+            },
+            solution_keys_complete: valid && availability.solution_keys_complete(),
+            solution_page_available: valid && availability.solution_page_available(),
+            ..Self::default()
+        };
+        for (key, value) in result.summary_field_entries().rev() {
+            match key {
+                "unique_solution_count" if report.solution_count_calculated => {
+                    report.unique_solution_count = value.parse().unwrap_or(0)
+                }
+                "build_variant_count" => report.build_variant_count = value.parse().unwrap_or(0),
+                "workers_used" => report.workers_used = value.parse().unwrap_or(1),
+                "cpu_parallel_execution" => {
+                    report.cpu_parallel_execution = value.parse().unwrap_or(false)
+                }
+                "cpu_warmup_requested" => {
+                    report.cpu_warmup_requested = value.parse().unwrap_or(false)
+                }
+                "cpu_warmup_performed" => {
+                    report.cpu_warmup_performed = value.parse().unwrap_or(false)
+                }
+                "projects_unplaced_lookahead" => {
+                    report.projects_unplaced_lookahead = value.parse().unwrap_or(false)
+                }
+                "projects_standard_bag_lookahead" => {
+                    report.projects_standard_bag_lookahead = value.parse().unwrap_or(false)
+                }
+                "source_sequence_length" => {
+                    report.source_sequence_length = value.parse().unwrap_or(0)
+                }
+                "solution_found" => report.solution_found = value.parse().unwrap_or(false),
+                "packing_candidate_count" => {
+                    report.packing_candidate_count = value.parse().unwrap_or(0)
+                }
+                "buildability_verified" => {
+                    report.buildability_verified = value.parse().unwrap_or(true)
+                }
+                "coverage_calculated" => report.coverage_calculated = value.parse().unwrap_or(true),
+                "probability_calculated" => {
+                    report.probability_calculated = value.parse().unwrap_or(true)
+                }
+                "materialized_pattern_count" => {
+                    report.materialized_pattern_count = value.parse().unwrap_or(0)
+                }
+                "covered_pattern_count" => {
+                    report.covered_pattern_count = value.parse().unwrap_or(0)
+                }
+                "probability_complete" => {
+                    report.probability_complete = value.parse().unwrap_or(false)
+                }
+                "count_complete" => report.count_complete = value.parse().unwrap_or(false),
+                "searched_nodes" => report.searched_nodes = value.parse().unwrap_or(0),
+                "geometry_domain_pruned_states" => {
+                    report.geometry_domain_pruned_states = value.parse().unwrap_or(0)
+                }
+                "geometry_hall_pruned_states" => {
+                    report.geometry_hall_pruned_states = value.parse().unwrap_or(0)
+                }
+                "geometry_column_pruned_states" => {
+                    report.geometry_column_pruned_states = value.parse().unwrap_or(0)
+                }
+                "geometry_component_compositions" => {
+                    report.geometry_component_compositions = value.parse().unwrap_or(0)
+                }
+                "resource_peak_frontier_states" => {
+                    report.peak_frontier_states = value.parse().unwrap_or(0)
+                }
+                "resource_peak_cpu_bytes" => report.peak_cpu_bytes = value.parse().unwrap_or(0),
+                "peak_build_order_nodes" => {
+                    report.peak_build_order_nodes = value.parse().unwrap_or(0)
+                }
+                "total_build_order_nodes" => {
+                    report.total_build_order_nodes = value.parse().unwrap_or(0)
+                }
+                "coverage_product_words" => {
+                    report.coverage_product_words = value.parse().unwrap_or(0)
+                }
+                "coverage_product_states" => {
+                    report.coverage_product_states = value.parse().unwrap_or(0)
+                }
+                "coverage_product_edge_checks" => {
+                    report.coverage_product_edge_checks = value.parse().unwrap_or(0)
+                }
+                "piece_language_coverage_cache_hits" => {
+                    report.piece_language_coverage_cache_hits = value.parse().unwrap_or(0)
+                }
+                "piece_language_coverage_cache_misses" => {
+                    report.piece_language_coverage_cache_misses = value.parse().unwrap_or(0)
+                }
+                "standard_bag_symbolic_cache_hits" => {
+                    report.standard_bag_symbolic_cache_hits = value.parse().unwrap_or(0)
+                }
+                "standard_bag_symbolic_cache_misses" => {
+                    report.standard_bag_symbolic_cache_misses = value.parse().unwrap_or(0)
+                }
+                "peak_reachability_states" => {
+                    report.peak_reachability_states = value.parse().unwrap_or(0)
+                }
+                "total_reachability_states" => {
+                    report.total_reachability_states = value.parse().unwrap_or(0)
+                }
+                "reachability_lock_queries" => {
+                    report.reachability_lock_queries = value.parse().unwrap_or(0)
+                }
+                "reachability_harddrop_queries" => {
+                    report.reachability_harddrop_queries = value.parse().unwrap_or(0)
+                }
+                "reachability_harddrop_hits" => {
+                    report.reachability_harddrop_hits = value.parse().unwrap_or(0)
+                }
+                "reachability_cache_reachable_hits" => {
+                    report.reachability_cache_reachable_hits = value.parse().unwrap_or(0)
+                }
+                "reachability_cache_unreachable_hits" => {
+                    report.reachability_cache_unreachable_hits = value.parse().unwrap_or(0)
+                }
+                "reachability_cache_key_misses" => {
+                    report.reachability_cache_key_misses = value.parse().unwrap_or(0)
+                }
+                "reachability_partial_searches" => {
+                    report.reachability_partial_searches = value.parse().unwrap_or(0)
+                }
+                "reachability_exhaustive_searches" => {
+                    report.reachability_exhaustive_searches = value.parse().unwrap_or(0)
+                }
+                "realization_feasibility_states" => {
+                    report.realization_feasibility_states = value.parse().unwrap_or(0)
+                }
+                "realization_feasibility_rejected_candidates" => {
+                    report.realization_feasibility_rejected_candidates = value.parse().unwrap_or(0)
+                }
+                "resource_truncated" => report.resource_truncated = value.parse().unwrap_or(false),
+                _ => {}
+            }
+        }
+        report
+    }
+
     pub(crate) fn from_response(response: &clearra_app::AppResponse) -> Option<Self> {
         let render_model = response.render_model()?;
         if render_model.kind() == clearra_app::AppResultKind::Sequence {
@@ -1172,60 +1331,25 @@ impl WasmSearchReport {
             }
             None => return None,
         };
-        let solution_availability = result.execution_report().solution_set_availability();
+        let metrics = WasmSearchReport::core_metrics(result);
+        let solution_set_materialized = metrics.solution_set_materialized;
         let finesse_score_exception = result
             .finesse_report()
             .is_some_and(|report| report.mode() == "score");
-        let solution_contract_valid = solution_availability.contract_valid()
-            && solution_availability
-                .materialized_key_count_matches(result.normalized_solution_keys().len())
-            && (result.field("search_output_policy") != Some("tiling-only")
-                || wasm_pc_tiling_publication_contract_is_valid(result));
-        let solution_count_calculated =
-            solution_contract_valid && solution_availability.solution_count_calculated();
-        let solution_set_materialized =
-            solution_contract_valid && solution_availability.solution_set_materialized();
-        let solution_keys_materialized_count = if solution_contract_valid {
-            solution_availability.solution_keys_materialized_count()
-        } else {
-            0
-        };
-        let solution_keys_complete =
-            solution_contract_valid && solution_availability.solution_keys_complete();
-        let solution_page_available =
-            solution_contract_valid && solution_availability.solution_page_available();
-        let unique_solution_count = if solution_count_calculated {
-            result.usize_field("unique_solution_count").unwrap_or(0)
-        } else {
-            0
-        };
         Some(Self {
             backend_selected,
-            workers_used: result.usize_field("workers_used").unwrap_or(1),
-            cpu_parallel_execution: result.bool_field("cpu_parallel_execution").unwrap_or(false),
             cpu_parallel_decision_reason: result
                 .field("cpu_parallel_decision_reason")
                 .unwrap_or("unknown")
                 .to_owned(),
-            cpu_warmup_requested: result.bool_field("cpu_warmup_requested").unwrap_or(false),
-            cpu_warmup_performed: result.bool_field("cpu_warmup_performed").unwrap_or(false),
             supply_window_resolution: result
                 .field("supply_window_resolution")
                 .unwrap_or("unknown")
                 .to_owned(),
-            projects_unplaced_lookahead: result
-                .bool_field("projects_unplaced_lookahead")
-                .unwrap_or(false),
-            projects_standard_bag_lookahead: result
-                .bool_field("projects_standard_bag_lookahead")
-                .unwrap_or(false),
-            source_sequence_length: result.usize_field("source_sequence_length").unwrap_or(0),
             total_possible_pattern_count: result
                 .field("total_possible_pattern_count")
                 .unwrap_or("unknown")
                 .to_owned(),
-            solution_found: result.bool_field("solution_found").unwrap_or(false),
-            packing_candidate_count: result.usize_field("packing_candidate_count").unwrap_or(0),
             geometry_candidate_family_count: result
                 .field("geometry_candidate_family_count")
                 .unwrap_or("overflow-or-incomplete")
@@ -1239,12 +1363,6 @@ impl WasmSearchReport {
             } else {
                 Vec::new()
             },
-            unique_solution_count,
-            solution_count_calculated,
-            solution_set_materialized,
-            solution_keys_materialized_count,
-            solution_keys_complete,
-            solution_page_available,
             normalized_solution_set_hash: result
                 .field("normalized_solution_set_hash")
                 .filter(|_| solution_set_materialized)
@@ -1357,91 +1475,11 @@ impl WasmSearchReport {
                         })
                         .collect(),
                 }),
-            build_variant_count: result
-                .field("build_variant_count")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
             build_variant_count_exact: result
                 .field("build_variant_count_exact")
                 .unwrap_or("false")
                 .to_owned(),
-            buildability_verified: result.bool_field("buildability_verified").unwrap_or(true),
-            coverage_calculated: result.bool_field("coverage_calculated").unwrap_or(true),
-            probability_calculated: result.bool_field("probability_calculated").unwrap_or(true),
-            materialized_pattern_count: result
-                .usize_field("materialized_pattern_count")
-                .unwrap_or(0),
-            covered_pattern_count: result.usize_field("covered_pattern_count").unwrap_or(0),
             coverage_probability: canonical_probability_field(result.field("coverage_probability")),
-            probability_complete: result.bool_field("probability_complete").unwrap_or(false),
-            count_complete: result.bool_field("count_complete").unwrap_or(false),
-            searched_nodes: result.usize_field("searched_nodes").unwrap_or(0),
-            geometry_domain_pruned_states: result
-                .usize_field("geometry_domain_pruned_states")
-                .unwrap_or(0),
-            geometry_hall_pruned_states: result
-                .usize_field("geometry_hall_pruned_states")
-                .unwrap_or(0),
-            geometry_column_pruned_states: result
-                .usize_field("geometry_column_pruned_states")
-                .unwrap_or(0),
-            geometry_component_compositions: result
-                .usize_field("geometry_component_compositions")
-                .unwrap_or(0),
-            peak_frontier_states: result
-                .usize_field("resource_peak_frontier_states")
-                .unwrap_or(0),
-            peak_cpu_bytes: result.usize_field("resource_peak_cpu_bytes").unwrap_or(0),
-            peak_build_order_nodes: result.usize_field("peak_build_order_nodes").unwrap_or(0),
-            total_build_order_nodes: result.usize_field("total_build_order_nodes").unwrap_or(0),
-            coverage_product_words: result.usize_field("coverage_product_words").unwrap_or(0),
-            coverage_product_states: result.usize_field("coverage_product_states").unwrap_or(0),
-            coverage_product_edge_checks: result
-                .usize_field("coverage_product_edge_checks")
-                .unwrap_or(0),
-            piece_language_coverage_cache_hits: result
-                .usize_field("piece_language_coverage_cache_hits")
-                .unwrap_or(0),
-            piece_language_coverage_cache_misses: result
-                .usize_field("piece_language_coverage_cache_misses")
-                .unwrap_or(0),
-            standard_bag_symbolic_cache_hits: result
-                .usize_field("standard_bag_symbolic_cache_hits")
-                .unwrap_or(0),
-            standard_bag_symbolic_cache_misses: result
-                .usize_field("standard_bag_symbolic_cache_misses")
-                .unwrap_or(0),
-            peak_reachability_states: result.usize_field("peak_reachability_states").unwrap_or(0),
-            total_reachability_states: result.usize_field("total_reachability_states").unwrap_or(0),
-            reachability_lock_queries: result.usize_field("reachability_lock_queries").unwrap_or(0),
-            reachability_harddrop_queries: result
-                .usize_field("reachability_harddrop_queries")
-                .unwrap_or(0),
-            reachability_harddrop_hits: result
-                .usize_field("reachability_harddrop_hits")
-                .unwrap_or(0),
-            reachability_cache_reachable_hits: result
-                .usize_field("reachability_cache_reachable_hits")
-                .unwrap_or(0),
-            reachability_cache_unreachable_hits: result
-                .usize_field("reachability_cache_unreachable_hits")
-                .unwrap_or(0),
-            reachability_cache_key_misses: result
-                .usize_field("reachability_cache_key_misses")
-                .unwrap_or(0),
-            reachability_partial_searches: result
-                .usize_field("reachability_partial_searches")
-                .unwrap_or(0),
-            reachability_exhaustive_searches: result
-                .usize_field("reachability_exhaustive_searches")
-                .unwrap_or(0),
-            realization_feasibility_states: result
-                .usize_field("realization_feasibility_states")
-                .unwrap_or(0),
-            realization_feasibility_rejected_candidates: result
-                .usize_field("realization_feasibility_rejected_candidates")
-                .unwrap_or(0),
-            resource_truncated: result.bool_field("resource_truncated").unwrap_or(false),
             resource_truncation_reason: result
                 .field("resource_truncation_reason")
                 .unwrap_or("none")
@@ -1478,13 +1516,6 @@ impl WasmSearchReport {
                 Vec::new()
             },
             summary_fields: result.fail_closed_solution_summary_fields(),
-            forward_search_kind: None,
-            forward_initial_board_mask: None,
-            forward_canonical_selection: None,
-            canonical_forward_outcome: None,
-            maximum_damage: None,
-            maximum_ren: None,
-            forward_outcomes: Vec::new(),
             setup_report: result
                 .setup_finder_report()
                 .map(|report| WasmSetupFinderReport {
@@ -1568,7 +1599,7 @@ impl WasmSearchReport {
                         })
                         .collect(),
                 }),
-            spin_structure_report: None,
+            ..metrics
         })
     }
 }
@@ -3254,31 +3285,8 @@ fn try_build_search_report(
     let backend_selected = result
         .field("backend_selected")
         .ok_or_else(finite_projection_error)?;
-    let solution_availability = result.execution_report().solution_set_availability();
-    let solution_contract_valid = solution_availability.contract_valid()
-        && solution_availability
-            .materialized_key_count_matches(result.normalized_solution_keys().len())
-        && (result.field("search_output_policy") != Some("tiling-only")
-            || wasm_pc_tiling_publication_contract_is_valid(result));
-    let solution_count_calculated =
-        solution_contract_valid && solution_availability.solution_count_calculated();
-    let solution_set_materialized =
-        solution_contract_valid && solution_availability.solution_set_materialized();
-    let solution_keys_materialized_count = if solution_contract_valid {
-        solution_availability.solution_keys_materialized_count()
-    } else {
-        0
-    };
-    let solution_keys_complete =
-        solution_contract_valid && solution_availability.solution_keys_complete();
-    let solution_page_available =
-        solution_contract_valid && solution_availability.solution_page_available();
-    let unique_solution_count = if solution_count_calculated {
-        result.usize_field("unique_solution_count").unwrap_or(0)
-    } else {
-        0
-    };
-
+    let metrics = WasmSearchReport::core_metrics(result);
+    let solution_set_materialized = metrics.solution_set_materialized;
     let packing_candidate_keys = if solution_set_materialized {
         try_owned_string_vec(result.packing_candidate_keys(), ledger)?
     } else {
@@ -3324,37 +3332,24 @@ fn try_build_search_report(
 
     Ok(Some(WasmSearchReport {
         backend_selected: try_owned_string(backend_selected, ledger)?,
-        workers_used: result.usize_field("workers_used").unwrap_or(1),
-        cpu_parallel_execution: result.bool_field("cpu_parallel_execution").unwrap_or(false),
         cpu_parallel_decision_reason: try_owned_string(
             result
                 .field("cpu_parallel_decision_reason")
                 .unwrap_or("unknown"),
             ledger,
         )?,
-        cpu_warmup_requested: result.bool_field("cpu_warmup_requested").unwrap_or(false),
-        cpu_warmup_performed: result.bool_field("cpu_warmup_performed").unwrap_or(false),
         supply_window_resolution: try_owned_string(
             result
                 .field("supply_window_resolution")
                 .unwrap_or("unknown"),
             ledger,
         )?,
-        projects_unplaced_lookahead: result
-            .bool_field("projects_unplaced_lookahead")
-            .unwrap_or(false),
-        projects_standard_bag_lookahead: result
-            .bool_field("projects_standard_bag_lookahead")
-            .unwrap_or(false),
-        source_sequence_length: result.usize_field("source_sequence_length").unwrap_or(0),
         total_possible_pattern_count: try_owned_string(
             result
                 .field("total_possible_pattern_count")
                 .unwrap_or("unknown"),
             ledger,
         )?,
-        solution_found: result.bool_field("solution_found").unwrap_or(false),
-        packing_candidate_count: result.usize_field("packing_candidate_count").unwrap_or(0),
         geometry_candidate_family_count: try_owned_string(
             result
                 .field("geometry_candidate_family_count")
@@ -3368,12 +3363,6 @@ fn try_build_search_report(
             ledger,
         )?,
         packing_candidate_keys,
-        unique_solution_count,
-        solution_count_calculated,
-        solution_set_materialized,
-        solution_keys_materialized_count,
-        solution_keys_complete,
-        solution_page_available,
         normalized_solution_set_hash: try_owned_string(
             result
                 .field("normalized_solution_set_hash")
@@ -3385,94 +3374,14 @@ fn try_build_search_report(
         solution_probabilities,
         solution_average_scores,
         finesse_report: None,
-        build_variant_count: result
-            .field("build_variant_count")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
         build_variant_count_exact: try_owned_string(
             result.field("build_variant_count_exact").unwrap_or("false"),
             ledger,
         )?,
-        buildability_verified: result.bool_field("buildability_verified").unwrap_or(true),
-        coverage_calculated: result.bool_field("coverage_calculated").unwrap_or(true),
-        probability_calculated: result.bool_field("probability_calculated").unwrap_or(true),
-        materialized_pattern_count: result
-            .usize_field("materialized_pattern_count")
-            .unwrap_or(0),
-        covered_pattern_count: result.usize_field("covered_pattern_count").unwrap_or(0),
         coverage_probability: try_canonical_probability(
             result.field("coverage_probability"),
             ledger,
         )?,
-        probability_complete: result.bool_field("probability_complete").unwrap_or(false),
-        count_complete: result.bool_field("count_complete").unwrap_or(false),
-        searched_nodes: result.usize_field("searched_nodes").unwrap_or(0),
-        geometry_domain_pruned_states: result
-            .usize_field("geometry_domain_pruned_states")
-            .unwrap_or(0),
-        geometry_hall_pruned_states: result
-            .usize_field("geometry_hall_pruned_states")
-            .unwrap_or(0),
-        geometry_column_pruned_states: result
-            .usize_field("geometry_column_pruned_states")
-            .unwrap_or(0),
-        geometry_component_compositions: result
-            .usize_field("geometry_component_compositions")
-            .unwrap_or(0),
-        peak_frontier_states: result
-            .usize_field("resource_peak_frontier_states")
-            .unwrap_or(0),
-        peak_cpu_bytes: result.usize_field("resource_peak_cpu_bytes").unwrap_or(0),
-        peak_build_order_nodes: result.usize_field("peak_build_order_nodes").unwrap_or(0),
-        total_build_order_nodes: result.usize_field("total_build_order_nodes").unwrap_or(0),
-        coverage_product_words: result.usize_field("coverage_product_words").unwrap_or(0),
-        coverage_product_states: result.usize_field("coverage_product_states").unwrap_or(0),
-        coverage_product_edge_checks: result
-            .usize_field("coverage_product_edge_checks")
-            .unwrap_or(0),
-        piece_language_coverage_cache_hits: result
-            .usize_field("piece_language_coverage_cache_hits")
-            .unwrap_or(0),
-        piece_language_coverage_cache_misses: result
-            .usize_field("piece_language_coverage_cache_misses")
-            .unwrap_or(0),
-        standard_bag_symbolic_cache_hits: result
-            .usize_field("standard_bag_symbolic_cache_hits")
-            .unwrap_or(0),
-        standard_bag_symbolic_cache_misses: result
-            .usize_field("standard_bag_symbolic_cache_misses")
-            .unwrap_or(0),
-        peak_reachability_states: result.usize_field("peak_reachability_states").unwrap_or(0),
-        total_reachability_states: result.usize_field("total_reachability_states").unwrap_or(0),
-        reachability_lock_queries: result.usize_field("reachability_lock_queries").unwrap_or(0),
-        reachability_harddrop_queries: result
-            .usize_field("reachability_harddrop_queries")
-            .unwrap_or(0),
-        reachability_harddrop_hits: result
-            .usize_field("reachability_harddrop_hits")
-            .unwrap_or(0),
-        reachability_cache_reachable_hits: result
-            .usize_field("reachability_cache_reachable_hits")
-            .unwrap_or(0),
-        reachability_cache_unreachable_hits: result
-            .usize_field("reachability_cache_unreachable_hits")
-            .unwrap_or(0),
-        reachability_cache_key_misses: result
-            .usize_field("reachability_cache_key_misses")
-            .unwrap_or(0),
-        reachability_partial_searches: result
-            .usize_field("reachability_partial_searches")
-            .unwrap_or(0),
-        reachability_exhaustive_searches: result
-            .usize_field("reachability_exhaustive_searches")
-            .unwrap_or(0),
-        realization_feasibility_states: result
-            .usize_field("realization_feasibility_states")
-            .unwrap_or(0),
-        realization_feasibility_rejected_candidates: result
-            .usize_field("realization_feasibility_rejected_candidates")
-            .unwrap_or(0),
-        resource_truncated: result.bool_field("resource_truncated").unwrap_or(false),
         resource_truncation_reason: try_owned_string(
             result.field("resource_truncation_reason").unwrap_or("none"),
             ledger,
@@ -3496,15 +3405,7 @@ fn try_build_search_report(
         },
         representative_path,
         summary_fields,
-        forward_search_kind: None,
-        forward_initial_board_mask: None,
-        forward_canonical_selection: None,
-        canonical_forward_outcome: None,
-        maximum_damage: None,
-        maximum_ren: None,
-        forward_outcomes: Vec::new(),
-        setup_report: None,
-        spin_structure_report: None,
+        ..metrics
     }))
 }
 
@@ -4515,6 +4416,26 @@ mod finite_memory_tests {
         runtime
             .prepare_command_text(FINITE_BUILD_COMMAND)
             .expect("finite Build command prepares")
+    }
+
+    #[test]
+    fn core_metrics_match_first_field_precedence_and_malformed_defaults() {
+        let result = CoreExecutionResult::new(
+            vec![
+                ("workers_used".to_owned(), "invalid".to_owned()),
+                ("workers_used".to_owned(), "7".to_owned()),
+                ("coverage_calculated".to_owned(), "invalid".to_owned()),
+                ("coverage_calculated".to_owned(), "false".to_owned()),
+                ("resource_peak_cpu_bytes".to_owned(), "41".to_owned()),
+                ("resource_peak_cpu_bytes".to_owned(), "99".to_owned()),
+            ],
+            Vec::new(),
+        );
+        let metrics = WasmSearchReport::core_metrics(&result);
+        assert_eq!(metrics.workers_used, 1);
+        assert!(metrics.coverage_calculated);
+        assert_eq!(metrics.peak_cpu_bytes, 41);
+        assert_eq!(metrics.searched_nodes, 0);
     }
 
     #[test]

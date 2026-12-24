@@ -10,13 +10,12 @@ use super::{
         feasible_piece_mask, ExtendedDomainResult, ExtendedDomainWorkspace,
     },
     extended_inverse_catalog::{DenseExtendedGeometryCatalog, ExtendedInverseCatalog},
-    geometry_family::{GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID},
+    geometry_family::{FamilyUnion, GeometrySolutionFamily, FAMILY_EMPTY, FAMILY_INVALID},
     mix_digest, piece_index, WasmExactSearchError,
 };
 use crate::resource::{ExecutionMemoryBound, SharedExecutionNodeBudget};
 
 const NO_ROW: u32 = u32::MAX;
-const UNION_LEVEL_COUNT: usize = 32;
 const MEMO_ENTRY_CHUNK_CAPACITY: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,7 +174,7 @@ struct DenseCompileFrame {
     depth: u8,
     entered: bool,
     chosen_row: u32,
-    union_levels: [u32; UNION_LEVEL_COUNT],
+    union_levels: FamilyUnion,
 }
 
 impl DenseCompileFrame {
@@ -201,7 +200,7 @@ impl DenseCompileFrame {
             depth,
             entered: false,
             chosen_row,
-            union_levels: [FAMILY_INVALID; UNION_LEVEL_COUNT],
+            union_levels: FamilyUnion::EMPTY,
         }
     }
 }
@@ -565,34 +564,16 @@ impl DenseExtendedFamilyCompiler {
         }
     }
 
-    fn add_branch_to_parent(&mut self, mut branch: u32) -> bool {
-        let Some(parent_index) = self.stack.len().checked_sub(1) else {
-            return false;
-        };
-        for level in 0..UNION_LEVEL_COUNT {
-            let existing = self.stack[parent_index].union_levels[level];
-            if existing == FAMILY_INVALID {
-                self.stack[parent_index].union_levels[level] = branch;
-                return true;
-            }
-            self.stack[parent_index].union_levels[level] = FAMILY_INVALID;
-            let Some(union) = self.family.union(existing, branch) else {
-                return false;
-            };
-            branch = union;
-        }
-        false
+    fn add_branch_to_parent(&mut self, branch: u32) -> bool {
+        self.stack
+            .last_mut()
+            .is_some_and(|parent| parent.union_levels.push(&mut self.family, branch))
     }
 
     fn finalize_union(&mut self, frame_index: usize) -> Option<u32> {
-        let mut result = FAMILY_INVALID;
-        for level in (0..UNION_LEVEL_COUNT).rev() {
-            let branch = self.stack[frame_index].union_levels[level];
-            if branch != FAMILY_INVALID {
-                result = self.family.union(result, branch)?;
-            }
-        }
-        Some(result)
+        self.stack[frame_index]
+            .union_levels
+            .finish(&mut self.family)
     }
 
     fn completed_target(&self) -> bool {

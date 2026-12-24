@@ -21,8 +21,8 @@ use super::{
         hall_impossible, DomainPropagation, DomainStatus, DomainSupportCache, SameTileParentMode,
     },
     geometry_family::{
-        row_orders, FamilyNodeKind, GeometrySolutionFamily, PathCounts, ALL_ORDERS, FAMILY_EMPTY,
-        FAMILY_INVALID,
+        row_orders, FamilyNodeKind, FamilyUnion, GeometrySolutionFamily, PathCounts, ALL_ORDERS,
+        FAMILY_EMPTY, FAMILY_INVALID,
     },
     geometry_projection::ProjectionReachabilityCache,
     piece_index, WasmExactSearchError, MAX_BOARD64_PIECES,
@@ -30,7 +30,6 @@ use super::{
 
 const NO_ROW: u32 = u32::MAX;
 const RESIDUAL_ENTRY_CHUNK_CAPACITY: usize = 4096;
-const UNION_LEVEL_COUNT: usize = 32;
 const AVAILABLE_ROW_CACHE_MAX_ROWS: usize = 8 * 1024 * 1024;
 const TARGET_PATTERN_SCAN_WORK_BUDGET: usize = 8_192;
 
@@ -1125,7 +1124,7 @@ struct CompileFrame {
     component_entry_end: usize,
     component_scratch_checkpoint: usize,
     domain: DomainPropagation,
-    union_levels: [u32; UNION_LEVEL_COUNT],
+    union_levels: FamilyUnion,
 }
 
 impl CompileFrame {
@@ -1160,7 +1159,7 @@ impl CompileFrame {
             component_entry_end: 0,
             component_scratch_checkpoint,
             domain: DomainPropagation::empty(),
-            union_levels: [FAMILY_INVALID; UNION_LEVEL_COUNT],
+            union_levels: FamilyUnion::EMPTY,
         }
     }
 }
@@ -1703,34 +1702,16 @@ impl FamilyCompiler {
         }
     }
 
-    fn add_branch_to_parent(&mut self, mut branch: u32) -> bool {
-        let Some(parent_index) = self.stack.len().checked_sub(1) else {
-            return false;
-        };
-        for level in 0..UNION_LEVEL_COUNT {
-            let existing = self.stack[parent_index].union_levels[level];
-            if existing == FAMILY_INVALID {
-                self.stack[parent_index].union_levels[level] = branch;
-                return true;
-            }
-            self.stack[parent_index].union_levels[level] = FAMILY_INVALID;
-            let Some(union) = self.family.union(existing, branch) else {
-                return false;
-            };
-            branch = union;
-        }
-        false
+    fn add_branch_to_parent(&mut self, branch: u32) -> bool {
+        self.stack
+            .last_mut()
+            .is_some_and(|parent| parent.union_levels.push(&mut self.family, branch))
     }
 
     fn finalize_union(&mut self, frame_index: usize) -> Option<u32> {
-        let mut result = FAMILY_INVALID;
-        for level in (0..UNION_LEVEL_COUNT).rev() {
-            let branch = self.stack[frame_index].union_levels[level];
-            if branch != FAMILY_INVALID {
-                result = self.family.union(result, branch)?;
-            }
-        }
-        Some(result)
+        self.stack[frame_index]
+            .union_levels
+            .finish(&mut self.family)
     }
 
     fn feasible_piece_mask(&self, packed_counts: u32) -> u8 {
@@ -3835,28 +3816,32 @@ impl TargetGroupCompileSession {
                         return Ok(TargetGroupCompileAdvance::Pending);
                     }
                     let patterns = &self.targets[self.next_target].possible_patterns;
-                    if matches!(
-                        self.universe.structure(),
-                        MaterializedPatternUniverseStructure::FactorizedQueueExpression { .. }
-                    ) {
-                        if let Some(range) = patterns.contiguous_range() {
-                            let session =
-                                PatternPiecePositionIndexCompileSession::new_for_pattern_range(
-                                    &self.universe,
-                                    range.start,
-                                    range.len(),
+                    // A stored interval already proves the original ordinal range.
+                    // Avoid constructing and discarding one u32 per member, including
+                    // in non-factorized bags. Keep sparse scans cooperative.
+                    let range = match self.universe.structure() {
+                        MaterializedPatternUniverseStructure::FactorizedQueueExpression {
+                            ..
+                        } => patterns.contiguous_range(),
+                        _ => patterns.stored_interval(),
+                    };
+                    if let Some(range) = range {
+                        let session =
+                            PatternPiecePositionIndexCompileSession::new_for_pattern_range(
+                                &self.universe,
+                                range.start,
+                                range.len(),
+                            )
+                            .map_err(|_| {
+                                WasmExactSearchError::InvalidProblem(
+                                    "wasm_pattern_index_compile_failed",
                                 )
-                                .map_err(|_| {
-                                    WasmExactSearchError::InvalidProblem(
-                                        "wasm_pattern_index_compile_failed",
-                                    )
-                                })?;
-                            self.stage = TargetGroupIndexStage::Compile {
-                                target_index: self.next_target,
-                                session,
-                            };
-                            return Ok(TargetGroupCompileAdvance::Pending);
-                        }
+                            })?;
+                        self.stage = TargetGroupIndexStage::Compile {
+                            target_index: self.next_target,
+                            session,
+                        };
+                        return Ok(TargetGroupCompileAdvance::Pending);
                     }
                     let member_count = patterns.count_ones() as usize;
                     let mut pattern_ids = Vec::new();
@@ -4057,13 +4042,8 @@ pub(super) fn compile_target_groups(
     Ok((targets, target_nested_bytes))
 }
 
-/// Builds target groups only after their full constructor peak fits the same
-/// memory surface as the surrounding exact-search session. The family and its
-/// membership bitsets are already included in `already_retained_bytes`; this
-/// projection therefore counts target slots, new position indexes, conversion
-/// scratch, and the Vec-to-Arc target copy without double-counting membership.
-// Retained as the bounded constructor for embedders that do not own a full session.
-#[allow(dead_code)]
+// Test the constructor peak independently of the session and host overhead.
+#[cfg(test)]
 pub(super) fn compile_target_groups_with_memory_limit(
     universe: &MaterializedPatternUniverse,
     family: &PackingMultisetFamily,
@@ -4152,8 +4132,11 @@ pub(super) fn checked_target_group_build_peak_additional_bytes(
         }
         let member_count = usize::try_from(membership.count_ones()).ok()?;
         let word_count = member_count.div_ceil(u64::BITS as usize);
-        let local_id_bytes =
-            (member_count as u128).checked_mul(core::mem::size_of::<u32>() as u128)?;
+        let local_id_bytes = if membership.stored_interval().is_some() {
+            0
+        } else {
+            (member_count as u128).checked_mul(core::mem::size_of::<u32>() as u128)?
+        };
         let position_word_bytes = (sequence_len as u128)
             .checked_mul(7)?
             .checked_mul(word_count as u128)?
@@ -4444,6 +4427,13 @@ impl GeometrySearch {
     #[cfg(feature = "parallel")]
     pub fn placeholder() -> Self {
         Self {
+            candidate_family_count: Some(0),
+            ..Self::empty()
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
             group_pattern_index_bytes: 0,
             parallel_family_dispatch_bytes: 0,
             target_preparation: None,
@@ -4452,7 +4442,7 @@ impl GeometrySearch {
             enumerator: None,
             expanded_nodes: 0,
             peak_frontier: 0,
-            candidate_family_count: Some(0),
+            candidate_family_count: None,
             domain_pruned_states: 0,
             hall_pruned_states: 0,
             column_pruned_states: 0,
@@ -4474,7 +4464,7 @@ impl GeometrySearch {
         Self::new_deferred(
             universe,
             family,
-            required_cells,
+            TargetGroupPreparationMode::Internal { required_cells },
             compile_pattern_indexes,
             None,
         )
@@ -4491,27 +4481,49 @@ impl GeometrySearch {
         Self::new_deferred(
             universe,
             family,
-            required_cells,
+            TargetGroupPreparationMode::Internal { required_cells },
             compile_pattern_indexes,
             Some((already_retained_bytes, max_memory_bytes)),
+        )
+    }
+
+    pub fn external_deferred(
+        universe: &MaterializedPatternUniverse,
+        family: &PackingMultisetFamily,
+        compile_pattern_indexes: bool,
+        memory_limit: Option<(u128, u128)>,
+    ) -> Result<Self, WasmExactSearchError> {
+        Self::new_deferred(
+            universe,
+            family,
+            TargetGroupPreparationMode::External,
+            compile_pattern_indexes,
+            memory_limit,
         )
     }
 
     fn new_deferred(
         universe: &MaterializedPatternUniverse,
         family: &PackingMultisetFamily,
-        required_cells: u64,
+        mode: TargetGroupPreparationMode,
         compile_pattern_indexes: bool,
         memory_limit: Option<(u128, u128)>,
     ) -> Result<Self, WasmExactSearchError> {
-        let mut preparation_peak = checked_target_group_build_peak_additional_bytes(
-            universe,
-            family,
-            compile_pattern_indexes,
-        )
-        .ok_or(WasmExactSearchError::InvalidProblem(
-            "wasm_pattern_index_projection_overflow",
-        ))?;
+        // The external owner admits index-free targets. It does not build
+        // a family compiler, so charging the local compiler peak is incorrect.
+        let compiler_needed = matches!(mode, TargetGroupPreparationMode::Internal { .. });
+        let mut preparation_peak = if compiler_needed || compile_pattern_indexes {
+            checked_target_group_build_peak_additional_bytes(
+                universe,
+                family,
+                compile_pattern_indexes,
+            )
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_pattern_index_projection_overflow",
+            ))?
+        } else {
+            0
+        };
         if compile_pattern_indexes {
             let universe_clone_peak = universe
                 .checked_retained_capacity_bytes()
@@ -4523,7 +4535,9 @@ impl GeometrySearch {
                 WasmExactSearchError::InvalidProblem("wasm_pattern_index_projection_overflow"),
             )?;
         }
-        if let Some((already_retained_bytes, max_memory_bytes)) = memory_limit {
+        if let Some((already_retained_bytes, max_memory_bytes)) =
+            memory_limit.filter(|_| compiler_needed || compile_pattern_indexes)
+        {
             let required = already_retained_bytes.checked_add(preparation_peak).ok_or(
                 WasmExactSearchError::InvalidProblem("wasm_pattern_index_projection_overflow"),
             )?;
@@ -4534,18 +4548,17 @@ impl GeometrySearch {
             }
         }
         if !compile_pattern_indexes {
-            let targets = target_groups_without_pattern_indexes(family)?;
-            let target_nested_bytes = checked_target_nested_retained_bytes(&targets)
-                .and_then(|bytes| usize::try_from(bytes).ok())
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_pattern_index_retained_projection_overflow",
-                ))?;
-            let shared = SharedTargetGroups {
-                targets: targets.into(),
-                group_pattern_index_bytes: target_nested_bytes,
+            let shared = SharedTargetGroups::compile(universe, family, false)?;
+            let TargetGroupPreparationMode::Internal { required_cells } = mode else {
+                return Ok(Self::external_shared(&shared));
             };
             return if memory_limit.is_some() {
-                Self::try_new_shared(required_cells, &shared)
+                Ok(Self {
+                    compiler: Some(FamilyCompiler::try_new(required_cells, shared.targets)?),
+                    group_pattern_index_bytes: shared.group_pattern_index_bytes,
+                    resource_authoritative: true,
+                    ..Self::empty()
+                })
             } else {
                 Ok(Self::new_shared(required_cells, &shared))
             };
@@ -4561,178 +4574,28 @@ impl GeometrySearch {
                 family,
                 retained_upper_bound_bytes,
             )?),
-            target_preparation_mode: Some(TargetGroupPreparationMode::Internal { required_cells }),
-            compiler: None,
-            enumerator: None,
-            expanded_nodes: 0,
-            peak_frontier: 0,
-            candidate_family_count: None,
-            domain_pruned_states: 0,
-            hall_pruned_states: 0,
-            column_pruned_states: 0,
-            component_compositions: 0,
-            tablebase_pruned_states: 0,
-            external_targets: None,
-            retain_terminal_targets: false,
+            target_preparation_mode: Some(mode),
             resource_authoritative: memory_limit.is_some(),
-            prefix: PhysicalPrefixSummary::default(),
+            ..Self::empty()
         })
     }
 
     pub fn new_shared(required_cells: u64, shared: &SharedTargetGroups) -> Self {
         Self {
             group_pattern_index_bytes: shared.group_pattern_index_bytes,
-            parallel_family_dispatch_bytes: 0,
-            target_preparation: None,
-            target_preparation_mode: None,
             compiler: Some(FamilyCompiler::new(
                 required_cells,
                 Arc::clone(&shared.targets),
             )),
-            enumerator: None,
-            expanded_nodes: 0,
-            peak_frontier: 0,
-            candidate_family_count: None,
-            domain_pruned_states: 0,
-            hall_pruned_states: 0,
-            column_pruned_states: 0,
-            component_compositions: 0,
-            tablebase_pruned_states: 0,
-            external_targets: None,
-            retain_terminal_targets: false,
-            resource_authoritative: false,
-            prefix: PhysicalPrefixSummary::default(),
+            ..Self::empty()
         }
-    }
-
-    fn try_new_shared(
-        required_cells: u64,
-        shared: &SharedTargetGroups,
-    ) -> Result<Self, WasmExactSearchError> {
-        Ok(Self {
-            group_pattern_index_bytes: shared.group_pattern_index_bytes,
-            parallel_family_dispatch_bytes: 0,
-            target_preparation: None,
-            target_preparation_mode: None,
-            compiler: Some(FamilyCompiler::try_new(
-                required_cells,
-                Arc::clone(&shared.targets),
-            )?),
-            enumerator: None,
-            expanded_nodes: 0,
-            peak_frontier: 0,
-            candidate_family_count: None,
-            domain_pruned_states: 0,
-            hall_pruned_states: 0,
-            column_pruned_states: 0,
-            component_compositions: 0,
-            tablebase_pruned_states: 0,
-            external_targets: None,
-            retain_terminal_targets: false,
-            resource_authoritative: true,
-            prefix: PhysicalPrefixSummary::default(),
-        })
-    }
-
-    pub fn external(targets: Vec<TargetGroup>, group_pattern_index_bytes: usize) -> Self {
-        let shared = SharedTargetGroups {
-            targets: targets.into(),
-            group_pattern_index_bytes,
-        };
-        Self::external_shared(&shared)
-    }
-
-    pub fn external_deferred(
-        universe: &MaterializedPatternUniverse,
-        family: &PackingMultisetFamily,
-        compile_pattern_indexes: bool,
-        memory_limit: Option<(u128, u128)>,
-    ) -> Result<Self, WasmExactSearchError> {
-        if !compile_pattern_indexes {
-            let targets = target_groups_without_pattern_indexes(family)?;
-            let target_nested_bytes = checked_target_nested_retained_bytes(&targets)
-                .and_then(|bytes| usize::try_from(bytes).ok())
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_pattern_index_retained_projection_overflow",
-                ))?;
-            return Ok(Self::external(targets, target_nested_bytes));
-        }
-        let mut preparation_peak = checked_target_group_build_peak_additional_bytes(
-            universe,
-            family,
-            compile_pattern_indexes,
-        )
-        .ok_or(WasmExactSearchError::InvalidProblem(
-            "wasm_pattern_index_projection_overflow",
-        ))?;
-        let universe_clone_peak = universe
-            .checked_retained_capacity_bytes()
-            .and_then(|bytes| bytes.checked_mul(2))
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_pattern_index_projection_overflow",
-            ))?;
-        preparation_peak = preparation_peak.checked_add(universe_clone_peak).ok_or(
-            WasmExactSearchError::InvalidProblem("wasm_pattern_index_projection_overflow"),
-        )?;
-        if let Some((already_retained_bytes, max_memory_bytes)) = memory_limit {
-            let required = already_retained_bytes.checked_add(preparation_peak).ok_or(
-                WasmExactSearchError::InvalidProblem("wasm_pattern_index_projection_overflow"),
-            )?;
-            if required > max_memory_bytes {
-                return Err(WasmExactSearchError::InvalidProblem(
-                    "wasm_pattern_index_memory_capacity_exceeded",
-                ));
-            }
-        }
-        let retained_upper_bound_bytes = usize::try_from(preparation_peak).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_pattern_index_projection_overflow")
-        })?;
-        Ok(Self {
-            group_pattern_index_bytes: 0,
-            parallel_family_dispatch_bytes: 0,
-            target_preparation: Some(TargetGroupCompileSession::new(
-                universe,
-                family,
-                retained_upper_bound_bytes,
-            )?),
-            target_preparation_mode: Some(TargetGroupPreparationMode::External),
-            compiler: None,
-            enumerator: None,
-            expanded_nodes: 0,
-            peak_frontier: 0,
-            candidate_family_count: None,
-            domain_pruned_states: 0,
-            hall_pruned_states: 0,
-            column_pruned_states: 0,
-            component_compositions: 0,
-            tablebase_pruned_states: 0,
-            external_targets: None,
-            retain_terminal_targets: false,
-            resource_authoritative: memory_limit.is_some(),
-            prefix: PhysicalPrefixSummary::default(),
-        })
     }
 
     pub fn external_shared(shared: &SharedTargetGroups) -> Self {
         Self {
             group_pattern_index_bytes: shared.group_pattern_index_bytes,
-            parallel_family_dispatch_bytes: 0,
-            target_preparation: None,
-            target_preparation_mode: None,
-            compiler: None,
-            enumerator: None,
-            expanded_nodes: 0,
-            peak_frontier: 0,
-            candidate_family_count: None,
-            domain_pruned_states: 0,
-            hall_pruned_states: 0,
-            column_pruned_states: 0,
-            component_compositions: 0,
-            tablebase_pruned_states: 0,
             external_targets: Some(Arc::clone(&shared.targets)),
-            retain_terminal_targets: false,
-            resource_authoritative: false,
-            prefix: PhysicalPrefixSummary::default(),
+            ..Self::empty()
         }
     }
 

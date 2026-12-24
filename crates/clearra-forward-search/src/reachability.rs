@@ -2,28 +2,18 @@ use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState}
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_replay::{RotationRequest as ReplayRotationRequest, ScoringLockEvidence};
 use clearra_rules::{
-    kicks::{KickTableProfile, KickTransition, NoKick, SrsKicks},
+    kicks::{
+        movement::{
+            source_ceiling, state_from_index, state_index, RotationTarget, RotationTargets, State,
+        },
+        KickTableProfile, NoKick, SrsKicks,
+    },
     profile::rule_profile::RuleProfileId,
 };
 
 use crate::board::ForwardBoard;
 
 const INVALID_STATE: u16 = u16::MAX;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct State {
-    rotation: RotationState,
-    x: i8,
-    y: i8,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct RotationTarget {
-    state: u16,
-    kick_index: u8,
-    kick_dx: i8,
-    kick_dy: i8,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReachableRotationEdge {
@@ -217,9 +207,8 @@ const fn lock_evidence_sort_key(lock: ReachableLock) -> (u8, u8, i8, i8) {
 struct ReachabilityScratch {
     visited: Vec<u16>,
     non_rotation_arrival: Vec<u16>,
-    first_rotation_arrival: Vec<u16>,
     first_rotation_edge: Vec<Option<ReachableRotationEdge>>,
-    immobile: Vec<bool>,
+    lock_immobility: Vec<Option<bool>>,
     generation: u16,
     queue: Vec<u16>,
     rotation_edges: Vec<ReachableRotationEdge>,
@@ -230,9 +219,8 @@ impl ReachabilityScratch {
         if self.visited.len() < state_count {
             self.visited.resize(state_count, 0);
             self.non_rotation_arrival.resize(state_count, 0);
-            self.first_rotation_arrival.resize(state_count, 0);
             self.first_rotation_edge.resize(state_count, None);
-            self.immobile.resize(state_count, false);
+            self.lock_immobility.resize(state_count, None);
             self.queue
                 .reserve(state_count.saturating_sub(self.queue.capacity()));
         }
@@ -240,7 +228,6 @@ impl ReachabilityScratch {
         if self.generation == 0 {
             self.visited.fill(0);
             self.non_rotation_arrival.fill(0);
-            self.first_rotation_arrival.fill(0);
             self.generation = 1;
         }
         self.queue.clear();
@@ -320,12 +307,11 @@ struct ReachabilityTemplate {
     ceiling: i8,
     allow_180: bool,
     state_masks: Vec<ForwardBoard>,
-    valid_states: Vec<bool>,
     lock_inside_field: Vec<bool>,
     translations: Vec<[u16; 3]>,
     upward_translations: Vec<u16>,
     sky_seeds: Vec<u16>,
-    rotations: Vec<[Vec<RotationTarget>; 3]>,
+    rotations: RotationTargets,
 }
 
 impl ReachabilityTemplate {
@@ -386,12 +372,11 @@ impl ReachabilityTemplate {
             .filter_map(|index| u16::try_from(index).ok())
             .collect();
         let rotations =
-            compile_rotations(width, ceiling, piece, allow_180, &profile, &valid_states);
+            RotationTargets::compile(width, ceiling, piece, allow_180, &profile, &valid_states);
         Ok(Self {
             ceiling,
             allow_180,
             state_masks,
-            valid_states,
             lock_inside_field,
             translations,
             upward_translations,
@@ -412,7 +397,7 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
 ) {
     let generation = scratch.begin(template.state_masks.len());
     for &seed in &template.sky_seeds {
-        push_if_placeable::<ACTIVE_WORDS>(template, board, seed, scratch, generation, true);
+        push_translation_or_seed::<ACTIVE_WORDS>(template, board, seed, scratch, generation);
     }
     let mut cursor = 0_usize;
     while cursor < scratch.queue.len() {
@@ -421,8 +406,8 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
         let index = usize::from(source);
         for &target in &template.translations[index] {
             if target != INVALID_STATE {
-                push_if_placeable::<ACTIVE_WORDS>(
-                    template, board, target, scratch, generation, true,
+                push_translation_or_seed::<ACTIVE_WORDS>(
+                    template, board, target, scratch, generation,
                 );
             }
         }
@@ -437,21 +422,19 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
                     target,
                 };
                 let target_index = usize::from(target.state);
-                if scratch.first_rotation_arrival[target_index] != generation {
-                    scratch.first_rotation_arrival[target_index] = generation;
-                    scratch.first_rotation_edge[target_index] = Some(edge);
+                // The range compiler has validated the pose, and kick selection
+                // has already checked the board. Every edge still witnesses an
+                // arrival, including alternative kicks into a visited pose.
+                if scratch.visited[target_index] != generation {
+                    scratch.visited[target_index] = generation;
+                    scratch.queue.push(target.state);
+                    if !retain_rotation_evidence {
+                        scratch.first_rotation_edge[target_index] = Some(edge);
+                    }
                 }
-                if retain_rotation_evidence {
+                if retain_rotation_evidence && template.lock_inside_field[target_index] {
                     scratch.rotation_edges.push(edge);
                 }
-                push_if_placeable::<ACTIVE_WORDS>(
-                    template,
-                    board,
-                    target.state,
-                    scratch,
-                    generation,
-                    false,
-                );
             }
         }
     }
@@ -460,11 +443,12 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
     for &state_id in &scratch.queue {
         let index = usize::from(state_id);
         if !template.lock_inside_field[index] || !grounded::<ACTIVE_WORDS>(template, board, index) {
+            scratch.lock_immobility[index] = None;
             continue;
         }
         let state = state_from_index(10, template.ceiling, index);
         let lock_immobile = measure_immobility && immobile::<ACTIVE_WORDS>(template, board, index);
-        scratch.immobile[index] = lock_immobile;
+        scratch.lock_immobility[index] = Some(lock_immobile);
         if scratch.non_rotation_arrival[index] == generation {
             let lock = ReachableLock {
                 rotation: state.rotation,
@@ -475,7 +459,9 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
                 immobile: lock_immobile,
             };
             locks.insert(index, state, lock);
-        } else if !retain_rotation_evidence && scratch.first_rotation_arrival[index] == generation {
+        } else if !retain_rotation_evidence {
+            // Seeds and translations always mark non_rotation_arrival.
+            // A rotation-only state entered the queue through this edge.
             let edge = scratch.first_rotation_edge[index]
                 .expect("rotation arrival generation has representative edge");
             let source_state = state_from_index(10, template.ceiling, usize::from(edge.source));
@@ -500,15 +486,11 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
     }
     if retain_rotation_evidence {
         for &edge in &scratch.rotation_edges {
-            let source = usize::from(edge.source);
-            let source_state = state_from_index(10, template.ceiling, source);
             let target_index = usize::from(edge.target.state);
-            if scratch.visited[target_index] != generation
-                || !template.lock_inside_field[target_index]
-                || !grounded::<ACTIVE_WORDS>(template, board, target_index)
-            {
+            let Some(immobile) = scratch.lock_immobility[target_index] else {
                 continue;
-            }
+            };
+            let source_state = state_from_index(10, template.ceiling, usize::from(edge.source));
             let target_state = state_from_index(10, template.ceiling, target_index);
             let lock = ReachableLock {
                 rotation: target_state.rotation,
@@ -524,7 +506,7 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
                     predecessor_x: source_state.x,
                     predecessor_y: source_state.y,
                 },
-                immobile: scratch.immobile[target_index],
+                immobile,
             };
             locks.insert(target_index, target_state, lock);
         }
@@ -545,23 +527,18 @@ fn immobile<const ACTIVE_WORDS: usize>(
         && blocked(template.upward_translations[source])
 }
 
-fn push_if_placeable<const ACTIVE_WORDS: usize>(
+fn push_translation_or_seed<const ACTIVE_WORDS: usize>(
     template: &ReachabilityTemplate,
     board: ForwardBoard,
     state: u16,
     scratch: &mut ReachabilityScratch,
     generation: u16,
-    non_rotation_arrival: bool,
 ) {
     let index = usize::from(state);
-    if !template.valid_states[index]
-        || board.intersects_words::<ACTIVE_WORDS>(template.state_masks[index])
-    {
+    if board.intersects_words::<ACTIVE_WORDS>(template.state_masks[index]) {
         return;
     }
-    if non_rotation_arrival {
-        scratch.non_rotation_arrival[index] = generation;
-    }
+    scratch.non_rotation_arrival[index] = generation;
     if scratch.visited[index] != generation {
         scratch.visited[index] = generation;
         scratch.queue.push(state);
@@ -588,7 +565,9 @@ fn first_successful_kick<const ACTIVE_WORDS: usize>(
     source: usize,
     slot: usize,
 ) -> Option<RotationTarget> {
-    template.rotations[source][slot]
+    template
+        .rotations
+        .candidates(source, slot)
         .iter()
         .copied()
         .find(|target| {
@@ -634,132 +613,6 @@ fn compile_translations(width: u8, ceiling: i8, valid: &[bool]) -> (Vec<[u16; 3]
         );
     }
     (translations, upward_translations)
-}
-
-fn compile_rotations(
-    width: u8,
-    ceiling: i8,
-    piece: PieceKind,
-    allow_180: bool,
-    profile: &KickTableProfile,
-    valid: &[bool],
-) -> Vec<[Vec<RotationTarget>; 3]> {
-    let mut rotations = Vec::with_capacity(valid.len());
-    for source in 0..valid.len() {
-        let state = state_from_index(width, ceiling, source);
-        let mut slots: [Vec<RotationTarget>; 3] = std::array::from_fn(|_| Vec::new());
-        for (slot, to) in [
-            state.rotation.clockwise(),
-            state.rotation.counter_clockwise(),
-            state.rotation.rotated_180(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if slot == 2 && !allow_180 {
-                continue;
-            }
-            let Some(sequence) =
-                profile.sequence_for(KickTransition::new(piece, state.rotation, to))
-            else {
-                continue;
-            };
-            for (kick_index, offset) in sequence.offsets().iter().enumerate() {
-                let (dx, dy) =
-                    normalized_kick_delta(piece, state.rotation, to, offset.dx(), offset.dy());
-                let candidate = State {
-                    rotation: to,
-                    x: state.x + dx,
-                    y: state.y + dy,
-                };
-                let Some(index) = state_index(width, ceiling, candidate).filter(|i| valid[*i])
-                else {
-                    continue;
-                };
-                if let Ok(state_id) = u16::try_from(index) {
-                    slots[slot].push(RotationTarget {
-                        state: state_id,
-                        kick_index: kick_index as u8,
-                        kick_dx: offset.dx(),
-                        kick_dy: offset.dy(),
-                    });
-                }
-            }
-        }
-        rotations.push(slots);
-    }
-    rotations
-}
-
-fn state_index(width: u8, ceiling: i8, state: State) -> Option<usize> {
-    if state.x < 0 || state.x >= width as i8 || state.y < 0 || state.y > ceiling {
-        return None;
-    }
-    Some(
-        (state.rotation.quarter_turns() as usize * (ceiling as usize + 1) + state.y as usize)
-            * width as usize
-            + state.x as usize,
-    )
-}
-
-fn state_from_index(width: u8, ceiling: i8, index: usize) -> State {
-    let rotation_stride = (ceiling as usize + 1) * width as usize;
-    let rotation = RotationState::from_quarter_turns((index / rotation_stride) as u8)
-        .expect("compiled rotation");
-    let remainder = index % rotation_stride;
-    State {
-        rotation,
-        x: (remainder % width as usize) as i8,
-        y: (remainder / width as usize) as i8,
-    }
-}
-
-fn source_ceiling(height: u8, piece: PieceKind, allow_180: bool, profile: &KickTableProfile) -> i8 {
-    let downward = profile
-        .entries()
-        .iter()
-        .filter(|entry| entry.transition().piece() == piece)
-        .filter(|entry| allow_180 || !entry.transition().is_180())
-        .flat_map(|entry| {
-            entry.sequence().offsets().iter().map(move |offset| {
-                normalized_kick_delta(
-                    piece,
-                    entry.transition().from(),
-                    entry.transition().to(),
-                    offset.dx(),
-                    offset.dy(),
-                )
-                .1
-            })
-        })
-        .filter(|dy| *dy < 0)
-        .map(|dy| -dy)
-        .max()
-        .unwrap_or(0);
-    height.saturating_add(downward as u8) as i8
-}
-
-fn normalized_kick_delta(
-    piece: PieceKind,
-    from: RotationState,
-    to: RotationState,
-    kick_dx: i8,
-    kick_dy: i8,
-) -> (i8, i8) {
-    let (from_x, from_y) = normalized_rotation_center(piece, from);
-    let (to_x, to_y) = normalized_rotation_center(piece, to);
-    (kick_dx + from_x - to_x, kick_dy + from_y - to_y)
-}
-
-fn normalized_rotation_center(piece: PieceKind, rotation: RotationState) -> (i8, i8) {
-    const JLSTZ: [(i8, i8); 4] = [(1, 0), (0, 1), (1, 1), (1, 1)];
-    const I: [(i8, i8); 4] = [(0, 0), (-2, 2), (0, 1), (-1, 2)];
-    let index = rotation.quarter_turns() as usize;
-    match piece {
-        PieceKind::I => I[index],
-        PieceKind::O => (0, 0),
-        PieceKind::T | PieceKind::S | PieceKind::Z | PieceKind::J | PieceKind::L => JLSTZ[index],
-    }
 }
 
 fn replay_rotation_request(slot: usize) -> RotationMove {
@@ -810,6 +663,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_rotation_ranges_preserve_order_and_original_kick_evidence() {
+        use clearra_rules::kicks::{normalized_kick_delta, KickTransition};
+
+        for rule in [
+            RuleProfileId::Srs,
+            RuleProfileId::NoKick,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::SrsX,
+            RuleProfileId::Jstris180,
+        ] {
+            let profile = builtin_kick_profile(rule).unwrap();
+            for piece in PieceKind::STANDARD_TETROMINOES {
+                let template = ReachabilityTemplate::compile(4, piece, rule).unwrap();
+                let definition = standard_tetromino_registry().get(piece).unwrap();
+                for source in 0..template.state_masks.len() {
+                    let State {
+                        rotation: from,
+                        x,
+                        y,
+                    } = state_from_index(10, template.ceiling, source);
+                    for (slot, to) in [
+                        from.clockwise(),
+                        from.counter_clockwise(),
+                        from.rotated_180(),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut actual = template.rotations.candidates(source, slot).iter();
+                        if let Some(sequence) =
+                            profile.sequence_for(KickTransition::new(piece, from, to))
+                        {
+                            for (rank, offset) in sequence.offsets().iter().enumerate() {
+                                let (dx, dy) = normalized_kick_delta(
+                                    piece,
+                                    from,
+                                    to,
+                                    offset.dx(),
+                                    offset.dy(),
+                                );
+                                let (x, y) = (x + dx, y + dy);
+                                if !(0..=template.ceiling).contains(&y)
+                                    || !definition.shape(to).cells().iter().all(|cell| {
+                                        (0..10).contains(&(x + cell.x())) && y + cell.y() >= 0
+                                    })
+                                {
+                                    continue;
+                                }
+                                let index = (i16::from(to.quarter_turns())
+                                    * (i16::from(template.ceiling) + 1)
+                                    + i16::from(y))
+                                    * 10
+                                    + i16::from(x);
+                                assert_eq!(
+                                    actual.next().copied(),
+                                    Some(RotationTarget {
+                                        state: index as u16,
+                                        kick_index: rank as u8,
+                                        kick_dx: offset.dx(),
+                                        kick_dy: offset.dy(),
+                                    }),
+                                    "{rule:?} {piece:?} {source} {slot}"
+                                );
+                            }
+                        }
+                        assert!(actual.next().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn jstris_half_turn_kernel_uses_the_second_kick_after_the_origin_is_blocked() {
         use RotationState::{Left, Right, Two, Zero};
 
@@ -829,7 +755,7 @@ mod tests {
             {
                 let (source, blocker) = find_origin_only_blocker(&template, from)
                     .unwrap_or_else(|| panic!("no isolated origin blocker for {piece:?} {from:?}"));
-                let targets = &template.rotations[source][2];
+                let targets = template.rotations.candidates(source, 2);
                 assert_eq!(targets.len(), 2, "{piece:?} {from:?}");
                 assert_eq!(targets[0].kick_index, 0, "{piece:?} {from:?}");
                 assert_eq!(
@@ -860,10 +786,11 @@ mod tests {
         let template = ReachabilityTemplate::compile(8, PieceKind::O, RuleProfileId::Jstris180)
             .expect("Jstris O reachability template");
 
-        assert!(template
-            .rotations
-            .iter()
-            .all(|slots| slots.iter().all(Vec::is_empty)));
+        for source in 0..template.state_masks.len() {
+            for slot in 0..3 {
+                assert!(template.rotations.candidates(source, slot).is_empty());
+            }
+        }
     }
 
     fn find_origin_only_blocker(
@@ -881,7 +808,7 @@ mod tests {
                         y,
                     },
                 )?;
-                let targets = &template.rotations[source][2];
+                let targets = template.rotations.candidates(source, 2);
                 if targets.len() != 2 {
                     continue;
                 }

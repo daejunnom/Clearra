@@ -1002,7 +1002,9 @@ function solutionProbabilityComments(plan, state) {
     );
   }
 
-  const solutionKeySet = new Set();
+  // The map holds one entry per solution. Null means its probability is
+  // still missing. Equal lengths plus one fill per key prove full coverage.
+  const comments = new Map();
   for (let index = 0; index < plan.solutionKeys.length; index += 1) {
     const key = plan.solutionKeys[index];
     if (typeof key !== "string") {
@@ -1012,29 +1014,33 @@ function solutionProbabilityComments(plan, state) {
         "expected a string",
       );
     }
-    if (solutionKeySet.has(key)) {
+    if (comments.has(key)) {
       fail(
         "duplicate-solution-key",
         `artifacts.solution_keys[${index}]`,
         "solution_keys must be unique when probabilities are attached",
       );
     }
-    solutionKeySet.add(key);
+    comments.set(key, null);
   }
 
-  const comments = new Map();
+  const percent = new Intl.NumberFormat("en-US", {
+    maximumFractionDigits: 4,
+    useGrouping: false,
+  });
   for (let index = 0; index < plan.solutionProbabilities.length; index += 1) {
     const path = `artifacts.solution_probabilities[${index}]`;
     const entry = requireRecord(plan.solutionProbabilities[index], path);
     const key = requiredString(entry, "solution_key", `${path}.solution_key`);
-    if (!solutionKeySet.has(key)) {
+    const current = comments.get(key);
+    if (current === undefined) {
       fail(
         "solution-probability-key-mismatch",
         `${path}.solution_key`,
         "probability key does not exist in solution_keys",
       );
     }
-    if (comments.has(key)) {
+    if (current !== null) {
       fail(
         "duplicate-solution-probability",
         `${path}.solution_key`,
@@ -1065,23 +1071,9 @@ function solutionProbabilityComments(plan, state) {
       state.complete = false;
       addWarning(state.warnings, `${path} reports probability_complete=false.`);
     }
-    comments.set(key, `P=${formatPercent(numericProbability)}`);
-  }
-  if (comments.size !== solutionKeySet.size) {
-    fail(
-      "solution-probability-key-mismatch",
-      "artifacts.solution_probabilities",
-      "probability entries do not cover every solution key",
-    );
+    comments.set(key, `P=${percent.format(numericProbability * 100)}%`);
   }
   return comments;
-}
-
-function formatPercent(probability) {
-  return `${new Intl.NumberFormat("en-US", {
-    maximumFractionDigits: 4,
-    useGrouping: false,
-  }).format(probability * 100)}%`;
 }
 
 function createSegmentEncoder() {

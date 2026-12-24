@@ -1029,7 +1029,7 @@ fn retains_generic_solution_authority(result: &CoreExecutionResult) -> bool {
         || !result.postprocess_pattern_weights().is_empty()
         || !result.packing_candidate_keys().is_empty()
         || !result.normalized_solution_keys().is_empty()
-        || !result.normalized_solution_identities().is_empty()
+        || result.normalized_identity_count() != 0
         || result.representative_solution_identity().is_some()
         || !result.coverage_pattern_words().is_empty()
         || result.pc_chance_coverage_evidence().is_some()

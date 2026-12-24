@@ -646,6 +646,57 @@ fn reachability_cache_set_start(hash: u64, capacity: usize) -> usize {
     (hash as usize & (set_count - 1)) * REACHABILITY_CACHE_WAYS
 }
 
+pub(super) fn add_reachability_metrics(total: &mut ReachabilityMetrics, next: ReachabilityMetrics) {
+    total.static_influence.accumulate(next.static_influence);
+    total.lock_queries = total.lock_queries.saturating_add(next.lock_queries);
+    total.harddrop_queries = total.harddrop_queries.saturating_add(next.harddrop_queries);
+    total.harddrop_hits = total.harddrop_hits.saturating_add(next.harddrop_hits);
+    total.cache_reachable_hits = total
+        .cache_reachable_hits
+        .saturating_add(next.cache_reachable_hits);
+    total.cache_unreachable_hits = total
+        .cache_unreachable_hits
+        .saturating_add(next.cache_unreachable_hits);
+    total.cache_key_misses = total.cache_key_misses.saturating_add(next.cache_key_misses);
+    total.conditioned_complete_hits = total
+        .conditioned_complete_hits
+        .saturating_add(next.conditioned_complete_hits);
+    total.conditioned_misses = total
+        .conditioned_misses
+        .saturating_add(next.conditioned_misses);
+    total.conditioned_lookup_attempts = total
+        .conditioned_lookup_attempts
+        .saturating_add(next.conditioned_lookup_attempts);
+    total.conditioned_empty_entry_sets = total
+        .conditioned_empty_entry_sets
+        .saturating_add(next.conditioned_empty_entry_sets);
+    total.conditioned_no_query_context = total
+        .conditioned_no_query_context
+        .saturating_add(next.conditioned_no_query_context);
+    total.conditioned_cache_short_circuits = total
+        .conditioned_cache_short_circuits
+        .saturating_add(next.conditioned_cache_short_circuits);
+    total.conditioned_out_of_scope = total
+        .conditioned_out_of_scope
+        .saturating_add(next.conditioned_out_of_scope);
+    total.conditioned_unknown = total
+        .conditioned_unknown
+        .saturating_add(next.conditioned_unknown);
+    total.conditioned_snapshot_mismatch = total
+        .conditioned_snapshot_mismatch
+        .saturating_add(next.conditioned_snapshot_mismatch);
+    total.conditioned_invalid_asset = total
+        .conditioned_invalid_asset
+        .saturating_add(next.conditioned_invalid_asset);
+    total.conditioned_requested |= next.conditioned_requested;
+    total.conditioned_policy_enabled |= next.conditioned_policy_enabled;
+    total.conditioned_snapshot_active |= next.conditioned_snapshot_active;
+    total.partial_searches = total.partial_searches.saturating_add(next.partial_searches);
+    total.exhaustive_searches = total
+        .exhaustive_searches
+        .saturating_add(next.exhaustive_searches);
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReachabilityMetrics {
     pub static_influence: static_influence::StaticInfluenceMetrics,

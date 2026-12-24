@@ -2,7 +2,12 @@ use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState}
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_replay::{RotationRequest as ReplayRotationRequest, ScoringLockEvidence};
 use clearra_rules::{
-    kicks::{KickTableProfile, KickTransition, NoKick, SrsKicks},
+    kicks::{
+        movement::{
+            source_ceiling, state_from_index, state_index, RotationTarget, RotationTargets, State,
+        },
+        KickTableProfile, NoKick, SrsKicks,
+    },
     profile::rule_profile::RuleProfileId,
 };
 
@@ -24,21 +29,6 @@ pub(crate) struct EntryResult {
     pub visited_states: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct State {
-    rotation: RotationState,
-    x: i8,
-    y: i8,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RotationTarget {
-    state: usize,
-    kick_index: u8,
-    kick_dx: i8,
-    kick_dy: i8,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct RotationEdge {
     source: usize,
@@ -50,12 +40,11 @@ struct EntryTemplate {
     ceiling: i8,
     allow_180: bool,
     masks: Vec<StructureBoard>,
-    valid: Vec<bool>,
     inside: Vec<bool>,
     /// down, left, right, up
     translations: Vec<[Option<usize>; 4]>,
     sky_seeds: Vec<usize>,
-    rotations: Vec<[Vec<RotationTarget>; 3]>,
+    rotations: RotationTargets,
 }
 
 #[derive(Default)]
@@ -63,6 +52,7 @@ struct EntryScratch {
     generation: u32,
     visited: Vec<u32>,
     non_rotation_arrival: Vec<u32>,
+    lock_immobility: Vec<Option<bool>>,
     queue: Vec<usize>,
     rotation_edges: Vec<RotationEdge>,
 }
@@ -72,6 +62,7 @@ impl EntryScratch {
         if self.visited.len() < state_count {
             self.visited.resize(state_count, 0);
             self.non_rotation_arrival.resize(state_count, 0);
+            self.lock_immobility.resize(state_count, None);
             self.queue
                 .reserve(state_count.saturating_sub(self.queue.capacity()));
         }
@@ -147,7 +138,8 @@ impl EntryTemplate {
             for y in 0..=ceiling {
                 for x in 0..StructureBoard::WIDTH as i8 {
                     let state = State { rotation, x, y };
-                    let index = state_index(ceiling, state).expect("compiled state in range");
+                    let index = state_index(StructureBoard::WIDTH, ceiling, state)
+                        .expect("compiled state in range");
                     let mut mask = StructureBoard::EMPTY;
                     let mut state_valid = true;
                     let mut state_inside = true;
@@ -178,16 +170,22 @@ impl EntryTemplate {
         let translations = compile_translations(ceiling, &valid);
         let sky_seeds = (0..state_count)
             .filter(|index| {
-                let state = state_from_index(ceiling, *index);
+                let state = state_from_index(StructureBoard::WIDTH, ceiling, *index);
                 state.y >= height as i8 && valid[*index]
             })
             .collect();
-        let rotations = compile_rotations(ceiling, piece, allow_180, &profile, &valid);
+        let rotations = RotationTargets::compile(
+            StructureBoard::WIDTH,
+            ceiling,
+            piece,
+            allow_180,
+            &profile,
+            &valid,
+        );
         Ok(Self {
             ceiling,
             allow_180,
             masks,
-            valid,
             inside,
             translations,
             sky_seeds,
@@ -205,31 +203,39 @@ fn search(
 ) -> EntryResult {
     let generation = scratch.begin(template.masks.len());
     for seed in template.sky_seeds.iter().copied() {
-        push_if_placeable(template, board, seed, scratch, generation, true);
+        push_translation_or_seed(template, board, seed, scratch, generation);
     }
     let mut cursor = 0;
     while cursor < scratch.queue.len() {
         let source = scratch.queue[cursor];
         cursor += 1;
         for target in template.translations[source][..3].iter().flatten().copied() {
-            push_if_placeable(template, board, target, scratch, generation, true);
+            push_translation_or_seed(template, board, target, scratch, generation);
         }
         let rotation_count = if template.allow_180 { 3 } else { 2 };
         for slot in 0..rotation_count {
             if let Some(target) = first_successful_kick(template, board, source, slot) {
-                scratch.rotation_edges.push(RotationEdge {
-                    source,
-                    slot: slot as u8,
-                    target,
-                });
-                push_if_placeable(template, board, target.state, scratch, generation, false);
+                // The compiler and first_successful_kick already checked
+                // validity and collision. Keep sky poses in the frontier.
+                let index = usize::from(target.state);
+                if scratch.visited[index] != generation {
+                    scratch.visited[index] = generation;
+                    scratch.queue.push(index);
+                }
+                if template.inside[index] {
+                    scratch.rotation_edges.push(RotationEdge {
+                        source,
+                        slot: slot as u8,
+                        target,
+                    });
+                }
             }
         }
     }
 
     let mut locks = Vec::new();
     for state_index in scratch.queue.iter().copied() {
-        let state = state_from_index(template.ceiling, state_index);
+        let state = state_from_index(StructureBoard::WIDTH, template.ceiling, state_index);
         if !template.inside[state_index]
             || !support::grounded(
                 state.y,
@@ -237,12 +243,16 @@ fn search(
                 &template.masks,
                 board,
             )
-            || scratch.non_rotation_arrival[state_index] != generation
         {
+            scratch.lock_immobility[state_index] = None;
             continue;
         }
         let immobile = measure_immobility
             && support::immobile(template.translations[state_index], &template.masks, board);
+        scratch.lock_immobility[state_index] = Some(immobile);
+        if scratch.non_rotation_arrival[state_index] != generation {
+            continue;
+        }
         locks.push(EntryLock {
             rotation: state.rotation,
             x: state.x,
@@ -255,22 +265,12 @@ fn search(
     }
 
     for edge in scratch.rotation_edges.iter().copied() {
-        let target_index = edge.target.state;
-        let target = state_from_index(template.ceiling, target_index);
-        if scratch.visited[target_index] != generation
-            || !template.inside[target_index]
-            || !support::grounded(
-                target.y,
-                template.translations[target_index][0],
-                &template.masks,
-                board,
-            )
-        {
+        let target_index = usize::from(edge.target.state);
+        let Some(immobile) = scratch.lock_immobility[target_index] else {
             continue;
-        }
-        let source = state_from_index(template.ceiling, edge.source);
-        let immobile = measure_immobility
-            && support::immobile(template.translations[target_index], &template.masks, board);
+        };
+        let target = state_from_index(StructureBoard::WIDTH, template.ceiling, target_index);
+        let source = state_from_index(StructureBoard::WIDTH, template.ceiling, edge.source);
         locks.push(EntryLock {
             rotation: target.rotation,
             x: target.x,
@@ -298,20 +298,17 @@ fn search(
     }
 }
 
-fn push_if_placeable(
+fn push_translation_or_seed(
     template: &EntryTemplate,
     board: StructureBoard,
     state: usize,
     scratch: &mut EntryScratch,
     generation: u32,
-    non_rotation: bool,
 ) {
-    if !template.valid[state] || board.intersects(template.masks[state]) {
+    if board.intersects(template.masks[state]) {
         return;
     }
-    if non_rotation {
-        scratch.non_rotation_arrival[state] = generation;
-    }
+    scratch.non_rotation_arrival[state] = generation;
     if scratch.visited[state] != generation {
         scratch.visited[state] = generation;
         scratch.queue.push(state);
@@ -324,16 +321,18 @@ fn first_successful_kick(
     source: usize,
     slot: usize,
 ) -> Option<RotationTarget> {
-    template.rotations[source][slot]
+    template
+        .rotations
+        .candidates(source, slot)
         .iter()
         .copied()
-        .find(|target| !board.intersects(template.masks[target.state]))
+        .find(|target| !board.intersects(template.masks[usize::from(target.state)]))
 }
 
 fn compile_translations(ceiling: i8, valid: &[bool]) -> Vec<[Option<usize>; 4]> {
     (0..valid.len())
         .map(|source| {
-            let state = state_from_index(ceiling, source);
+            let state = state_from_index(StructureBoard::WIDTH, ceiling, source);
             [
                 State {
                     y: state.y - 1,
@@ -352,132 +351,11 @@ fn compile_translations(ceiling: i8, valid: &[bool]) -> Vec<[Option<usize>; 4]> 
                     ..state
                 },
             ]
-            .map(|target| state_index(ceiling, target).filter(|index| valid[*index]))
-        })
-        .collect()
-}
-
-fn compile_rotations(
-    ceiling: i8,
-    piece: PieceKind,
-    allow_180: bool,
-    profile: &KickTableProfile,
-    valid: &[bool],
-) -> Vec<[Vec<RotationTarget>; 3]> {
-    (0..valid.len())
-        .map(|source| {
-            let state = state_from_index(ceiling, source);
-            let mut slots: [Vec<RotationTarget>; 3] = std::array::from_fn(|_| Vec::new());
-            for (slot, to) in [
-                state.rotation.clockwise(),
-                state.rotation.counter_clockwise(),
-                state.rotation.rotated_180(),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if slot == 2 && !allow_180 {
-                    continue;
-                }
-                let Some(sequence) =
-                    profile.sequence_for(KickTransition::new(piece, state.rotation, to))
-                else {
-                    continue;
-                };
-                for (kick_index, offset) in sequence.offsets().iter().enumerate() {
-                    let (dx, dy) =
-                        normalized_kick_delta(piece, state.rotation, to, offset.dx(), offset.dy());
-                    let candidate = State {
-                        rotation: to,
-                        x: state.x + dx,
-                        y: state.y + dy,
-                    };
-                    if let Some(target) =
-                        state_index(ceiling, candidate).filter(|index| valid[*index])
-                    {
-                        slots[slot].push(RotationTarget {
-                            state: target,
-                            kick_index: kick_index as u8,
-                            kick_dx: offset.dx(),
-                            kick_dy: offset.dy(),
-                        });
-                    }
-                }
-            }
-            slots
-        })
-        .collect()
-}
-
-fn state_index(ceiling: i8, state: State) -> Option<usize> {
-    if state.x < 0 || state.x >= StructureBoard::WIDTH as i8 || state.y < 0 || state.y > ceiling {
-        return None;
-    }
-    Some(
-        (state.rotation.quarter_turns() as usize * (ceiling as usize + 1) + state.y as usize)
-            * usize::from(StructureBoard::WIDTH)
-            + state.x as usize,
-    )
-}
-
-fn state_from_index(ceiling: i8, index: usize) -> State {
-    let stride = (ceiling as usize + 1) * usize::from(StructureBoard::WIDTH);
-    let rotation =
-        RotationState::from_quarter_turns((index / stride) as u8).expect("compiled rotation state");
-    let remainder = index % stride;
-    State {
-        rotation,
-        x: (remainder % usize::from(StructureBoard::WIDTH)) as i8,
-        y: (remainder / usize::from(StructureBoard::WIDTH)) as i8,
-    }
-}
-
-fn source_ceiling(height: u8, piece: PieceKind, allow_180: bool, profile: &KickTableProfile) -> i8 {
-    let downward = profile
-        .entries()
-        .iter()
-        .filter(|entry| entry.transition().piece() == piece)
-        .filter(|entry| allow_180 || !entry.transition().is_180())
-        .flat_map(|entry| {
-            entry.sequence().offsets().iter().map(move |offset| {
-                normalized_kick_delta(
-                    piece,
-                    entry.transition().from(),
-                    entry.transition().to(),
-                    offset.dx(),
-                    offset.dy(),
-                )
-                .1
+            .map(|target| {
+                state_index(StructureBoard::WIDTH, ceiling, target).filter(|index| valid[*index])
             })
         })
-        .filter(|dy| *dy < 0)
-        .map(|dy| -dy)
-        .max()
-        .unwrap_or(0);
-    height.saturating_add(downward as u8) as i8
-}
-
-fn normalized_kick_delta(
-    piece: PieceKind,
-    from: RotationState,
-    to: RotationState,
-    kick_dx: i8,
-    kick_dy: i8,
-) -> (i8, i8) {
-    let (from_x, from_y) = normalized_rotation_center(piece, from);
-    let (to_x, to_y) = normalized_rotation_center(piece, to);
-    (kick_dx + from_x - to_x, kick_dy + from_y - to_y)
-}
-
-fn normalized_rotation_center(piece: PieceKind, rotation: RotationState) -> (i8, i8) {
-    const JLSTZ: [(i8, i8); 4] = [(1, 0), (0, 1), (1, 1), (1, 1)];
-    const I: [(i8, i8); 4] = [(0, 0), (-2, 2), (0, 1), (-1, 2)];
-    let index = rotation.quarter_turns() as usize;
-    match piece {
-        PieceKind::I => I[index],
-        PieceKind::O => (0, 0),
-        PieceKind::T | PieceKind::S | PieceKind::Z | PieceKind::J | PieceKind::L => JLSTZ[index],
-    }
+        .collect()
 }
 
 fn kick_profile(rule: RuleProfileId) -> Result<KickTableProfile, &'static str> {

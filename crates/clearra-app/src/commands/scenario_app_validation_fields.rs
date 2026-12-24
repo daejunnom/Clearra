@@ -3,7 +3,7 @@ use clearra_validation::diagnostic::{
     diagnostic_report::DiagnosticReport,
 };
 
-pub(super) fn validation_fields(report: &DiagnosticReport) -> Vec<(String, String)> {
+pub fn validation_fields(report: &DiagnosticReport) -> Vec<(String, String)> {
     let first_error = report
         .diagnostics()
         .iter()

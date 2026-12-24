@@ -9,6 +9,10 @@
 - Share fixed-field search preparation between workers and avoid recording
   candidate digests when the caller does not request them. Coverage-only
   searches may finish at full coverage. All-solutions searches keep enumerating.
+- Share ordered rotation targets across PC, damage and spin-structure searches.
+  Keep the original kick indices for replay and spin scoring.
+- Count packed solutions directly for scoring, minimum covers and Build
+  results. Prepare replay data only when the scoring path needs it.
 - Retire WebGPU search, GPU postprocessing and adapter warmup. Legacy GPU
   requests still report CPU fallback or an unavailable backend according to
   the requested policy. Hybrid requests select CPU.

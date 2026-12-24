@@ -148,7 +148,7 @@ impl PcScoreIdentitySource {
             component: "pc_score_identity_allocation_failed",
         };
         if let Some(batch) = result.full_height_scoring_execution_batch() {
-            if !result.normalized_solution_identities().is_empty() {
+            if result.normalized_identity_count() != 0 {
                 return Err(invalid());
             }
             let source = result.normalized_solution_keys();
@@ -195,22 +195,24 @@ impl PcScoreIdentitySource {
             }
             Ok(Self::Extended(Arc::new(keys)))
         } else {
-            let source = result.normalized_solution_identities();
+            let count = result.normalized_identity_count();
             guard(
-                (source.len() as u128)
+                (count as u128)
                     .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)
                     .ok_or_else(overflow)?,
             )?;
             let mut identities = Vec::new();
             identities
-                .try_reserve_exact(source.len())
+                .try_reserve_exact(count)
                 .map_err(|_| allocation())?;
             guard(
                 (identities.capacity() as u128)
                     .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)
                     .ok_or_else(overflow)?,
             )?;
-            identities.extend_from_slice(source);
+            result
+                .for_each_normalized_identity(0, count, |identity| identities.push(identity))
+                .map_err(|_| invalid())?;
             identities.sort_unstable();
             identities.dedup();
             Ok(Self::Compact(identities))

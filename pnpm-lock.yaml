@@ -53,7 +53,7 @@ importers:
   apps/clearra-discord-bot:
     dependencies:
       ctk3:
-        specifier: workspace:0.1.1
+        specifier: workspace:0.1.2
         version: link:../../packages/ctk3
       tetris-fumen:
         specifier: ^1.1.3

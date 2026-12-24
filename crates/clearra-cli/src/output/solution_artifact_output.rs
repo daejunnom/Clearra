@@ -551,7 +551,7 @@ fn materialize_response(
             {
                 return Err(SolutionArtifactOutputError::SolutionKeyCountMismatch);
             }
-            let fields = result.summary_fields();
+            let fields = ArtifactFields::read(result.summary_field_entries());
             return materialize_pc_tiling_family(
                 result.normalized_solution_keys(),
                 &fields,
@@ -572,8 +572,8 @@ fn materialize_response(
     if !availability.materialized_key_count_matches(result.normalized_solution_keys().len()) {
         return Err(SolutionArtifactOutputError::SolutionKeyCountMismatch);
     }
-    let fields = result.summary_fields();
-    if let Some(count_complete) = single_field(&fields, "count_complete")? {
+    let fields = ArtifactFields::read(result.summary_field_entries());
+    if let Some(count_complete) = fields.count_complete.transpose()? {
         match count_complete {
             "true" => {}
             "false" => return Err(SolutionArtifactOutputError::ResultIncomplete),
@@ -581,15 +581,15 @@ fn materialize_response(
         }
     }
 
-    let expected_solution_count = required_count(&fields, "normalized_unique_solution_count")?;
+    let expected_solution_count = fields.required_count()?;
     if expected_solution_count != result.normalized_solution_keys().len() {
         return Err(SolutionArtifactOutputError::SolutionKeyCountMismatch);
     }
-    let key_algorithm = required_metadata(&fields, "normalized_solution_key_algorithm")?;
-    let set_hash_algorithm = required_metadata(&fields, "normalized_solution_set_hash_algorithm")?;
+    let key_algorithm = required_metadata(fields.normalized_solution_key_algorithm)?;
+    let set_hash_algorithm = required_metadata(fields.normalized_solution_set_hash_algorithm)?;
     let source_contract = source_contract(&fields, key_algorithm, set_hash_algorithm)?;
-    let set_hash = required_metadata(&fields, "normalized_solution_set_hash")?;
-    let actual_set_hash = required_metadata(&fields, "actual_normalized_solution_set_hash")?;
+    let set_hash = required_metadata(fields.normalized_solution_set_hash)?;
+    let actual_set_hash = required_metadata(fields.actual_normalized_solution_set_hash)?;
     if set_hash != actual_set_hash {
         return Err(SolutionArtifactOutputError::IdentityMetadataMismatch);
     }
@@ -775,7 +775,7 @@ fn compare_canonical_decimals(left: &str, right: &str) -> std::cmp::Ordering {
 
 fn materialize_pc_tiling_family(
     initial_page_keys: &[String],
-    fields: &[(String, String)],
+    fields: &ArtifactFields<'_>,
     family: &PcTilingFamilyV1Result,
 ) -> Result<SolutionSetArtifact, SolutionArtifactOutputError> {
     let count = family.normalized_solution_count();
@@ -790,14 +790,14 @@ fn materialize_pc_tiling_family(
         return Err(SolutionArtifactOutputError::ResultIncomplete);
     }
 
-    if required_count(fields, "normalized_unique_solution_count")? != count
-        || required_metadata(fields, "normalized_solution_key_algorithm")?
+    if fields.required_count()? != count
+        || required_metadata(fields.normalized_solution_key_algorithm)?
             != family.normalized_solution_key_algorithm()
-        || required_metadata(fields, "normalized_solution_set_hash_algorithm")?
+        || required_metadata(fields.normalized_solution_set_hash_algorithm)?
             != family.normalized_solution_set_hash_algorithm()
-        || required_metadata(fields, "normalized_solution_set_hash")?
+        || required_metadata(fields.normalized_solution_set_hash)?
             != family.normalized_solution_set_hash()
-        || required_metadata(fields, "actual_normalized_solution_set_hash")?
+        || required_metadata(fields.actual_normalized_solution_set_hash)?
             != family.normalized_solution_set_hash()
         || source_contract(
             fields,
@@ -1098,26 +1098,67 @@ fn validate_execution_gate(
     Ok(())
 }
 
-fn required_count(
-    fields: &[(String, String)],
-    key: &str,
-) -> Result<usize, SolutionArtifactOutputError> {
-    single_field(fields, key)?
-        .and_then(|value| value.parse::<usize>().ok())
-        .ok_or(SolutionArtifactOutputError::IdentityMetadataMissing)
+// Visit the borrowed producer summary once. Keep duplicate errors attached
+// to each field so the two export contracts validate in their own order.
+type ArtifactField<'a> = Option<Result<&'a str, SolutionArtifactOutputError>>;
+
+#[derive(Default)]
+struct ArtifactFields<'a> {
+    count_complete: ArtifactField<'a>,
+    normalized_unique_solution_count: ArtifactField<'a>,
+    normalized_solution_key_algorithm: ArtifactField<'a>,
+    normalized_solution_set_hash_algorithm: ArtifactField<'a>,
+    normalized_solution_set_hash: ArtifactField<'a>,
+    actual_normalized_solution_set_hash: ArtifactField<'a>,
+    actual_solution_set_contract: ArtifactField<'a>,
 }
 
-fn required_metadata<'a>(
-    fields: &'a [(String, String)],
-    key: &str,
-) -> Result<&'a str, SolutionArtifactOutputError> {
-    single_field(fields, key)?
+impl<'a> ArtifactFields<'a> {
+    fn read(entries: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut fields = Self::default();
+        for (key, value) in entries {
+            let slot = match key {
+                "count_complete" => &mut fields.count_complete,
+                "normalized_unique_solution_count" => &mut fields.normalized_unique_solution_count,
+                "normalized_solution_key_algorithm" => {
+                    &mut fields.normalized_solution_key_algorithm
+                }
+                "normalized_solution_set_hash_algorithm" => {
+                    &mut fields.normalized_solution_set_hash_algorithm
+                }
+                "normalized_solution_set_hash" => &mut fields.normalized_solution_set_hash,
+                "actual_normalized_solution_set_hash" => {
+                    &mut fields.actual_normalized_solution_set_hash
+                }
+                "actual_solution_set_contract" => &mut fields.actual_solution_set_contract,
+                _ => continue,
+            };
+            *slot = Some(if slot.is_some() {
+                Err(SolutionArtifactOutputError::SolutionSetContractInvalid)
+            } else {
+                Ok(value)
+            });
+        }
+        fields
+    }
+
+    fn required_count(&self) -> Result<usize, SolutionArtifactOutputError> {
+        self.normalized_unique_solution_count
+            .transpose()?
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or(SolutionArtifactOutputError::IdentityMetadataMissing)
+    }
+}
+
+fn required_metadata(field: ArtifactField<'_>) -> Result<&str, SolutionArtifactOutputError> {
+    field
+        .transpose()?
         .filter(|value| !value.is_empty() && *value != "not-calculated")
         .ok_or(SolutionArtifactOutputError::IdentityMetadataMissing)
 }
 
 fn source_contract<'a>(
-    fields: &'a [(String, String)],
+    fields: &ArtifactFields<'a>,
     key_algorithm: &str,
     set_hash_algorithm: &str,
 ) -> Result<&'a str, SolutionArtifactOutputError> {
@@ -1126,7 +1167,7 @@ fn source_contract<'a>(
     if !canonical_algorithms {
         return Err(SolutionArtifactOutputError::IdentityMetadataMismatch);
     }
-    match single_field(fields, "actual_solution_set_contract")? {
+    match fields.actual_solution_set_contract.transpose()? {
         Some(value) if value.is_empty() || value == "not-calculated" => {
             Err(SolutionArtifactOutputError::IdentityMetadataMissing)
         }
@@ -1137,21 +1178,6 @@ fn source_contract<'a>(
             Ok(value)
         }
         None => Ok(NORMALIZED_TILING_SOURCE_CONTRACT),
-    }
-}
-
-fn single_field<'a>(
-    fields: &'a [(String, String)],
-    key: &str,
-) -> Result<Option<&'a str>, SolutionArtifactOutputError> {
-    let mut values = fields
-        .iter()
-        .filter_map(|(field_key, value)| (field_key == key).then_some(value.as_str()));
-    let value = values.next();
-    if values.next().is_some() {
-        Err(SolutionArtifactOutputError::SolutionSetContractInvalid)
-    } else {
-        Ok(value)
     }
 }
 
@@ -1862,8 +1888,27 @@ mod tests {
     }
 
     #[test]
+    fn artifact_summary_rejects_duplicate_identity_even_when_values_agree() {
+        let fields = ArtifactFields::read(
+            [
+                ("other", "first"),
+                ("normalized_unique_solution_count", "11"),
+                ("other", "second"),
+                ("normalized_solution_set_hash", "same"),
+                ("normalized_solution_set_hash", "same"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(fields.required_count(), Ok(11));
+        assert_eq!(
+            required_metadata(fields.normalized_solution_set_hash),
+            Err(SolutionArtifactOutputError::SolutionSetContractInvalid)
+        );
+    }
+
+    #[test]
     fn canonical_algorithms_supply_only_the_existing_contract_when_the_backend_omits_it() {
-        let fields = Vec::new();
+        let fields = ArtifactFields::default();
         assert_eq!(
             source_contract(
                 &fields,
@@ -1881,19 +1926,19 @@ mod tests {
 
     #[test]
     fn declared_source_contract_must_match_the_canonical_algorithm_pair() {
-        let canonical = vec![(
-            "actual_solution_set_contract".to_owned(),
-            NORMALIZED_TILING_SOURCE_CONTRACT.to_owned(),
-        )];
+        let canonical = ArtifactFields::read(std::iter::once((
+            "actual_solution_set_contract",
+            NORMALIZED_TILING_SOURCE_CONTRACT,
+        )));
         assert_eq!(
             source_contract(&canonical, "parallel-key-v1", "parallel-hash-v1"),
             Err(SolutionArtifactOutputError::IdentityMetadataMismatch)
         );
 
-        let incompatible = vec![(
-            "actual_solution_set_contract".to_owned(),
-            "parallel-solution-set".to_owned(),
-        )];
+        let incompatible = ArtifactFields::read(std::iter::once((
+            "actual_solution_set_contract",
+            "parallel-solution-set",
+        )));
         assert_eq!(
             source_contract(
                 &incompatible,

@@ -1197,8 +1197,7 @@ impl BuildCoverV2Request {
         let mut pinned_candidate_keys = self.pinned_candidate_keys;
         if !self.pinned_colored_identities.is_empty() {
             if !pinned_candidate_keys.is_empty()
-                || result.normalized_solution_keys().len()
-                    != result.normalized_solution_identities().len()
+                || result.normalized_solution_keys().len() != result.normalized_identity_count()
             {
                 return Err(BuildCoverV2FacadeError::PreparationRejected {
                     reason: "pinned-source-selection-conflict",

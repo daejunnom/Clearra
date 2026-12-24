@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::super::exact_collections::ExactHashSet;
 use super::{
     ExecutionControl, PieceKind, PieceOrderLanguageCache, ProductMemoMeaning, SourceState,
-    StandardBagCoverage, SupplyBranchKind, WasmExactSearchError,
+    StandardBagCoverage, SupplyBranchKind, SupplyContinuation, WasmExactSearchError,
 };
 
 #[cfg(test)]
@@ -275,25 +275,11 @@ impl StandardBagCoverage {
             return Ok(false);
         }
         let source = source.normalized();
-        let node = language
-            .node(language_node)
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_piece_language_node_out_of_range",
-            ))?;
-        if node.accepting {
-            let projected_terminal_depth = self.sequence_len.checked_add(1);
-            let projected_terminal = (source.depth == self.sequence_len && hold_code == 0)
-                || (Some(source.depth) == projected_terminal_depth && hold_code != 0);
-            return Ok(!self.projects_unplaced_lookahead || projected_terminal);
-        }
-        if self.projects_unplaced_lookahead && source.depth == self.sequence_len {
-            if !self.hold_enabled || hold_code == 0 {
-                return Ok(false);
-            }
-            if source.bag_remainder.count_ones() == 1 {
-                // The determined last bag piece is outside the finite original
-                // queue, so neither alternative adds an original-queue offset.
-                let lookahead_index = source.bag_remainder.trailing_zeros() as usize;
+        match self.supply_continuation(language, language_node, source, hold_code)? {
+            SupplyContinuation::Terminal(accepted) => return Ok(accepted),
+            SupplyContinuation::Draw => {}
+            SupplyContinuation::Projected(lookahead_index) => {
+                // Neither option adds an original queue offset.
                 let lookahead_piece = PieceKind::STANDARD_TETROMINOES[lookahead_index];
                 let step = self
                     .matching_supply_step(
@@ -328,31 +314,6 @@ impl StandardBagCoverage {
                     control,
                 );
             }
-            // Unknown input beyond this original queue can only release its
-            // retained piece at the last lock, never become a placed identity.
-            let held_edges = language.edges_for_piece(language_node, hold_code).ok_or(
-                WasmExactSearchError::InvalidProblem("wasm_piece_language_node_out_of_range"),
-            )?;
-            for edge in held_edges.iter().copied() {
-                self.edge_check_count = self.edge_check_count.saturating_add(1);
-                if language
-                    .node(edge.child())
-                    .is_some_and(|child| child.accepting)
-                {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        if source.depth >= self.sequence_len
-            || usize::from(node.remaining_depth)
-                > source.remaining_output_capacity(
-                    self.sequence_len,
-                    hold_code,
-                    self.projects_unplaced_lookahead,
-                )
-        {
-            return Ok(false);
         }
 
         self.product_state_count = self.product_state_count.saturating_add(1);

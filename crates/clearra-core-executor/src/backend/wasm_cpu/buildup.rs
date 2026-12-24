@@ -64,7 +64,7 @@ use super::standard_bag_coverage::StandardBagMemoAccounting;
 use super::{
     candidate_row_projection::{CandidateCells, CandidateRowProjection},
     catalog::GeometryCatalog,
-    coverage_product::CoverageProductEvaluator,
+    coverage_product::{CoverageProductEvaluator, CoverageProductResult},
     exact_collections::ExactHashSet,
     extended_board::ExtendedBoard,
     geometry::{GeometryCandidate, TargetGroup},
@@ -1269,6 +1269,14 @@ impl CandidateIlcWork {
     }
 }
 
+/// Both producers have an exact interned piece language. A caller that
+/// already owns a graph can use its dense slots on a cache miss.
+enum IndexedCoverageSource<'a> {
+    Graph(&'a BuildOrderGraph),
+    #[cfg(feature = "placement-dependency-pc")]
+    Dependency,
+}
+
 #[derive(Default)]
 pub(super) struct BuildUpWorkspace {
     candidate_ilc_work: CandidateIlcWork,
@@ -1978,62 +1986,95 @@ impl BuildUpWorkspace {
             }
             return Ok(result);
         }
-        let pattern_index =
-            target
-                .pattern_index
-                .as_deref()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_concrete_pattern_index_not_compiled",
-                ))?;
-        let mut result = certified_language_result(None);
-        let coverage = match self
-            .piece_order_languages
-            .coverage(language_root, target.pattern_index_id)?
-        {
-            CoverageCacheLookup::Hit(local_words) => pattern_index
-                .expand_coverage_words(local_words.as_ref())
-                .map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("wasm_cached_coverage_expansion_failed")
-                })?,
-            CoverageCacheLookup::Miss {
-                admit_after_compute,
-            } => {
-                let product = evaluator.evaluate_language(
-                    &self.piece_order_languages,
-                    language_root,
-                    pattern_index,
-                    problem.initial_hold(),
-                    problem.supply().hold_enabled(),
-                    problem.supply().projects_unplaced_lookahead(),
-                    problem.supply().projects_standard_bag_lookahead(),
-                    control,
-                )?;
-                result.coverage_product_words = product.processed_words;
-                result.coverage_product_states = product.active_states;
-                result.coverage_product_edge_checks = product.edge_checks;
-                if admit_after_compute {
-                    self.piece_order_languages.insert_coverage(
-                        language_root,
-                        target.pattern_index_id,
-                        evaluator.local_coverage_words(),
-                    )?;
-                }
-                product.coverage_bits
-            }
-        };
-        if !coverage.is_empty() {
-            result.buildable = true;
-            result.witness_pattern_id = coverage
-                .first_pattern()
-                .map(|pattern| pattern.index() as u32);
-            result.covered_patterns = Some(coverage);
-        }
+        let product = self.cover_indexed_language(
+            problem,
+            target,
+            language_root,
+            IndexedCoverageSource::Dependency,
+            evaluator,
+            control,
+        )?;
+        let result = indexed_product_result(product);
         // The materialized result owns its original-ordinal words. No suffix
         // ID escapes this branch, so its accelerator arena may be recycled
         // under the same existing bound as the standard-bag consumer. The
         // latter returns above and keeps its root alive until merge_global.
         self.recycle_symbolic_caches_if_needed()?;
         Ok(result)
+    }
+
+    /// Boolean coverage only. Path multiplicity and spawn constraints must
+    /// keep their respective physical producers. The caller owns recycling
+    /// because an observation consumer may still need the language root.
+    fn cover_indexed_language(
+        &mut self,
+        problem: &SearchProblem,
+        target: &TargetGroup,
+        language_root: u32,
+        source: IndexedCoverageSource<'_>,
+        evaluator: &mut CoverageProductEvaluator,
+        control: &ExecutionControl,
+    ) -> Result<CoverageProductResult, WasmExactSearchError> {
+        let index = target
+            .pattern_index
+            .as_deref()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_concrete_pattern_index_not_compiled",
+            ))?;
+        let admit = match self
+            .piece_order_languages
+            .coverage(language_root, target.pattern_index_id)?
+        {
+            CoverageCacheLookup::Hit(words) => {
+                let coverage_bits = index.expand_coverage_words(words).map_err(|_| {
+                    WasmExactSearchError::InvalidProblem("wasm_cached_coverage_expansion_failed")
+                })?;
+                return Ok(CoverageProductResult {
+                    coverage_bits,
+                    path_count: 0,
+                    count_complete: true,
+                    processed_words: 0,
+                    active_states: 0,
+                    edge_checks: 0,
+                });
+            }
+            CoverageCacheLookup::Miss {
+                admit_after_compute,
+            } => admit_after_compute,
+        };
+        let supply = problem.supply();
+        let product = match source {
+            IndexedCoverageSource::Graph(graph) => evaluator.evaluate(
+                graph,
+                index,
+                problem.initial_hold(),
+                supply.hold_enabled(),
+                supply.projects_unplaced_lookahead(),
+                supply.projects_standard_bag_lookahead(),
+                false,
+                false,
+                control,
+            ),
+            #[cfg(feature = "placement-dependency-pc")]
+            IndexedCoverageSource::Dependency => evaluator.evaluate_language(
+                &self.piece_order_languages,
+                language_root,
+                index,
+                problem.initial_hold(),
+                supply.hold_enabled(),
+                supply.projects_unplaced_lookahead(),
+                supply.projects_standard_bag_lookahead(),
+                control,
+            ),
+        }?;
+        if admit {
+            self.piece_order_languages.insert_coverage(
+                language_root,
+                target.pattern_index_id,
+                evaluator.local_coverage_words(),
+            )?;
+        }
+        Ok(product)
     }
 
     fn recycle_symbolic_caches_if_needed(&mut self) -> Result<(), WasmExactSearchError> {
@@ -3977,7 +4018,24 @@ fn verify_certified_poset(
     Ok(Some(certified_language_result(Some(coverage))))
 }
 
-#[cfg(any(test, feature = "local-search-ab", feature = "placement-dependency-pc"))]
+fn indexed_product_result(product: CoverageProductResult) -> CandidateBuildResult {
+    let mut result = certified_language_result(None);
+    result.build_variant_count = product.path_count;
+    result.count_complete = product.count_complete;
+    result.coverage_product_words = product.processed_words;
+    result.coverage_product_states = product.active_states;
+    result.coverage_product_edge_checks = product.edge_checks;
+    if !product.coverage_bits.is_empty() {
+        result.buildable = true;
+        result.witness_pattern_id = product
+            .coverage_bits
+            .first_pattern()
+            .map(|pattern| pattern.index() as u32);
+        result.covered_patterns = Some(product.coverage_bits);
+    }
+    result
+}
+
 fn certified_language_result(coverage: Option<StandardBagCoverageResult>) -> CandidateBuildResult {
     let buildable = coverage
         .as_ref()
@@ -4215,353 +4273,205 @@ fn verify_candidate_with_projection(
     } else {
         None
     };
-    let mut covered_patterns = None;
-    let mut symbolic_coverage_root = None;
-    let mut observation_language_root = None;
-    let mut symbolic_covered_pattern_count = 0usize;
-    let mut witness_pattern_id = None;
-    let mut build_variant_count = 0_u128;
-    let mut count_complete = true;
-    let mut representative_path = Vec::new();
-    let mut coverage_product_words = 0usize;
-    let mut coverage_product_states = 0usize;
-    let mut coverage_product_edge_checks = 0usize;
     let coverage_span = SearchStageSpan::begin_scaled(
         ExecutorSearchStage::WasmCoverageLanguageProduct,
         profile_scale,
     );
-    if graph.nodes[graph.root as usize].live {
-        let count_paths = problem.count_policy() == PcCountPolicy::CountAll;
-        if finesse_requested {
-            let Some(pattern_index) = target.pattern_index.as_deref() else {
-                workspace.recycle_graph(graph);
-                return Err(WasmExactSearchError::InvalidProblem(
-                    "wasm_finesse_concrete_pattern_index_not_compiled",
-                ));
-            };
-            let prepared = finesse_language
-                .as_ref()
-                .expect("requested finesse annotation produced a language");
-            let product = match evaluator.evaluate_with_finesse(
+    let coverage = cover_graph(
+        problem,
+        target,
+        workspace,
+        evaluator,
+        &graph,
+        finesse_language.as_ref(),
+        profile_scale,
+        control,
+    );
+    let mut result = match coverage {
+        Ok(result) => result,
+        Err(error) => {
+            workspace.recycle_graph(graph);
+            return Err(error);
+        }
+    };
+    if retain_trace {
+        if let Some(pattern) = result.witness_pattern_id {
+            let pattern_id =
+                clearra_coverage::pattern::pattern_id::PatternId::new(pattern as usize);
+            let sequence = universe.sequence(pattern_id);
+            result.representative_path = first_pattern_path(
                 &graph,
-                pattern_index,
-                problem.initial_hold(),
+                sequence.as_ref(),
                 problem.supply().hold_enabled(),
                 problem.supply().projects_unplaced_lookahead(),
                 problem.supply().projects_standard_bag_lookahead(),
+                problem.initial_hold(),
+                CoverageState {
+                    node: graph.root,
+                    cursor: problem.initial_hold().cursor(),
+                    hold: problem.initial_hold().hold_piece(),
+                },
+                finesse_language.as_ref().map(|language| FinessePathGuard {
+                    nodes: &language.nodes,
+                    spawn_profile: problem.spawn_profile(),
+                }),
+            );
+        }
+    }
+    coverage_span.finish(result.coverage_product_edge_checks as u64);
+    #[cfg(test)]
+    if retain_trace && !result.representative_path.is_empty() {
+        record_operation_mask_test_pass(|metrics| metrics.representative_graph_paths += 1);
+    }
+    result.graph_nodes = graph.nodes.len();
+    result.reachability_states = graph.reachability_states;
+    result.feasibility_states = feasibility_states;
+    result.finesse_language = finesse_language;
+    workspace.recycle_graph(graph);
+    Ok(result)
+}
+
+/// A single physical graph owns all path counts, finesse guards and replay
+/// ordinals. Only Boolean coverage may be shared by interned language ID.
+#[allow(clippy::too_many_arguments)]
+fn cover_graph(
+    problem: &SearchProblem,
+    target: &TargetGroup,
+    workspace: &mut BuildUpWorkspace,
+    evaluator: &mut CoverageProductEvaluator,
+    graph: &BuildOrderGraph,
+    finesse: Option<&PreparedFinesseLanguage>,
+    _profile_scale: u64,
+    control: &ExecutionControl,
+) -> Result<CandidateBuildResult, WasmExactSearchError> {
+    if !graph.is_live() {
+        return Ok(certified_language_result(None));
+    }
+    let count_paths = problem.count_policy() == PcCountPolicy::CountAll;
+    let supply = problem.supply();
+    if let Some(prepared) = finesse {
+        let index = target
+            .pattern_index
+            .as_deref()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_finesse_concrete_pattern_index_not_compiled",
+            ))?;
+        return evaluator
+            .evaluate_with_finesse(
+                graph,
+                index,
+                problem.initial_hold(),
+                supply.hold_enabled(),
+                supply.projects_unplaced_lookahead(),
+                supply.projects_standard_bag_lookahead(),
                 count_paths,
                 false,
                 &prepared.nodes,
                 problem.spawn_profile(),
                 control,
-            ) {
-                Ok(product) => product,
-                Err(error) => {
-                    workspace.recycle_graph(graph);
-                    return Err(error);
-                }
-            };
-            if !product.coverage_bits.is_empty() {
-                witness_pattern_id = product
-                    .coverage_bits
-                    .first_pattern()
-                    .map(|pattern| pattern.index() as u32);
-                covered_patterns = Some(product.coverage_bits);
-            }
-            build_variant_count = product.path_count;
-            count_complete = product.count_complete;
-            coverage_product_words = product.processed_words;
-            coverage_product_states = product.active_states;
-            coverage_product_edge_checks = product.edge_checks;
-        } else {
-            #[cfg(any(test, feature = "local-search-ab"))]
-            let mut canonical_language_id = graph.canonical_language_root;
-            #[cfg(not(any(test, feature = "local-search-ab")))]
-            let mut canonical_language_id = None;
-            if problem
-                .queue_observation_policy()
-                .requires_observation_policy()
-            {
-                let language_id = if let Some(language_id) = canonical_language_id {
-                    language_id
-                } else {
-                    match workspace.piece_order_languages.canonicalize(&graph) {
-                        Ok(language_id) => language_id,
-                        Err(error) => {
-                            workspace.recycle_graph(graph);
-                            return Err(error);
-                        }
-                    }
-                };
-                canonical_language_id = Some(language_id);
-                observation_language_root = Some(language_id);
-            }
-            if count_paths {
-                let Some(pattern_index) = target.pattern_index.as_deref() else {
-                    workspace.recycle_graph(graph);
-                    return Err(WasmExactSearchError::InvalidProblem(
-                        "wasm_concrete_pattern_index_not_compiled",
-                    ));
-                };
-                let product = match evaluator.evaluate(
-                    &graph,
-                    pattern_index,
-                    problem.initial_hold(),
-                    problem.supply().hold_enabled(),
-                    problem.supply().projects_unplaced_lookahead(),
-                    problem.supply().projects_standard_bag_lookahead(),
-                    true,
-                    false,
-                    control,
-                ) {
-                    Ok(product) => product,
-                    Err(error) => {
-                        workspace.recycle_graph(graph);
-                        return Err(error);
-                    }
-                };
-                if !product.coverage_bits.is_empty() {
-                    covered_patterns = Some(product.coverage_bits);
-                }
-                build_variant_count = product.path_count;
-                count_complete = product.count_complete;
-                coverage_product_words = product.processed_words;
-                coverage_product_states = product.active_states;
-                coverage_product_edge_checks = product.edge_checks;
-            } else {
-                let language_id = if let Some(language_id) = canonical_language_id {
-                    language_id
-                } else {
-                    #[cfg(all(
-                        feature = "local-search-ab",
-                        feature = "parallel",
-                        not(target_family = "wasm")
-                    ))]
-                    let language_span = SearchStageSpan::begin_scaled(
-                        ExecutorSearchStage::StrictReferenceLanguage,
-                        profile_scale,
-                    );
-                    let language_id = match workspace.piece_order_languages.canonicalize(&graph) {
-                        Ok(language_id) => language_id,
-                        Err(error) => {
-                            workspace.recycle_graph(graph);
-                            return Err(error);
-                        }
-                    };
-                    #[cfg(all(
-                        feature = "local-search-ab",
-                        feature = "parallel",
-                        not(target_family = "wasm")
-                    ))]
-                    language_span.finish(1);
-                    language_id
-                };
-                #[cfg(all(
-                    feature = "local-search-ab",
-                    feature = "parallel",
-                    not(target_family = "wasm")
-                ))]
-                let bag_product_span = SearchStageSpan::begin_scaled(
-                    ExecutorSearchStage::StrictStandardBagProduct,
-                    profile_scale,
-                );
-                let symbolic = match workspace.cover_standard_bag_language(
-                    problem,
-                    language_id,
-                    Some(target.key.counts()),
-                    control,
-                ) {
-                    Ok(symbolic) => symbolic,
-                    Err(error) => {
-                        workspace.recycle_graph(graph);
-                        return Err(error);
-                    }
-                };
-                #[cfg(all(
-                    feature = "local-search-ab",
-                    feature = "parallel",
-                    not(target_family = "wasm")
-                ))]
-                bag_product_span.finish(
-                    symbolic
-                        .as_ref()
-                        .map_or(0, |value| value.edge_checks as u64),
-                );
-                if let Some(symbolic) = symbolic {
-                    coverage_product_states = symbolic.product_states;
-                    coverage_product_edge_checks = symbolic.edge_checks;
-                    if symbolic.covers_any_pattern {
-                        symbolic_coverage_root = Some(symbolic.root);
-                        symbolic_covered_pattern_count = symbolic.covered_pattern_count;
-                        witness_pattern_id = symbolic.witness_pattern_id;
-                    }
-                } else {
-                    let Some(pattern_index) = target.pattern_index.as_deref() else {
-                        workspace.recycle_graph(graph);
-                        return Err(WasmExactSearchError::InvalidProblem(
-                            "wasm_concrete_pattern_index_not_compiled",
-                        ));
-                    };
-                    let cache_lookup = match workspace
-                        .piece_order_languages
-                        .coverage(language_id, target.pattern_index_id)
-                    {
-                        Ok(lookup) => lookup,
-                        Err(error) => {
-                            workspace.recycle_graph(graph);
-                            return Err(error);
-                        }
-                    };
-                    let coverage = match cache_lookup {
-                        CoverageCacheLookup::Hit(local_words) => {
-                            match target
-                                .pattern_index
-                                .as_deref()
-                                .expect("generic coverage requires its compiled pattern index")
-                                .expand_coverage_words(local_words.as_ref())
-                            {
-                                Ok(coverage) => coverage,
-                                Err(_) => {
-                                    workspace.recycle_graph(graph);
-                                    return Err(WasmExactSearchError::InvalidProblem(
-                                        "wasm_cached_coverage_expansion_failed",
-                                    ));
-                                }
-                            }
-                        }
-                        CoverageCacheLookup::Miss {
-                            admit_after_compute,
-                        } => {
-                            let product = match evaluator.evaluate(
-                                &graph,
-                                pattern_index,
-                                problem.initial_hold(),
-                                problem.supply().hold_enabled(),
-                                problem.supply().projects_unplaced_lookahead(),
-                                problem.supply().projects_standard_bag_lookahead(),
-                                false,
-                                false,
-                                control,
-                            ) {
-                                Ok(product) => product,
-                                Err(error) => {
-                                    workspace.recycle_graph(graph);
-                                    return Err(error);
-                                }
-                            };
-                            coverage_product_words = product.processed_words;
-                            coverage_product_states = product.active_states;
-                            coverage_product_edge_checks = product.edge_checks;
-                            if admit_after_compute {
-                                if let Err(error) = workspace.piece_order_languages.insert_coverage(
-                                    language_id,
-                                    target.pattern_index_id,
-                                    evaluator.local_coverage_words(),
-                                ) {
-                                    workspace.recycle_graph(graph);
-                                    return Err(error);
-                                }
-                            }
-                            product.coverage_bits
-                        }
-                    };
-                    if !coverage.is_empty() {
-                        witness_pattern_id = coverage
-                            .first_pattern()
-                            .map(|pattern| pattern.index() as u32);
-                        covered_patterns = Some(coverage);
-                    }
-                }
-            }
-        }
-        if retain_trace && representative_path.is_empty() {
-            let pattern_id = witness_pattern_id
-                .map(|pattern| {
-                    clearra_coverage::pattern::pattern_id::PatternId::new(pattern as usize)
-                })
-                .or_else(|| {
-                    covered_patterns
-                        .as_ref()
-                        .and_then(PatternBitSet::first_pattern)
-                });
-            if let Some(pattern_id) = pattern_id {
-                let sequence = universe.sequence(pattern_id);
-                representative_path = first_pattern_path(
-                    &graph,
-                    sequence.as_ref(),
-                    problem.supply().hold_enabled(),
-                    problem.supply().projects_unplaced_lookahead(),
-                    problem.supply().projects_standard_bag_lookahead(),
-                    problem.initial_hold(),
-                    CoverageState {
-                        node: graph.root,
-                        cursor: problem.initial_hold().cursor(),
-                        hold: problem.initial_hold().hold_piece(),
-                    },
-                    finesse_language.as_ref().map(|language| FinessePathGuard {
-                        nodes: &language.nodes,
-                        spawn_profile: problem.spawn_profile(),
-                    }),
-                );
-            }
-        }
-    }
-    coverage_span.finish(coverage_product_edge_checks as u64);
-    #[cfg(test)]
-    if retain_trace && !representative_path.is_empty() {
-        record_operation_mask_test_pass(|metrics| metrics.representative_graph_paths += 1);
+            )
+            .map(indexed_product_result);
     }
 
-    let graph_nodes = graph.nodes.len();
-    let reachability_states = graph.reachability_states;
-    workspace.recycle_graph(graph);
-    Ok(CandidateBuildResult {
-        buildable: covered_patterns.is_some() || symbolic_coverage_root.is_some(),
-        witness_pattern_id: witness_pattern_id.or_else(|| {
-            covered_patterns
-                .as_ref()
-                .and_then(PatternBitSet::first_pattern)
-                .map(|pattern| pattern.index() as u32)
-        }),
-        covered_patterns,
-        symbolic_coverage_root,
-        observation_language_root,
-        symbolic_covered_pattern_count,
-        build_variant_count,
-        count_complete,
-        representative_path,
-        graph_nodes,
-        coverage_product_words,
-        coverage_product_states,
-        coverage_product_edge_checks,
-        feasibility_states,
-        feasibility_rejected: false,
-        reachability_states,
-        retained_bytes: 0,
-        finesse_language,
-    })
+    let observe = problem
+        .queue_observation_policy()
+        .requires_observation_policy();
+    // Observation and the Boolean supply product need the same canonical
+    // language. CountAll without observation never needs its construction.
+    let mut canonicalize = || {
+        #[cfg(any(test, feature = "local-search-ab"))]
+        if let Some(root) = graph.canonical_language_root {
+            return Ok(root);
+        }
+        #[cfg(all(
+            feature = "local-search-ab",
+            feature = "parallel",
+            not(target_family = "wasm")
+        ))]
+        let span = (!observe).then(|| {
+            SearchStageSpan::begin_scaled(
+                ExecutorSearchStage::StrictReferenceLanguage,
+                _profile_scale,
+            )
+        });
+        let root = workspace.piece_order_languages.canonicalize(graph)?;
+        #[cfg(all(
+            feature = "local-search-ab",
+            feature = "parallel",
+            not(target_family = "wasm")
+        ))]
+        if let Some(span) = span {
+            span.finish(1);
+        }
+        Ok::<_, WasmExactSearchError>(root)
+    };
+    if count_paths {
+        let observation = observe.then(canonicalize).transpose()?;
+        let index = target
+            .pattern_index
+            .as_deref()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_concrete_pattern_index_not_compiled",
+            ))?;
+        let product = evaluator.evaluate(
+            graph,
+            index,
+            problem.initial_hold(),
+            supply.hold_enabled(),
+            supply.projects_unplaced_lookahead(),
+            supply.projects_standard_bag_lookahead(),
+            true,
+            false,
+            control,
+        )?;
+        let mut result = indexed_product_result(product);
+        result.observation_language_root = observation;
+        return Ok(result);
+    }
+
+    let root = canonicalize()?;
+    #[cfg(all(
+        feature = "local-search-ab",
+        feature = "parallel",
+        not(target_family = "wasm")
+    ))]
+    let bag_span = SearchStageSpan::begin_scaled(
+        ExecutorSearchStage::StrictStandardBagProduct,
+        _profile_scale,
+    );
+    let symbolic =
+        workspace.cover_standard_bag_language(problem, root, Some(target.key.counts()), control)?;
+    #[cfg(all(
+        feature = "local-search-ab",
+        feature = "parallel",
+        not(target_family = "wasm")
+    ))]
+    bag_span.finish(
+        symbolic
+            .as_ref()
+            .map_or(0, |value| value.edge_checks as u64),
+    );
+    let mut result = if let Some(symbolic) = symbolic {
+        certified_language_result(Some(symbolic))
+    } else {
+        indexed_product_result(workspace.cover_indexed_language(
+            problem,
+            target,
+            root,
+            IndexedCoverageSource::Graph(graph),
+            evaluator,
+            control,
+        )?)
+    };
+    result.observation_language_root = observe.then_some(root);
+    Ok(result)
 }
 
 fn infeasible_candidate_result(feasibility_states: usize) -> CandidateBuildResult {
     CandidateBuildResult {
-        buildable: false,
-        covered_patterns: None,
-        symbolic_coverage_root: None,
-        observation_language_root: None,
-        symbolic_covered_pattern_count: 0,
-        witness_pattern_id: None,
-        build_variant_count: 0,
-        count_complete: true,
-        representative_path: Vec::new(),
-        graph_nodes: 0,
-        coverage_product_words: 0,
-        coverage_product_states: 0,
-        coverage_product_edge_checks: 0,
         feasibility_states,
         feasibility_rejected: true,
-        reachability_states: 0,
-        retained_bytes: 0,
-        finesse_language: None,
+        ..certified_language_result(None)
     }
 }
 

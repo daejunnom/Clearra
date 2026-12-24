@@ -1,6 +1,40 @@
 pub(super) const FAMILY_INVALID: u32 = 0;
 pub(super) const FAMILY_EMPTY: u32 = 1;
 
+/// A binary carry per completed branch keeps unions balanced. Finalize
+/// high levels first so all three enumerators preserve the same node order.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FamilyUnion([u32; u32::BITS as usize]);
+
+impl FamilyUnion {
+    pub(super) const EMPTY: Self = Self([FAMILY_INVALID; u32::BITS as usize]);
+
+    pub(super) fn push(&mut self, family: &mut GeometrySolutionFamily, mut branch: u32) -> bool {
+        for slot in &mut self.0 {
+            if *slot == FAMILY_INVALID {
+                *slot = branch;
+                return true;
+            }
+            let existing = std::mem::replace(slot, FAMILY_INVALID);
+            let Some(joined) = family.union(existing, branch) else {
+                return false;
+            };
+            branch = joined;
+        }
+        false
+    }
+
+    pub(super) fn finish(&self, family: &mut GeometrySolutionFamily) -> Option<u32> {
+        let mut result = FAMILY_INVALID;
+        for &branch in self.0.iter().rev() {
+            if branch != FAMILY_INVALID {
+                result = family.union(result, branch)?;
+            }
+        }
+        Some(result)
+    }
+}
+
 const FAMILY_NODE_CHUNK_CAPACITY: usize = 4096;
 const FAMILY_INTERN_MIN_CAPACITY: usize = 4096;
 const FAMILY_INTERN_LOAD_NUMERATOR: u64 = 7;

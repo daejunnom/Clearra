@@ -41,7 +41,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PcScoreExecutionSource {
-    NativeLegacyReplay,
     WasmExactBatch,
     FullHeightExactBatch,
     DistributedPrecomputedCells,
@@ -164,29 +163,9 @@ pub(crate) struct PcScorePostprocessOutput {
 }
 
 impl PcScorePostprocessOutput {
-    pub(crate) fn into_result(self) -> CoreExecutionResult {
-        self.result
-    }
-
     pub(crate) fn into_parts(self) -> (CoreExecutionResult, Option<PcScoreDerivation>) {
         (self.result, self.derivation)
     }
-}
-
-pub(crate) fn apply_pc_postprocess(
-    result: CoreExecutionResult,
-    control: &ExecutionControl,
-) -> Result<CoreExecutionResult, CoreExecutionError> {
-    apply_pc_postprocess_internal(result, control, false).map(PcScorePostprocessOutput::into_result)
-}
-
-// Retained for callers that need derivation output without a custom memory guard.
-#[allow(dead_code)]
-pub(crate) fn apply_pc_postprocess_with_derivation(
-    result: CoreExecutionResult,
-    control: &ExecutionControl,
-) -> Result<PcScorePostprocessOutput, CoreExecutionError> {
-    apply_pc_postprocess_internal(result, control, true)
 }
 
 /// Typed `pc.score` post-processing while the producer's shared execution
@@ -1218,19 +1197,17 @@ fn add_solution_field_pattern_maximum(
     Ok(())
 }
 
-fn apply_pc_postprocess_internal(
+/// Generic score fields do not produce typed PC winner evidence. Only the
+/// guarded entry point above can issue that derivation.
+pub(crate) fn apply_pc_postprocess(
     result: CoreExecutionResult,
     control: &ExecutionControl,
-    capture_derivation: bool,
-) -> Result<PcScorePostprocessOutput, CoreExecutionError> {
+) -> Result<CoreExecutionResult, CoreExecutionError> {
     if control.is_cancelled() {
         return Err(CoreExecutionError::Cancelled);
     }
     if result.field("postprocess_scoring_requested") != Some("true") {
-        return Ok(PcScorePostprocessOutput {
-            result,
-            derivation: None,
-        });
+        return Ok(result);
     }
 
     let probability = result
@@ -1251,153 +1228,129 @@ fn apply_pc_postprocess_internal(
         .unwrap_or(false);
     let retained_trace_count = result.usize_field("retained_trace_count").unwrap_or(0);
     let distributed_score_available = result.postprocess_score_profile_id().is_some();
-    let mut exact_materialization_present = false;
-    let (postprocess, solution_average_scores, execution_source_complete) =
-        if distributed_score_available {
-            let profile = score_profile_for_policy(score_policy);
-            let mut identities = result.normalized_solution_identities().to_vec();
-            identities.sort_unstable();
-            identities.dedup();
-            let profile_matches = result.postprocess_score_profile_id() == Some(profile.id());
-            let mut identities_complete = true;
-            let cells = result
-                .postprocess_score_cells()
-                .iter()
-                .filter_map(
-                    |cell| match identities.binary_search(&cell.candidate_identity()) {
-                        Ok(index) => Some(ScoreCell::new(
-                            (index + 1) as u64,
-                            cell.pattern_id(),
-                            cell.trace_identity(),
-                            cell.score(),
-                            cell.attack(),
-                            profile.accuracy_level().as_str(),
-                        )),
-                        Err(_) => {
-                            identities_complete = false;
-                            None
-                        }
-                    },
-                )
-                .collect::<Vec<_>>();
-            let execution_source_complete = result.postprocess_score_cells_complete()
-                && profile_matches
-                && identities_complete
-                && search_objective_complete;
-            let matrix = ScoreMatrix::from_materialized_cells(
-                cells,
-                &profile,
-                pattern_count,
-                execution_source_complete && weights_complete,
-            );
-            let solution_average_scores = solution_average_score_reports(
-                &identities,
-                &matrix,
-                &pattern_weights,
-                pattern_count,
-            );
-            (
-                PcScoringPostProcessor::process_materialized_with_control(
-                    PcScoringPostProcessInput::new(
-                        result.postprocess_replay_trace(),
-                        &[],
-                        &pattern_weights,
-                        pattern_count,
-                        execution_source_complete && weights_complete,
-                        score_policy,
-                        search_objective_complete,
-                        &probability,
-                        retained_trace_count,
-                    ),
-                    matrix,
-                    control,
-                ),
-                solution_average_scores,
-                execution_source_complete && weights_complete,
+    let (postprocess, solution_average_scores) = if distributed_score_available {
+        let profile = score_profile_for_policy(score_policy);
+        let mut identities = result.normalized_solution_identities().to_vec();
+        identities.sort_unstable();
+        identities.dedup();
+        let profile_matches = result.postprocess_score_profile_id() == Some(profile.id());
+        let mut identities_complete = true;
+        let cells = result
+            .postprocess_score_cells()
+            .iter()
+            .filter_map(
+                |cell| match identities.binary_search(&cell.candidate_identity()) {
+                    Ok(index) => Some(ScoreCell::new(
+                        (index + 1) as u64,
+                        cell.pattern_id(),
+                        cell.trace_identity(),
+                        cell.score(),
+                        cell.attack(),
+                        profile.accuracy_level().as_str(),
+                    )),
+                    Err(_) => {
+                        identities_complete = false;
+                        None
+                    }
+                },
             )
+            .collect::<Vec<_>>();
+        let execution_source_complete = result.postprocess_score_cells_complete()
+            && profile_matches
+            && identities_complete
+            && search_objective_complete;
+        let matrix = ScoreMatrix::from_materialized_cells(
+            cells,
+            &profile,
+            pattern_count,
+            execution_source_complete && weights_complete,
+        );
+        let solution_average_scores =
+            solution_average_score_reports(&identities, &matrix, &pattern_weights, pattern_count);
+        (
+            PcScoringPostProcessor::process_materialized_with_control(
+                PcScoringPostProcessInput::new(
+                    result.postprocess_replay_trace(),
+                    &[],
+                    &pattern_weights,
+                    pattern_count,
+                    execution_source_complete && weights_complete,
+                    score_policy,
+                    search_objective_complete,
+                    &probability,
+                    retained_trace_count,
+                ),
+                matrix,
+                control,
+            ),
+            solution_average_scores,
+        )
+    } else {
+        let exact_materialization = result
+            .exact_scoring_execution_batch()
+            .map(|batch| {
+                ExactScoringExecutionMaterializer::materialize(batch, score_policy, control)
+            })
+            .transpose()
+            .map_err(|_| CoreExecutionError::Cancelled)?;
+        // The legacy source clones replay traces and sorts them per candidate.
+        // The exact batch already owns the selected execution aggregates.
+        let legacy;
+        let candidate_executions = if let Some(materialized) = &exact_materialization {
+            materialized.aggregates()
         } else {
-            let legacy_candidate_executions = candidate_execution_aggregates(&result);
-            let exact_materialization = result
-                .exact_scoring_execution_batch()
-                .map(|batch| {
-                    ExactScoringExecutionMaterializer::materialize(batch, score_policy, control)
-                })
-                .transpose()
-                .map_err(|_| CoreExecutionError::Cancelled)?;
-            exact_materialization_present = exact_materialization.is_some();
-            let candidate_executions = exact_materialization
+            legacy = candidate_execution_aggregates(&result);
+            legacy.as_slice()
+        };
+        let execution_source_complete = exact_materialization
+            .as_ref()
+            .map_or(result.postprocess_execution_complete(), |materialized| {
+                materialized.complete()
+            })
+            && search_objective_complete;
+        let solution_average_scores =
+            exact_materialization
                 .as_ref()
-                .map_or(legacy_candidate_executions.as_slice(), |materialized| {
-                    materialized.aggregates()
-                });
-            let execution_source_complete = exact_materialization
-                .as_ref()
-                .map_or(result.postprocess_execution_complete(), |materialized| {
-                    materialized.complete()
-                })
-                && search_objective_complete;
-            let solution_average_scores =
-                exact_materialization
-                    .as_ref()
-                    .map_or_else(Vec::new, |materialized| {
-                        let profile = score_profile_for_policy(score_policy);
-                        let mut identities = result.normalized_solution_identities().to_vec();
-                        identities.sort_unstable();
-                        identities.dedup();
-                        let matrix = score_matrix_for_exact_solutions(
-                            &identities,
-                            materialized.scored_executions(),
-                            &profile,
-                            pattern_count,
-                            execution_source_complete && weights_complete,
-                        );
-                        solution_average_score_reports(
-                            &identities,
-                            &matrix,
-                            &pattern_weights,
-                            pattern_count,
-                        )
-                    });
-            (
-                PcScoringPostProcessor::process_with_control(
-                    PcScoringPostProcessInput::new(
-                        result.postprocess_replay_trace(),
-                        candidate_executions,
-                        &pattern_weights,
+                .map_or_else(Vec::new, |materialized| {
+                    let profile = score_profile_for_policy(score_policy);
+                    let mut identities = result.normalized_solution_identities().to_vec();
+                    identities.sort_unstable();
+                    identities.dedup();
+                    let matrix = score_matrix_for_exact_solutions(
+                        &identities,
+                        materialized.scored_executions(),
+                        &profile,
                         pattern_count,
                         execution_source_complete && weights_complete,
-                        score_policy,
-                        search_objective_complete,
-                        &probability,
-                        retained_trace_count,
-                    ),
-                    control,
+                    );
+                    solution_average_score_reports(
+                        &identities,
+                        &matrix,
+                        &pattern_weights,
+                        pattern_count,
+                    )
+                });
+        (
+            PcScoringPostProcessor::process_with_control(
+                PcScoringPostProcessInput::new(
+                    result.postprocess_replay_trace(),
+                    candidate_executions,
+                    &pattern_weights,
+                    pattern_count,
+                    execution_source_complete && weights_complete,
+                    score_policy,
+                    search_objective_complete,
+                    &probability,
+                    retained_trace_count,
                 ),
-                solution_average_scores,
-                execution_source_complete && weights_complete,
-            )
-        };
+                control,
+            ),
+            solution_average_scores,
+        )
+    };
     let postprocess = postprocess.map_err(|_| CoreExecutionError::Cancelled)?;
 
     let mut fields = postprocess.fields();
-    let derivation = if capture_derivation {
-        let source = if distributed_score_available {
-            PcScoreExecutionSource::DistributedPrecomputedCells
-        } else if exact_materialization_present {
-            PcScoreExecutionSource::WasmExactBatch
-        } else {
-            PcScoreExecutionSource::NativeLegacyReplay
-        };
-        Some(PcScoreDerivation::new(
-            source,
-            execution_source_complete,
-            &fields,
-            Arc::new(Vec::new()),
-            Arc::new(Vec::new()),
-        )?)
-    } else {
-        None
-    };
     fields.push((
         "score_execution_distribution".to_owned(),
         if distributed_score_available {
@@ -1420,12 +1373,9 @@ fn apply_pc_postprocess_internal(
     if control.is_cancelled() {
         return Err(CoreExecutionError::Cancelled);
     }
-    Ok(PcScorePostprocessOutput {
-        result: result
-            .with_solution_average_scores(solution_average_scores)
-            .with_replaced_fields(fields),
-        derivation,
-    })
+    Ok(result
+        .with_solution_average_scores(solution_average_scores)
+        .with_replaced_fields(fields))
 }
 
 fn checked_score_product(

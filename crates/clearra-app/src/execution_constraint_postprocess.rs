@@ -2125,7 +2125,7 @@ fn is_proven_empty_candidate_partition(result: &CoreExecutionResult, pattern_cou
         && result.bool_field("solution_found") == Some(false)
         && result.usize_field("covered_pattern_count") == Some(0)
         && result.normalized_solution_keys().is_empty()
-        && result.normalized_solution_identities().is_empty()
+        && result.normalized_identity_count() == 0
         && result.representative_solution_identity().is_none()
         && result.path_steps().is_empty()
         && result.solution_coverages().is_empty()

@@ -181,6 +181,23 @@ test("solution probability comments require a complete one-to-one key match", ()
   assert.equal(decodeCtk3(result.source).pages[0].comment, "P=25%");
 });
 
+test("probability comments join reordered keys and reject duplicates on either side", () => {
+  const a = { solution_key: SIMPLE_KEY, probability: "0.25", probability_complete: true };
+  const b = { solution_key: SEARCH_CLEAR_KEY, probability: "0.125", probability_complete: true };
+  const render = (keys, probabilities) => buildCtk3Result({
+    schema_version: ARTIFACT_SCHEMA,
+    solution_keys: keys,
+    solution_probabilities: probabilities,
+  });
+  const keys = [SIMPLE_KEY, SEARCH_CLEAR_KEY];
+  assert.deepEqual(decodeCtk3(render(keys, [b, a]).source).pages.map((page) => page.comment),
+    ["P=25%", "P=12.5%"]);
+  assert.throws(() => render(keys, [a, a]), { code: "duplicate-solution-probability" });
+  assert.throws(() => render([SIMPLE_KEY, SIMPLE_KEY], [a, b]), { code: "duplicate-solution-key" });
+  assert.throws(() => render(keys, [a, { ...b, solution_key: SEARCH_ORDER_KEY }]),
+    { code: "solution-probability-key-mismatch" });
+});
+
 test("spin solution classes are preserved as per-page CTK3 comments", () => {
   const result = buildCtk3Result({
     schema_version: ARTIFACT_SCHEMA,

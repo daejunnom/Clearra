@@ -77,7 +77,7 @@ impl ScenarioAppExpected {
     }
 }
 impl ScenarioAppExpected {
-    pub(super) fn verify_validation(
+    pub fn verify_validation(
         &self,
         report: &DiagnosticReport,
     ) -> Result<Vec<(String, String)>, String> {

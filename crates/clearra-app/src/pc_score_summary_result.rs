@@ -1103,7 +1103,7 @@ impl PcScoreCompiledAuthority {
         use clearra_core_domain::board::standard_pc_board::Board256Mask;
         let execution = batch.execution();
         if !result.exact_scoring_execution_batches().is_empty()
-            || !result.normalized_solution_identities().is_empty()
+            || result.normalized_identity_count() != 0
             || !execution.complete()
             || !result.postprocess_execution_complete()
         {
@@ -1205,7 +1205,6 @@ impl PcScoreCompiledAuthority {
                     && result.usize_field("score_distributed_cell_count")
                         == Some(result.postprocess_score_cells().len())
             }
-            PcScoreExecutionSource::NativeLegacyReplay => false,
         };
         if !Arc::ptr_eq(&self.problem, executed_problem)
             || !result
@@ -1442,7 +1441,7 @@ fn solution_field_average_family_is_valid(
     let candidate_count = if result.full_height_scoring_execution_batch().is_some() {
         result.normalized_solution_keys().len()
     } else {
-        result.normalized_solution_identities().len()
+        result.normalized_identity_count()
     };
     fields.len() == candidate_count
         && fields.iter().enumerate().all(|(index, field)| {

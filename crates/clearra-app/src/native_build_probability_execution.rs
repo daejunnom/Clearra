@@ -16,9 +16,12 @@ use clearra_core_domain::{
 use clearra_core_executor::{
     core_execution_result::CoreResultFieldReplacementError, CoreExecutionError,
     CoreExecutionResult, WasmBuildProbabilityCandidateProducer,
-    WasmBuildProbabilityDistributedResultMerger, WasmBuildProbabilityDistributedVerifier,
-    WasmCandidatePacket, WasmCandidateProducerAdvance, WasmCpuSearchError,
+    WasmBuildProbabilityDistributedResultMerger, WasmCandidatePacket, WasmCpuSearchError,
     WasmDistributedGeometrySummary,
+};
+#[cfg(test)]
+use clearra_core_executor::{
+    WasmBuildProbabilityDistributedVerifier, WasmCandidateProducerAdvance,
 };
 #[cfg(test)]
 use clearra_problem::{
@@ -69,9 +72,8 @@ fn run_native_build_compute<T: Send>(
     })
 }
 
-// The direct native coordinator remains compiled in non-test builds as the
-// reference implementation for admission parity, while production delegates
-// through the registered durable host.
+// The durable host charges these channel layouts as its lower bound. Only
+// tests run the direct coordinator used for admission and result parity.
 #[cfg_attr(not(test), allow(dead_code))]
 enum WorkerRequest {
     Consume(Vec<WasmCandidatePacket>),
@@ -481,7 +483,7 @@ fn run_native_build_probability_with_workers_inner(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn native_coordinator_reserved_bytes(
     field: BuildProbabilityField,
     worker_threads: usize,
@@ -489,7 +491,7 @@ fn native_coordinator_reserved_bytes(
     native_coordinator_reserved_bytes_with_cap(field, worker_threads, u128::MAX)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn native_coordinator_reserved_bytes_with_cap(
     field: BuildProbabilityField,
     worker_threads: usize,
@@ -500,7 +502,7 @@ fn native_coordinator_reserved_bytes_with_cap(
     (required <= memory_cap_bytes).then_some(required)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn drive_native_build_probability(
     producer: &mut WasmBuildProbabilityCandidateProducer,
     request_senders: &[SyncSender<WorkerRequest>],
@@ -892,7 +894,7 @@ fn checked_worker_results_memory(
     Some((container_bytes, payload_bytes))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn build_probability_worker_main(
     worker_index: usize,
     mut verifier: WasmBuildProbabilityDistributedVerifier,

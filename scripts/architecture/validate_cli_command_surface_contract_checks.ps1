@@ -1,5 +1,10 @@
 # Ordered SRP validators share the caller function scope.
 
+$cliSharedCommands = Read-Text "crates/clearra-app/src/commands/mod.rs"
+$cliSharedRulesFields = Read-Text "crates/clearra-app/src/commands/rules_app_output.rs"
+$cliSharedScoringFields = Read-Text "crates/clearra-app/src/commands/scoring_app_command.rs"
+$cliSharedScenarioFields = Read-Text "crates/clearra-app/src/commands/scenario_app_validation_fields.rs"
+$cliSharedScenarioExpected = Read-Text "crates/clearra-app/src/commands/scenario_app_expected.rs"
 $cliEntrypoint = Read-Text "crates/clearra-cli/src/lib.rs"
 $cliParser = Read-Text "crates/clearra-cli/src/args/cli_parser.rs"
 $cliCommandParser = Read-Text "crates/clearra-cli/src/args/cli_command_parser.rs"
@@ -358,7 +363,22 @@ foreach ($requiredMarker in @("PcScenarioExpectedVerifier", "verify", "accepted_
         Add-ArchitectureError "PcScenarioExpectedVerifier must own supported fixture expected matching marker '$requiredMarker'"
     }
 }
-foreach ($requiredMarker in @("PcScenarioUnsupportedVerifier", "verify_validation", "verify_search", "validation_fields", "search_unsupported_reason", "unsupported_stage", "scenario-unsupported-expected", "actual_unsupported_reason", "DiagnosticReport")) {
+foreach ($requiredMarker in @("builtin_kick_profile", "capability_fields as kick_capability_fields", "validation_fields as scenario_validation_fields")) {
+    if ($cliSharedCommands -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "App commands must provide shared CLI adapter '$requiredMarker'"
+    }
+}
+foreach ($requiredMarker in @("pub fn validation_fields", "validation_error_count", "validation_code", "validation_reason")) {
+    if ($cliSharedScenarioFields -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "App scenario validation must provide '$requiredMarker'"
+    }
+}
+foreach ($requiredMarker in @("pub fn verify_validation", "report_contains_reason", "first_diagnostic_reason", "scenario-unsupported-expected")) {
+    if ($cliSharedScenarioExpected -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "App scenario expectation must provide '$requiredMarker'"
+    }
+}
+foreach ($requiredMarker in @("PcScenarioUnsupportedVerifier", "verify_validation", "verify_search", "validation_fields", "search_unsupported_reason", "unsupported_stage", "scenario-unsupported-expected", "actual_unsupported_reason", "DiagnosticReport", "ScenarioAppExpected::new", ".verify_validation(report)", "clearra_app::commands::scenario_validation_fields(report)")) {
     if ($pcScenarioUnsupported -notlike "*$requiredMarker*") {
         Add-ArchitectureError "PcScenarioUnsupportedVerifier must own expected unsupported matching marker '$requiredMarker'"
     }
@@ -606,9 +626,14 @@ foreach ($requiredMarker in @("KickImport", "builtin_kick_profile", "RulesExport
         Add-ArchitectureError "RulesExportAction must own rules export adapter marker '$requiredMarker'"
     }
 }
-foreach ($requiredMarker in @("CommandRenderer::render", "SummaryRenderContract::render_fields", "KickTableProfileId", "builtin_kick_profile", "KickProfileCapability", "supports_exact_180", "c_compact_descriptor_ready", "unsupported_backend_reason")) {
+foreach ($requiredMarker in @("CommandRenderer::render", "SummaryRenderContract::render_fields", "pub(crate) use clearra_app::commands::", "builtin_kick_profile", "kick_capability_fields as capability_fields")) {
     if ($rulesOutputFields -notlike "*$requiredMarker*") {
-        Add-ArchitectureError "rules_output_fields.rs must own rules render/profile field helpers marker '$requiredMarker'"
+        Add-ArchitectureError "rules_output_fields.rs must render using shared App rules adapters '$requiredMarker'"
+    }
+}
+foreach ($requiredMarker in @("KickTableProfileId", "pub fn builtin_kick_profile", "pub fn capability_fields", "KickProfileCapability", "supports_exact_180", "c_compact_descriptor_ready", "unsupported_backend_reason")) {
+    if ($cliSharedRulesFields -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "rules_app_output.rs must own rules profile metadata '$requiredMarker'"
     }
 }
 foreach ($requiredMarker in @("rules_verify_input_reports_issues_without_failing", "rules_import_rejects_unverified_imported_profiles", "rules_command_discloses_exact_connected_srs_plus_and_srs_x_backends", "rules_import_marks_verified_exact_180_profile_as_c_descriptor_ready")) {
@@ -650,9 +675,14 @@ foreach ($requiredMarker in @("ScoreProfileExport", "ScoreProfileRegistry", "Sco
         Add-ArchitectureError "ScoringExportAction must own scoring export adapter marker '$requiredMarker'"
     }
 }
-foreach ($requiredMarker in @("CommandRenderer::render", "SummaryRenderContract::render_fields", "accuracy_level", "profile_specific_exact", "accuracy_reason", "combo_score_bonus_per_combo", "b2b_attack_bonus")) {
+foreach ($requiredMarker in @("CommandRenderer::render", "SummaryRenderContract::render_fields", "pub(crate) use clearra_app::commands::scoring_app_command::profile_fields")) {
     if ($scoringOutputFields -notlike "*$requiredMarker*") {
-        Add-ArchitectureError "scoring_output_fields.rs must own scoring render/profile field helpers marker '$requiredMarker'"
+        Add-ArchitectureError "scoring_output_fields.rs must render using shared App scoring adapter '$requiredMarker'"
+    }
+}
+foreach ($requiredMarker in @("pub fn profile_fields", "accuracy_level", "profile_specific_exact", "accuracy_reason", "combo_score_bonus_per_combo", "b2b_attack_bonus")) {
+    if ($cliSharedScoringFields -notlike "*$requiredMarker*") {
+        Add-ArchitectureError "scoring_app_command.rs must own scoring profile metadata '$requiredMarker'"
     }
 }
 foreach ($requiredMarker in @("scoring_command_lists_and_inspects_canonical_profiles", "scoring_command_imports_and_exports_json_profiles", "basic-approximation")) {

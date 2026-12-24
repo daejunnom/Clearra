@@ -292,6 +292,13 @@ struct SourceState {
     bag_remainder: u8,
 }
 
+#[derive(Clone, Copy)]
+enum SupplyContinuation {
+    Terminal(bool),
+    Projected(usize),
+    Draw,
+}
+
 impl SourceState {
     /// The canonical bag automaton validates a position within one
     /// permutation. Public ordinals and product keys always use absolute
@@ -1378,13 +1385,6 @@ impl StandardBagCoverage {
     ) -> Result<StandardBagCoverageResult, WasmExactSearchError> {
         self.require_coverage_root_mode()?;
         let root_source = self.tables.cursor_transitions.root;
-        let key = product_key(language_root, root_source, self.initial_hold_code);
-        let cache_hit = self.product_memo.contains_key(&key);
-        if cache_hit {
-            self.root_cache_hits = self.root_cache_hits.saturating_add(1);
-        } else {
-            self.root_cache_misses = self.root_cache_misses.saturating_add(1);
-        }
         let states_before = self.product_state_count;
         let edges_before = self.edge_check_count;
         let root = self.solve_draws(
@@ -1995,6 +1995,88 @@ impl StandardBagCoverage {
         })
     }
 
+    /// Coverage, minimum ordinal and Boolean membership consume the same
+    /// finite supply. Keep their different result types out of this decision.
+    fn supply_continuation(
+        &mut self,
+        language: &PieceOrderLanguageCache,
+        language_node: u32,
+        source: SourceState,
+        hold_code: u8,
+    ) -> Result<SupplyContinuation, WasmExactSearchError> {
+        let node = language
+            .node(language_node)
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_piece_language_node_out_of_range",
+            ))?;
+        if node.accepting {
+            let terminal = !self.projects_unplaced_lookahead
+                || (source.depth == self.sequence_len && hold_code == 0)
+                || (Some(source.depth) == self.sequence_len.checked_add(1) && hold_code != 0);
+            return Ok(SupplyContinuation::Terminal(terminal));
+        }
+        if self.projects_unplaced_lookahead && source.depth == self.sequence_len {
+            if !self.hold_enabled || hold_code == 0 {
+                return Ok(SupplyContinuation::Terminal(false));
+            }
+            if source.bag_remainder.count_ones() == 1 {
+                return Ok(SupplyContinuation::Projected(
+                    source.bag_remainder.trailing_zeros() as usize,
+                ));
+            }
+            // A fresh bag only releases the retained source piece on the
+            // terminal lock. It supplies no additional placed identity.
+            let held_edges = language.edges_for_piece(language_node, hold_code).ok_or(
+                WasmExactSearchError::InvalidProblem("wasm_piece_language_node_out_of_range"),
+            )?;
+            for edge in held_edges {
+                self.edge_check_count = self.edge_check_count.saturating_add(1);
+                if language
+                    .node(edge.child())
+                    .is_some_and(|child| child.accepting)
+                {
+                    return Ok(SupplyContinuation::Terminal(true));
+                }
+            }
+            return Ok(SupplyContinuation::Terminal(false));
+        }
+        if source.depth >= self.sequence_len
+            || usize::from(node.remaining_depth)
+                > source.remaining_output_capacity(
+                    self.sequence_len,
+                    hold_code,
+                    self.projects_unplaced_lookahead,
+                )
+        {
+            return Ok(SupplyContinuation::Terminal(false));
+        }
+        Ok(SupplyContinuation::Draw)
+    }
+
+    /// Each real draw advances absolute depth, even across permutation
+    /// boundaries. Only the root starts at zero. Count its actual lookup
+    /// instead of probing the same memo again just for diagnostics.
+    #[inline]
+    fn probe_product(
+        &mut self,
+        source: SourceState,
+        key: StandardBagProductMemoKey,
+        continuation: SupplyContinuation,
+    ) -> Option<u32> {
+        let cached = match continuation {
+            SupplyContinuation::Draw => self.product_memo.get(&key).copied(),
+            _ => None,
+        };
+        if source.depth == 0 {
+            if cached.is_some() {
+                self.root_cache_hits = self.root_cache_hits.saturating_add(1);
+            } else {
+                self.root_cache_misses = self.root_cache_misses.saturating_add(1);
+            }
+        }
+        cached
+    }
+
     fn solve(
         &mut self,
         language: &PieceOrderLanguageCache,
@@ -2024,33 +2106,21 @@ impl StandardBagCoverage {
     ) -> Result<u32, WasmExactSearchError> {
         self.poll_cancellation(control)?;
         let source = source.normalized();
-        let node = language
-            .node(language_node)
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_piece_language_node_out_of_range",
-            ))?;
-        if node.accepting {
-            let projected_terminal_depth = self.sequence_len.checked_add(1);
-            let projected_terminal = (source.depth == self.sequence_len && hold_code == 0)
-                || (Some(source.depth) == projected_terminal_depth && hold_code != 0);
-            return Ok(if !self.projects_unplaced_lookahead || projected_terminal {
-                ACCEPT
-            } else {
-                REJECT
-            });
+        let continuation = self.supply_continuation(language, language_node, source, hold_code)?;
+        let key = product_key(language_node, source, hold_code);
+        if let Some(root) = self.probe_product(source, key, continuation) {
+            return Ok(root);
         }
-        if self.projects_unplaced_lookahead && source.depth == self.sequence_len {
-            if !self.hold_enabled || hold_code == 0 {
-                return Ok(REJECT);
+        match continuation {
+            SupplyContinuation::Terminal(accepted) => {
+                return Ok(if accepted { ACCEPT } else { REJECT })
             }
-
-            let held_edges = language.edges_for_piece(language_node, hold_code).ok_or(
-                WasmExactSearchError::InvalidProblem("wasm_piece_language_node_out_of_range"),
-            )?;
-            let mut result = REJECT;
-
-            if source.bag_remainder.count_ones() == 1 {
-                let lookahead_index = source.bag_remainder.trailing_zeros() as usize;
+            SupplyContinuation::Draw => {}
+            SupplyContinuation::Projected(lookahead_index) => {
+                let held_edges = language.edges_for_piece(language_node, hold_code).ok_or(
+                    WasmExactSearchError::InvalidProblem("wasm_piece_language_node_out_of_range"),
+                )?;
+                let mut result = REJECT;
                 let lookahead_code = lookahead_index as u8 + 1;
                 let lookahead_piece = PieceKind::STANDARD_TETROMINOES[lookahead_index];
                 let current_step = self
@@ -2119,37 +2189,8 @@ impl StandardBagCoverage {
                         return Ok(ACCEPT);
                     }
                 }
-            } else {
-                // A fresh next bag has no concrete projected identity. It may
-                // only trigger the final swap that releases the held source
-                // piece; the unknown incoming piece can never be placed or
-                // become part of another search state.
-                for edge in held_edges.iter().copied() {
-                    self.edge_check_count = self.edge_check_count.saturating_add(1);
-                    if language
-                        .node(edge.child())
-                        .is_some_and(|child| child.accepting)
-                    {
-                        result = ACCEPT;
-                        break;
-                    }
-                }
+                return Ok(result);
             }
-            return Ok(result);
-        }
-        if source.depth >= self.sequence_len
-            || usize::from(node.remaining_depth)
-                > source.remaining_output_capacity(
-                    self.sequence_len,
-                    hold_code,
-                    self.projects_unplaced_lookahead,
-                )
-        {
-            return Ok(REJECT);
-        }
-        let key = product_key(language_node, source, hold_code);
-        if let Some(root) = self.product_memo.get(&key).copied() {
-            return Ok(root);
         }
         self.product_state_count = self.product_state_count.saturating_add(1);
 

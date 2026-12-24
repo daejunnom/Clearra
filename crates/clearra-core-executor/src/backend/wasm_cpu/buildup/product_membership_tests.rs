@@ -342,3 +342,48 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
         original_words,
     );
 }
+
+#[test]
+fn graph_and_dependency_share_only_the_same_indexed_ordinals() {
+    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let universe = problem.piece_source().materialized_universe().unwrap();
+    let graph = all_one_bag_words();
+    let mut workspace = BuildUpWorkspace::default();
+    let root = workspace
+        .piece_order_languages
+        .canonicalize(&graph)
+        .unwrap();
+    let mut evaluator = CoverageProductEvaluator::default();
+    let control = ExecutionControl::default();
+    for (pattern_index_id, ids) in [(0, vec![3, 5000]), (1, vec![7])] {
+        let count = universe.pattern_count();
+        let patterns = PatternBitSet::from_pattern_indices(count, ids).unwrap();
+        let index =
+            PatternPiecePositionIndex::compile_subset_before(universe, &patterns, count).unwrap();
+        let target = TargetGroup {
+            key: PieceMultisetKey::from_pieces(PieceKind::STANDARD_TETROMINOES),
+            pattern_index_id,
+            membership_owner: pattern_index_id,
+            possible_patterns: Arc::new(patterns),
+            pattern_index: Some(Arc::new(index)),
+        };
+        for (source, expected_words) in [
+            (IndexedCoverageSource::Graph(&graph), 1),
+            (IndexedCoverageSource::Dependency, 1),
+            (IndexedCoverageSource::Graph(&graph), 0),
+        ] {
+            let result = workspace
+                .cover_indexed_language(&problem, &target, root, source, &mut evaluator, &control)
+                .unwrap();
+            assert_eq!(&result.coverage_bits, target.possible_patterns.as_ref());
+            assert_eq!(result.processed_words, expected_words);
+        }
+    }
+    assert_eq!(workspace.piece_language_coverage_hits(), 2);
+    let before = workspace.piece_order_languages.retained_bytes();
+    workspace.piece_order_languages.clear_coverage_caches();
+    assert_eq!(
+        before - workspace.piece_order_languages.retained_bytes(),
+        2 * core::mem::size_of::<u64>()
+    );
+}

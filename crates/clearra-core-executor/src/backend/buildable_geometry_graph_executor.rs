@@ -1,14 +1,11 @@
 use clearra_core_domain::{
     execution_cancellation::ExecutionCancellationToken,
     pruning::PruningEvidencePolicy,
-    resource::{
-        ExecutionAvailability, ExecutionAvailabilityReason, ResourceReport,
-        ResourceTruncationReason,
-    },
+    resource::{ResourceReport, ResourceTruncationReason},
 };
 use clearra_core_ffi::{
-    CPackingProblem, CoreCNative, NativeCoreError, NativeGeometryPathConsumer,
-    NativeGeometryPathSinkError, NativeGeometrySolutionTask,
+    CPackingProblem, CoreCNative, NativeGeometryPathConsumer, NativeGeometryPathSinkError,
+    NativeGeometrySolutionTask,
 };
 use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_problem::SearchProblem;
@@ -22,7 +19,9 @@ use crate::{
 
 use super::{
     buildable_geometry_task_reducer::{
-        reduce_buildable_geometry_paths, BuildableGeometryPathConsumer, BuildableGeometryPathError,
+        buildable_memory_exhausted, buildable_projection_overflow, buildable_resource_error,
+        configured_memory_limit_bytes, enrich_native_memory_error, reduce_buildable_geometry_paths,
+        BuildableGeometryPathConsumer, BuildableGeometryPathError,
     },
     BackendTrustReport, PackingBackendOutcome, SelectedSearchBackend,
 };
@@ -48,7 +47,7 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
     let catalog_bytes = catalog.resident_bytes() as u128;
     memory_bound
         .ensure(catalog_bytes, 0)
-        .map_err(packing_resource_error)?;
+        .map_err(buildable_resource_error)?;
     let graph_span = SearchStageSpan::begin(ExecutorSearchStage::PackingCpuGeometryGraph);
     let geometry_search = CoreCNative::search_geometry_solution_graph(
         &catalog,
@@ -61,29 +60,29 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
     let graph_bytes = geometry_search.graph.resident_bytes() as u128;
     let immutable_graph_bytes = catalog_bytes
         .checked_add(graph_bytes)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     memory_bound
         .ensure(
             immutable_graph_bytes.max(geometry_search.resource_report.peak_cpu_bytes as u128),
             0,
         )
-        .map_err(packing_resource_error)?;
+        .map_err(buildable_resource_error)?;
     let desired_task_count = requested_worker_count
         .max(1)
         .checked_mul(TASKS_PER_WORKER)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     let task_sizing = geometry_search
         .graph
         .checked_task_split_sizing(desired_task_count)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     memory_bound
         .ensure(
             immutable_graph_bytes,
             task_sizing
                 .checked_peak_increment_bytes()
-                .ok_or_else(|| packing_projection_overflow(search_problem))?,
+                .ok_or_else(|| buildable_projection_overflow(search_problem))?,
         )
-        .map_err(packing_resource_error)?;
+        .map_err(buildable_resource_error)?;
     let task_span = SearchStageSpan::begin(ExecutorSearchStage::PackingCpuTaskSplit);
     let (tasks, task_split_scratch_bytes) = geometry_search
         .graph
@@ -97,19 +96,19 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
     let worker_count = requested_worker_count.max(1).min(tasks.len().max(1));
     let task_bytes = (tasks.capacity() as u128)
         .checked_mul(std::mem::size_of::<NativeGeometrySolutionTask>() as u128)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     let base_resident_bytes = catalog_bytes
         .checked_add(graph_bytes)
         .and_then(|bytes| bytes.checked_add(task_bytes))
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     let task_split_peak_bytes = base_resident_bytes
         .checked_add(task_split_scratch_bytes as u128)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     memory_bound
         .ensure(task_split_peak_bytes, 0)
-        .map_err(packing_resource_error)?;
+        .map_err(buildable_resource_error)?;
     let base_resident_bytes_usize = usize::try_from(base_resident_bytes)
-        .map_err(|_| packing_projection_overflow(search_problem))?;
+        .map_err(|_| buildable_projection_overflow(search_problem))?;
     let standard_bag = uses_standard_bag_automaton(search_problem);
     #[cfg(feature = "search-stage-profiling")]
     eprintln!(
@@ -163,7 +162,7 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
     merge_sequential_stage_metrics(&mut resource_report, &geometry_search.resource_report);
     resource_report.observe_cpu_bytes(
         usize::try_from(task_split_peak_bytes)
-            .map_err(|_| packing_projection_overflow(search_problem))?,
+            .map_err(|_| buildable_projection_overflow(search_problem))?,
     );
     let mut pruning_ledgers = vec![
         catalog.pruning_ledger().clone(),
@@ -180,16 +179,16 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
     resource_report.observe_candidate_rows(reduction.generated_count);
     let retained_reduction_bytes = (reduction.workspace_bytes as u128)
         .checked_add(reduction.reducer_bytes as u128)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     let observed_peak_bytes = base_resident_bytes
         .checked_add(retained_reduction_bytes)
-        .ok_or_else(|| packing_projection_overflow(search_problem))?;
+        .ok_or_else(|| buildable_projection_overflow(search_problem))?;
     memory_bound
         .ensure(observed_peak_bytes, 0)
-        .map_err(packing_resource_error)?;
+        .map_err(buildable_resource_error)?;
     let peak_cpu_bytes = resource_report.peak_cpu_bytes.max(
         usize::try_from(observed_peak_bytes)
-            .map_err(|_| packing_projection_overflow(search_problem))?,
+            .map_err(|_| buildable_projection_overflow(search_problem))?,
     );
     resource_report.observe_cpu_bytes(peak_cpu_bytes);
     resource_report.observe_build_worker_backlog(0);
@@ -198,7 +197,7 @@ pub(crate) fn execute_cpu_buildable_geometry_graph(
         2 => {
             let required_memory_bytes =
                 observed_peak_bytes.max(memory_bound.cap_bytes().saturating_add(1));
-            return Err(packing_memory_exhausted(
+            return Err(buildable_memory_exhausted(
                 search_problem,
                 required_memory_bytes,
             ));
@@ -230,99 +229,10 @@ fn engine_memory_bound(
     search_problem: &SearchProblem,
     problem: &CPackingProblem,
 ) -> Result<ExecutionMemoryBound, PackingRunnerError> {
-    let max_memory_bytes = if problem.budget.has_max_memory_mib == 0 {
-        u128::MAX
-    } else {
-        u128::from(problem.budget.max_memory_mib) * 1024 * 1024
-    };
+    let max_memory_bytes = configured_memory_limit_bytes(problem);
     ExecutionMemoryBound::unbounded_for_problem(search_problem)
         .and_then(|bound| bound.with_cap(max_memory_bytes))
-        .map_err(packing_resource_error)
-}
-
-fn packing_resource_error(resource_report: ResourceReport) -> PackingRunnerError {
-    PackingRunnerError::Native(NativeCoreError::packing_incomplete(6, resource_report))
-}
-
-fn packing_resource_report(
-    search_problem: &SearchProblem,
-    reason: ExecutionAvailabilityReason,
-    required_memory_bytes: u128,
-) -> ResourceReport {
-    let Some(universe) = search_problem.piece_source().materialized_universe() else {
-        return ResourceReport::admission_failure(ExecutionAvailability::unavailable(
-            ExecutionAvailabilityReason::CapabilityUnavailable,
-        ));
-    };
-    let descriptor_pattern_count = universe.total_possible_pattern_count();
-    let dense_pattern_count = universe.pattern_count() as u128;
-    let required_dense_bytes = dense_pattern_count
-        .checked_add(63)
-        .and_then(|count| count.checked_div(64))
-        .and_then(|words| words.checked_mul(core::mem::size_of::<u64>() as u128))
-        .unwrap_or(u128::MAX);
-    let availability = match reason {
-        ExecutionAvailabilityReason::MemoryBudgetExceeded => {
-            ExecutionAvailability::exhausted(reason)
-        }
-        _ => ExecutionAvailability::unavailable(reason),
-    }
-    .with_pattern_evidence(
-        descriptor_pattern_count,
-        dense_pattern_count,
-        required_dense_bytes,
-    )
-    .with_required_memory_bytes(required_memory_bytes);
-    ResourceReport::admission_failure(availability)
-}
-
-fn packing_projection_overflow(search_problem: &SearchProblem) -> PackingRunnerError {
-    packing_resource_error(packing_resource_report(
-        search_problem,
-        ExecutionAvailabilityReason::PatternCountAddressSpaceExceeded,
-        u128::MAX,
-    ))
-}
-
-fn packing_memory_exhausted(
-    search_problem: &SearchProblem,
-    required_memory_bytes: u128,
-) -> PackingRunnerError {
-    packing_resource_error(packing_resource_report(
-        search_problem,
-        ExecutionAvailabilityReason::MemoryBudgetExceeded,
-        required_memory_bytes,
-    ))
-}
-
-fn enrich_native_memory_error(
-    search_problem: &SearchProblem,
-    error: NativeCoreError,
-) -> PackingRunnerError {
-    if let NativeCoreError::PackingIncomplete {
-        status,
-        resource_report,
-    } = error
-    {
-        let availability = resource_report.execution_availability();
-        if availability.reason() == Some(ExecutionAvailabilityReason::MemoryBudgetExceeded)
-            && availability.descriptor_pattern_count().is_none()
-        {
-            return PackingRunnerError::Native(NativeCoreError::packing_incomplete(
-                status,
-                packing_resource_report(
-                    search_problem,
-                    ExecutionAvailabilityReason::MemoryBudgetExceeded,
-                    availability.required_memory_bytes().unwrap_or(u128::MAX),
-                ),
-            ));
-        }
-        return PackingRunnerError::Native(NativeCoreError::PackingIncomplete {
-            status,
-            resource_report,
-        });
-    }
-    PackingRunnerError::Native(error)
+        .map_err(buildable_resource_error)
 }
 
 fn merge_sequential_stage_metrics(target: &mut ResourceReport, source: &ResourceReport) {

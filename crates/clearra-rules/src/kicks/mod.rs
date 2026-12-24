@@ -3,6 +3,7 @@ pub mod kick_import;
 pub mod kick_profile_registry;
 pub mod kick_table;
 pub mod kick_verification;
+pub mod movement;
 pub mod no_kick;
 pub mod srs_kicks;
 pub mod srs_offsets;
