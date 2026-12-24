@@ -4,6 +4,7 @@
 //! unresolved edges into 64-lane reverse pose queries.
 use super::super::{
     grounded_cut::{original_row_support, Inventory},
+    placement_poset::ValidatedPlacements,
     prefix_dependency::DependencyCatalog,
     MAX_BOARD64_PIECES,
 };
@@ -209,12 +210,11 @@ fn compact_board(mut board: u64, mut deleted: u16, width: u32) -> u64 {
 struct Membership<'a> {
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
-    geometry: &'a CandidateGeometry,
+    geometry: &'a ValidatedPlacements,
     inventory: Option<Inventory>,
     control: &'a ExecutionControl,
     workspace: &'a mut ReachabilityWorkspace,
     work: &'a mut SymbolicPrefixWork,
-    cells: &'a [u64; MAX_BOARD64_PIECES],
     order: PlacementOrder,
     live: [u64; (1 << MAX_BOARD64_PIECES) / 64],
     suffix_first: bool,
@@ -225,7 +225,7 @@ struct Membership<'a> {
 pub(super) fn has_order(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
-    geometry: &CandidateGeometry,
+    geometry: &ValidatedPlacements,
     inventory: Option<Inventory>,
     workspace: &mut ReachabilityWorkspace,
     control: &ExecutionControl,
@@ -246,7 +246,6 @@ pub(super) fn has_order(
         control,
         workspace,
         work,
-        cells: geometry.original_cells(),
         order: PlacementOrder::new(catalog, candidate),
         live: [0; (1 << MAX_BOARD64_PIECES) / 64],
         suffix_first,
@@ -274,9 +273,12 @@ impl Membership<'_> {
         let deleted = if width == 10 {
             full_rows_10(board)
         } else {
-            self.geometry.symbolic_deleted_rows(subset)
+            super::super::candidate_row_projection::completed_rows(
+                self.catalog.width(),
+                self.catalog.height(),
+                super::super::extended_board::ExtendedBoard::from_words([board, 0, 0, 0]),
+            ) as u16
         };
-        debug_assert_eq!(deleted, self.geometry.symbolic_deleted_rows(subset));
         let (support, mut shadow) = original_row_support(board, deleted, width);
         // Compacting the live rows preserves strict vertical order. Spread
         // each live cell down its original column, skipping no intervening
@@ -303,7 +305,7 @@ impl Membership<'_> {
             let op = op & 15;
             queue &= queue - 1;
             let bit = 1_u16 << op;
-            let cells = self.cells[op];
+            let cells = self.geometry.cells[op];
             self.work.concrete_guards += 1;
             if cells & support == 0 {
                 self.work.ungrounded_rejections += 1;
@@ -331,7 +333,7 @@ impl Membership<'_> {
             let op = obstructed.trailing_zeros() as usize;
             obstructed &= obstructed - 1;
             let child = subset | (1 << op);
-            let next = board | self.cells[op];
+            let next = board | self.geometry.cells[op];
             // Existence requires both predicates. A failed completion
             // eliminates *all* approaches to this child. A successful
             // completion alone never authorizes the obstructed move.
@@ -742,6 +744,7 @@ mod tests {
                     .unwrap();
             let id = catalog.skeleton_id(PieceKind::O, required).unwrap();
             let candidate = GeometryCandidate::from_rows(&catalog, 0, &[id]).unwrap();
+            assert!(ValidatedPlacements::for_empty_finish(&catalog, &candidate).is_none());
             let geometry = CandidateGeometry::for_symbolic_prefix_completion(
                 &catalog,
                 &candidate,
@@ -755,7 +758,7 @@ mod tests {
             let exists = has_order(
                 &catalog,
                 &candidate,
-                &geometry,
+                &geometry.placements,
                 None,
                 &mut workspace,
                 &control,
@@ -824,7 +827,7 @@ mod tests {
         assert!(has_order(
             &catalog,
             &candidate,
-            packed.geometry(),
+            &packed.geometry().placements,
             None,
             &mut workspace,
             &control,
@@ -854,48 +857,61 @@ mod tests {
 
     #[test]
     fn lazy_membership_matches_sparse_completion_for_crossed_clear_dependencies() {
-        for (cells, expected) in [
-            ([3 | (3 << 10), (12 << 20) | (12 << 30)], true),
-            ([3 | (3 << 20), (12 << 10) | (12 << 30)], false),
-        ] {
-            let required = cells[0] | cells[1];
-            let catalog = GeometryCatalog::compile_for_required_cells_on_dimensions(
-                10,
-                4,
-                ((1_u64 << 40) - 1) & !required,
-                required,
-            )
-            .unwrap();
-            let rows = cells.map(|mask| catalog.skeleton_id(PieceKind::O, mask).unwrap());
-            let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
-            let geometry =
-                CandidateGeometry::for_symbolic_prefix_completion(&catalog, &candidate, 0).unwrap();
-            let control = ExecutionControl::default();
-            let mut workspace = ReachabilityWorkspace::default();
-            let mut work = SymbolicPrefixWork::default();
-            let exists = has_order(
-                &catalog,
-                &candidate,
-                &geometry,
-                None,
-                &mut workspace,
-                &control,
-                &mut work,
-            )
-            .unwrap();
-            let complete = SparseRelation::compile(
-                &catalog,
-                &candidate,
-                &geometry,
-                None,
-                &mut workspace,
-                &control,
-                &mut work,
-                0,
-            )
-            .unwrap();
-            assert_eq!(exists, expected);
-            assert_eq!(exists, complete.allowed(0) != 0);
+        for width in [8_u8, 10] {
+            for (cells, expected) in [
+                (
+                    [3 | (3 << width), (12 << (2 * width)) | (12 << (3 * width))],
+                    true,
+                ),
+                (
+                    [3 | (3 << (2 * width)), (12 << width) | (12 << (3 * width))],
+                    false,
+                ),
+            ] {
+                let required = cells[0] | cells[1];
+                let catalog = GeometryCatalog::compile_for_required_cells_on_dimensions(
+                    width,
+                    4,
+                    ((1_u64 << (4 * width)) - 1) & !required,
+                    required,
+                )
+                .unwrap();
+                let rows = cells.map(|mask| catalog.skeleton_id(PieceKind::O, mask).unwrap());
+                let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
+                let geometry =
+                    CandidateGeometry::for_symbolic_prefix_completion(&catalog, &candidate, 0)
+                        .unwrap();
+                let placements =
+                    ValidatedPlacements::for_empty_finish(&catalog, &candidate).unwrap();
+                assert_eq!(placements.pieces(), geometry.pieces());
+                assert_eq!(placements.cells, geometry.placements.cells);
+                let control = ExecutionControl::default();
+                let mut workspace = ReachabilityWorkspace::default();
+                let mut work = SymbolicPrefixWork::default();
+                let exists = has_order(
+                    &catalog,
+                    &candidate,
+                    &placements,
+                    None,
+                    &mut workspace,
+                    &control,
+                    &mut work,
+                )
+                .unwrap();
+                let complete = SparseRelation::compile(
+                    &catalog,
+                    &candidate,
+                    &geometry,
+                    None,
+                    &mut workspace,
+                    &control,
+                    &mut work,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(exists, expected);
+                assert_eq!(exists, complete.allowed(0) != 0);
+            }
         }
     }
 
@@ -1024,7 +1040,7 @@ mod tests {
             let exists = has_order(
                 &tail,
                 &candidate,
-                &geometry,
+                &geometry.placements,
                 None,
                 &mut workspace,
                 &ExecutionControl::default(),
@@ -1075,7 +1091,7 @@ mod tests {
         assert!(has_order(
             &catalog,
             &candidate,
-            orders.geometry(),
+            &orders.geometry().placements,
             None,
             &mut ReachabilityWorkspace::default(),
             &ExecutionControl::default(),

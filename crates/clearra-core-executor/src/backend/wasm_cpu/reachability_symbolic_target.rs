@@ -26,6 +26,10 @@ pub(super) trait Occupancy {
     fn vertical_shadow(&self, _width: u8) -> u64 {
         0
     }
+    #[inline]
+    fn vertical_clear(&self, cells: u64, shadow: u64) -> bool {
+        cells & shadow == 0
+    }
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool;
     fn free_lanes(&self, cells: u64, lanes: u64, work: &mut PrefixPoseWork) -> u64;
 }
@@ -126,10 +130,62 @@ impl ScalarEntry {
         })
     }
 
-    fn lookup(self, key: Self) -> Option<bool> {
-        (self.board == key.board && self.footprint == key.footprint && self.poses & !1 == key.poses)
+    fn lookup(self, key: Self, observed: u64) -> Option<bool> {
+        ((self.board ^ key.board) & observed == 0
+            && self.footprint == key.footprint
+            && self.poses & !1 == key.poses)
             .then_some(self.poses & 1 != 0)
     }
+}
+
+// Record the cells needed to reproduce each collision result, including
+// the earlier targets of ordered kicks. Free tests require every cell
+// empty, while one occupied cell suffices to reproduce a collision.
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+struct GuardedBoard {
+    board: u64,
+    observed: std::cell::Cell<u64>,
+}
+
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+impl GuardedBoard {
+    #[inline]
+    fn clear(&self, cells: u64) -> bool {
+        let hit = cells & self.board;
+        let required = if hit == 0 {
+            cells
+        } else {
+            hit & hit.wrapping_neg()
+        };
+        self.observed.set(self.observed.get() | required);
+        hit == 0
+    }
+}
+
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+impl Occupancy for GuardedBoard {
+    const SINGLE: bool = true;
+    #[inline]
+    fn vertical_clear(&self, cells: u64, _: u64) -> bool {
+        // Transpose the shadow query to the entire upward corridor.
+        self.clear(super::harddrop_path_mask(cells, 10))
+    }
+    fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool {
+        self.board.valid(area, lanes, work)
+    }
+    #[inline]
+    fn free_lanes(&self, cells: u64, _: u64, work: &mut PrefixPoseWork) -> u64 {
+        work.pose_cell_terms += 1;
+        u64::from(self.clear(cells))
+    }
+}
+
+#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[derive(Clone, Copy, Default)]
+struct EntryGuard {
+    // observed & board must stay occupied, observed & !board must stay empty.
+    entry: ScalarEntry,
+    observed: u64,
 }
 
 /// Worker-owned storage, invalidated on dimension and profile changes.
@@ -142,24 +198,36 @@ pub(super) struct ReverseScratch {
     queue: VecDeque<u16>,
     #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
     entry_memo: Vec<ScalarEntry>,
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    guards: Vec<[EntryGuard; 2]>,
 }
 
 impl ReverseScratch {
     #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
     pub(super) fn clear_entries(&mut self) {
         self.entry_memo = Vec::new();
+        self.guards = Vec::new();
     }
 
     #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
-    pub(super) fn entry_slots(width: u8, height: u8) -> usize {
+    pub(super) fn entry_slots(width: u8, height: u8) -> (usize, usize) {
         if (width, height) != (10, 6) {
-            return 0;
+            return (0, 0);
         }
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("CLEARRA_AB_ENTRY_MEMO").as_deref() == Ok("1")) {
-            return 0;
-        }
-        1 << 13
+        static SLOTS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        *SLOTS.get_or_init(|| {
+            let slots = |name, count| {
+                if std::env::var(name).as_deref() == Ok("1") {
+                    count
+                } else {
+                    0
+                }
+            };
+            (
+                slots("CLEARRA_AB_ENTRY_MEMO", 1 << 13),
+                slots("CLEARRA_AB_ENTRY_GUARD", 1 << 10),
+            )
+        })
     }
 
     #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
@@ -172,30 +240,68 @@ impl ReverseScratch {
         locks: &[InstantiatedRealization],
         control: &ExecutionControl,
         work: &mut PrefixPoseWork,
-        capacity: usize,
+        (capacity, buckets): (usize, usize),
     ) -> Result<Option<bool>, WasmExactSearchError> {
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
         // Allocation failure and out-of-domain inputs keep the exact traversal.
-        let key = (capacity != 0)
-            .then(|| ScalarEntry::key(piece, board, locks))
-            .flatten()
-            .and_then(|key| {
-                if self.entry_memo.is_empty() {
-                    self.entry_memo.try_reserve_exact(capacity).ok()?;
-                    self.entry_memo.resize(capacity, ScalarEntry::default());
-                }
-                let mix = board ^ key.footprint.rotate_left(21);
-                let slot = (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
-                    & (self.entry_memo.len() - 1);
-                Some((slot, key))
-            });
-        if let Some((slot, key)) = key {
-            if let Some(answer) = self.entry_memo[slot].lookup(key) {
+        let key = ScalarEntry::key(piece, board, locks);
+        let exact = key.filter(|_| capacity != 0).and_then(|key| {
+            if self.entry_memo.is_empty() {
+                self.entry_memo.try_reserve_exact(capacity).ok()?;
+                self.entry_memo.resize(capacity, ScalarEntry::default());
+            }
+            let mix = board ^ key.footprint.rotate_left(21);
+            let slot = (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+                & (self.entry_memo.len() - 1);
+            Some((slot, key))
+        });
+        if let Some((slot, key)) = exact {
+            if let Some(answer) = self.entry_memo[slot].lookup(key, u64::MAX) {
                 return Ok(Some(answer));
             }
         }
-        let reached =
-            compile_prefix_target::<true>(template, &board, 1, locks, control, work, self)?;
-        if let (Some((slot, mut key)), Some(bit)) = (key, reached) {
+        let guarded = key
+            .filter(|_| {
+                buckets != 0 && (template.width, template.height) == (10, 6) && board >> 60 == 0
+            })
+            .and_then(|key| {
+                if self.guards.is_empty() {
+                    self.guards.try_reserve_exact(buckets).ok()?;
+                    self.guards.resize(buckets, [EntryGuard::default(); 2]);
+                }
+                let slot = (key.poses.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
+                    & (self.guards.len() - 1);
+                Some((slot, key))
+            });
+        let reached = if let Some((slot, mut key)) = guarded {
+            for previous in self.guards[slot] {
+                if let Some(answer) = previous.entry.lookup(key, previous.observed) {
+                    return Ok(Some(answer));
+                }
+            }
+            let input = GuardedBoard {
+                board,
+                observed: std::cell::Cell::new(0),
+            };
+            let answer =
+                compile_prefix_target::<true>(template, &input, 1, locks, control, work, self)?;
+            if let Some(bit) = answer {
+                key.poses |= bit;
+                self.guards[slot] = [
+                    EntryGuard {
+                        entry: key,
+                        observed: input.observed.get(),
+                    },
+                    self.guards[slot][0],
+                ];
+            }
+            answer
+        } else {
+            compile_prefix_target::<true>(template, &board, 1, locks, control, work, self)?
+        };
+        if let (Some((slot, mut key)), Some(bit)) = (exact, reached) {
             key.poses |= bit;
             self.entry_memo[slot] = key;
         }
@@ -208,7 +314,11 @@ impl ReverseScratch {
         height: u8,
     ) -> Option<u128> {
         #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
-        let extra = Self::entry_slots(width, height) * core::mem::size_of::<ScalarEntry>();
+        let extra = {
+            let (exact, guards) = Self::entry_slots(width, height);
+            exact * core::mem::size_of::<ScalarEntry>()
+                + guards * core::mem::size_of::<[EntryGuard; 2]>()
+        };
         #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
         let extra = {
             let _ = (width, height);
@@ -227,7 +337,8 @@ impl ReverseScratch {
 
     pub(super) fn retained_bytes(&self) -> usize {
         #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
-        let extra = self.entry_memo.capacity() * core::mem::size_of::<ScalarEntry>();
+        let extra = self.entry_memo.capacity() * core::mem::size_of::<ScalarEntry>()
+            + self.guards.capacity() * core::mem::size_of::<[EntryGuard; 2]>();
         #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
         let extra = 0;
         extra
@@ -393,7 +504,10 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
         // so every intermediate-height slide and kick remains reachable.
         if B::SINGLE {
             work.translation_terms += 1;
-            vertical = u64::from(template.state_masks[index] & self.shadow == 0);
+            vertical = u64::from(
+                self.occupied
+                    .vertical_clear(template.state_masks[index], self.shadow),
+            );
         }
         while !B::SINGLE && vertical != 0 && !template.is_sky_seed(pose) {
             // Translation slot zero reverses an ordinary downward step.
@@ -856,7 +970,7 @@ mod tests {
                                             locks,
                                             &control,
                                             &mut repeated,
-                                            1,
+                                            (1, 0),
                                         )
                                         .unwrap();
                                     assert_eq!(answer, Some(expected));
@@ -934,11 +1048,93 @@ mod tests {
                         &mut scratch,
                     )
                     .unwrap();
+                    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+                    if board & super::super::harddrop_path_mask(mask, 10) != 0 {
+                        let cached = scratch
+                            .memoized_entry(
+                                &template,
+                                super::super::piece_index(piece),
+                                board,
+                                &[lock],
+                                &control,
+                                &mut PrefixPoseWork::default(),
+                                (0, 16),
+                            )
+                            .unwrap();
+                        assert_eq!(cached, Some(expected != 0), "{piece:?} {lock:?} {board:#x}");
+                    }
                     assert_eq!((packed >> lane) & 1, expected);
                     assert_eq!(single, Some(expected), "{piece:?} {lock:?} {board:#x}");
                 }
             }
         }
+    }
+
+    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[test]
+    fn entry_guards_transfer_across_boards_but_preserve_ordered_kick_changes() {
+        let target = InstantiatedRealization {
+            lock_mask: 0x201c,
+            rotation: RotationState::Zero,
+            x: 2,
+            lock_y: 0,
+        };
+        let piece = PieceKind::T;
+        let control = ExecutionControl::default();
+        let mut scratch = ReverseScratch::default();
+        let mut reuse = [0; 2];
+        let mut seen = [false; 2];
+        for profile in [
+            KickTableProfileId::Srs90,
+            KickTableProfileId::SrsPlus,
+            KickTableProfileId::SrsX,
+            KickTableProfileId::Jstris180,
+            KickTableProfileId::NoKick,
+        ] {
+            let template = ReachabilityTemplate::compile(10, 6, piece, profile);
+            scratch.clear_entries();
+            // Adding the blocker at bit 11 changes the first valid kick.
+            // Other changes can leave both positive and negative proofs intact.
+            for bit in 0..60 {
+                for base in [0x4002_u64, 0x4802] {
+                    let board = base ^ (1 << bit);
+                    if board & super::super::harddrop_path_mask(target.lock_mask, 10) == 0 {
+                        continue;
+                    }
+                    let expected = compile_prefix_target::<true>(
+                        &template,
+                        &board,
+                        1,
+                        &[target],
+                        &control,
+                        &mut PrefixPoseWork::default(),
+                        &mut ReverseScratch::default(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                        != 0;
+                    let mut work = PrefixPoseWork::default();
+                    let result = scratch
+                        .memoized_entry(
+                            &template,
+                            super::super::piece_index(piece),
+                            board,
+                            &[target],
+                            &control,
+                            &mut work,
+                            (0, 1),
+                        )
+                        .unwrap();
+                    assert_eq!(result, Some(expected), "{profile:?} board={board:#x}");
+                    seen[expected as usize] = true;
+                    if work.attempted_relations == 0 {
+                        reuse[expected as usize] += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+        assert!(reuse.iter().all(|&n| n > 0), "{reuse:?}");
     }
 
     #[test]

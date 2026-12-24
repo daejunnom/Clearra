@@ -2033,7 +2033,7 @@ impl ReachabilityWorkspace {
         #[cfg(feature = "local-search-ab")]
         {
             let slots = ReverseScratch::entry_slots(catalog.width(), catalog.height());
-            if slots != 0 {
+            if slots != (0, 0) {
                 return scratch.memoized_entry(
                     template,
                     piece_index(piece),

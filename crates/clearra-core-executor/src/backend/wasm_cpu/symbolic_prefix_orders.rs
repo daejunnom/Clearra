@@ -460,8 +460,9 @@ impl SymbolicPrefixOrders {
         if !workspace.has_local_import() && builtin_kick_profile(profile).is_none() {
             return Err(SymbolicPrefixRefusal::Unsupported);
         }
-        let geometry = CandidateGeometry::for_symbolic_prefix_completion(catalog, candidate, 0)
-            .ok_or(SymbolicPrefixRefusal::Unsupported)?;
+        let geometry =
+            super::placement_poset::ValidatedPlacements::for_empty_finish(catalog, candidate)
+                .ok_or(SymbolicPrefixRefusal::Unsupported)?;
         // Every edge below is checked with this same inventory. Only the
         // complete original source can turn a single path into membership.
         if !constraint

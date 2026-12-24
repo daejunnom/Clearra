@@ -10,6 +10,7 @@ use clearra_pc_graph::request::{
 use clearra_problem::{BuildProbabilityField, ProblemCompiler, SearchProblem};
 use clearra_supply::queue::fixed_sequence::FixedSequence;
 
+use super::super::super::subset_node_index::SubsetNodeIndex;
 use super::{cooperative::DryRunOwner, *};
 use crate::resource::admit_budget_bound_search_execution;
 
@@ -222,12 +223,18 @@ fn cooperative_fixed_ordinal_verification_stats_and_serial_handoff() {
         .workers
         .iter()
         .any(|worker| worker.engine.peak_build_scratch_bytes != 0));
-    assert!(facts.workers.iter().all(|worker| {
-        worker.engine.build_order_workspace.retained_bytes() == 0
-            && worker.engine.coverage_evaluator.retained_bytes() == 0
-            && worker.engine.buildable_tilings.capacity() == 0
-            && worker.digests.capacity() == 0
-    }));
+    // An empty subset index still owns its inline directory. No allocated
+    // pages, sparse map, solver scratch or result buffers may survive.
+    let empty_index_bytes = SubsetNodeIndex::new().retained_bytes();
+    for worker in facts.workers {
+        assert_eq!(
+            worker.engine.build_order_workspace.retained_bytes(),
+            empty_index_bytes
+        );
+        assert_eq!(worker.engine.coverage_evaluator.retained_bytes(), 0);
+        assert_eq!(worker.engine.buildable_tilings.capacity(), 0);
+        assert_eq!(worker.digests.capacity(), 0);
+    }
     assert!(owner.serial_handoff_pending().is_none());
     assert_eq!(facts.keys, expected.normalized_solution_keys());
     assert_eq!(

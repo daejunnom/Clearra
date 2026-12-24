@@ -136,17 +136,98 @@ impl CertifiedPlacementPoset {
     }
 }
 
+/// Validated catalog operations in the original coordinate frame. The
+/// Boolean search needs no per-candidate row contributor projection.
+pub(super) struct ValidatedPlacements {
+    operation_count: usize,
+    pieces: [PieceKind; MAX_BOARD64_PIECES],
+    pub(super) cells: [u64; MAX_BOARD64_PIECES],
+}
+
+impl ValidatedPlacements {
+    pub(super) fn pieces(&self) -> &[PieceKind] {
+        &self.pieces[..self.operation_count]
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn for_empty_finish(
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+    ) -> Option<Self> {
+        // The catalog already knows all full rows of the target. After
+        // validating the exact cover, the final board is empty iff those
+        // rows account for every cell in the original target.
+        let target = catalog.initial_board() | catalog.required_cells();
+        if catalog.completed_rows().count_ones() * u32::from(catalog.width()) != target.count_ones()
+        {
+            return None;
+        }
+        Self::compile(catalog, candidate)
+    }
+
+    fn compile(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> Option<Self> {
+        let width = catalog.width();
+        let height = catalog.height();
+        let operation_count = candidate.row_ids().len();
+        if !(1..=10).contains(&width)
+            || !(1..=MAX_HEIGHT as u8).contains(&height)
+            || operation_count == 0
+            || operation_count > MAX_BOARD64_PIECES
+        {
+            return None;
+        }
+        let board_mask = (1_u64 << (u32::from(width) * u32::from(height))) - 1;
+        let initial_board = catalog.initial_board();
+        let required_cells = catalog.required_cells();
+        if (initial_board | required_cells) & !board_mask != 0
+            || initial_board & required_cells != 0
+        {
+            return None;
+        }
+        let mut pieces = [PieceKind::I; MAX_BOARD64_PIECES];
+        let mut cells = [0_u64; MAX_BOARD64_PIECES];
+        let mut selected_cells = 0_u64;
+        let row_mask = (1_u64 << width) - 1;
+        for (operation, &row_id) in candidate.row_ids().iter().enumerate() {
+            let row = catalog.try_skeleton(row_id)?;
+            if row.cells.count_ones() != 4
+                || row.cells & !required_cells != 0
+                || row.cells & selected_cells != 0
+                || !PieceKind::STANDARD_TETROMINOES.contains(&row.piece)
+            {
+                return None;
+            }
+            selected_cells |= row.cells;
+            pieces[operation] = row.piece;
+            cells[operation] = row.cells;
+        }
+        if selected_cells != required_cells {
+            return None;
+        }
+        for original_row in 0..usize::from(height) {
+            let shift = original_row * usize::from(width);
+            if (initial_board >> shift) & row_mask == row_mask {
+                // Preserve CandidateProjection's preclear-normalization gate.
+                return None;
+            }
+        }
+        Some(Self {
+            operation_count,
+            pieces,
+            cells,
+        })
+    }
+}
+
 pub(super) struct CandidateGeometry {
     #[cfg(any(test, feature = "local-search-ab"))]
     width: u8,
     #[cfg(any(test, feature = "local-search-ab"))]
     height: u8,
     initial_board: u64,
-    operation_count: usize,
+    pub(super) placements: ValidatedPlacements,
     #[cfg(any(test, feature = "local-search-ab"))]
     all_operations: u16,
-    pieces: [PieceKind; MAX_BOARD64_PIECES],
-    cells: [u64; MAX_BOARD64_PIECES],
     projection: CandidateRowProjection,
     #[cfg(any(test, feature = "local-search-ab"))]
     clear_conditions: GroupedClearConditions,
@@ -168,7 +249,7 @@ impl<'a> CandidateOrderGuards<'a> {
             return None;
         }
         let mut owner_bits = [0; u64::BITS as usize];
-        for (operation, &cells) in geometry.cells[..geometry.operation_count]
+        for (operation, &cells) in geometry.placements.cells[..geometry.placements.operation_count]
             .iter()
             .enumerate()
         {
@@ -289,7 +370,7 @@ pub(super) fn compile_with_movement_guard(
     }
 
     let mut predecessors = [0_u16; MAX_BOARD64_PIECES];
-    predecessors[..geometry.operation_count].fill(geometry.all_operations);
+    predecessors[..geometry.placements.operation_count].fill(geometry.all_operations);
     let mut saw_grounding_witness = 0_u16;
     let mut instantiation_domains = [0_u64; MAX_BOARD64_PIECES];
     let mut required_by_frame = [0_u16; MAX_CLEAR_FRAMES];
@@ -330,7 +411,7 @@ pub(super) fn compile_with_movement_guard(
         } else {
             0
         };
-        for operation in 0..geometry.operation_count {
+        for operation in 0..geometry.placements.operation_count {
             let operation_bit = 1_u16 << operation;
             if required & operation_bit != 0 {
                 // An already completed original row contains this operation;
@@ -343,7 +424,7 @@ pub(super) fn compile_with_movement_guard(
                 .and_then(|data| data.get(row_id, deleted));
             let mut is_closed = |realization| {
                 movement_guard(MovementProofQuery {
-                    piece: geometry.pieces[operation],
+                    piece: geometry.placements.pieces[operation],
                     realization,
                     deleted,
                     minimum: minimum_closed_board(),
@@ -405,7 +486,7 @@ pub(super) fn compile_with_movement_guard(
                     geometry.width,
                     *initial,
                     physical_cells[operation],
-                    &physical_cells[..geometry.operation_count],
+                    &physical_cells[..geometry.placements.operation_count],
                     eligible,
                 )? {
                     GroundingSources::AnyOf(supporters) => supporters,
@@ -430,7 +511,7 @@ pub(super) fn compile_with_movement_guard(
         // witnesses considered above. If q is absent even from the union of
         // all those overapproximated prefixes, p must precede q in every
         // complete execution. The order is not inferred from one failed D.
-        for (operation, allowed_before) in possibly_before[..geometry.operation_count]
+        for (operation, allowed_before) in possibly_before[..geometry.placements.operation_count]
             .iter()
             .copied()
             .enumerate()
@@ -447,16 +528,19 @@ pub(super) fn compile_with_movement_guard(
         }
     }
     if saw_grounding_witness != geometry.all_operations
-        || !close_predecessors(&mut predecessors, geometry.operation_count)
+        || !close_predecessors(&mut predecessors, geometry.placements.operation_count)
     {
         return None;
     }
 
     let mut maximum_without = [0_u16; MAX_BOARD64_PIECES];
-    for operation in 0..geometry.operation_count {
+    for operation in 0..geometry.placements.operation_count {
         let operation_bit = 1_u16 << operation;
         let mut excluded = operation_bit;
-        for (other, &requirements) in predecessors[..geometry.operation_count].iter().enumerate() {
+        for (other, &requirements) in predecessors[..geometry.placements.operation_count]
+            .iter()
+            .enumerate()
+        {
             if requirements & operation_bit != 0 {
                 excluded |= 1_u16 << other;
             }
@@ -476,7 +560,7 @@ pub(super) fn compile_with_movement_guard(
         let required_closed = predecessor_closure(required, &predecessors);
         let frame = OnceCell::new();
         let project = || frame.get_or_init(|| geometry.project_frame(deleted));
-        for operation in 0..geometry.operation_count {
+        for operation in 0..geometry.placements.operation_count {
             let minimum = predecessors[operation] | required_closed;
             let mut maximum = maximum_without[operation];
             if minimum & !maximum != 0 || geometry.clear_conditions.deleted_rows(minimum) != deleted
@@ -544,7 +628,7 @@ pub(super) fn compile_with_movement_guard(
                 let (minimum_board, maximum_board) = project_boards();
                 let guarded = catalog.instantiations(row_id, deleted).any(|realization| {
                     movement_guard(MovementProofQuery {
-                        piece: geometry.pieces[operation],
+                        piece: geometry.placements.pieces[operation],
                         realization,
                         deleted,
                         minimum: minimum_board,
@@ -573,8 +657,8 @@ pub(super) fn compile_with_movement_guard(
     }
 
     Some(CertifiedPlacementPoset {
-        operation_count: geometry.operation_count,
-        pieces: geometry.pieces,
+        operation_count: geometry.placements.operation_count,
+        pieces: geometry.placements.pieces,
         predecessors,
         interval_guard_count,
     })
@@ -641,18 +725,13 @@ impl CandidateGeometry {
     }
 
     #[cfg(feature = "placement-dependency-pc")]
-    pub(super) fn original_cells(&self) -> &[u64; MAX_BOARD64_PIECES] {
-        &self.cells
-    }
-
-    #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn symbolic_deleted_rows(&self, executed: u16) -> u16 {
         self.projection.deleted_rows(u64::from(executed)) as u16
     }
 
     #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn symbolic_physical_board(&self, executed: u16, deleted: u16) -> u64 {
-        let board = board_for_operations(self.initial_board, &self.cells, executed);
+        let board = board_for_operations(self.initial_board, &self.placements.cells, executed);
         self.projection
             .compact(
                 ExtendedBoard::from_words([board, 0, 0, 0]),
@@ -688,7 +767,7 @@ impl CandidateGeometry {
     }
 
     pub(super) fn pieces(&self) -> &[PieceKind] {
-        &self.pieces[..self.operation_count]
+        self.placements.pieces()
     }
 
     /// The state is only the executed set: completed rows are derived from
@@ -700,7 +779,7 @@ impl CandidateGeometry {
         let pending = self.all_operations & !executed;
         // A lone remaining operation or row group rarely amortizes setup.
         // Otherwise prepare siblings while doing the parent's existing scan.
-        let prepare = self.operation_count <= MAX_CONDITIONAL_OPERATIONS
+        let prepare = self.placements.operation_count <= MAX_CONDITIONAL_OPERATIONS
             && pending.count_ones() >= 2
             && self.clear_conditions.group_count() >= 2;
         #[cfg(test)]
@@ -722,7 +801,7 @@ impl CandidateGeometry {
             work.prepared_parents += usize::from(prepare);
         });
         let projection = self.row_projection(deleted);
-        let board = board_for_operations(self.initial_board, &self.cells, executed);
+        let board = board_for_operations(self.initial_board, &self.placements.cells, executed);
         ConditionalState {
             board: projection.physical_board(board),
             deleted,
@@ -736,7 +815,9 @@ impl CandidateGeometry {
     pub(super) fn conditional_lock_mask(&self, operation: usize, state: &ConditionalState) -> u64 {
         #[cfg(test)]
         record_projection_work(|work| work.lock_projections += 1);
-        state.projection.physical_board(self.cells[operation])
+        state
+            .projection
+            .physical_board(self.placements.cells[operation])
     }
 
     /// Return this concrete operation's projected footprint and a deferred
@@ -805,7 +886,7 @@ impl CandidateGeometry {
         // neither the stale compacted board nor individually possible pieces
         // identify the survivors in the new frame.
         let projection = self.row_projection(deleted);
-        let original = board_for_operations(self.initial_board, &self.cells, next);
+        let original = board_for_operations(self.initial_board, &self.placements.cells, next);
         #[cfg(test)]
         record_projection_work(|work| work.clear_reprojections += 1);
         (projection.physical_board(original), deleted)
@@ -827,57 +908,16 @@ impl CandidateGeometry {
         candidate: &GeometryCandidate,
         expected_final_board: u64,
     ) -> Option<Self> {
+        let placements = ValidatedPlacements::compile(catalog, candidate)?;
         let width = catalog.width();
         let height = catalog.height();
-        let operation_count = candidate.row_ids().len();
-        if !(1..=10).contains(&width)
-            || !(1..=MAX_HEIGHT as u8).contains(&height)
-            || operation_count == 0
-            || operation_count > MAX_BOARD64_PIECES
-        {
-            return None;
-        }
-        let board_mask = (1_u64 << (u32::from(width) * u32::from(height))) - 1;
         let initial_board = catalog.initial_board();
-        let required_cells = catalog.required_cells();
-        if (initial_board | required_cells) & !board_mask != 0
-            || initial_board & required_cells != 0
-        {
-            return None;
-        }
-        let mut pieces = [PieceKind::I; MAX_BOARD64_PIECES];
-        let mut cells = [0_u64; MAX_BOARD64_PIECES];
-        let mut selected_cells = 0_u64;
-        let row_mask = (1_u64 << width) - 1;
-        for (operation, &row_id) in candidate.row_ids().iter().enumerate() {
-            let row = catalog.try_skeleton(row_id)?;
-            if row.cells.count_ones() != 4
-                || row.cells & !required_cells != 0
-                || row.cells & selected_cells != 0
-                || !PieceKind::STANDARD_TETROMINOES.contains(&row.piece)
-            {
-                return None;
-            }
-            selected_cells |= row.cells;
-            pieces[operation] = row.piece;
-            cells[operation] = row.cells;
-        }
-        if selected_cells != required_cells {
-            return None;
-        }
-        let final_board = initial_board | selected_cells;
-        for original_row in 0..usize::from(height) {
-            let shift = original_row * usize::from(width);
-            if (initial_board >> shift) & row_mask == row_mask {
-                // Preserve CandidateProjection's preclear-normalization gate.
-                return None;
-            }
-        }
+        let final_board = initial_board | catalog.required_cells();
         let projection = CandidateRowProjection::compile(
             width,
             height,
             ExtendedBoard::from_words([final_board, 0, 0, 0]),
-            CandidateCells::Compact(&cells[..operation_count]),
+            CandidateCells::Compact(&placements.cells[..placements.operation_count]),
         );
         let completed_rows = projection.completed_rows();
         if projection
@@ -907,11 +947,9 @@ impl CandidateGeometry {
             #[cfg(any(test, feature = "local-search-ab"))]
             height,
             initial_board,
-            operation_count,
             #[cfg(any(test, feature = "local-search-ab"))]
-            all_operations: (1_u16 << operation_count) - 1,
-            pieces,
-            cells,
+            all_operations: (1_u16 << placements.operation_count) - 1,
+            placements,
             projection,
             #[cfg(any(test, feature = "local-search-ab"))]
             clear_conditions,
@@ -928,7 +966,7 @@ impl CandidateGeometry {
         let eligible =
             self.clear_conditions
                 .possible_operations_in_frame(0, 0, self.all_operations);
-        for operation in 0..self.operation_count {
+        for operation in 0..self.placements.operation_count {
             let row_id = candidate.row_ids()[operation];
             if let Some(data) = precomputed {
                 match data.get(row_id, 0) {
@@ -945,12 +983,12 @@ impl CandidateGeometry {
                     None => (),
                 }
             }
-            let lock_mask = self.cells[operation];
+            let lock_mask = self.placements.cells[operation];
             if let Some(GroundingSources::AnyOf(supporters)) = grounding_sources(
                 self.width,
                 self.initial_board,
                 lock_mask,
-                &self.cells[..self.operation_count],
+                &self.placements.cells[..self.placements.operation_count],
                 eligible & !(1_u16 << operation),
             ) {
                 if supporters.count_ones() >= 2
@@ -972,7 +1010,7 @@ impl CandidateGeometry {
         catalog: &GeometryCatalog,
         candidate: &GeometryCandidate,
     ) -> bool {
-        if self.operation_count < if JOINT { 5 } else { 4 } {
+        if self.placements.operation_count < if JOINT { 5 } else { 4 } {
             return false;
         }
         // The test-only joint lane inspects at most two actual contributor
@@ -1008,7 +1046,10 @@ impl CandidateGeometry {
             } else {
                 first
             };
-            for (operation, &lock_mask) in physical[..self.operation_count].iter().enumerate() {
+            for (operation, &lock_mask) in physical[..self.placements.operation_count]
+                .iter()
+                .enumerate()
+            {
                 let operation_bit = 1_u16 << operation;
                 if required & operation_bit != 0
                     || placement_is_grounded(self.width, minimum, lock_mask)
@@ -1019,7 +1060,7 @@ impl CandidateGeometry {
                     self.width,
                     minimum,
                     lock_mask,
-                    &physical[..self.operation_count],
+                    &physical[..self.placements.operation_count],
                     optional & !operation_bit,
                 ) else {
                     continue;
@@ -1064,11 +1105,11 @@ impl CandidateGeometry {
         };
         let initial = project(self.initial_board);
         let mut physical_cells = [0_u64; MAX_BOARD64_PIECES];
-        for (operation, physical) in physical_cells[..self.operation_count]
+        for (operation, physical) in physical_cells[..self.placements.operation_count]
             .iter_mut()
             .enumerate()
         {
-            *physical = project(self.cells[operation]);
+            *physical = project(self.placements.cells[operation]);
         }
         (initial, physical_cells)
     }

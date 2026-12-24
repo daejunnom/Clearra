@@ -47,6 +47,11 @@ fn fixed_membership_probe() {
         // Replay must have an independent baseline. The experiment switches
         // are read once per process, so run creation in its own invocation.
         if create {
+            assert_ne!(
+                std::env::var("CLEARRA_AB_ENTRY_GUARD").as_deref(),
+                Ok("1"),
+                "disable entry guards for the reference"
+            );
             for key in ["CLEARRA_AB_LOW_FIRST", "CLEARRA_AB_ENTRY_MEMO"] {
                 assert_eq!(
                     std::env::var(key).as_deref(),
@@ -144,9 +149,38 @@ fn fixed_membership_probe() {
     let budget = std::env::var("CLEARRA_PROBE_CUT").map_or(128, |n| n.parse().unwrap());
     let mut verifier = Verifier::new(&problem, &catalog, budget);
     let mut results = Vec::with_capacity(candidates.len());
+    let costs = std::env::var("CLEARRA_PROBE_COSTS").as_deref() == Ok("1");
+    let mut buckets: [OutcomeCost; 3] = Default::default();
     let time = Instant::now();
-    for c in &candidates {
-        results.push(verifier.verify(c));
+    if costs {
+        for c in &candidates {
+            let before = verifier.work;
+            let pruned = verifier.pruned;
+            let start = Instant::now();
+            let result = verifier.verify(c);
+            let ns = start.elapsed().as_nanos();
+            let [cut, failed, success] = &mut buckets;
+            let bucket = if pruned != verifier.pruned {
+                cut
+            } else if result == 0 {
+                failed
+            } else {
+                success
+            };
+            bucket.ns += ns;
+            bucket
+                .states
+                .push(verifier.work.represented_prefixes - before.represented_prefixes);
+            bucket.guards += verifier.work.concrete_guards - before.concrete_guards;
+            bucket.queries += verifier.work.target_operations - before.target_operations;
+            bucket.reverse +=
+                verifier.work.pose.attempted_relations - before.pose.attempted_relations;
+            results.push(result);
+        }
+    } else {
+        for c in &candidates {
+            results.push(verifier.verify(c));
+        }
     }
     let ms = time.elapsed().as_secs_f64() * 1000.0;
     let Verifier { work, pruned, .. } = verifier;
@@ -164,6 +198,21 @@ fn fixed_membership_probe() {
         None,
         "first differing candidate"
     );
+    if costs {
+        let [cut, failed, success] = buckets;
+        assert_eq!(pruned, cut.states.len());
+        assert_eq!(
+            results.len(),
+            pruned + failed.states.len() + success.states.len()
+        );
+        eprintln!(
+            "COSTS {}",
+            serde_json::json!({
+                "case": name, "cut_failure": cut.report(), "exact_failure": failed.report(),
+                "success": success.report(),
+            })
+        );
+    }
     eprintln!(
         "RESULT {}",
         serde_json::json!({
@@ -175,6 +224,31 @@ fn fixed_membership_probe() {
             "hash": format!("{:x}", Sha256::digest(&results)),
         })
     );
+}
+
+// Each sample covers the whole verifier call, including the grounded cut.
+// Subset counters cover only the subsequent exact search. Sort after timing.
+#[derive(Default)]
+struct OutcomeCost {
+    ns: u128,
+    states: Vec<u64>,
+    guards: usize,
+    queries: usize,
+    reverse: u64,
+}
+
+impl OutcomeCost {
+    fn report(mut self) -> serde_json::Value {
+        self.states.sort_unstable();
+        let n = self.states.len();
+        let top = n.div_ceil(100);
+        serde_json::json!({
+            "n": n, "ns": self.ns, "states": self.states.iter().sum::<u64>(),
+            "guards": self.guards, "queries": self.queries, "reverse": self.reverse,
+            "top_1pct_states": self.states[n - top..].iter().sum::<u64>(),
+            "max_states": self.states.last(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
