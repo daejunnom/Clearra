@@ -333,7 +333,9 @@ pub(super) fn checked_reachability_retained_upper_bound(
             height,
         )?)?;
     }
-    bytes.checked_add(core::mem::size_of::<ReachabilityWorkspace>() as u128)
+    bytes
+        .checked_add(core::mem::size_of::<ReachabilityWorkspace>() as u128)?
+        .checked_add((EVIDENCE_SLOTS * core::mem::size_of::<Option<RotationProof>>()) as u128)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -723,10 +725,23 @@ pub(super) struct ReachabilityMetrics {
     pub exhaustive_searches: usize,
 }
 
+// The ordered kick table and dimensions belong to the template owner.
+// The remaining inputs to the final-rotation proof are the exact pre-clear
+// board and target pose. A hash collision is a miss, including for a cached
+// no-rotation result. Never use an evidence entry to establish reachability.
+const EVIDENCE_SLOTS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct RotationProof {
+    key: (u64, PieceKind, RotationState, i8, i8),
+    evidence: ScoringLockEvidence,
+}
+
 /// Reusable query-owned reachability engine shared by every buildability
 /// stage. Templates are immutable after first use; mutable scratch and cache
 /// never escape the query session.
 pub(super) struct ReachabilityWorkspace {
+    rotation_proofs: Vec<Option<RotationProof>>,
     #[cfg(feature = "placement-dependency-pc")]
     future_sources: future_entry::SourceCache,
     local_import: Option<super::compact_kick_authority::CompactKickAuthority>,
@@ -814,6 +829,7 @@ fn conditioned_context_frame_capacity(height: u8) -> Option<u128> {
 impl Default for ReachabilityWorkspace {
     fn default() -> Self {
         Self {
+            rotation_proofs: Vec::new(),
             #[cfg(feature = "placement-dependency-pc")]
             future_sources: future_entry::SourceCache::default(),
             local_import: None,
@@ -1317,13 +1333,38 @@ impl ReachabilityWorkspace {
         y: i8,
     ) -> ScoringLockEvidence {
         self.prepare_template(catalog, piece);
+        let key = (board, piece, rotation, x, y);
+        let pose = (piece_index(piece) as u64) << 18
+            | u64::from(rotation.quarter_turns()) << 16
+            | u64::from(x as u8) << 8
+            | u64::from(y as u8);
+        let hash = (board ^ pose.rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = (hash >> (64 - EVIDENCE_SLOTS.trailing_zeros())) as usize;
+        if let Some(Some(proof)) = self.rotation_proofs.get(slot) {
+            if proof.key == key {
+                return proof.evidence;
+            }
+        }
         let template = self.templates[piece_index(piece)]
             .as_ref()
             .expect("scoring evidence initialized the reachability template");
         let immobile = scoring_lock_is_immobile(template, board, rotation, x, y);
-        best_scoring_lock_evidence(template, board, rotation, x, y, &mut self.scratch)
-            .unwrap_or_else(|| ScoringLockEvidence::no_rotation(rotation))
-            .with_immobile_before_clear(immobile)
+        let evidence =
+            best_scoring_lock_evidence(template, board, rotation, x, y, &mut self.scratch)
+                .unwrap_or_else(|| ScoringLockEvidence::no_rotation(rotation))
+                .with_immobile_before_clear(immobile);
+        if self.rotation_proofs.is_empty()
+            && self
+                .rotation_proofs
+                .try_reserve_exact(EVIDENCE_SLOTS)
+                .is_ok()
+        {
+            self.rotation_proofs.resize(EVIDENCE_SLOTS, None);
+        }
+        if let Some(entry) = self.rotation_proofs.get_mut(slot) {
+            *entry = Some(RotationProof { key, evidence });
+        }
+        evidence
     }
 
     #[cfg(any(test, feature = "local-search-ab"))]
@@ -1960,6 +2001,7 @@ impl ReachabilityWorkspace {
         #[cfg(feature = "placement-dependency-pc")]
         let prototype_bytes = prototype_bytes + self.future_sources.retained_bytes();
         self.cache.retained_bytes()
+            + self.rotation_proofs.capacity() * core::mem::size_of::<Option<RotationProof>>()
             + prototype_bytes
             + import_bytes
             + symbolic_reverse_bytes
@@ -2183,6 +2225,7 @@ impl ReachabilityWorkspace {
     }
 
     fn clear_cache_preserving_policy(&mut self) {
+        self.rotation_proofs.clear();
         #[cfg(feature = "placement-dependency-pc")]
         {
             self.future_sources = future_entry::SourceCache::default();
@@ -3090,16 +3133,34 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
             continue;
         }
         let source_index = usize::from(source.source);
+        let transition = source_index * 3 + usize::from(source.slot);
+        let target_offset = template.rotation_target_offsets[transition] as usize
+            + usize::from(source.prior_target_count);
+        let kick_index = template.rotation_kick_indices[target_offset];
+        let is_quarter_turn = source.slot < 2;
+        let rank = if LEGACY_T_SPIN {
+            // Native highest-T-spin trace first tries a final kick at index
+            // four, then any reachable final rotation. Its DFS tie order
+            // within either tier is not part of this evidence contract.
+            (kick_index == 4, false, 0)
+        } else {
+            (
+                is_quarter_turn && kick_index == 4,
+                is_quarter_turn,
+                kick_index,
+            )
+        };
+        // First successful occurrence wins a tie. A predecessor which
+        // cannot improve the current proof needs no reverse search.
+        if best.as_ref().is_some_and(|(current, _)| rank <= *current) {
+            continue;
+        }
         if template.state_masks[source_index] == INVALID_STATE_MASK
             || board & template.state_masks[source_index] != 0
             || !reverse_lock_reachable_large(template, board, source_index, scratch).reachable
         {
             continue;
         }
-        let transition = source_index * 3 + usize::from(source.slot);
-        let target_offset = template.rotation_target_offsets[transition] as usize
-            + usize::from(source.prior_target_count);
-        let kick_index = template.rotation_kick_indices[target_offset];
         let predecessor = state_from_index(template.width, template.ceiling, source_index);
         let request = match source.slot {
             0 => RotationRequest::Clockwise,
@@ -3115,22 +3176,7 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
             predecessor.x,
             predecessor.y,
         );
-        let is_quarter_turn = source.slot < 2;
-        let rank = if LEGACY_T_SPIN {
-            // Native highest-T-spin trace first tries a final kick at index
-            // four, then any reachable final rotation. Its DFS tie order
-            // within either tier is not part of this evidence contract.
-            (kick_index == 4, false, 0)
-        } else {
-            (
-                is_quarter_turn && kick_index == 4,
-                is_quarter_turn,
-                kick_index,
-            )
-        };
-        if best.as_ref().is_none_or(|(current, _)| rank > *current) {
-            best = Some((rank, evidence));
-        }
+        best = Some((rank, evidence));
     }
     best.map(|(_, evidence)| evidence)
 }
@@ -3521,6 +3567,130 @@ fn global_kick_pruning_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn scoring_proofs_match_all_forward_first_kicks_after_cache_reuse() {
+        use super::{
+            grounded_index, reverse_lock_reachable_large, scoring_lock_is_immobile,
+            RotationRequest, ScoringLockEvidence, INVALID_STATE_MASK,
+        };
+        let mut workspace = ReachabilityWorkspace::default();
+        let mut scratch = ReachabilityScratch::default();
+        let mut checked = 0;
+        for height in [4, 6] {
+            let catalog =
+                super::GeometryCatalog::compile_for_required_cells_on_dimensions(10, height, 0, 0)
+                    .unwrap();
+            for profile in [
+                KickTableProfileId::Srs90,
+                KickTableProfileId::SrsPlus,
+                KickTableProfileId::SrsX,
+                KickTableProfileId::Jstris180,
+                KickTableProfileId::NoKick,
+            ] {
+                workspace.configure_kick_profile(profile, false);
+                for piece in [
+                    PieceKind::I,
+                    PieceKind::O,
+                    PieceKind::T,
+                    PieceKind::J,
+                    PieceKind::L,
+                    PieceKind::S,
+                    PieceKind::Z,
+                ] {
+                    let t = ReachabilityTemplate::compile(10, height, piece, profile);
+                    for board in [0, 0x27f8, 0x0f83c7, 0xf03c0f] {
+                        // The oracle goes forward from every legal predecessor,
+                        // without the reverse edge list, rank pruning or proof cache.
+                        let mut best = vec![None; t.state_masks.len()];
+                        for (source, &mask) in t.state_masks.iter().enumerate() {
+                            if mask == INVALID_STATE_MASK
+                                || board & mask != 0
+                                || !reverse_lock_reachable_large(&t, board, source, &mut scratch)
+                                    .reachable
+                            {
+                                continue;
+                            }
+                            let from = state_from_index(t.width, t.ceiling, source);
+                            for (slot, request) in [
+                                RotationRequest::Clockwise,
+                                RotationRequest::CounterClockwise,
+                                RotationRequest::HalfTurn,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let step = source * 3 + slot;
+                                let range = t.rotation_target_offsets[step] as usize
+                                    ..t.rotation_target_offsets[step + 1] as usize;
+                                let Some(first) = range.into_iter().find(|&i| {
+                                    board & t.state_masks[t.rotation_targets[i] as usize] == 0
+                                }) else {
+                                    continue;
+                                };
+                                let target = t.rotation_targets[first] as usize;
+                                let to = state_from_index(t.width, t.ceiling, target);
+                                let kick = t.rotation_kick_indices[first];
+                                let rank = (slot < 2 && kick == 4, slot < 2, kick);
+                                if best[target].is_none_or(|(old, _)| rank > old) {
+                                    best[target] = Some((
+                                        rank,
+                                        ScoringLockEvidence::rotation(
+                                            from.rotation,
+                                            request,
+                                            kick,
+                                            to.x - from.x,
+                                            to.y - from.y,
+                                            from.x,
+                                            from.y,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        for (index, proof) in best.into_iter().enumerate() {
+                            let mask = t.state_masks[index];
+                            if mask == INVALID_STATE_MASK
+                                || mask & board != 0
+                                || !grounded_index(&t, board, index)
+                            {
+                                continue;
+                            }
+                            let to = state_from_index(t.width, t.ceiling, index);
+                            let expected = proof
+                                .map_or_else(
+                                    || ScoringLockEvidence::no_rotation(to.rotation),
+                                    |(_, v)| v,
+                                )
+                                .with_immobile_before_clear(scoring_lock_is_immobile(
+                                    &t,
+                                    board,
+                                    to.rotation,
+                                    to.x,
+                                    to.y,
+                                ));
+                            for _ in 0..2 {
+                                assert_eq!(
+                                    workspace.scoring_lock_evidence(
+                                        &catalog,
+                                        board,
+                                        piece,
+                                        to.rotation,
+                                        to.x,
+                                        to.y
+                                    ),
+                                    expected,
+                                    "{height}L {profile:?} {piece:?} {board:#x} {index}"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > super::EVIDENCE_SLOTS);
+    }
     use super::{
         best_scoring_lock_evidence, builtin_kick_profile, normalized_kick_delta,
         reachability_cache_hash, reachability_cache_set_start, reverse_lock_reachable,

@@ -4128,6 +4128,7 @@ impl CompactBuildProbabilitySession {
                     candidate_id,
                     &mut self.buildup,
                     BuildCompletion::ExactBoardAfterLineClears(self.final_board),
+                    &self.execution_control,
                 )? {
                     Some(graph) => graphs.push(graph),
                     None => complete = false,

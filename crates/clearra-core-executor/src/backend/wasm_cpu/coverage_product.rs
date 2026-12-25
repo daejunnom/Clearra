@@ -6,7 +6,7 @@ use clearra_supply::{
 };
 
 use super::{
-    buildup::{BuildOrderGraph, PreparedFinesseNode},
+    buildup::{pose_dependencies::PoseDependencies, BuildOrderGraph, PreparedFinesseNode},
     exact_collections::ExactHashMap,
     piece_order_language::PieceOrderLanguageCache,
     terminal_hold_projection::terminal_release_pattern_word,
@@ -27,6 +27,7 @@ struct CoverageNode {
 
 #[derive(Clone, Copy)]
 struct CoverageEdge {
+    multiplicity: u8,
     to: usize,
     piece_code: u8,
 }
@@ -106,8 +107,83 @@ impl CoverageLanguage for BuildGraphLanguage<'_> {
             "wasm_coverage_product_edge_out_of_range",
         ))?;
         Ok(CoverageEdge {
+            multiplicity: if count_paths {
+                edge.rotation_mask.count_ones() as u8
+            } else {
+                1
+            },
             to: edge.to as usize,
             piece_code: piece_code(edge.piece),
+        })
+    }
+}
+
+/// Physical poses for one candidate, already restricted by its output
+/// policy. One operation has the same child and supply transitions for all
+/// surviving rotations. The weight is applied to each distinct hold branch.
+struct PoseLanguage<'a> {
+    poses: &'a PoseDependencies,
+    pieces: &'a [PieceKind],
+    subsets: &'a [u16],
+    ids: &'a [u32],
+    remaining: u64,
+}
+
+impl CoverageLanguage for PoseLanguage<'_> {
+    const DYNAMIC_SLOTS: bool = false;
+
+    fn root(&self) -> usize {
+        0
+    }
+    fn node_count(&self) -> usize {
+        self.poses.len()
+    }
+    fn max_depth(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn node(&self, node: usize) -> Option<CoverageNode> {
+        Some(CoverageNode {
+            depth: self.subsets.get(node)?.count_ones() as u8,
+            live: self.poses.live(node),
+            accepting: self.poses.accepting(node),
+        })
+    }
+
+    fn edge_count(&self, node: usize, _: bool) -> Option<usize> {
+        let bits = self.poses.live_poses(node);
+        let pairs = bits | (bits >> 1);
+        Some(((pairs | (pairs >> 2)) & 0x1111_1111_1111_1111).count_ones() as usize)
+    }
+
+    fn edge(
+        &mut self,
+        node: usize,
+        index: usize,
+        count_paths: bool,
+    ) -> Result<CoverageEdge, WasmExactSearchError> {
+        // evaluate_mode visits each node's edges sequentially from zero.
+        if index == 0 {
+            self.remaining = self.poses.live_poses(node);
+        }
+        let op = self.remaining.trailing_zeros() as usize / 4;
+        let piece = *self
+            .pieces
+            .get(op)
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_pose_dependency_edge_out_of_range",
+            ))?;
+        let rotations = (self.remaining >> (4 * op)) & 15;
+        self.remaining &= !(15 << (4 * op));
+        let child = self.subsets[node] | (1 << op);
+        Ok(CoverageEdge {
+            to: self.ids[child as usize] as usize,
+            piece_code: piece_code(piece),
+            multiplicity: if count_paths {
+                rotations.count_ones() as u8
+            } else {
+                1
+            },
         })
     }
 }
@@ -225,6 +301,7 @@ impl CoverageLanguage for RootedPieceLanguage<'_> {
             return Err(invalid());
         }
         Ok(CoverageEdge {
+            multiplicity: 1,
             to: self.slots.insert(edge.child())?,
             piece_code: edge.piece_code(),
         })
@@ -269,11 +346,48 @@ pub(super) struct CoverageProductEvaluator {
     depth_queues: Vec<Vec<usize>>,
     coverage_words: Vec<u64>,
     path_counts: Vec<u128>,
+    count_stride: usize,
     cancellation_poll_counter: u32,
     language_slots: LanguageNodeSlots,
 }
 
 impl CoverageProductEvaluator {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_poses(
+        &mut self,
+        poses: &PoseDependencies,
+        pieces: &[PieceKind],
+        subsets: &[u16],
+        ids: &[u32],
+        index: &PatternPiecePositionIndex,
+        problem: &clearra_problem::SearchProblem,
+        finesse: Option<&[PreparedFinesseNode]>,
+        control: &ExecutionControl,
+    ) -> Result<CoverageProductResult, WasmExactSearchError> {
+        let supply = problem.supply();
+        self.evaluate_mode(
+            &mut PoseLanguage {
+                poses,
+                pieces,
+                subsets,
+                ids,
+                remaining: 0,
+            },
+            index,
+            problem.initial_hold(),
+            supply.hold_enabled(),
+            supply.projects_unplaced_lookahead(),
+            supply.projects_standard_bag_lookahead(),
+            problem.count_policy() == clearra_pc_graph::request::PcCountPolicy::CountAll,
+            false,
+            finesse.map(|nodes| FinesseCoverageGuard {
+                nodes,
+                spawn_profile: problem.spawn_profile(),
+            }),
+            control,
+        )
+    }
+
     // Evaluation borrows independent compiled surfaces rather than allocating a facade.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
@@ -425,6 +539,9 @@ impl CoverageProductEvaluator {
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "wasm_coverage_product_state_overflow",
             ))?;
+        // Local ordinals are packed densely. Across words the largest
+        // possible active bit is min(local count, 64) - 1.
+        self.count_stride = pattern_index.local_pattern_count().min(PATTERNS_PER_WORD);
         self.ensure_capacity(state_capacity, graph.max_depth(), count_paths)?;
         self.coverage_words.clear();
         self.coverage_words
@@ -476,7 +593,7 @@ impl CoverageProductEvaluator {
                     if node.accepting {
                         covered_word |= active;
                         if count_paths {
-                            let source_base = state_index * PATTERNS_PER_WORD;
+                            let source_base = state_index * self.count_stride;
                             for bit in set_bits(active) {
                                 let next = total_path_count
                                     .checked_add(self.path_counts[source_base + bit]);
@@ -542,6 +659,7 @@ impl CoverageProductEvaluator {
                                 state_index,
                                 graph,
                                 count_paths,
+                                edge.multiplicity,
                                 &mut count_complete,
                             )?;
                         }
@@ -560,6 +678,7 @@ impl CoverageProductEvaluator {
                             state_index,
                             graph,
                             count_paths,
+                            edge.multiplicity,
                             &mut count_complete,
                         )?;
                         if !hold_enabled {
@@ -589,6 +708,7 @@ impl CoverageProductEvaluator {
                                     state_index,
                                     graph,
                                     count_paths,
+                                    edge.multiplicity,
                                     &mut count_complete,
                                 )?;
                             }
@@ -622,6 +742,7 @@ impl CoverageProductEvaluator {
                                     state_index,
                                     graph,
                                     count_paths,
+                                    edge.multiplicity,
                                     &mut count_complete,
                                 )?;
                             }
@@ -771,7 +892,7 @@ impl CoverageProductEvaluator {
             self.depth_queues.resize_with(max_depth + 1, Vec::new);
         }
         if count_paths {
-            let count_capacity = state_capacity.checked_mul(PATTERNS_PER_WORD).ok_or(
+            let count_capacity = state_capacity.checked_mul(self.count_stride).ok_or(
                 WasmExactSearchError::InvalidProblem("wasm_path_count_storage_overflow"),
             )?;
             if self.path_counts.len() < count_capacity {
@@ -808,8 +929,8 @@ impl CoverageProductEvaluator {
     ) -> Result<(), WasmExactSearchError> {
         let state_index = self.activate_state(node_index, 0, hold_code, bits, graph)?;
         if count_paths {
-            let base = state_index * PATTERNS_PER_WORD;
-            self.path_counts[base..base + PATTERNS_PER_WORD].fill(0);
+            let base = state_index * self.count_stride;
+            self.path_counts[base..base + self.count_stride].fill(0);
             for bit in set_bits(bits) {
                 self.path_counts[base + bit] = 1;
             }
@@ -827,6 +948,7 @@ impl CoverageProductEvaluator {
         source_state_index: usize,
         graph: &G,
         count_paths: bool,
+        multiplicity: u8,
         count_complete: &mut bool,
     ) -> Result<(), WasmExactSearchError> {
         if bits == 0 {
@@ -841,14 +963,20 @@ impl CoverageProductEvaluator {
         if !count_paths {
             return Ok(());
         }
-        let destination_base = state_index * PATTERNS_PER_WORD;
+        let destination_base = state_index * self.count_stride;
         if new_state {
-            self.path_counts[destination_base..destination_base + PATTERNS_PER_WORD].fill(0);
+            self.path_counts[destination_base..destination_base + self.count_stride].fill(0);
         }
-        let source_base = source_state_index * PATTERNS_PER_WORD;
+        let source_base = source_state_index * self.count_stride;
         for bit in set_bits(bits) {
-            let next = self.path_counts[destination_base + bit]
-                .checked_add(self.path_counts[source_base + bit]);
+            let source = self.path_counts[source_base + bit];
+            let contribution = if multiplicity == 1 {
+                Some(source)
+            } else {
+                source.checked_mul(u128::from(multiplicity))
+            };
+            let next = contribution
+                .and_then(|value| self.path_counts[destination_base + bit].checked_add(value));
             self.path_counts[destination_base + bit] = next.unwrap_or(u128::MAX);
             *count_complete &= next.is_some();
         }

@@ -1,8 +1,8 @@
 //! Frozen, selected-candidate BuildUp evidence for normalized compact PCs.
-//! The query constructs the existing subset graph once; it never enumerates
-//! other candidates or runs the queue/hold product.
+//! Compile exact pose dependencies for just this candidate, then export live
+//! transitions directly into the immutable snapshot in canonical BFS order.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use clearra_core_domain::{
     board::board_size::BoardSize,
@@ -16,16 +16,22 @@ use clearra_finesse::{
 };
 use clearra_geometry::layout::board64_layout::Board64Layout;
 use clearra_problem::{goal::SearchGoal, SearchProblem};
-use clearra_rules::{kicks::KickTableProfileId, spawn::SpawnProfile};
+use clearra_rules::{
+    kicks::{KickTableProfile, KickTableProfileId},
+    spawn::SpawnProfile,
+};
 
 use super::{
     annotate_frozen_finesse_target_groups, checked_candidate_verification_peak_upper_bound,
-    compact_target_board, push_frozen_finesse_target, BuildCompletion, BuildOrderGraph,
-    BuildReachabilityMode, BuildUpWorkspace, CandidateMovementProofs, CandidateProjection,
+    compact_target_board, pose_dependencies::PoseDependencies, push_frozen_finesse_target,
+    BuildCompletion, BuildReachabilityMode, BuildUpWorkspace, CandidateProjection,
     FrozenFinesseTargetGroups, GeometryCandidate, GeometryCatalog, GroupedFinesseTarget,
     WasmExactSearchError,
 };
-use crate::backend::wasm_cpu::{ensure_connected_kick_profile, kick_profiles, MAX_BOARD64_PIECES};
+use crate::backend::wasm_cpu::{
+    builtin_accelerators_match_rule, dependency_kick_authority, ensure_connected_kick_profile,
+    kick_profiles, MAX_BOARD64_PIECES,
+};
 use crate::row_frame::CompactedRowFrame;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +72,8 @@ pub struct CompactBuildUpSnapshot {
     layout: Board64Layout,
     spawn: SpawnProfile,
     profile: KickTableProfileId,
+    // Imported first-success order is not recoverable from a profile ID.
+    local_kicks: Option<Arc<KickTableProfile>>,
     mode: CompactBuildUpTransitionMode,
     operations: Vec<PiecePlacementMask>,
     nodes: Vec<CompactBuildUpNode>,
@@ -111,7 +119,10 @@ impl CompactBuildUpSnapshot {
         if self.mode != CompactBuildUpTransitionMode::GroundedGeometry {
             return Err(CompactBuildUpSnapshotError::GeometryOnlyRequired);
         }
-        let kicks = kick_profiles::builtin_kick_profile(self.profile)
+        let kicks = self
+            .local_kicks
+            .as_deref()
+            .or_else(|| kick_profiles::builtin_kick_profile(self.profile))
             .ok_or(CompactBuildUpSnapshotError::UnsupportedProblem)?;
         let mut groups = FrozenFinesseTargetGroups::new();
         let mut boards = Vec::with_capacity(self.nodes.len());
@@ -252,6 +263,8 @@ pub struct RustCompactBuildUpWorkspace<'a> {
     layout: Board64Layout,
     catalog: GeometryCatalog,
     workspace: BuildUpWorkspace,
+    local_kicks: Option<Arc<KickTableProfile>>,
+    fixed_queue_only: bool,
 }
 
 impl<'a> RustCompactBuildUpWorkspace<'a> {
@@ -264,19 +277,46 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
         {
             return Err(CompactBuildUpSnapshotError::UnsupportedProblem);
         }
-        ensure_connected_kick_profile(problem)?;
+        let authority = dependency_kick_authority(problem)?;
+        if authority.is_none() {
+            ensure_connected_kick_profile(problem)?;
+        }
         let size = BoardSize::new(10, problem.compact_pc_geometry_height())
             .map_err(|_| CompactBuildUpSnapshotError::UnsupportedProblem)?;
         let layout = Board64Layout::new(size)
             .map_err(|_| CompactBuildUpSnapshotError::UnsupportedProblem)?;
         let catalog_peak = GeometryCatalog::checked_compile_peak_upper_bound(problem)
             .ok_or(CompactBuildUpSnapshotError::ResourceLimit)?;
+        let rule = problem.rule_profile();
+        let verified = rule.verified_kick_profile();
+        let fixed_queue_only = verified.is_some()
+            && authority.is_none()
+            && !builtin_accelerators_match_rule(rule.rule().id(), verified);
+        let mut workspace = BuildUpWorkspace::default();
+        let mut local_kicks = None;
         check_memory_limit(problem, catalog_peak)?;
+        let catalog = GeometryCatalog::compile(problem)?;
+        if let Some(authority) = authority {
+            let table = verified
+                .ok_or(CompactBuildUpSnapshotError::UnsupportedProblem)?
+                .profile();
+            let extra = authority.retained_bytes() as u128
+                + table
+                    .checked_retained_capacity_bytes()
+                    .ok_or(CompactBuildUpSnapshotError::ResourceLimit)?
+                + (core::mem::size_of::<KickTableProfile>() + 2 * core::mem::size_of::<usize>())
+                    as u128;
+            check_memory_limit(problem, catalog_peak + extra)?;
+            workspace.bind_local_import(authority, &catalog)?;
+            local_kicks = Some(Arc::new(table.clone()));
+        }
         Ok(Self {
             problem,
             layout,
-            catalog: GeometryCatalog::compile(problem)?,
-            workspace: BuildUpWorkspace::default(),
+            catalog,
+            workspace,
+            local_kicks,
+            fixed_queue_only,
         })
     }
 
@@ -292,6 +332,22 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
         check_cancelled(control)?;
         if placements.is_empty() || placements.len() > MAX_BOARD64_PIECES {
             return Err(CompactBuildUpSnapshotError::InvalidCandidate);
+        }
+        // Some fixed no-hold requests are admitted solely because the ordered
+        // kicks agree for the submitted queue. An arbitrary external tiling
+        // cannot extend this proof to another piece.
+        if self.fixed_queue_only
+            && !self
+                .problem
+                .piece_source()
+                .fixed_sequence()
+                .is_some_and(|sequence| {
+                    placements
+                        .iter()
+                        .all(|placement| sequence.pieces().contains(&placement.piece()))
+                })
+        {
+            return Err(CompactBuildUpSnapshotError::UnsupportedProblem);
         }
         let subset_count = 1_usize << placements.len();
         let node_budget = self.problem.budget().max_nodes();
@@ -350,29 +406,25 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
             &mut self.workspace,
             completion,
         )?;
-        let graph = BuildOrderGraph::build(
+        let dependencies = PoseDependencies::compile(
             self.problem,
             &self.catalog,
             &candidate,
             &mut projection,
             &mut self.workspace,
-            false,
             completion,
-            None,
             match mode {
                 CompactBuildUpTransitionMode::GroundedGeometry => {
                     BuildReachabilityMode::GroundedGeometryOnly
                 }
                 CompactBuildUpTransitionMode::Reachable => BuildReachabilityMode::Existing,
             },
-            &CandidateMovementProofs::default(),
+            None,
+            None,
+            control,
         );
-        let result = match graph {
-            Ok(graph) => {
-                let result = self.freeze(mode, &candidate, &graph, &mut projection, control);
-                self.workspace.recycle_graph(graph);
-                result
-            }
+        let result = match dependencies {
+            Ok(deps) => self.freeze(mode, &candidate, &deps, &mut projection, control),
             Err(error) => Err(error.into()),
         };
         self.workspace.recycle_projection(projection);
@@ -383,85 +435,97 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
         &self,
         mode: CompactBuildUpTransitionMode,
         candidate: &GeometryCandidate,
-        graph: &BuildOrderGraph,
+        deps: &PoseDependencies,
         projection: &mut CandidateProjection,
         control: &ExecutionControl,
     ) -> Result<CompactBuildUpSnapshot, CompactBuildUpSnapshotError> {
         check_cancelled(control)?;
-        // A BuildOrderGraph is breadth-first and its internal indexes are
-        // topological. Export only the root and accepting suffixes, remapped
-        // once before writing edges.
-        let mut remap = vec![(usize::MAX, usize::MAX); graph.nodes.len()];
-        let mut node_count = 0_usize;
-        for (index, node) in graph.nodes.iter().enumerate() {
-            if node.live || index == graph.root as usize {
-                remap[index].0 = node_count;
+        // The dependency queue already identifies the original subset of
+        // each node. Count live rotations before reserving the output so
+        // unreachable suffixes never occupy any frozen edge storage.
+        let queue = &self.workspace.graph_subset_queue;
+        let ids = &self.workspace.graph_subset_node_ids;
+        let mut remap = Vec::new();
+        remap
+            .try_reserve_exact(deps.len())
+            .map_err(|_| CompactBuildUpSnapshotError::ResourceLimit)?;
+        let mut node_count = 0;
+        let mut edge_count = 0;
+        for index in 0..deps.len() {
+            if deps.live(index) || index == 0 {
+                remap.push(node_count as u32);
                 node_count += 1;
+                edge_count += deps.live_poses(index).count_ones() as usize;
+            } else {
+                remap.push(u32::MAX);
             }
         }
-        remap[graph.root as usize].1 = 0;
         let mut nodes = Vec::new();
         nodes
             .try_reserve_exact(node_count)
             .map_err(|_| CompactBuildUpSnapshotError::ResourceLimit)?;
         let mut edges = Vec::new();
         edges
-            .try_reserve_exact(graph.edges.len())
+            .try_reserve_exact(edge_count)
             .map_err(|_| CompactBuildUpSnapshotError::ResourceLimit)?;
-        for (index, node) in graph.nodes.iter().enumerate() {
+        for (index, &subset) in queue.iter().enumerate() {
             check_cancelled(control)?;
-            let (destination, subset) = remap[index];
-            if destination == usize::MAX {
+            if remap[index] == u32::MAX {
                 continue;
             }
-            if subset == usize::MAX || subset.count_ones() != u32::from(node.depth) {
-                return Err(CompactBuildUpSnapshotError::InvalidGraph);
-            }
-            let (board_mask, deleted_original_rows) = projection.state(subset);
+            let (board_mask, deleted_original_rows) = projection.state(usize::from(subset));
             let frame = CompactedRowFrame::new(self.catalog.height(), deleted_original_rows)
                 .ok_or(CompactBuildUpSnapshotError::InvalidGraph)?;
             let first_edge = edges.len() as u32;
-            for edge in graph.edges(index) {
+            let mut last_op = None;
+            let mut target_mask = 0;
+            let mut cleared_physical_rows = 0;
+            for edge in deps.edges(
+                index,
+                &self.catalog,
+                candidate,
+                projection,
+                queue,
+                ids,
+                true,
+            ) {
                 let child = edge.to as usize;
-                if !graph.nodes[child].live {
-                    continue;
-                }
-                let bit = 1_usize << edge.operation_index;
-                if subset & bit != 0 || child <= index {
-                    return Err(CompactBuildUpSnapshotError::InvalidGraph);
-                }
-                let child_subset = subset | bit;
-                let child_info = &mut remap[child];
-                if child_info.1 != usize::MAX && child_info.1 != child_subset {
-                    return Err(CompactBuildUpSnapshotError::InvalidGraph);
-                }
-                child_info.1 = child_subset;
-                // The existing BuildUp pass already validated the edge's
-                // pose and transition. Recover the export masks from its
-                // original operation and row-frame facts, not a second lock.
-                let row_id = candidate.row_ids()[usize::from(edge.operation_index)];
-                let target_mask = compact_target_board(
-                    self.catalog.width(),
-                    self.catalog.height(),
-                    self.catalog.skeleton(row_id).cells,
-                    deleted_original_rows,
-                );
-                let mut newly_deleted = projection.state(child_subset).1 & !deleted_original_rows;
-                let mut cleared_physical_rows = 0_u16;
-                while newly_deleted != 0 {
-                    let original_row = newly_deleted.trailing_zeros() as u8;
-                    newly_deleted &= newly_deleted - 1;
-                    let physical_row = frame
-                        .physical_row_for_original(original_row)
-                        .ok_or(CompactBuildUpSnapshotError::InvalidGraph)?;
-                    cleared_physical_rows |= 1_u16 << physical_row;
-                }
-                if cleared_physical_rows.count_ones() != u32::from(edge.cleared_lines) {
-                    return Err(CompactBuildUpSnapshotError::InvalidGraph);
+                let child_index = remap[child];
+                if last_op != Some(edge.operation_index) {
+                    let bit = 1_u16 << edge.operation_index;
+                    if subset & bit != 0
+                        || child <= index
+                        || child_index == u32::MAX
+                        || queue[child] != subset | bit
+                    {
+                        return Err(CompactBuildUpSnapshotError::InvalidGraph);
+                    }
+                    last_op = Some(edge.operation_index);
+                    let row_id = candidate.row_ids()[usize::from(edge.operation_index)];
+                    target_mask = compact_target_board(
+                        self.catalog.width(),
+                        self.catalog.height(),
+                        self.catalog.skeleton(row_id).cells,
+                        deleted_original_rows,
+                    );
+                    let mut newly_deleted =
+                        projection.state(usize::from(queue[child])).1 & !deleted_original_rows;
+                    cleared_physical_rows = 0_u16;
+                    while newly_deleted != 0 {
+                        let original_row = newly_deleted.trailing_zeros() as u8;
+                        newly_deleted &= newly_deleted - 1;
+                        let physical_row = frame
+                            .physical_row_for_original(original_row)
+                            .ok_or(CompactBuildUpSnapshotError::InvalidGraph)?;
+                        cleared_physical_rows |= 1_u16 << physical_row;
+                    }
+                    if cleared_physical_rows.count_ones() != u32::from(edge.cleared_lines) {
+                        return Err(CompactBuildUpSnapshotError::InvalidGraph);
+                    }
                 }
                 edges.push(CompactBuildUpEdge {
                     target_mask,
-                    child_index: child_info.0 as u32,
+                    child_index,
                     operation_index: edge.operation_index,
                     cleared_physical_rows,
                     piece: edge.piece,
@@ -472,9 +536,9 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
             }
             nodes.push(CompactBuildUpNode {
                 board_mask,
-                placed_operations: subset as u16,
+                placed_operations: subset,
                 deleted_original_rows,
-                accepting: node.accepting(),
+                accepting: deps.accepting(index),
                 first_edge,
                 edge_count: edges.len() as u32 - first_edge,
             });
@@ -483,6 +547,7 @@ impl<'a> RustCompactBuildUpWorkspace<'a> {
             layout: self.layout,
             spawn: self.problem.spawn_profile(),
             profile: self.problem.kick_profile().profile_id(),
+            local_kicks: self.local_kicks.clone(),
             mode,
             operations: candidate
                 .row_ids()

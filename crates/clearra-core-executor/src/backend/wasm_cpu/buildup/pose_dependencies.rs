@@ -1,0 +1,342 @@
+//! Exact candidate relation with one bit per (operation, rotation).
+//!
+//! The subset fixes the board, deleted original rows and each operation's
+//! physical footprint. Disjoint ownership makes the surviving-row projection
+//! injective. A rotated tetromino has a unique translation onto that footprint.
+//! This makes four bits per operation sufficient even for spin-sensitive
+//! consumers. Movement remains a separate proof for every non-drop pose.
+//!
+//! BFS IDs are assigned before suffix closure, in ascending operation order.
+//! Keep both sets of bits: some consumers need stable pre-filter ordinals,
+//! others need only edges lying on paths to the requested terminal.
+
+use super::{
+    placement_is_grounded, BackToBackEdgePolicy, BeforeSpinEvidenceDecision, BuildCompletion,
+    BuildEdge, BuildReachabilityMode, BuildUpWorkspace, CandidateProjection, ExecutionControl,
+    GeometryCandidate, GeometryCatalog, LocalRelationRowFrame, RealizationFeasibility,
+    RotationState, SearchProblem, WasmExactSearchError, LEGAL_BOARD_PENDING_NODE,
+};
+use crate::backend::wasm_cpu::{reachability::harddrop_path_mask, MAX_BOARD64_PIECES};
+
+const _: () = assert!(4 * MAX_BOARD64_PIECES <= u64::BITS as usize);
+const ROTATIONS: u64 = 0xf;
+
+#[derive(Clone, Copy, Default)]
+struct PoseMasks {
+    allowed: u64,
+    live: u64,
+}
+
+/// The matching BFS queue and subset-to-node map are owned by the candidate's
+/// workspace. Consumers finish using this relation before its next generation.
+pub(in crate::backend::wasm_cpu) struct PoseDependencies {
+    masks: Vec<PoseMasks>,
+    accepting: Option<usize>,
+}
+
+impl PoseDependencies {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile(
+        problem: &SearchProblem,
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+        projection: &mut CandidateProjection,
+        workspace: &mut BuildUpWorkspace,
+        completion: BuildCompletion,
+        mode: BuildReachabilityMode,
+        feasibility: Option<RealizationFeasibility>,
+        policy: Option<BackToBackEdgePolicy>,
+        control: &ExecutionControl,
+    ) -> Result<Self, WasmExactSearchError> {
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        let generation = workspace.begin_graph_generation(projection.state_count())?;
+        // The legal-board table is certified for a built-in ordered profile.
+        // An imported table may use the same profile ID but different kicks.
+        let legal_board = !workspace.has_local_import()
+            && catalog.width() == 10
+            && catalog.height() == 4
+            && catalog.initial_board() == 0
+            && completion == BuildCompletion::ClearToEmpty
+            && (workspace.legal_board.is_some() || cfg!(feature = "local-search-ab"))
+            && crate::search_prune_policy::legal_board_enabled();
+        let partial_graph = feasibility.is_some_and(|proof| {
+            workspace
+                .realization_feasibility
+                .has_current_partial_dependency_graph(proof)
+        });
+        let grounded = mode != BuildReachabilityMode::GeometryOnly;
+        workspace.graph_subset_queue.clear();
+        workspace
+            .graph_subset_queue
+            .try_reserve_exact(projection.state_count())
+            .map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_build_order_queue_storage_unavailable")
+            })?;
+        workspace.graph_subset_queue.push(0);
+        workspace.graph_reachable_generations[0] = generation;
+        workspace.graph_subset_node_ids[0] = 0;
+        let mut result = Self {
+            masks: Vec::new(),
+            accepting: None,
+        };
+        while let Some(&subset) = workspace.graph_subset_queue.get(result.masks.len()) {
+            if control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            // A sparse 15-lock dependency chain can have only 16 reachable
+            // subsets. Reserve according to the BFS frontier, never 2^15
+            // pose records merely because the candidate has 15 pieces.
+            result.masks.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_pose_dependency_storage_unavailable")
+            })?;
+            let (board, deleted) = projection.state(usize::from(subset));
+            if usize::from(subset) == projection.all_placed {
+                if board == completion.final_board() {
+                    result.accepting = Some(result.masks.len());
+                }
+                result.masks.push(PoseMasks::default());
+                continue;
+            }
+            let mut pending = projection.all_placed as u16 & !subset;
+            if let Some(proof) = feasibility {
+                pending &= workspace
+                    .realization_feasibility
+                    .permitted_operation_mask(proof, usize::from(subset));
+            }
+            if let Some(inventory) = projection.inventory.as_ref() {
+                pending = inventory.permitted(subset, pending);
+            }
+            let mut pending =
+                projection
+                    .dependencies
+                    .permitted(u64::from(subset), u64::from(pending), grounded);
+            let frame = LocalRelationRowFrame::new(catalog.height(), deleted);
+            let mut allowed = 0;
+            while pending != 0 {
+                let operation = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let child = usize::from(subset) | (1 << operation);
+                if !partial_graph
+                    && feasibility.is_some_and(|proof| {
+                        workspace
+                            .realization_feasibility
+                            .proves_subset_infeasible(proof, child)
+                    })
+                {
+                    continue;
+                }
+                if legal_board && workspace.legal_board_child_is_rejected(child, generation) {
+                    continue;
+                }
+                let row = candidate.row_ids()[operation];
+                let piece = catalog.skeleton(row).piece;
+                if let Some(policy) = policy.filter(|p| {
+                    p.before_spin_evidence(piece, 1, false) == BeforeSpinEvidenceDecision::Rejects
+                }) {
+                    let (after, cleared) = projection.state(child);
+                    let lines = (cleared & !deleted).count_ones() as u8;
+                    if policy.before_spin_evidence(piece, lines, lines != 0 && after == 0)
+                        == BeforeSpinEvidenceDecision::Rejects
+                    {
+                        continue;
+                    }
+                }
+                let mut poses = catalog.instantiations(row, deleted);
+                let Some(first) = poses.next() else { continue };
+                let cells = first.lock_mask;
+                if board & cells != 0
+                    || (grounded && !placement_is_grounded(catalog.width(), board, cells))
+                {
+                    continue;
+                }
+                if legal_board
+                    && !workspace.legal_board_child_allows(
+                        catalog,
+                        problem.kick_profile().profile_id(),
+                        projection,
+                        child,
+                        generation,
+                    )
+                {
+                    continue;
+                }
+                // For a valid disjoint candidate, covering a row is exactly
+                // the conjunction of its contributors. Projection therefore
+                // supplies the next board and clear mask once per child,
+                // regardless of the incoming order, rotation or kick.
+                #[cfg(debug_assertions)]
+                {
+                    let (after, cleared, _) =
+                        super::place_and_clear(catalog.width(), catalog.height(), board | cells);
+                    let merged = super::merge_deleted_rows(catalog.height(), deleted, cleared);
+                    let expected = projection.state(child);
+                    debug_assert_eq!((after, merged), (expected.0, Some(expected.1)));
+                }
+                let prove_motion = mode == BuildReachabilityMode::Existing
+                    && board & harddrop_path_mask(cells, catalog.width()) != 0;
+                let mut rotations = 0_u64;
+                for pose in std::iter::once(first).chain(poses) {
+                    debug_assert_eq!(
+                        (pose.lock_mask, pose.x, pose.lock_y),
+                        (cells, first.x, first.lock_y)
+                    );
+                    let bit = 1 << pose.rotation.quarter_turns();
+                    if rotations & bit == 0
+                        && (!prove_motion
+                            || workspace.reachability.lock_reachable_instantiated_in_frame(
+                                catalog, board, piece, pose, frame,
+                            ))
+                    {
+                        rotations |= bit;
+                    }
+                }
+                if rotations == 0 {
+                    continue;
+                }
+                if workspace.graph_reachable_generations[child] != generation
+                    || workspace.graph_subset_node_ids[child] == LEGAL_BOARD_PENDING_NODE
+                {
+                    workspace.graph_reachable_generations[child] = generation;
+                    workspace.graph_subset_node_ids[child] =
+                        workspace.graph_subset_queue.len() as u32;
+                    workspace.graph_subset_queue.push(child as u16);
+                }
+                allowed |= rotations << (4 * operation);
+            }
+            result.masks.push(PoseMasks { allowed, live: 0 });
+        }
+        result.refresh_liveness(
+            &workspace.graph_subset_queue,
+            &workspace.graph_subset_node_ids,
+        );
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        Ok(result)
+    }
+
+    pub(in crate::backend::wasm_cpu) fn len(&self) -> usize {
+        self.masks.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.masks.capacity() * core::mem::size_of::<PoseMasks>()
+    }
+
+    pub(in crate::backend::wasm_cpu) fn accepting(&self, node: usize) -> bool {
+        self.accepting == Some(node)
+    }
+
+    pub(in crate::backend::wasm_cpu) fn live(&self, node: usize) -> bool {
+        self.live_poses(node) != 0 || self.accepting(node)
+    }
+
+    pub(in crate::backend::wasm_cpu) fn poses(&self, node: usize) -> u64 {
+        self.masks[node].allowed
+    }
+
+    pub(in crate::backend::wasm_cpu) fn live_poses(&self, node: usize) -> u64 {
+        self.masks[node].live
+    }
+
+    /// Pose-local policy restrictions can only remove edges. Apply all
+    /// restrictions, then recompute the suffix closure before consumption.
+    pub(super) fn restrict(&mut self, node: usize, poses: u64) {
+        self.masks[node].allowed &= poses;
+    }
+
+    pub(super) fn refresh_liveness(&mut self, queue: &[u16], ids: &[u32]) {
+        debug_assert_eq!(self.len(), queue.len());
+        for (node, &subset) in queue.iter().enumerate().rev() {
+            let mut pending = self.poses(node);
+            let mut live = 0;
+            while pending != 0 {
+                let operation = pending.trailing_zeros() / 4;
+                let mask = ROTATIONS << (4 * operation);
+                let child = ids[usize::from(subset) | (1 << operation)] as usize;
+                debug_assert!(child > node);
+                if self.live(child) {
+                    live |= pending & mask;
+                }
+                pending &= !mask;
+            }
+            self.masks[node].live = live;
+        }
+    }
+
+    /// Rehydrate only requested edges. No lookup or movement test is repeated
+    /// per rotation. Parent and child row masks were populated by compilation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn edges<'a>(
+        &self,
+        node: usize,
+        catalog: &'a GeometryCatalog,
+        candidate: &'a GeometryCandidate,
+        projection: &CandidateProjection,
+        queue: &[u16],
+        ids: &'a [u32],
+        live_only: bool,
+    ) -> impl Iterator<Item = BuildEdge> + 'a {
+        let subset = usize::from(queue[node]);
+        let deleted = projection.deleted_rows[subset];
+        let mut pending = if live_only {
+            self.live_poses(node)
+        } else {
+            self.poses(node)
+        };
+        let mut counts = 0_u64;
+        let mut remaining = pending;
+        while remaining != 0 {
+            let operation = remaining.trailing_zeros() / 4;
+            let child = subset | (1 << operation);
+            let lines = (projection.deleted_rows[child] & !deleted).count_ones();
+            counts |= u64::from(lines) << (4 * operation);
+            remaining &= !(ROTATIONS << (4 * operation));
+        }
+        std::iter::from_fn(move || {
+            if pending == 0 {
+                return None;
+            }
+            let operation = pending.trailing_zeros() / 4;
+            let rotations = (pending >> (4 * operation)) & ROTATIONS;
+            pending &= !(ROTATIONS << (4 * operation));
+            let row = candidate.row_ids()[operation as usize];
+            let piece = catalog.skeleton(row).piece;
+            let pose = catalog
+                .instantiations(row, deleted)
+                .next()
+                .expect("a retained pose has a projection");
+            let to = ids[subset | (1 << operation)];
+            let lines = ((counts >> (4 * operation)) & ROTATIONS) as u8;
+            Some((operation, rotations, piece, pose, to, lines))
+        })
+        .flat_map(
+            |(operation, mut rotations, piece, pose, to, cleared_lines)| {
+                std::iter::from_fn(move || {
+                    if rotations == 0 {
+                        return None;
+                    }
+                    let rotation = RotationState::ALL[rotations.trailing_zeros() as usize];
+                    rotations &= rotations - 1;
+                    Some(BuildEdge {
+                        rotation_mask: 1 << rotation.quarter_turns(),
+                        to,
+                        operation_index: operation as u8,
+                        piece,
+                        rotation,
+                        x: pose.x,
+                        y: pose.lock_y,
+                        cleared_lines,
+                    })
+                })
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "pose_dependencies_tests.rs"]
+mod tests;

@@ -17,7 +17,7 @@ pub(super) const INVALID_STATE_MASK: u64 = u64::MAX;
 /// word per plane; full-height results lend four, without enlarging compact
 /// cache entries or selecting a different membership algorithm.
 #[inline]
-fn lock_anchor_bit(
+pub(super) fn lock_anchor_bit(
     word_count: usize,
     width: u8,
     rotation: RotationState,

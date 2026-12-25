@@ -8,9 +8,9 @@ use super::{
     extended_inverse_catalog::ExtendedInstantiation,
     kick_profiles::builtin_kick_profile,
     movement_topology::{
-        compile_rotations, compile_translations, lock_anchor_contains, lock_anchor_insert,
-        normalized_kick_deltas, source_ceiling, state_from_index, state_index, PoseValidity, State,
-        INVALID_STATE_INDEX as INVALID_STATE,
+        compile_rotations, compile_translations, lock_anchor_bit, lock_anchor_contains,
+        lock_anchor_insert, normalized_kick_deltas, source_ceiling, state_from_index, state_index,
+        PoseValidity, State, INVALID_STATE_INDEX as INVALID_STATE,
     },
     piece_index,
 };
@@ -87,8 +87,8 @@ fn shift_words_down(words: [u64; 4], shift: usize) -> [u64; 4] {
 pub(super) struct ExtendedReachableLocks {
     width: u8,
     anchors: [u64; 16],
-    // Boolean membership never allocates this evidence-only payload.
-    entries: Vec<((u8, i8, i8), ScoringLockEvidence)>,
+    // One record per set bit, in anchor order. Boolean queries leave it empty.
+    entries: Vec<ScoringLockEvidence>,
 }
 
 impl ExtendedReachableLocks {
@@ -96,20 +96,30 @@ impl ExtendedReachableLocks {
         lock_anchor_contains(&self.anchors, self.width, rotation, x, y)
     }
 
-    pub fn scoring_evidence(&self, rotation: RotationState, x: i8, y: i8) -> ScoringLockEvidence {
-        self.entries
-            .binary_search_by_key(&(rotation.quarter_turns(), x, y), |entry| entry.0)
-            .ok()
-            .and_then(|index| self.entries.get(index))
-            .map_or_else(
-                || ScoringLockEvidence::no_rotation(rotation),
-                |entry| entry.1,
-            )
+    pub fn scoring_evidence(
+        &self,
+        rotation: RotationState,
+        x: i8,
+        y: i8,
+    ) -> Option<ScoringLockEvidence> {
+        // The lock bitmap is also the exact index of the compact proof array.
+        let (word, bit) = lock_anchor_bit(self.anchors.len(), self.width, rotation, x, y)?;
+        if self.anchors[word] & bit == 0 {
+            return None;
+        }
+        let rank = self.anchors[..word]
+            .iter()
+            .map(|v| v.count_ones())
+            .sum::<u32>()
+            + (self.anchors[word] & (bit - 1)).count_ones();
+        self.entries.get(rank as usize).copied()
     }
 }
 
 #[derive(Default)]
 struct ReachabilityScratch {
+    #[cfg(test)]
+    rank_airborne_targets: bool,
     visited: Vec<u16>,
     evidence_generations: Vec<u16>,
     evidence_ranks: Vec<(bool, bool, u8)>,
@@ -176,15 +186,24 @@ impl ReachabilityScratch {
 // physical board and piece then determine all reachable locks, regardless
 // of candidate row IDs or the logical deletion history that produced it.
 #[derive(Clone, Copy)]
-struct SharedBooleanLocks {
+struct SharedLocks {
     board: ExtendedBoard,
     piece: PieceKind,
     anchors: [u64; 16],
+    proof_count: u8,
 }
 
 const SHARED_LOCK_SLOTS: usize = 512;
-const SHARED_LOCK_BYTES: usize =
-    SHARED_LOCK_SLOTS * core::mem::size_of::<Option<SharedBooleanLocks>>();
+const SHARED_LOCK_BYTES: usize = SHARED_LOCK_SLOTS * core::mem::size_of::<Option<SharedLocks>>();
+
+// The scored cache trades slots for proofs within the Boolean cache's budget.
+// Oversized entries are computed normally and never stored partially.
+const PROOFS_PER_SLOT: usize = 64;
+const SCORED_LOCK_SLOTS: usize = 64;
+const SCORED_LOCK_BYTES: usize = SCORED_LOCK_SLOTS
+    * (core::mem::size_of::<Option<SharedLocks>>()
+        + PROOFS_PER_SLOT * core::mem::size_of::<ScoringLockEvidence>());
+const _: () = assert!(SCORED_LOCK_BYTES <= SHARED_LOCK_BYTES);
 
 fn shared_lock_slot(board: ExtendedBoard, piece: PieceKind) -> usize {
     // Only a slot selector. Every hit still compares the complete key.
@@ -202,7 +221,8 @@ pub(super) struct ExtendedReachabilityWorkspace {
     kick_profile_id: KickTableProfileId,
     templates: [Option<ExtendedReachabilityTemplate>; 7],
     scratch: ReachabilityScratch,
-    shared_locks: Vec<Option<SharedBooleanLocks>>,
+    shared_locks: Vec<Option<SharedLocks>>,
+    shared_evidence: Vec<ScoringLockEvidence>,
     may_allocate_shared_locks: bool,
     visited_state_count: usize,
 }
@@ -216,6 +236,7 @@ impl ExtendedReachabilityWorkspace {
             templates: std::array::from_fn(|_| None),
             scratch: ReachabilityScratch::default(),
             shared_locks: Vec::new(),
+            shared_evidence: Vec::new(),
             #[cfg(feature = "local-search-ab")]
             may_allocate_shared_locks: std::env::var_os("CLEARRA_AB_NO_SHARED_LOCKS").is_none(),
             #[cfg(not(feature = "local-search-ab"))]
@@ -226,30 +247,47 @@ impl ExtendedReachabilityWorkspace {
 
     /// Request at most one allocation, after actual BFS work. Pure harddrop
     /// and geometry searches never need the table.
-    pub(super) fn take_shared_lock_request(&mut self) -> Option<u128> {
+    pub(super) fn take_shared_lock_request(&mut self, scoring: bool) -> Option<u128> {
         if !self.may_allocate_shared_locks || self.visited_state_count == 0 {
             return None;
         }
         self.may_allocate_shared_locks = false;
-        Some(SHARED_LOCK_BYTES as u128)
+        Some(if scoring {
+            SCORED_LOCK_BYTES
+        } else {
+            SHARED_LOCK_BYTES
+        } as u128)
     }
 
-    pub(super) fn try_allocate_shared_locks(&mut self) -> bool {
+    pub(super) fn try_allocate_shared_locks(&mut self, scoring: bool) -> bool {
+        self.may_allocate_shared_locks = false;
         debug_assert!(self.shared_locks.is_empty());
-        if self
-            .shared_locks
-            .try_reserve_exact(SHARED_LOCK_SLOTS)
-            .is_err()
-            || self.shared_locks.capacity() > SHARED_LOCK_SLOTS
+        debug_assert!(self.shared_evidence.is_empty());
+        let count = if scoring {
+            SCORED_LOCK_SLOTS
+        } else {
+            SHARED_LOCK_SLOTS
+        };
+        let proofs = if scoring { count * PROOFS_PER_SLOT } else { 0 };
+        if self.shared_locks.try_reserve_exact(count).is_err()
+            || self.shared_locks.capacity() > count
+            || self.shared_evidence.try_reserve_exact(proofs).is_err()
+            || self.shared_evidence.capacity() > proofs
         {
             self.shared_locks = Vec::new();
+            self.shared_evidence = Vec::new();
             return false;
         }
-        self.shared_locks.resize(SHARED_LOCK_SLOTS, None);
+        self.shared_locks.resize(count, None);
+        self.shared_evidence.resize(
+            proofs,
+            ScoringLockEvidence::no_rotation(RotationState::Zero),
+        );
         true
     }
 
     pub(super) fn release_shared_locks(&mut self) -> bool {
+        self.shared_evidence = Vec::new();
         !core::mem::take(&mut self.shared_locks).is_empty()
     }
 
@@ -259,23 +297,29 @@ impl ExtendedReachabilityWorkspace {
         piece: PieceKind,
         capture_scoring_evidence: bool,
     ) -> ExtendedReachableLocks {
-        // Spin and B2B require ordered rotation evidence, which the table
-        // deliberately does not store. A hit performs no traversal and
-        // therefore adds zero to the diagnostic visited-state counter.
-        let slot = if capture_scoring_evidence || self.shared_locks.is_empty() {
+        // A scored relation determines membership, but Boolean membership
+        // never certifies a rotation or its absence. Never downgrade a slot.
+        let scored_table = !self.shared_evidence.is_empty();
+        let slot = if self.shared_locks.is_empty() || (capture_scoring_evidence && !scored_table) {
             None
         } else {
-            let slot = &mut self.shared_locks[shared_lock_slot(board, piece)];
-            if let Some(hit) = slot.as_ref() {
+            let slot = shared_lock_slot(board, piece) % self.shared_locks.len();
+            if let Some(hit) = self.shared_locks[slot].as_ref() {
                 if hit.board == board && hit.piece == piece {
+                    let entries = if capture_scoring_evidence {
+                        let start = slot * PROOFS_PER_SLOT;
+                        self.shared_evidence[start..start + usize::from(hit.proof_count)].to_vec()
+                    } else {
+                        Vec::new()
+                    };
                     return ExtendedReachableLocks {
                         width: self.width,
                         anchors: hit.anchors,
-                        entries: Vec::new(),
+                        entries,
                     };
                 }
             }
-            Some(slot)
+            (scored_table == capture_scoring_evidence).then_some(slot)
         };
         let index = piece_index(piece);
         let template = self.templates[index].get_or_insert_with(|| {
@@ -290,11 +334,17 @@ impl ExtendedReachabilityWorkspace {
             search_reachable_locks(template, board, &mut self.scratch, capture_scoring_evidence);
         self.visited_state_count = self.visited_state_count.saturating_add(visited);
         // Only a complete BFS can establish both membership and absence.
-        if let Some(slot) = slot {
-            *slot = Some(SharedBooleanLocks {
+        if let Some(slot) = slot.filter(|_| locks.entries.len() <= PROOFS_PER_SLOT) {
+            if scored_table {
+                let start = slot * PROOFS_PER_SLOT;
+                self.shared_evidence[start..start + locks.entries.len()]
+                    .copy_from_slice(&locks.entries);
+            }
+            self.shared_locks[slot] = Some(SharedLocks {
                 board,
                 piece,
                 anchors: locks.anchors,
+                proof_count: locks.entries.len() as u8,
             });
         }
         locks
@@ -306,7 +356,8 @@ impl ExtendedReachabilityWorkspace {
 
     pub fn retained_bytes(&self) -> usize {
         self.scratch.retained_bytes()
-            + self.shared_locks.capacity() * core::mem::size_of::<Option<SharedBooleanLocks>>()
+            + self.shared_locks.capacity() * core::mem::size_of::<Option<SharedLocks>>()
+            + self.shared_evidence.capacity() * core::mem::size_of::<ScoringLockEvidence>()
             + self
                 .templates
                 .iter()
@@ -355,9 +406,7 @@ impl ExtendedReachabilityWorkspace {
                 4_u128
                     .checked_mul(u128::from(self.width))?
                     .checked_mul(u128::from(self.height))?
-                    .checked_mul(
-                        core::mem::size_of::<((u8, i8, i8), ScoringLockEvidence)>() as u128
-                    )?,
+                    .checked_mul(core::mem::size_of::<ScoringLockEvidence>() as u128)?,
             )?;
         }
         template.checked_add(scratch)?.checked_add(lock_set)
@@ -542,7 +591,16 @@ fn search_reachable_locks(
         for slot in 0..rotation_count {
             if let Some((target, kick_index)) = first_successful_kick(template, board, index, slot)
             {
-                if capture_scoring_evidence {
+                // The final action of a spin must land directly on a lock.
+                // Motion still visits every airborne pose and tests kicks in
+                // the original order, preserving the BFS tie-break at locks.
+                #[cfg(test)]
+                let rank_all = scratch.rank_airborne_targets;
+                #[cfg(not(test))]
+                let rank_all = false;
+                if capture_scoring_evidence
+                    && (rank_all || grounded(template, board, usize::from(target)))
+                {
                     let target_state =
                         state_from_index(template.width, template.ceiling, usize::from(target));
                     let request = match slot {
@@ -605,10 +663,9 @@ fn search_reachable_locks(
                     board,
                     state_index,
                 ));
-                entries.push(((state.rotation.quarter_turns(), state.x, state.y), evidence));
+                entries.push(evidence);
             }
         }
-        entries.sort_unstable_by_key(|entry| entry.0);
         locks.entries = entries;
     }
     (locks, cursor)
@@ -636,10 +693,7 @@ fn grounded(
     board: ExtendedBoard,
     state_index: usize,
 ) -> bool {
-    let state = state_from_index(template.width, template.ceiling, state_index);
-    if state.y == 0 {
-        return true;
-    }
+    // The compiled downward target is invalid at the floor.
     let down = template.translations[state_index][0];
     down == INVALID_STATE || board.intersects(template.state_masks[usize::from(down)])
 }
@@ -693,7 +747,7 @@ mod tests {
     fn shared_boolean_locks_match_full_search_across_collisions_and_evidence_requests() {
         let mut cached = ExtendedReachabilityWorkspace::new(10, 24, KickTableProfileId::SrsPlus);
         let mut oracle = ExtendedReachabilityWorkspace::new(10, 24, KickTableProfileId::SrsPlus);
-        assert!(cached.try_allocate_shared_locks());
+        assert!(cached.try_allocate_shared_locks(false));
         assert_eq!(cached.retained_bytes(), SHARED_LOCK_BYTES);
         // Deliberately alias the same slot with a different high word.
         let empty = ExtendedBoard::EMPTY;
@@ -726,6 +780,122 @@ mod tests {
         let before = cached.retained_bytes();
         assert!(cached.release_shared_locks());
         assert_eq!(before - cached.retained_bytes(), SHARED_LOCK_BYTES);
+    }
+
+    #[test]
+    fn scored_dependencies_preserve_predecessor_order_across_profiles_and_words() {
+        // A stack of open shelves yields more lock poses than fit in a
+        // scored slot. The uncached result must remain complete there too.
+        let mut shelves = ExtendedBoard::EMPTY;
+        for y in [5, 10, 15, 20] {
+            for x in 0..7 {
+                shelves.insert(10 * y + x);
+            }
+        }
+        let mut skipped_large = 0;
+        for rule in [
+            KickTableProfileId::Srs90,
+            KickTableProfileId::SrsPlus,
+            KickTableProfileId::SrsX,
+            KickTableProfileId::Jstris180,
+            KickTableProfileId::NoKick,
+        ] {
+            let mut oracle = ExtendedReachabilityWorkspace::new(10, 24, rule);
+            oracle.scratch.rank_airborne_targets = true;
+            let mut cached = ExtendedReachabilityWorkspace::new(10, 24, rule);
+            assert!(cached.try_allocate_shared_locks(true));
+            assert_eq!(cached.retained_bytes(), SCORED_LOCK_BYTES);
+            for piece in PieceKind::STANDARD_TETROMINOES {
+                for board in [
+                    ExtendedBoard::EMPTY,
+                    ExtendedBoard::from_words([0x27f8, 0, 0, 0]),
+                    shelves,
+                ] {
+                    let expected = oracle.reachable_locks_with_scoring(board, piece, true);
+                    let miss = cached.reachable_locks_with_scoring(board, piece, true);
+                    assert_eq!(miss.anchors, expected.anchors);
+                    assert_eq!(miss.entries, expected.entries);
+                    let states = cached.visited_state_count();
+                    let hit = cached.reachable_locks_with_scoring(board, piece, true);
+                    assert_eq!(hit.anchors, expected.anchors);
+                    assert_eq!(hit.entries, expected.entries);
+                    let membership = cached.reachable_locks_with_scoring(board, piece, false);
+                    assert_eq!(membership.anchors, expected.anchors);
+                    assert_eq!(membership.entries.capacity(), 0);
+                    if expected.entries.len() <= PROOFS_PER_SLOT {
+                        assert_eq!(cached.visited_state_count(), states);
+                    } else {
+                        skipped_large += 1;
+                        assert!(cached.visited_state_count() > states);
+                    }
+                    // Independently recover the old proof by full pose ID.
+                    // This checks the new bitmap rank, including high words.
+                    let template = oracle.templates[piece_index(piece)].as_ref().unwrap();
+                    for rotation in RotationState::ALL {
+                        for y in 0..24 {
+                            for x in 0..10 {
+                                if !expected.contains(rotation, x, y) {
+                                    continue;
+                                }
+                                let index =
+                                    state_index(10, template.ceiling, State { rotation, x, y })
+                                        .unwrap();
+                                let proof = if oracle.scratch.evidence_generations[index]
+                                    == oracle.scratch.generation
+                                {
+                                    oracle.scratch.evidence[index]
+                                } else {
+                                    ScoringLockEvidence::no_rotation(rotation)
+                                }
+                                .with_immobile_before_clear(scoring_lock_is_immobile(
+                                    template, board, index,
+                                ));
+                                assert_eq!(hit.scoring_evidence(rotation, x, y), Some(proof));
+                                assert_eq!(membership.scoring_evidence(rotation, x, y), None);
+                            }
+                        }
+                    }
+                }
+            }
+            let before = cached.retained_bytes();
+            assert!(cached.release_shared_locks());
+            assert_eq!(before - cached.retained_bytes(), SCORED_LOCK_BYTES);
+        }
+        assert!(skipped_large > 0);
+    }
+
+    #[test]
+    fn scored_slot_collision_cannot_reuse_a_different_high_word() {
+        let mut cached = ExtendedReachabilityWorkspace::new(10, 24, KickTableProfileId::SrsPlus);
+        let mut oracle = ExtendedReachabilityWorkspace::new(10, 24, KickTableProfileId::SrsPlus);
+        assert!(cached.try_allocate_shared_locks(true));
+        let piece = PieceKind::T;
+        let slot = |board| shared_lock_slot(board, piece) % SCORED_LOCK_SLOTS;
+        let first = ExtendedBoard::EMPTY;
+        let collision = (1..=16_384)
+            .map(|high| ExtendedBoard::from_words([0, 0, 0, high]))
+            .find(|&board| {
+                slot(board) == slot(first)
+                    && oracle
+                        .reachable_locks_with_scoring(board, piece, true)
+                        .entries
+                        .len()
+                        <= PROOFS_PER_SLOT
+            })
+            .unwrap();
+        for board in [first, collision, first] {
+            let before = cached.visited_state_count();
+            let expected = oracle.reachable_locks_with_scoring(board, piece, true);
+            let miss = cached.reachable_locks_with_scoring(board, piece, true);
+            assert_eq!(miss.entries, expected.entries);
+            assert_eq!(miss.anchors, expected.anchors);
+            let states = cached.visited_state_count();
+            assert!(states > before);
+            let hit = cached.reachable_locks_with_scoring(board, piece, true);
+            assert_eq!(hit.entries, expected.entries);
+            assert_eq!(hit.anchors, expected.anchors);
+            assert_eq!(states, cached.visited_state_count());
+        }
     }
 
     #[test]
@@ -812,12 +982,8 @@ mod tests {
                                     );
                                     assert_eq!(
                                         scored
-                                            .entries
-                                            .binary_search_by_key(
-                                                &(rotation.quarter_turns(), x as i8, y as i8),
-                                                |entry| entry.0,
-                                            )
-                                            .is_ok(),
+                                            .scoring_evidence(rotation, x as i8, y as i8)
+                                            .is_some(),
                                         expected_lock,
                                         "scoring evidence has exactly the Boolean lock domain"
                                     );
@@ -886,11 +1052,12 @@ mod tests {
             let locks = workspace.reachable_locks_with_scoring(with_j, PieceKind::T, true);
             let retained_growth = workspace.retained_bytes() - before
                 + core::mem::size_of::<ExtendedReachableLocks>()
-                + locks.entries.capacity()
-                    * core::mem::size_of::<((u8, i8, i8), ScoringLockEvidence)>();
+                + locks.entries.capacity() * core::mem::size_of::<ScoringLockEvidence>();
             assert!(retained_growth as u128 <= future);
             assert!(locks.contains(target.0, target.1, target.2));
-            let evidence = locks.scoring_evidence(target.0, target.1, target.2);
+            let evidence = locks
+                .scoring_evidence(target.0, target.1, target.2)
+                .unwrap();
             assert!(evidence.last_action_was_rotation());
             assert!(evidence.used_kick());
             assert!(evidence.first_success_confirmed());

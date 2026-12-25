@@ -250,6 +250,52 @@ pub(super) fn verify_product(
             work.candidates_certified += 1;
             return Ok(result);
         }
+        // One fixed draw has no other word to cover. Test the live
+        // relation against that draw and retain its canonical Hold choices
+        // for replay, avoiding the complete suffix-language interner.
+        if supply_first && witness_mode.enabled() {
+            if let Some(index) = target
+                .pattern_index
+                .as_deref()
+                .filter(|i| i.local_pattern_count() == 1)
+            {
+                let pattern =
+                    index
+                        .global_pattern_index(0)
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "wasm_witness_pattern_index_missing",
+                        ))? as u32;
+                let product_span = SearchStageSpan::begin_scaled(
+                    ExecutorSearchStage::WasmCoverageLanguageProduct,
+                    profile_scale,
+                );
+                let selected = witness::select(problem, &orders, pattern, retain_trace, control)?;
+                product_span.finish(selected.as_ref().map_or(0, |p| p.visited as u64));
+                let mut result = certified_language_result(None);
+                if let Some(selected) = selected {
+                    result.buildable = true;
+                    result.witness_pattern_id = Some(pattern);
+                    // One fixed index is both a witness and the complete
+                    // row. Count each verified solution even after another
+                    // candidate has already covered this queue globally.
+                    result.covered_patterns = Some(target.possible_patterns.as_ref().clone());
+                    result.coverage_product_states = selected.visited;
+                    if retain_trace {
+                        result.representative_path = witness::materialize(
+                            catalog,
+                            candidate,
+                            &orders,
+                            selected,
+                            &mut workspace.reachability,
+                            control,
+                            &mut work.pose,
+                        )?;
+                    }
+                }
+                work.candidates_certified += 1;
+                return Ok(result);
+            }
+        }
         let language_span = SearchStageSpan::begin_scaled(
             ExecutorSearchStage::PlacementDependencyPcLanguage,
             profile_scale,
@@ -286,13 +332,15 @@ pub(super) fn verify_product(
                 .ok_or(WasmExactSearchError::InvalidProblem(
                     "wasm_placement_dependency_witness_pattern_missing",
                 ))?;
+            let selected = witness::select(problem, &orders, pattern, supply_first, control)?
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_placement_dependency_witness_order_missing",
+                ))?;
             result.representative_path = witness::materialize(
-                problem,
                 catalog,
                 candidate,
                 &orders,
-                pattern,
-                supply_first,
+                selected,
                 &mut workspace.reachability,
                 control,
                 &mut work.pose,

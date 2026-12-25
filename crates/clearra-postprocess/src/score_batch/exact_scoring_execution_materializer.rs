@@ -25,6 +25,7 @@ use clearra_scoring::{
     state::ScoreState,
 };
 
+use super::score_cell_traversal::CompactScoreCellProjection;
 use super::{
     candidate_execution_aggregate::{CandidateExecution, CandidateExecutionAggregate},
     execution_supply::{
@@ -550,10 +551,10 @@ struct SpinCoverageAccumulator {
 }
 
 impl SpinCoverageAccumulator {
-    fn record_t_spin_single(&mut self, candidate_id: u64, pattern_id: usize) {
+    fn record_t_spin_single(&mut self, candidate_id: u64, pattern_id: usize, weight: u128) {
         self.pattern_ids.insert(pattern_id);
         self.candidate_ids.insert(candidate_id);
-        self.execution_count = self.execution_count.saturating_add(1);
+        self.execution_count = self.execution_count.saturating_add(weight);
     }
 }
 
@@ -1122,6 +1123,8 @@ impl ExactScoringExecutionMaterializer {
         holds
             .try_reserve_exact(projection.max_path_len)
             .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
+        let mut memo = CompactScoreCellProjection::try_new(projection.max_path_len)
+            .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
         let mut complete = batch.complete();
 
         for (graph_index, graph) in batch.graphs().iter().enumerate() {
@@ -1138,6 +1141,7 @@ impl ExactScoringExecutionMaterializer {
                 holds.clear();
                 let mut best = None;
                 let traversal_complete = visit_score_cell_paths(
+                    &mut memo,
                     batch,
                     graph,
                     sequence,
@@ -1265,6 +1269,7 @@ impl ExactScoringExecutionMaterializer {
                     &profile,
                     ScoreModelEvaluator::initial_state(evaluation_policy),
                     false,
+                    1,
                     retain_replays,
                     &mut best,
                     &mut spin_coverage,
@@ -1817,8 +1822,10 @@ fn checked_score_cell_memory_projection_for_shape(
         (cell_capacity as u128).checked_mul(core::mem::size_of::<ExactScoredExecution>() as u128)?;
     let trace_identity_storage_bytes =
         (cell_capacity as u128).checked_mul(COMPACT_SCORE_CELL_TRACE_ID_BYTES as u128)?;
-    let path_scratch_bytes =
-        (max_path_len as u128).checked_mul(core::mem::size_of::<ScoringExecutionEdge>() as u128)?;
+    // Include the bounded prefix table in the per-worker path workspace.
+    let path_scratch_bytes = (max_path_len as u128)
+        .checked_mul(core::mem::size_of::<ScoringExecutionEdge>() as u128)?
+        .checked_add(CompactScoreCellProjection::scratch_bytes(max_path_len))?;
     let hold_scratch_bytes =
         (max_path_len as u128).checked_mul(core::mem::size_of::<HoldDecision>() as u128)?;
     let required_peak_bytes = outer_storage_bytes
@@ -1860,6 +1867,7 @@ pub(super) fn compact_score_cell_trace_identity(
 
 #[allow(clippy::too_many_arguments)]
 fn visit_score_cell_paths(
+    memo: &mut CompactScoreCellProjection,
     batch: &ExactScoringExecutionBatch,
     graph: &ExactScoringExecutionGraph,
     sequence: &[PieceKind],
@@ -1872,14 +1880,15 @@ fn visit_score_cell_paths(
     best: &mut Option<ScoreCellBestExecution>,
     control: &ExecutionControl,
 ) -> Result<bool, ExactScoreCellMaterializationError> {
-    use super::score_cell_traversal::{CompactScoreCellProjection, ScoreCellTraversalError};
+    use super::score_cell_traversal::ScoreCellTraversalError;
+    memo.begin_cell(graph.node_count());
     super::score_cell_traversal::visit_score_cell_paths(
         batch,
         graph,
         sequence,
         state,
         (),
-        &CompactScoreCellProjection,
+        memo,
         path,
         holds,
         max_path_len,
@@ -1909,6 +1918,29 @@ fn visit_score_cell_paths(
     })
 }
 
+// The trk1 step key writes Hold before the single rotation digit. At
+// equal supply, the first of ascending, footprint-equivalent rotations is
+// therefore the canonical representative for *every* common suffix.
+// Only normalized I/S/Z opposite poses and O can share a nontrivial footprint.
+fn same_ordered_lock(a: ScoringExecutionEdge, b: ScoringExecutionEdge) -> bool {
+    use clearra_core_domain::piece::piece_kind::PieceKind;
+    let ra = a.rotation().quarter_turns();
+    let rb = b.rotation().quarter_turns();
+    a.to() == b.to()
+        && a.operation_index() == b.operation_index()
+        && a.piece() == b.piece()
+        && a.x() == b.x()
+        && a.y() == b.y()
+        && a.cleared_lines() == b.cleared_lines()
+        && a.perfect_clear() == b.perfect_clear()
+        && ra < rb
+        && match a.piece() {
+            PieceKind::O => true,
+            PieceKind::I | PieceKind::S | PieceKind::Z => rb - ra == 2,
+            _ => false,
+        }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_execution_paths(
     batch: &ExactScoringExecutionBatch,
@@ -1921,6 +1953,7 @@ fn visit_execution_paths(
     profile: &ScoreProfile,
     score_state: ScoreState,
     has_t_spin_single: bool,
+    weight: u128,
     retain_replay: bool,
     best: &mut Option<BestExecution>,
     spin_coverage: &mut SpinCoverageAccumulator,
@@ -1940,7 +1973,7 @@ fn visit_execution_paths(
             profiler.measure(ProfiledExecutionStage::ClockBaseline, || {});
             if has_t_spin_single {
                 profiler.measure(ProfiledExecutionStage::SpinCoverage, || {
-                    spin_coverage.record_t_spin_single(graph.candidate_id(), pattern_id);
+                    spin_coverage.record_t_spin_single(graph.candidate_id(), pattern_id, weight);
                 });
             }
             let score = score_state.score();
@@ -1984,7 +2017,8 @@ fn visit_execution_paths(
     }
 
     let mut complete = true;
-    for &edge in graph.edges(node) {
+    let mut edges = graph.edges(node).iter().copied().peekable();
+    while let Some(edge) = edges.next() {
         let edge_has_t_spin_single = profiler.measure(ProfiledExecutionStage::Spin, || {
             SpinDetector::is_exact_t_spin_single_edge(edge)
         });
@@ -1998,6 +2032,32 @@ fn visit_execution_paths(
                 SpinDetector::detect_scoring_edge_with_profile(edge, profile.spin_profile()),
             )
         });
+        // The optional event profiler samples individual physical paths.
+        // Preserve that population in profiling builds.
+        let mut rotations = 1_u128;
+        if !cfg!(feature = "stage-profiling") {
+            while let Some(&other) = edges.peek() {
+                if !same_ordered_lock(edge, other)
+                    || SpinDetector::is_exact_t_spin_single_edge(other) != edge_has_t_spin_single
+                    || ScoreModelEvaluator::evaluate_classified_lock(
+                        profile,
+                        score_state,
+                        path.len(),
+                        other.cleared_lines(),
+                        other.perfect_clear(),
+                        SpinDetector::detect_scoring_edge_with_profile(
+                            other,
+                            profile.spin_profile(),
+                        ),
+                    ) != next_score_state
+                {
+                    break;
+                }
+                edges.next();
+                rotations += 1;
+            }
+        }
+        let edge_weight = weight.saturating_mul(rotations);
         if batch.projects_unplaced_lookahead()
             && batch.hold_enabled()
             && state.cursor as usize == sequence.len()
@@ -2025,6 +2085,7 @@ fn visit_execution_paths(
                 profile,
                 next_score_state,
                 has_t_spin_single || edge_has_t_spin_single,
+                edge_weight,
                 retain_replay,
                 best,
                 spin_coverage,
@@ -2035,7 +2096,25 @@ fn visit_execution_paths(
             holds.pop();
             path.pop();
         }
+        // Current and an equal-piece swap can have identical successors.
+        // Their trk1 decisions sort as "none" before "swap". Keep the former
+        // path and propagate the full multiplicity for spin coverage.
+        let mut branches = [None; 2];
+        let mut count = 0;
         for_each_supply_successor(batch, sequence, state, edge.piece(), |decision, next| {
+            if !cfg!(feature = "stage-profiling")
+                && count == 1
+                && matches!(decision, HoldDecision::SwapWithHold { .. })
+                && branches[0] == Some((HoldDecision::None, next, 1_u128))
+            {
+                branches[0] = Some((HoldDecision::None, next, 2));
+            } else {
+                branches[count] = Some((decision, next, 1));
+                count += 1;
+            }
+            Ok(())
+        })?;
+        for (decision, next, copies) in branches.into_iter().flatten() {
             path.push(edge);
             holds.push(decision);
             let result = visit_execution_paths(
@@ -2052,6 +2131,7 @@ fn visit_execution_paths(
                 profile,
                 next_score_state,
                 has_t_spin_single || edge_has_t_spin_single,
+                edge_weight.saturating_mul(copies),
                 retain_replay,
                 best,
                 spin_coverage,
@@ -2060,12 +2140,8 @@ fn visit_execution_paths(
             );
             holds.pop();
             path.pop();
-            match result {
-                Ok(path_complete) => complete &= path_complete,
-                Err(error) => return Err(error),
-            }
-            Ok(())
-        })?;
+            complete &= result?;
+        }
     }
     Ok(complete)
 }
@@ -2915,3 +2991,7 @@ mod complete_replay_materialization_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "score_dependency_tests.rs"]
+mod score_dependency_tests;

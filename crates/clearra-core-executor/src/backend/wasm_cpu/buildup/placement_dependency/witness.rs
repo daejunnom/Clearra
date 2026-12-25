@@ -144,18 +144,20 @@ impl PatternWitness<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn materialize(
+/// The only pending information after a placed subset is the cursor
+/// and held piece. Explore that exact product directly for one fixed draw.
+pub(super) struct SelectedLocks {
+    choices: Vec<LockChoice>,
+    pub(super) visited: usize,
+}
+
+pub(super) fn select(
     problem: &SearchProblem,
-    catalog: &GeometryCatalog,
-    candidate: &GeometryCandidate,
     orders: &SymbolicPrefixOrders,
     pattern_id: u32,
     supply_first: bool,
-    reachability: &mut ReachabilityWorkspace,
     control: &ExecutionControl,
-    work: &mut PrefixPoseWork,
-) -> Result<Vec<CorePathStep>, WasmExactSearchError> {
+) -> Result<Option<SelectedLocks>, WasmExactSearchError> {
     let sequence = problem
         .piece_source()
         .materialized_universe()
@@ -172,18 +174,31 @@ pub(super) fn materialize(
         // pieces; those requests retain ordinary operation-first ordering.
         supply_first: supply_first && !problem.supply().projects_standard_bag_lookahead(),
         seen: ExactHashSet::default(),
-        choices: Vec::with_capacity(candidate.row_ids().len()),
+        choices: Vec::with_capacity(orders.geometry().pieces().len()),
     };
     if !witness.select_locks(CoverageState {
         node: 0,
         cursor: problem.initial_hold().cursor(),
         hold: problem.initial_hold().hold_piece(),
     })? {
-        return Err(WasmExactSearchError::InvalidProblem(
-            "wasm_placement_dependency_witness_order_missing",
-        ));
+        return Ok(None);
     }
+    Ok(Some(SelectedLocks {
+        choices: witness.choices,
+        visited: witness.seen.len(),
+    }))
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn materialize(
+    catalog: &GeometryCatalog,
+    candidate: &GeometryCandidate,
+    orders: &SymbolicPrefixOrders,
+    witness: SelectedLocks,
+    reachability: &mut ReachabilityWorkspace,
+    control: &ExecutionControl,
+    work: &mut PrefixPoseWork,
+) -> Result<Vec<CorePathStep>, WasmExactSearchError> {
     let geometry = orders.geometry();
     let mut path = Vec::with_capacity(witness.choices.len());
     let mut executed = 0_u16;
@@ -313,12 +328,12 @@ mod tests {
 
         let mut trace = |supply_first| {
             materialize(
-                &problem,
                 &catalog,
                 &candidate,
                 &orders,
-                0,
-                supply_first,
+                super::select(&problem, &orders, 0, supply_first, &control)
+                    .unwrap()
+                    .unwrap(),
                 &mut reachability,
                 &control,
                 &mut work.pose,

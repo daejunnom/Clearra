@@ -268,3 +268,76 @@ fn rust_compact_snapshot_matches_native_physical_dag_and_classic_cost() {
         }
     }
 }
+
+#[cfg(feature = "placement-dependency-pc")]
+#[test]
+fn compact_snapshot_preserves_imported_first_success_order_for_locks_and_frozen_costs() {
+    use clearra_pc_graph::request::PcCountPolicy;
+    use clearra_rules::kicks::{
+        KickOffsetSequence, KickTableEntry, KickTransition, SrsKicks, VerifiedKickTableProfile,
+    };
+
+    // A T at (3,0) can only lock before I with the reordered Right -> Zero
+    // kicks. Both requests use SRS90 and the same final tiling.
+    let queue = [PieceKind::T, PieceKind::I];
+    let placements = [
+        PiecePlacementMask::new(PieceKind::T, 0x4038),
+        PiecePlacementMask::new(PieceKind::I, 0x3c00),
+    ];
+    let canonical = SrsKicks::profile();
+    let transition = KickTransition::new(PieceKind::T, RotationState::Right, RotationState::Zero);
+    let mut entries = canonical.entries().to_vec();
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.transition() == transition)
+        .unwrap();
+    let mut offsets = entry.sequence().offsets().to_vec();
+    offsets[..=2].rotate_right(1);
+    *entry = KickTableEntry::new(transition, KickOffsetSequence::new(offsets));
+    let changed = KickTableProfile::new(canonical.id(), canonical.source_rule(), entries);
+    let control = ExecutionControl::default();
+    for (table, expected) in [(canonical, false), (changed, true)] {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(2, 0x0f_83c7),
+            PcQueueInput::fixed_sequence(FixedSequence::new(queue.to_vec())),
+            PieceWindow::new(2),
+        )
+        .with_exact_pieces(Some(2))
+        .with_allow_hold(false)
+        .with_count_policy(PcCountPolicy::CountUnique)
+        .with_verified_kick_table_profile(VerifiedKickTableProfile::try_new(table).unwrap());
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        assert!(problem.pc_placement_dependency_eligible());
+        let mut workspace = RustCompactBuildUpWorkspace::new(&problem).unwrap();
+        let reachable = workspace
+            .prepare(
+                &placements,
+                CompactBuildUpTransitionMode::Reachable,
+                &control,
+            )
+            .unwrap();
+        let geometry = workspace
+            .prepare(
+                &placements,
+                CompactBuildUpTransitionMode::GroundedGeometry,
+                &control,
+            )
+            .unwrap();
+        drop(workspace);
+        assert_eq!(
+            reachable
+                .edges_from(0)
+                .unwrap()
+                .iter()
+                .any(|edge| edge.piece == PieceKind::T),
+            expected
+        );
+        let costs = geometry.classic_finesse(&control).unwrap();
+        let cost = QueueClassProductEvaluator::new(&costs)
+            .with_spawn_profile(problem.spawn_profile())
+            .with_hold_enabled(false)
+            .fixed_queue_cost(&queue, None)
+            .unwrap();
+        assert_eq!(cost.is_some(), expected);
+    }
+}

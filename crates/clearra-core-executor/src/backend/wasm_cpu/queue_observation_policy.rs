@@ -48,6 +48,18 @@ pub(super) trait ObservationPieceLanguage {
     fn edge_count(&self, node: u32) -> Option<usize>;
     fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)>;
 
+    /// Set only when every accepting path has this same depth. A setup
+    /// path can stop at different depths and must replay the chosen actions.
+    fn fixed_accepting_depth(&self) -> Option<u8> {
+        None
+    }
+
+    /// A determinized union has at most one successor for each piece.
+    /// Setup languages may have several, so their edge iteration is retained.
+    fn by_piece(&self, _node: u32) -> Option<&[u32; 7]> {
+        None
+    }
+
     fn memo_class(&self, node: u32) -> Option<u32> {
         self.node(node).map(|_| node)
     }
@@ -73,6 +85,7 @@ struct UnionLanguageNode {
 pub(super) struct RootedPieceLanguageUnion {
     nodes: Vec<UnionLanguageNode>,
     root: u32,
+    total_depth: u8,
 }
 
 impl RootedPieceLanguageUnion {
@@ -104,6 +117,7 @@ impl RootedPieceLanguageUnion {
         Ok(Self {
             nodes: builder.nodes,
             root,
+            total_depth,
         })
     }
 
@@ -165,12 +179,11 @@ impl PieceLanguageUnionBuilder<'_> {
         }
 
         let mut children = [NO_NODE; 7];
-        for (piece_index, mut child_set) in child_sets.into_iter().enumerate() {
+        for (piece_index, child_set) in child_sets.into_iter().enumerate() {
             if child_set.is_empty() {
                 continue;
             }
-            child_set.sort_unstable();
-            child_set.dedup();
+            // intern_set sorts and deduplicates its input before lookup.
             children[piece_index] = self.intern_set(child_set)?;
         }
         let reference = u32::try_from(self.nodes.len()).map_err(|_| {
@@ -205,6 +218,16 @@ impl PieceLanguageUnionBuilder<'_> {
 impl ObservationPieceLanguage for RootedPieceLanguageUnion {
     fn root(&self) -> u32 {
         self.root
+    }
+
+    fn fixed_accepting_depth(&self) -> Option<u8> {
+        // PieceOrderLanguageCache rejects accepting nodes with edges,
+        // unequal child depths and unions of unequal remaining depth.
+        Some(self.total_depth)
+    }
+
+    fn by_piece(&self, node: u32) -> Option<&[u32; 7]> {
+        self.nodes.get(node as usize).map(|node| &node.children)
     }
 
     fn node(&self, node: u32) -> Option<ObservationLanguageNode> {
@@ -283,7 +306,9 @@ struct ObservationTrieNode {
     subtree_weight: f64,
     subtree_count: u32,
     depth: u16,
-    piece_code: u8,
+    // The latest seven draws, oldest first in the low three bits.
+    // A shorter prefix is right-aligned at the newest draw (bits 18..20).
+    visible_tail: u32,
 }
 
 impl ObservationTrieNode {
@@ -295,11 +320,11 @@ impl ObservationTrieNode {
             subtree_weight: 0.0,
             subtree_count: 0,
             depth: 0,
-            piece_code: 0,
+            visible_tail: 0,
         }
     }
 
-    fn child(parent: u32, depth: u16, piece_code: u8) -> Self {
+    fn child(parent: u32, depth: u16, parent_tail: u32, piece_code: u8) -> Self {
         Self {
             children: [NO_NODE; 7],
             parent,
@@ -307,7 +332,7 @@ impl ObservationTrieNode {
             subtree_weight: 0.0,
             subtree_count: 0,
             depth,
-            piece_code,
+            visible_tail: (parent_tail >> 3) | (u32::from(piece_code) << 18),
         }
     }
 }
@@ -498,6 +523,7 @@ impl ObservationTrie {
                     u16::try_from(depth + 1).map_err(|_| {
                         WasmExactSearchError::InvalidProblem("wasm_observation_sequence_too_long")
                     })?,
+                    self.nodes[node_index as usize].visible_tail,
                     piece_code,
                 ));
                 self.nodes[node_index as usize].children[piece_index] = child;
@@ -538,12 +564,16 @@ impl ObservationTrie {
     }
 
     fn piece_at(&self, mut node: u32, position: usize) -> Option<u8> {
-        let target_depth = position.checked_add(1)?;
-        while usize::from(self.nodes.get(node as usize)?.depth) > target_depth {
-            node = self.nodes[node as usize].parent;
+        // Hold and policy lookups always fall within the packed tail.
+        // A terminal bag constraint can also need earlier history.
+        loop {
+            let current = self.nodes.get(node as usize)?;
+            let distance = usize::from(current.depth).checked_sub(position.checked_add(1)?)?;
+            if distance < 7 {
+                return Some(((current.visible_tail >> (3 * (6 - distance))) & 7) as u8);
+            }
+            node = current.parent;
         }
-        (usize::from(self.nodes.get(node as usize)?.depth) == target_depth)
-            .then_some(self.nodes[node as usize].piece_code)
     }
 
     fn collect_descendants_vec(
@@ -626,12 +656,13 @@ impl ObservationTrie {
         output: &mut Vec<u32>,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        let mut stack = vec![root];
+        let mut stack = Vec::new();
+        let mut next = Some(root);
         let mut work = 0_u32;
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
-        while let Some(node_index) = stack.pop() {
+        while let Some(node_index) = next {
             work = work.wrapping_add(1);
             if work & CANCELLATION_POLL_MASK == 0 && control.is_cancelled() {
                 return Err(WasmExactSearchError::Cancelled);
@@ -660,6 +691,7 @@ impl ObservationTrie {
                     stack.push(child);
                 }
             }
+            next = stack.pop();
         }
         Ok(())
     }
@@ -1268,15 +1300,46 @@ impl QueueObservationPolicyEvaluator {
                 "wasm_observation_queue_position_overflow",
             ))?;
         let next_piece = self.trie.piece_at(state.observation_node, next_position);
-        let edge_count = language.edge_count(state.language_node).ok_or(
-            WasmExactSearchError::InvalidProblem("wasm_observation_language_node_out_of_range"),
-        )?;
+        // An action can use only the current piece, the held piece, or
+        // (when hold is empty) the next visible piece. Group equal piece
+        // codes for lookup only: all matching actions are still compared.
+        let indexed = language.by_piece(state.language_node);
+        let mut desired = 0_u8;
+        let edge_count = if indexed.is_some() {
+            desired |= current_piece.map_or(0, |code| 1 << code);
+            if self.hold_enabled {
+                match state.hold_code {
+                    0 => desired |= next_piece.map_or(0, |code| 1 << code),
+                    1..=7 => desired |= 1 << state.hold_code,
+                    _ => {}
+                }
+            }
+            desired.count_ones() as usize
+        } else {
+            language
+                .edge_count(state.language_node)
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_observation_language_node_out_of_range",
+                ))?
+        };
         let mut best = PolicyValue::REJECT;
         let mut best_transition = None;
         for edge_index in 0..edge_count {
-            let (desired_piece, child) = language.edge(state.language_node, edge_index).ok_or(
-                WasmExactSearchError::InvalidProblem("wasm_observation_language_edge_out_of_range"),
-            )?;
+            let (desired_piece, child) = if let Some(children) = indexed {
+                let piece = desired.trailing_zeros() as u8;
+                desired &= desired - 1;
+                let child = children[usize::from(piece - 1)];
+                if child == NO_NODE {
+                    continue;
+                }
+                (piece, child)
+            } else {
+                language.edge(state.language_node, edge_index).ok_or(
+                    WasmExactSearchError::InvalidProblem(
+                        "wasm_observation_language_edge_out_of_range",
+                    ),
+                )?
+            };
             if current_piece == Some(desired_piece) {
                 let transition = self.supply_transition(
                     state,
@@ -1442,13 +1505,7 @@ impl QueueObservationPolicyEvaluator {
                 "wasm_observation_visible_window_too_long",
             ));
         }
-        let mut visible_window = 0_u32;
-        for (offset, position) in (source_cursor..observed_depth).enumerate() {
-            let piece = self.trie.piece_at(state.observation_node, position).ok_or(
-                WasmExactSearchError::InvalidProblem("wasm_observation_visible_piece_missing"),
-            )?;
-            visible_window |= u32::from(piece) << (offset * 3);
-        }
+        let visible_window = observation.visible_tail >> (3 * (7 - visible_len));
 
         let mut consumed_bag_counts = 0_u32;
         if let Some(target) = self.terminal_supply_target {
@@ -1584,6 +1641,20 @@ impl QueueObservationPolicyEvaluator {
                     .expect("evaluator requires a visible window"),
             ))
             .min(self.trie.sequence_len);
+        // Once the entire input is visible, advancing never branches
+        // the observation again. No reveal buffer or descendant walk.
+        if usize::from(self.trie.nodes[state.observation_node as usize].depth) == target_depth {
+            return self.solve(
+                language,
+                PolicyState {
+                    language_node: transition.child,
+                    observation_node: state.observation_node,
+                    source_cursor: transition.source_cursor,
+                    hold_code: transition.hold_code,
+                },
+                control,
+            );
+        }
         let mut observations = [NO_NODE; MAX_REVEAL_BRANCHES];
         let mut observation_count = 0usize;
         self.trie.collect_revealed_descendants(
@@ -1637,6 +1708,27 @@ impl QueueObservationPolicyEvaluator {
             debug_assert!(zero_scores.contains(&memo_state));
             PolicyValue::REJECT
         });
+        // The optimal policy has already counted original ordinals in
+        // disjoint reveal branches. At a fixed accepting depth, an empty
+        // or full class determines the exact answer without another walk
+        // through the hold automaton. This includes a forced hidden suffix
+        // and duplicate input sequences, even with zero-weight ordinals.
+        // A partial class must still follow the raw tie-selected actions.
+        if let Some(depth) = language.fixed_accepting_depth() {
+            if value.pattern_count == 0 {
+                return Ok(());
+            }
+            if value.pattern_count == self.trie.nodes[state.observation_node as usize].subtree_count
+            {
+                self.selected_min_depth = self.selected_min_depth.min(depth);
+                self.selected_max_depth = self.selected_max_depth.max(depth);
+                return self.trie.collect_patterns(
+                    state.observation_node,
+                    &mut self.selected_patterns,
+                    control,
+                );
+            }
+        }
         let node =
             language
                 .node(state.language_node)
@@ -2046,6 +2138,128 @@ mod tests {
         .expect("aliased universe");
         let index = PatternPiecePositionIndex::compile(&universe).expect("pattern index");
         (universe, index)
+    }
+
+    #[test]
+    fn packed_history_retains_every_visible_and_consumed_draw() {
+        use PieceKind::{I, J, L, O, S, T, Z};
+
+        let sequence = vec![L, T, O, I, L, J, S, Z, S, T, Z, L, I, O, J];
+        let universe = MaterializedPatternUniverse::from_sequences(
+            PatternUniverseId::new(3),
+            PatternWeightModelId::new(3),
+            vec![sequence.clone()],
+            vec![ProbabilityValue::new(1.0).unwrap()],
+            1,
+            true,
+            None,
+        )
+        .unwrap();
+        let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+        let owner = evaluator(&universe, &index);
+        for (id, node) in owner.trie.nodes.iter().enumerate() {
+            let end = usize::from(node.depth);
+            for (pos, piece) in sequence.iter().enumerate() {
+                assert_eq!(
+                    owner.trie.piece_at(id as u32, pos),
+                    (pos < end).then(|| piece_code(*piece)),
+                );
+            }
+            for len in 0..=7.min(end) {
+                let scalar = sequence[end - len..end]
+                    .iter()
+                    .rev()
+                    .fold(0_u32, |bits, &piece| {
+                        (bits << 3) | u32::from(piece_code(piece))
+                    });
+                assert_eq!(node.visible_tail >> (3 * (7 - len)), scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_policy_and_complete_class_shortcut_preserve_ordinal_replay() {
+        use super::{RootedPieceLanguageUnion, UnionLanguageNode, NO_NODE};
+        use PieceKind::{I, L, O};
+
+        // Every seven-piece prefix, either fully visible, with a forced
+        // eighth draw, or with two hidden alternatives. Duplicate ordinals
+        // test that full-class materialization does not collapse sources.
+        let control = ExecutionControl::default();
+        for suffixes in [vec![vec![]], vec![vec![L]], vec![vec![L], vec![O]]] {
+            let mut words = Vec::new();
+            let mut accepted = Vec::new();
+            for mask in 0_u32..128 {
+                for suffix in &suffixes {
+                    let mut word: Vec<_> = (0..7)
+                        .map(|bit| if mask & (1 << bit) == 0 { I } else { O })
+                        .collect();
+                    word.extend_from_slice(suffix);
+                    if mask.count_ones() % 3 == 0 && (word.last() != Some(&O) || mask & 1 == 0) {
+                        accepted.push(word.clone());
+                    }
+                    words.push(word.clone());
+                    words.push(word);
+                }
+            }
+            let count = words.len();
+            let universe = MaterializedPatternUniverse::from_sequences(
+                PatternUniverseId::new(4),
+                PatternWeightModelId::new(4),
+                words,
+                vec![ProbabilityValue::new(1.0 / count as f64).unwrap(); count],
+                count as u128,
+                true,
+                None,
+            )
+            .unwrap();
+            let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+            let reference = TestLanguage::from_sequences(&accepted);
+            let indexed = RootedPieceLanguageUnion {
+                root: 0,
+                total_depth: accepted[0].len() as u8,
+                nodes: reference
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        let mut children = [NO_NODE; 7];
+                        for &(code, child) in &node.edges {
+                            children[usize::from(code - 1)] = child;
+                        }
+                        UnionLanguageNode {
+                            children,
+                            accepting: node.accepting,
+                            depth: node.depth,
+                        }
+                    })
+                    .collect(),
+            };
+            for (hold, initial) in [(false, None), (true, None), (true, Some(I))] {
+                let new = || {
+                    QueueObservationPolicyEvaluator::new(
+                        &universe,
+                        &index,
+                        QueueObservationPolicy::VisibleSeven,
+                        0,
+                        initial,
+                        hold,
+                        true,
+                        false,
+                        None,
+                    )
+                    .unwrap()
+                };
+                let expected = new().evaluate(&reference, &control).unwrap();
+                let actual = new().evaluate(&indexed, &control).unwrap();
+                assert_eq!(actual.covered_patterns, expected.covered_patterns);
+                assert_eq!(actual.covered_pattern_count, expected.covered_pattern_count);
+                assert_eq!(actual.covered_weight, expected.covered_weight);
+                assert_eq!(actual.min_accepted_depth, expected.min_accepted_depth);
+                assert_eq!(actual.max_accepted_depth, expected.max_accepted_depth);
+                assert_eq!(actual.metrics.policy_states, expected.metrics.policy_states);
+                assert_eq!(actual.metrics.action_checks, expected.metrics.action_checks);
+            }
+        }
     }
 
     #[test]

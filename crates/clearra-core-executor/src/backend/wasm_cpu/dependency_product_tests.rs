@@ -293,6 +293,10 @@ fn compare_complete_language(run: impl Fn() -> CoreExecutionResult) {
     assert!(concrete > 0 && bypass == 0);
     assert!(graph == 0 && language > 0);
     assert_eq!(product.usize_field("total_build_order_nodes"), Some(0));
+    assert_product_result_parity(&reference, &product);
+}
+
+fn assert_product_result_parity(reference: &CoreExecutionResult, product: &CoreExecutionResult) {
     assert_eq!(product.solution_found(), reference.solution_found());
     assert_eq!(product.path_steps(), reference.path_steps());
     assert_eq!(
@@ -315,6 +319,8 @@ fn compare_complete_language(run: impl Fn() -> CoreExecutionResult) {
     for name in [
         "normalized_solution_set_hash",
         "unique_solution_count",
+        "build_variant_count",
+        "build_variant_count_exact",
         "count_complete",
         "coverage_pattern_count",
         "covered_pattern_count",
@@ -329,6 +335,121 @@ fn compare_complete_language(run: impl Fn() -> CoreExecutionResult) {
     ] {
         assert_eq!(product.field(name), reference.field(name), "{name}");
     }
+}
+
+fn compare_fixed_trace(
+    base: u64,
+    pieces: Vec<PieceKind>,
+    depth: usize,
+    hold: bool,
+    held: Option<PieceKind>,
+    count: PcCountPolicy,
+) -> CoreExecutionResult {
+    let draws = pieces.len();
+    let problem = ProblemCompiler::compile_scenario_pc(
+        &PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(2, base),
+            PcQueueInput::fixed_sequence(FixedSequence::new(pieces)),
+            PieceWindow::new(depth),
+        )
+        .with_rule(srs_plus())
+        .with_allow_hold(hold)
+        .with_hold_piece(held)
+        .with_exact_pieces(Some(depth))
+        .with_supply_window_size(SupplyWindowSize::new(draws))
+        .with_count_policy(count)
+        .with_solution_probability_policy(if count == PcCountPolicy::CountAll {
+            PcSolutionProbabilityPolicy::Include
+        } else {
+            PcSolutionProbabilityPolicy::Omit
+        })
+        .with_retained_trace_limit(1)
+        .with_execution_policy(
+            PcExecutionPolicy::mvp_default()
+                .with_requested_backend(RequestedSearchBackend::Cpu)
+                .with_allow_backend_fallback(false)
+                .with_workers(1)
+                .with_tablebase_requested(false)
+                .with_precompute_build_dependencies(false),
+        ),
+    )
+    .unwrap()
+    .with_output_policy(SearchOutputPolicy::Trace);
+    assert_eq!(problem.count_policy(), count);
+    let execute = || {
+        WasmCpuSearchBackend::execute_with_control(&problem, &ExecutionControl::default()).unwrap()
+    };
+    let reference = with_pc_placement_dependency_reference(execute);
+    let product = execute();
+    assert_product_result_parity(&reference, &product);
+    assert!(product.solution_found());
+    assert_eq!(product.path_steps().len(), depth);
+    assert_eq!(product.coverage_pattern_words(), [1]);
+    assert_eq!(product.usize_field("representative_pattern_id"), Some(0));
+    assert_eq!(product.bool_field("count_complete"), Some(true));
+    assert_eq!(product.bool_field("probability_complete"), Some(true));
+    assert_eq!(product.bool_field("resource_truncated"), Some(false));
+    product
+}
+
+#[test]
+fn count_all_weights_rotations_across_clears_and_identical_hold_branches() {
+    let _guard = product_test_guard();
+    use PieceKind::I;
+    // Both I pieces clear one row. Each has multiple legal final rotations.
+    // With a held I the current/swap histories merge after *each* lock.
+    let variants = |hold: bool| {
+        let result = compare_fixed_trace(
+            0xfc3f0,
+            vec![I, I],
+            2,
+            hold,
+            hold.then_some(I),
+            PcCountPolicy::CountAll,
+        );
+        assert_eq!(result.bool_field("build_variant_count_exact"), Some(true));
+        assert!(result
+            .path_steps()
+            .iter()
+            .all(|step| step.piece() == I && step.cleared_lines() == 1));
+        result.usize_field("build_variant_count").unwrap()
+    };
+    let direct = variants(false);
+    assert!(direct > 1);
+    assert_eq!(variants(true), direct * 2 * 2);
+}
+
+#[test]
+fn fixed_unique_preserves_single_pattern_coverage_and_first_witness_with_and_without_hold() {
+    let _guard = product_test_guard();
+    use PieceKind::{I, O};
+    for hold in [false, true] {
+        let result = compare_fixed_trace(
+            0,
+            vec![I, I, O, O, O],
+            5,
+            hold,
+            None,
+            PcCountPolicy::CountUnique,
+        );
+        let solutions = result
+            .usize_field("normalized_unique_solution_count")
+            .unwrap();
+        assert!(solutions > 1);
+        for key in ["coverage_row_count", "pattern_verified_execution_count"] {
+            assert_eq!(result.usize_field(key), Some(solutions), "{key}");
+        }
+    }
+    // Only storing I and playing the next O can fill this cavity.
+    let stored = compare_fixed_trace(
+        O_CAVITY,
+        vec![I, O],
+        1,
+        true,
+        None,
+        PcCountPolicy::CountUnique,
+    );
+    assert_eq!(stored.path_steps()[0].piece(), O);
 }
 
 #[test]

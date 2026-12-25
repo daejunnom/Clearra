@@ -1,6 +1,6 @@
 //! Shared exact graph/supply/score traversal. Board projection is a typed
-//! adapter: compact scoring retains its old zero-cost projection, while the
-//! full-height adapter validates physical locks instead of truncating boards.
+//! adapter. Compact score cells merge equivalent continuations. Full-height
+//! replay still validates every physical lock and retains canonical ties.
 use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind};
 use clearra_replay::{
     ExactScoringExecutionGraph, HoldDecision, ScoringExecutionEdge, ScoringExecutionNode,
@@ -50,6 +50,10 @@ impl ScoreCellGraph for SpinCoverageExecutionGraph {
 
 pub(super) trait ScoreCellPhysicalProjection {
     type State: Copy;
+    const SCORE_ONLY: bool = false;
+    fn seen(&self, _: SupplyState, _: ScoreState, _: usize) -> bool {
+        false
+    }
     fn advance(
         &self,
         state: Self::State,
@@ -58,9 +62,59 @@ pub(super) trait ScoreCellPhysicalProjection {
     fn validate_terminal(&self, state: Self::State) -> Result<(), ScoreCellTraversalError>;
 }
 
-pub(super) struct CompactScoreCellProjection;
+// Each owner covers one graph, one queue and one immutable score profile
+// at a time. ScoreState includes accumulated attack, combo and B2B chain.
+// A direct-mapped collision only replaces a hint, never an equality check.
+type ScorePrefix = (SupplyState, ScoreState, usize);
+pub(super) struct CompactScoreCellProjection {
+    seen: Vec<std::cell::Cell<Option<ScorePrefix>>>,
+}
+
+impl CompactScoreCellProjection {
+    fn slots(nodes: usize) -> usize {
+        if nodes < 8 {
+            0
+        } else {
+            nodes.min(1024).next_power_of_two() * 2
+        }
+    }
+
+    pub(super) fn scratch_bytes(nodes: usize) -> u128 {
+        (Self::slots(nodes) * core::mem::size_of::<Option<ScorePrefix>>()) as u128
+    }
+
+    pub(super) fn try_new(nodes: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(Self::slots(nodes))?;
+        Ok(Self { seen })
+    }
+
+    pub(super) fn begin_cell(&mut self, nodes: usize) {
+        self.seen.clear();
+        self.seen
+            .resize_with(Self::slots(nodes), || std::cell::Cell::new(None));
+    }
+}
 impl ScoreCellPhysicalProjection for CompactScoreCellProjection {
     type State = ();
+    const SCORE_ONLY: bool = true;
+
+    fn seen(&self, supply: SupplyState, score: ScoreState, depth: usize) -> bool {
+        if self.seen.is_empty() {
+            return false;
+        }
+        let key = (supply, score, depth);
+        let mix = u64::from(supply.node)
+            ^ (u64::from(supply.cursor) << 32)
+            ^ (supply.hold.map_or(0, |piece| piece as u64 + 1) << 48)
+            ^ score.score().rotate_left(21)
+            ^ (u64::from(score.combo().combo()) << 16)
+            ^ (u64::from(score.b2b_chain()) << 9);
+        let index = (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - self.seen.len().trailing_zeros())) as usize;
+        self.seen[index].replace(Some(key)) == Some(key)
+    }
+
     fn advance(&self, _: (), _: ScoringExecutionEdge) -> Result<(), ScoreCellTraversalError> {
         Ok(())
     }
@@ -98,6 +152,12 @@ where
     if control.is_cancelled() {
         return Err(ScoreCellTraversalError::Cancelled);
     }
+    // Equal depth precludes an active ancestor. A repeat therefore has
+    // already contributed its maximum, including the first-on-tie attack.
+    // Cancellation and malformed evidence propagate out of the whole cell.
+    if projection.seen(state, score_state, path.len()) {
+        return Ok(true);
+    }
     let Some(node) = graph.node(state.node) else {
         return Ok(false);
     };
@@ -109,6 +169,7 @@ where
         return Ok(true);
     }
     let mut complete = true;
+    let mut previous_edge = None;
     for &edge in graph
         .edges(node)
         .ok_or(ScoreCellTraversalError::InvalidEvidence)?
@@ -122,7 +183,19 @@ where
             edge.perfect_clear(),
             SpinDetector::detect_scoring_edge_with_profile(edge, profile.spin_profile()),
         );
+        // Classify the actual spin before merging rotations. Different
+        // kicks may give different scores on an identical footprint.
+        if P::SCORE_ONLY {
+            let key = (edge.to(), edge.piece(), next_score);
+            if previous_edge.replace(key) == Some(key) {
+                continue;
+            }
+        }
+        let mut previous_supply = None;
         let mut visit = |decision: HoldDecision, next: SupplyState| {
+            if P::SCORE_ONLY && previous_supply.replace(next) == Some(next) {
+                return Ok(());
+            }
             if path.len() >= max_path_len
                 || holds.len() >= max_path_len
                 || path.len() == path.capacity()

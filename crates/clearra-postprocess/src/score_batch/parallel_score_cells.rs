@@ -56,9 +56,11 @@ pub(super) fn materialize(
             holds
                 .try_reserve_exact(projection.max_path_len)
                 .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-            Ok((path, holds))
+            let memo = CompactScoreCellProjection::try_new(projection.max_path_len)
+                .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
+            Ok((path, holds, memo))
         },
-        |(path, holds), range| {
+        |(path, holds, memo), range| {
             let count = range.len();
             for local_ordinal in range {
                 let ordinal = source_start + local_ordinal;
@@ -69,6 +71,7 @@ pub(super) fn materialize(
                 holds.clear();
                 let mut best = None;
                 if !visit_score_cell_paths(
+                    memo,
                     batch,
                     graph,
                     sequence,

@@ -132,6 +132,7 @@ pub(in crate::backend::wasm_cpu) fn fill_graphs_parallel(
                     candidate_id,
                     &mut worker.workspace,
                     completion,
+                    control,
                 )?;
                 if let Some(graph) = graph.as_ref() {
                     let retained = graph

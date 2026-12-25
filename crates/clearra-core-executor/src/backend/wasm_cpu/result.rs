@@ -4938,6 +4938,7 @@ impl WasmExactSearchSession {
                     identity,
                     candidate_id,
                     &mut self.buildup_workspace,
+                    &self.execution_control,
                 )? {
                     Some(graph) => {
                         let retained = graph

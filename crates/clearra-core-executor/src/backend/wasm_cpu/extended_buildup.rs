@@ -235,10 +235,10 @@ impl ExtendedBuildOrderWorkspace {
         &mut self,
         graph_live: u128,
         future: u128,
-        boolean_search: bool,
+        movement_scoring: Option<bool>,
     ) -> Result<(), WasmExactSearchError> {
-        if boolean_search {
-            if let Some(bytes) = self.reachability.take_shared_lock_request() {
+        if let Some(scoring) = movement_scoring {
+            if let Some(bytes) = self.reachability.take_shared_lock_request(scoring) {
                 // Keep this optional table below 1/64 of remaining private
                 // headroom. The aggregate owner still admits the real bytes
                 // atomically alongside the mandatory graph reservation.
@@ -257,7 +257,7 @@ impl ExtendedBuildOrderWorkspace {
                     && future.checked_add(bytes).is_some_and(|with_locks| {
                         self.try_graph_allocation(graph_live, with_locks).is_ok()
                     })
-                    && self.reachability.try_allocate_shared_locks()
+                    && self.reachability.try_allocate_shared_locks(scoring)
                 {
                     return Ok(());
                 }
@@ -392,6 +392,7 @@ pub(super) struct ExtendedRelationAdapter<'a> {
     remaining_node_budget: usize,
     searched_nodes: usize,
     geometric_only: bool,
+    count_rotations: bool,
     retain_scoring: bool,
     capture_lock_evidence: bool,
     reachability_prefilter: bool,
@@ -491,6 +492,13 @@ impl ExtendedRelationAdapter<'_> {
                 }
             }
         }
+        // Outside finesse all legal poses of one operation share one build
+        // edge. Scoring keeps the distinct evidence for every concrete pose.
+        let build_edges = if self.geometric_only {
+            concrete_edges
+        } else {
+            remaining
+        };
         let graph_live = checked_build_storage_bytes(
             self.projection,
             self.specs.capacity(),
@@ -514,13 +522,13 @@ impl ExtendedRelationAdapter<'_> {
             (
                 self.workspace.edge_scratch.capacity(),
                 0,
-                concrete_edges,
+                build_edges,
                 core::mem::size_of::<BuildEdge>(),
             ),
             (
                 self.edges.capacity(),
                 self.edges.len(),
-                concrete_edges,
+                build_edges,
                 core::mem::size_of::<BuildEdge>(),
             ),
             (
@@ -559,13 +567,13 @@ impl ExtendedRelationAdapter<'_> {
         self.workspace.ensure_children_allocation(
             graph_live,
             future,
-            !self.geometric_only && !self.capture_lock_evidence,
+            (!self.geometric_only || self.retain_scoring).then_some(self.capture_lock_evidence),
         )?;
         reserve_graph_vec(self.specs, remaining)?;
         reserve_graph_vec(&mut self.workspace.subset_queue, remaining)?;
         self.workspace.edge_scratch.clear();
-        reserve_graph_vec(&mut self.workspace.edge_scratch, concrete_edges)?;
-        reserve_graph_vec(self.edges, concrete_edges)?;
+        reserve_graph_vec(&mut self.workspace.edge_scratch, build_edges)?;
+        reserve_graph_vec(self.edges, build_edges)?;
         self.workspace
             .subset_nodes
             .try_reserve(index_growth)
@@ -647,7 +655,10 @@ impl ExtendedRelationAdapter<'_> {
         let known = self.lock_sets[slot]
             .as_ref()
             .map(|locks| locks.contains(pose.rotation, pose.x, pose.lock_y));
-        let harddrop = known.is_none()
+        // A clear that already preserves B2B only needs membership. A spin
+        // decision, replay or score always keeps the ordered rotation proof.
+        let harddrop = !capture_scoring
+            && known.is_none()
             && self.harddrop.as_ref().is_some_and(|proof| {
                 proof.contains(ExtendedInstantiation {
                     lock_mask: pose.lock_mask,
@@ -672,6 +683,7 @@ impl ExtendedRelationAdapter<'_> {
             locks
                 .expect("scoring mode acquires exact reachability evidence")
                 .scoring_evidence(pose.rotation, pose.x, pose.lock_y)
+                .expect("reachable scoring locks carry a complete proof")
         });
         RelationMovement {
             reachable,
@@ -714,6 +726,19 @@ impl ExtendedRelationAdapter<'_> {
         }
         if retain_build_edge {
             self.workspace.edge_scratch.push(edge);
+        } else if self.count_rotations {
+            // One operation's poses are emitted together after all physical
+            // and B2B checks. The child identifies the added operation at
+            // this parent. Preserve the first witness and weight each
+            // supply transition by the distinct surviving rotations.
+            let first = self
+                .workspace
+                .edge_scratch
+                .last_mut()
+                .expect("first pose precedes its alternatives");
+            debug_assert_eq!(first.to, edge.to);
+            debug_assert_eq!(first.piece, edge.piece);
+            first.rotation_mask |= edge.rotation_mask;
         }
         if let Some(scoring) = scoring {
             self.spin_edges.push(scoring);
@@ -772,6 +797,7 @@ pub(super) fn build_extended_order_graph(
         None,
         false,
         None,
+        false,
         control,
     )
 }
@@ -787,6 +813,7 @@ pub(super) fn build_extended_order_graph_with_constraints(
     workspace: &mut ExtendedBuildOrderWorkspace,
     remaining_node_budget: usize,
     spin_candidate: Option<(u64, String)>,
+    count_rotations: bool,
     control: &ExecutionControl,
 ) -> Result<ExtendedBuildOrderResult, WasmExactSearchError> {
     build_extended_order_graph_mode::<true>(
@@ -798,6 +825,7 @@ pub(super) fn build_extended_order_graph_with_constraints(
         None,
         false,
         finesse_b2b_policy(problem),
+        count_rotations,
         control,
     )
 }
@@ -823,6 +851,7 @@ pub(super) fn build_extended_order_graph_with_finesse(
         Some(problem),
         spin_coverage_requested,
         None,
+        false,
         control,
     )
 }
@@ -837,6 +866,7 @@ fn build_extended_order_graph_mode<const EARLY_B2B_PRUNING: bool>(
     finesse_problem: Option<&SearchProblem>,
     finesse_spin_coverage_requested: bool,
     b2b_policy: Option<BackToBackEdgePolicy>,
+    count_rotations: bool,
     control: &ExecutionControl,
 ) -> Result<ExtendedBuildOrderResult, WasmExactSearchError> {
     build_extended_order_graph_mode_with_options::<EARLY_B2B_PRUNING>(
@@ -848,6 +878,7 @@ fn build_extended_order_graph_mode<const EARLY_B2B_PRUNING: bool>(
         finesse_problem,
         finesse_spin_coverage_requested,
         b2b_policy,
+        count_rotations,
         control,
         true,
         true,
@@ -866,13 +897,13 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
     finesse_problem: Option<&SearchProblem>,
     finesse_spin_coverage_requested: bool,
     b2b_policy: Option<BackToBackEdgePolicy>,
+    count_rotations: bool,
     control: &ExecutionControl,
     reachability_prefilter: bool,
     harddrop_proof: bool,
 ) -> Result<ExtendedBuildOrderResult, WasmExactSearchError> {
     let geometry_only = finesse_problem.is_some();
-    let plain_harddrop_proof =
-        harddrop_proof && !geometry_only && spin_candidate.is_none() && b2b_policy.is_none();
+    let plain_harddrop_proof = harddrop_proof && !geometry_only && spin_candidate.is_none();
     let mut finesse_geometry_span =
         geometry_only.then(|| SearchStageSpan::begin(ExecutorSearchStage::FinesseGeometry));
     let rows = candidate.row_ids();
@@ -942,6 +973,7 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
         remaining_node_budget,
         searched_nodes: 0,
         geometric_only: geometry_only,
+        count_rotations,
         retain_scoring: spin_candidate.is_some(),
         capture_lock_evidence: spin_candidate.is_some() || b2b_policy.is_some(),
         reachability_prefilter,
@@ -958,7 +990,7 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
         CandidateRelationMode {
             geometric_only: geometry_only,
             grounded: !geometry_only,
-            visit_all_poses: geometry_only || spin_candidate.is_some(),
+            visit_all_poses: geometry_only || spin_candidate.is_some() || count_rotations,
             retain_all_build_poses: geometry_only,
             capture_scoring: spin_candidate.is_some(),
             early_b2b: EARLY_B2B_PRUNING,
@@ -1007,9 +1039,8 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
         })
         .and_then(|bytes| {
             bytes.checked_add(
-                (spin_edges.len() as u128)
-                    * 2
-                    * core::mem::size_of::<ScoringExecutionEdge>() as u128,
+                // A compacted proof vector can shrink once before transfer.
+                (spin_edges.len() as u128) * core::mem::size_of::<ScoringExecutionEdge>() as u128,
             )
         })
         .ok_or_else(build_memory_projection_error)?;
@@ -1049,32 +1080,41 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
         reachability_states,
         !geometry_only,
     )?;
+    let spin_scratch = spin_edges.capacity() * core::mem::size_of::<ScoringExecutionEdge>();
     let spin_graph = spin_candidate.map(|(candidate_id, candidate_key)| {
         let mut live_nodes = Vec::with_capacity(graph.nodes.len());
-        let mut live_edges = Vec::new();
+        let mut write = 0;
         for (node_index, node) in graph.nodes.iter().enumerate() {
-            let edge_start = live_edges.len() as u32;
+            let edge_start = write as u32;
             if node.live {
                 let (start, count) = spin_node_spans[node_index];
-                live_edges.extend(
-                    spin_edges[start as usize..(start + count) as usize]
-                        .iter()
-                        .copied()
-                        .filter(|edge| graph.nodes[edge.to() as usize].live),
-                );
+                // The queue gives each node its index in visitation order.
+                // Every surviving edge therefore moves only toward the front.
+                for read in start as usize..(start + count) as usize {
+                    debug_assert!(write <= read);
+                    let edge = spin_edges[read];
+                    if graph.nodes[edge.to() as usize].live {
+                        if write != read {
+                            spin_edges[write] = edge;
+                        }
+                        write += 1;
+                    }
+                }
             }
             live_nodes.push(ScoringExecutionNode::new(
                 edge_start,
-                live_edges.len() as u32 - edge_start,
+                write as u32 - edge_start,
                 node.accepting(),
             ));
         }
+        spin_edges.truncate(write);
+        spin_edges.shrink_to_fit();
         SpinCoverageExecutionGraph::new(
             candidate_id,
             candidate_key,
             graph.root,
             live_nodes,
-            live_edges,
+            spin_edges,
         )
     });
     let scratch_bytes = workspace
@@ -1082,7 +1122,7 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
         .saturating_add(graph.retained_bytes())
         .saturating_add(projection.retained_bytes())
         .saturating_add(spin_node_spans.capacity() * core::mem::size_of::<(u32, u32)>())
-        .saturating_add(spin_edges.capacity() * core::mem::size_of::<ScoringExecutionEdge>());
+        .saturating_add(spin_scratch);
     Ok(ExtendedBuildOrderResult::Complete {
         graph,
         finesse_language,
@@ -1261,13 +1301,17 @@ fn annotate_and_prune_extended_finesse_graph_with_query_count(
         };
         for (offset, edge) in source_edges.iter().copied().enumerate() {
             let edge_index = start + offset;
-            let (_, piece, _, rotation, x, y, _) = edge.canonical_key();
+            let (to, piece, operation, rotation, x, y, lines) = edge.canonical_key();
             let target = FinesseTarget::new(rotation, i16::from(x), i16::from(y));
             let (terminal_evidence, allowed) = if let Some(scoring) = scoring {
+                // finish_subset orders this exact parent span by spin_edge_key.
+                // Require the same operation, child and pose before borrowing
+                // a terminal kick or immobility witness for finesse.
+                let key = (to, operation, piece, rotation, x, y, lines);
                 let matching_edge = scoring
-                    .iter()
-                    .find(|candidate| scoring_edge_matches_build_edge(candidate, &edge))
-                    .copied();
+                    .binary_search_by_key(&key, spin_edge_key)
+                    .ok()
+                    .map(|index| scoring[index]);
                 let (allowed, exact_evidence_required) =
                     matching_edge.map_or((false, false), |candidate| {
                         finesse_scoring_edge_requirement(
@@ -1379,17 +1423,6 @@ fn annotate_and_prune_extended_finesse_graph_with_query_count(
         edges: prepared_edges,
         root: 0,
     })
-}
-
-fn scoring_edge_matches_build_edge(scoring: &ScoringExecutionEdge, edge: &BuildEdge) -> bool {
-    let (to, piece, operation, rotation, x, y, cleared_lines) = edge.canonical_key();
-    scoring.to() == to
-        && scoring.operation_index() == operation
-        && scoring.piece() == piece
-        && scoring.rotation() == rotation
-        && scoring.x() == x
-        && scoring.y() == y
-        && scoring.cleared_lines() == cleared_lines
 }
 
 fn extended_finesse_board(
@@ -1511,6 +1544,7 @@ mod finesse_tests {
                         geometry_only.then_some(&problem),
                         scoring,
                         b2b.then(|| BackToBackEdgePolicy::new(SpinProfileSelection::TSpins)),
+                        false,
                         &ExecutionControl::default(),
                         prefilter,
                         harddrop,
@@ -1597,7 +1631,7 @@ mod finesse_tests {
                     assert_eq!(eager.3, optimized.3);
                     assert!(optimized.4 <= eager.4);
                 }
-                if !cyclic && !geometry_only && !scoring && !b2b {
+                if !cyclic && !geometry_only && !scoring {
                     assert!(lazy.4 > 0);
                     assert_eq!(proof.4, 0, "the open I is proved without a BFS");
                 } else {
@@ -1698,6 +1732,7 @@ mod finesse_tests {
                     None,
                     false,
                     None,
+                    false,
                     &ExecutionControl::default(),
                     true,
                     harddrop,
@@ -1800,7 +1835,9 @@ mod finesse_tests {
             None,
             None,
         );
-        workspace.ensure_children_allocation(16, 48, true).unwrap();
+        workspace
+            .ensure_children_allocation(16, 48, Some(false))
+            .unwrap();
         assert_eq!(workspace.retained_bytes(), before);
         assert!(workspace.ensure_graph_allocation(16, 49).is_err());
 
@@ -1812,7 +1849,7 @@ mod finesse_tests {
             None,
             None,
         );
-        assert!(workspace.reachability.try_allocate_shared_locks());
+        assert!(workspace.reachability.try_allocate_shared_locks(false));
         let retained = workspace.retained_bytes();
         assert!(retained > before);
         workspace.set_resource_boundary(
@@ -1939,6 +1976,7 @@ mod finesse_tests {
             None,
             false,
             policy,
+            false,
             &ExecutionControl::default(),
         )
         .unwrap();
@@ -1976,6 +2014,7 @@ mod finesse_tests {
                     None,
                     false,
                     None,
+                    false,
                     &ExecutionControl::default(),
                     prefilter,
                     false,
@@ -2006,6 +2045,133 @@ mod finesse_tests {
                 spin_graph.unwrap()
             };
             assert_eq!(complete(false), complete(true));
+        }
+    }
+
+    #[test]
+    fn extended_count_all_weights_distinct_rotations_and_order_after_b2b() {
+        use super::super::coverage_product::CoverageProductEvaluator;
+        use clearra_supply::pattern_universe::PatternPiecePositionIndex;
+        // Two adjacent floor Os can lock in either order in all four
+        // rotations. Hold is forbidden, so the exact total is 2 * 4 * 4.
+        let placements = [(PieceKind::O, 0xc03), (PieceKind::O, 0xc03 << 2)];
+        let (catalog, candidate) = extended_b2b_candidate(0, &placements);
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(7, 0),
+            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::O; 2])),
+            PieceWindow::new(2),
+        )
+        .with_exact_pieces(Some(2))
+        .with_allow_hold(false);
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        let index = PatternPiecePositionIndex::compile(
+            problem.piece_source().materialized_universe().unwrap(),
+        )
+        .unwrap();
+        let control = ExecutionControl::default();
+        for scored in [false, true] {
+            let mut workspace =
+                ExtendedBuildOrderWorkspace::new(10, 7, KickTableProfileId::SrsPlus);
+            let ExtendedBuildOrderResult::Complete {
+                graph,
+                spin_graph,
+                reachability_states,
+                ..
+            } = build_extended_order_graph_mode::<true>(
+                &catalog,
+                &candidate,
+                &mut workspace,
+                0,
+                scored.then(|| (0, "two-O".to_owned())),
+                None,
+                false,
+                Some(BackToBackEdgePolicy::new(SpinProfileSelection::TSpins)),
+                true,
+                &control,
+            )
+            .unwrap()
+            else {
+                panic!("two independent Os must complete")
+            };
+            assert_eq!(graph.nodes.len(), 4);
+            assert_eq!(graph.edges(0).len(), 2);
+            for node in 0..graph.nodes.len() {
+                for edge in graph.edges(node) {
+                    assert_eq!(edge.rotation_mask, 0b1111);
+                    assert_eq!(edge.canonical_key().3, RotationState::Zero);
+                }
+            }
+            assert_eq!(reachability_states > 0, scored);
+            if let Some(spin_graph) = spin_graph {
+                assert_eq!(spin_graph.all_edges().len(), 4 * 4);
+            }
+            let product = CoverageProductEvaluator::default()
+                .evaluate(
+                    &graph,
+                    &index,
+                    problem.initial_hold(),
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    &control,
+                )
+                .unwrap();
+            assert!(product.count_complete);
+            assert_eq!(product.coverage_bits.count_ones(), 1);
+            assert_eq!(product.path_count, 2 * 4 * 4);
+        }
+    }
+
+    #[test]
+    fn extended_scoring_reuses_physical_proofs_without_reusing_policy_or_identity() {
+        // All three candidates share the same parent board and T pose.
+        // Filters and candidate identities belong to their own consumers.
+        let (catalog, candidate) = extended_b2b_candidate(0x27f8, &[(PieceKind::T, 0x807)]);
+        let rule = KickTableProfileId::Srs90;
+        let mut workspace = ExtendedBuildOrderWorkspace::new(10, 7, rule);
+        assert!(workspace.reachability.try_allocate_shared_locks(true));
+        for (id, spin) in [
+            None,
+            Some(SpinProfileSelection::TSpins),
+            Some(SpinProfileSelection::AllMiniPlus),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let policy = spin.map(BackToBackEdgePolicy::new);
+            let (_, expected, cold_states) =
+                extended_b2b_arm::<false>(&catalog, &candidate, rule, policy);
+            assert!(cold_states > 0);
+            let ExtendedBuildOrderResult::Complete {
+                spin_graph: Some(actual),
+                reachability_states,
+                ..
+            } = build_extended_order_graph_mode::<true>(
+                &catalog,
+                &candidate,
+                &mut workspace,
+                0,
+                Some((id as u64, format!("fresh-{id}"))),
+                None,
+                false,
+                policy,
+                false,
+                &ExecutionControl::default(),
+            )
+            .unwrap()
+            else {
+                panic!("bounded T candidate must produce its execution graph")
+            };
+            assert_eq!(actual.candidate_id(), id as u64);
+            assert_eq!(actual.candidate_key(), format!("fresh-{id}"));
+            assert_eq!(actual.node_count(), expected.node_count());
+            assert_eq!(actual.all_edges(), expected.all_edges());
+            for node in 0..expected.node_count() {
+                assert_eq!(actual.node(node as u32), expected.node(node as u32));
+            }
+            assert_eq!(reachability_states, if id == 0 { cold_states } else { 0 });
         }
     }
 

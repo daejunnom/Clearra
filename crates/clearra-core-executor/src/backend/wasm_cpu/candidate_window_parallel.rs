@@ -16,6 +16,11 @@ struct Worker {
     evaluator: CoverageProductEvaluator,
     candidates: usize,
     output_bytes: u128,
+    // The request, catalog and profile are fixed throughout these windows.
+    // The remaining inputs to checked_candidate_verification_peak_upper_bound
+    // are operation count, ILC certificate and trace retention. Its pose
+    // bound charges all rotations, independently of the candidate's cells.
+    verification_credit: Option<((usize, bool, bool), u128)>,
 }
 
 impl Worker {
@@ -86,6 +91,12 @@ impl WasmExactSearchSession {
             self.parallel_coexisting_bytes = fixed
                 .checked_add(worker_bytes(&workers)?)
                 .ok_or_else(contract_error)?;
+            // Only Geometry can grow until the batch is handed to workers.
+            // Candidates already have exact-capacity storage charged in fixed,
+            // and recording a digest only updates a scalar. Charge every
+            // Geometry step against this same remaining budget without
+            // rescanning all retained solution rows and input patterns.
+            let mut geometry_limit = None;
             while candidates.len() < window {
                 if control.is_cancelled() {
                     return Err(WasmExactSearchError::Cancelled);
@@ -111,13 +122,21 @@ impl WasmExactSearchSession {
                     finished = true;
                     break;
                 }
-                let advance = if let Some(limit) = self.checked_geometry_retained_limit(0)? {
+                // Keep cancellation and explicit count limits ahead of
+                // admission, including on the first step of each window.
+                if geometry_limit.is_none() {
+                    geometry_limit = self.checked_geometry_retained_limit(0)?;
+                }
+                let advance = if let Some(limit) = geometry_limit {
                     self.geometry
                         .advance_with_retained_limit(&self.catalog, limit)
                 } else {
                     self.geometry.advance(&self.catalog)
                 };
-                self.ensure_session_memory_bound(0)?;
+                if geometry_limit.is_none_or(|limit| self.geometry.retained_bytes() as u128 > limit)
+                {
+                    self.ensure_session_memory_bound(0)?;
+                }
                 match advance {
                     GeometryAdvance::Pending => {}
                     GeometryAdvance::Complete => {
@@ -170,6 +189,10 @@ impl WasmExactSearchSession {
             }
             let slots: Vec<_> = (0..candidates.len()).map(|_| Mutex::new(None)).collect();
             let next_worker = AtomicUsize::new(0);
+            // Windows arrive in increasing original ordinal order. A winner
+            // from an earlier window cannot be replaced by any later trace.
+            let retain_trace = self.representative_rank.is_none()
+                && self.problem.output_policy().retains_representative_trace();
             let exact_rows =
                 self.solution_coverage.is_some() || self.pc_chance_coverage_evidence_available;
             #[cfg(any(test, feature = "local-search-ab"))]
@@ -188,13 +211,25 @@ impl WasmExactSearchSession {
                     let owner = ledger.owner(*worker_index);
                     for index in range {
                         let candidate = &candidates[index].0;
-                        let projection = checked_candidate_verification_peak_upper_bound(
-                            &self.problem,
-                            &self.catalog,
-                            candidate,
-                            self.problem.output_policy().retains_representative_trace(),
-                        )
-                        .ok_or_else(contract_error)?;
+                        let key = (
+                            candidate.row_ids().len(),
+                            candidate.ilc_dependency_checked(),
+                            retain_trace,
+                        );
+                        let projection = match worker.verification_credit {
+                            Some((cached, credit)) if cached == key => credit,
+                            _ => {
+                                let credit = checked_candidate_verification_peak_upper_bound(
+                                    &self.problem,
+                                    &self.catalog,
+                                    candidate,
+                                    retain_trace,
+                                )
+                                .ok_or_else(contract_error)?;
+                                worker.verification_credit = Some((key, credit));
+                                credit
+                            }
+                        };
                         owner
                             .ensure(
                                 worker
@@ -232,10 +267,15 @@ impl WasmExactSearchSession {
                             buildup,
                             evaluator,
                             witness,
-                            self.problem.output_policy().retains_representative_trace(),
+                            retain_trace,
                             0,
                             control,
                         )?;
+                        // Pin before merge_global, which can recycle the
+                        // language arena at a symbolic cache boundary.
+                        if let Some(root) = result.observation_language_root.take() {
+                            worker.buildup.merge_observation_language(root)?;
+                        }
                         if let Some(root) = result.symbolic_coverage_root.take() {
                             if exact_rows {
                                 let bits = worker.buildup.materialize_standard_bag_root(root)?;
@@ -247,9 +287,6 @@ impl WasmExactSearchSession {
                                 result.symbolic_covered_pattern_count = 0;
                             }
                             worker.buildup.merge_standard_bag_coverage(root)?;
-                        }
-                        if let Some(root) = result.observation_language_root.take() {
-                            worker.buildup.merge_observation_language(root)?;
                         }
                         worker.candidates += 1;
                         worker.output_bytes = worker
@@ -304,9 +341,19 @@ impl WasmExactSearchSession {
                 }
             }
         }
-        // Each worker retained the same symbolic aggregate used by serial
-        // Unique. Materialize that aggregate once, never a dense C×P row set.
-        self.materialize_candidate_worker_coverage(&workers, fixed, control)?;
+        if control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        // Visible-window requests replace the entire oracle union with
+        // the joint policy result in complete_internal. Per-solution rows
+        // and representative witnesses have already been retained above.
+        if !self
+            .problem
+            .queue_observation_policy()
+            .requires_observation_policy()
+        {
+            self.materialize_candidate_worker_coverage(&workers, fixed, control)?;
+        }
         self.parallel_coexisting_bytes = fixed
             .checked_add(worker_bytes(&workers)?)
             .ok_or_else(contract_error)?;

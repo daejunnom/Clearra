@@ -125,9 +125,13 @@ fn fixed_problem(
     base: u64,
     pieces: Vec<PieceKind>,
     rule_id: KickTableProfileId,
-    spin: SpinProfileSelection,
+    spin: impl Into<Option<SpinProfileSelection>>,
 ) -> SearchProblem {
     let locks = pieces.len();
+    let objective = match spin.into() {
+        Some(profile) => ObjectivePolicy::all().with_back_to_back_preservation(profile),
+        None => ObjectivePolicy::all(),
+    };
     ProblemCompiler::compile_scenario_pc(
         &PcScenarioQuery::new(
             PcScenarioBoard::standard_10(height, base),
@@ -138,7 +142,7 @@ fn fixed_problem(
         .with_allow_hold(false)
         .with_rule(rule(rule_id))
         .with_count_policy(PcCountPolicy::CountAll)
-        .with_objective(ObjectivePolicy::all().with_back_to_back_preservation(spin))
+        .with_objective(objective)
         .with_execution_policy(execution_policy()),
     )
     .expect("fixed execution-pruning problem")
@@ -266,9 +270,81 @@ fn scoring_graph(
             0,
             &mut BuildUpWorkspace::default(),
             BuildCompletion::ExactBoardAfterLineClears(final_board),
+            &ExecutionControl::default(),
         )
         .expect("complete scoring language")
     })
+}
+
+#[test]
+fn scoring_pose_dependencies_match_concrete_bfs_slots_order_and_spin_evidence() {
+    use PieceKind::{I, O, T};
+
+    let _guard = product_test_guard();
+    let mut saw_dead_prefix = false;
+    let mut saw_kick = false;
+    let mut saw_pc = false;
+    let mut saw_rejection = false;
+    let mut saw_alternate_rotations = false;
+    for rule_id in RULES {
+        for spin in std::iter::once(None).chain(SPIN_PROFILES.map(Some)) {
+            for (height, base, placements) in [
+                // An I roof is grounded on x=3 even before O is placed.
+                // That prefix traps the O outside, but retains its BFS slot.
+                (3, 0x2008, [(O, 0xc03), (I, 15 << 20)]),
+                // Both O orders complete the PC with distinct lock poses.
+                (2, 0xfc3f0, [(O, 0xc03), (O, 0x300c)]),
+                // O spans a row that must first be deleted by I.
+                (3, 0xfc004, [(O, 3 | (3 << 20)), (I, 15 << 10)]),
+                // T mini pocket with a second lock on either side of the clear.
+                (3, 0x27f8, [(T, 0x807), (I, 0xf0 << 10)]),
+            ] {
+                let pieces = placements.iter().map(|(piece, _)| *piece).collect();
+                let problem = fixed_problem(height, base, pieces, rule_id, spin);
+                let occupied = placements
+                    .iter()
+                    .fold(base, |cells, (_, mask)| cells | mask);
+                let final_board = place_and_clear(10, height as u8, occupied).0;
+                // Keep semantic pruning identical. Toggle only the producer,
+                // then compare the entire ordered graph including empty slots,
+                // edge offsets, predecessor poses, first-success kicks and PC.
+                let run = || scoring_graph(&problem, base, &placements, final_board, true);
+                let concrete = super::super::with_pc_placement_dependency_reference(run);
+                let actual = run();
+                assert_eq!(actual, concrete, "{rule_id:?} {spin:?} {placements:?}");
+                let Some(graph) = actual else {
+                    // A kick-only pocket has no physical witness under NoKick.
+                    // With a policy, the complete rejection still owns a root.
+                    assert!(
+                        spin.is_none() && placements[0].0 == T,
+                        "{rule_id:?} {placements:?}"
+                    );
+                    continue;
+                };
+                let edges = graph.all_edges();
+                saw_dead_prefix |= (1..graph.node_count()).any(|index| {
+                    let node = graph.node(index as u32).unwrap();
+                    !node.accepting() && node.edge_count() == 0
+                });
+                saw_kick |= edges.iter().any(|edge| {
+                    let lock = edge.lock_evidence();
+                    edge.piece() == T
+                        && edge.blocked_t_corners() == 3
+                        && lock.last_action_was_rotation()
+                        && lock.used_kick()
+                        && lock.first_success_confirmed()
+                });
+                saw_pc |= edges.iter().any(|edge| edge.perfect_clear());
+                saw_rejection |= spin.is_some() && edges.is_empty();
+                saw_alternate_rotations |= edges.windows(2).any(|pair| {
+                    pair[0].to() == pair[1].to()
+                        && pair[0].operation_index() == pair[1].operation_index()
+                        && pair[0].rotation() != pair[1].rotation()
+                });
+            }
+        }
+    }
+    assert!(saw_dead_prefix && saw_kick && saw_pc && saw_rejection && saw_alternate_rotations);
 }
 
 #[test]
@@ -392,6 +468,7 @@ fn synthetic_finesse_graph(accepting: &[bool]) -> BuildOrderGraph {
         .iter()
         .enumerate()
         .map(|(index, _)| BuildEdge {
+            rotation_mask: 1,
             to: index as u32 + 1,
             operation_index: 0,
             piece: PieceKind::O,
@@ -546,6 +623,7 @@ fn semantic_pruning_compacts_multiple_source_nodes_with_original_edge_orders() {
             .unwrap() as u8
     };
     let edge = |to, mask, x| BuildEdge {
+        rotation_mask: 1,
         to,
         operation_index: operation(mask),
         piece: PieceKind::O,

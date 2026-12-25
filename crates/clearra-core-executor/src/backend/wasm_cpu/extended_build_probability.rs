@@ -1415,6 +1415,7 @@ impl ExtendedBuildProbabilitySession {
             )
         } else if self.purpose == ExtendedFamilyPurpose::Pc || self.build_constraints_materialized()
         {
+            let count_rotations = self.count_pc_build_paths();
             build_extended_order_graph_with_constraints(
                 &self.problem,
                 &self.catalog,
@@ -1422,6 +1423,7 @@ impl ExtendedBuildProbabilitySession {
                 &mut self.build_order_workspace,
                 node_limit,
                 spin_candidate,
+                count_rotations,
                 control,
             )
         } else {
@@ -2918,6 +2920,7 @@ impl ExtendedBuildProbabilitySession {
                     &mut self.build_order_workspace,
                     0,
                     None,
+                    false,
                     control,
                 )? {
                     ExtendedBuildOrderResult::Complete { graph, .. } if graph.is_live() => graph,
@@ -3096,6 +3099,7 @@ impl ExtendedBuildProbabilitySession {
                         control,
                     )
                 } else {
+                    let count_rotations = self.count_pc_build_paths();
                     build_extended_order_graph_with_constraints(
                         &self.problem,
                         &self.catalog,
@@ -3103,6 +3107,7 @@ impl ExtendedBuildProbabilitySession {
                         &mut self.build_order_workspace,
                         usize::MAX,
                         spin_candidate,
+                        count_rotations,
                         control,
                     )
                 }?;
@@ -5938,6 +5943,12 @@ mod tests {
                 assert_eq!(result.coverage_pattern_words(), &[1]);
                 assert_eq!(result.bool_field("count_complete"), Some(true));
                 assert_eq!(result.bool_field("build_variant_count_exact"), Some(true));
+                if height == 24 {
+                    // Each four-row block has a single vertical I hole.
+                    // Only the top block can be entered, with either
+                    // vertical rotation. The queue has no hold branches.
+                    assert_eq!(result.usize_field("build_variant_count"), Some(1 << pieces));
+                }
                 assert_eq!(
                     result.bool_field("representative_physical_replay_validated"),
                     Some(true)

@@ -384,6 +384,50 @@ impl PieceOrderLanguageCache {
         Some(future)
     }
 
+    /// Collapse only the currently surviving pose labels. Equal piece
+    /// kinds on different operations can lead to distinct suffix classes.
+    pub(super) fn canonicalize_poses(
+        &mut self,
+        poses: &super::buildup::pose_dependencies::PoseDependencies,
+        pieces: &[clearra_core_domain::piece::piece_kind::PieceKind],
+        queue: &[u16],
+        ids: &[u32],
+    ) -> Result<u32, WasmExactSearchError> {
+        self.prepare_graph_classes(poses.len())?;
+        for (node, &subset) in queue.iter().enumerate().rev() {
+            if !poses.live(node) {
+                continue;
+            }
+            self.edge_scratch.clear();
+            let mut bits = poses.live_poses(node);
+            self.edge_scratch.try_reserve(pieces.len()).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_piece_language_edge_scratch_unavailable")
+            })?;
+            while bits != 0 {
+                let op = bits.trailing_zeros() as usize / 4;
+                bits &= !(15 << (4 * op));
+                let child = ids[usize::from(subset) | (1 << op)] as usize;
+                self.edge_scratch.push(
+                    CanonicalPieceEdge::new(self.graph_classes[child], piece_code(pieces[op]))
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "wasm_piece_language_child_index_overflow",
+                        ))?,
+                );
+            }
+            self.edge_scratch.sort_unstable();
+            self.edge_scratch.dedup();
+            let depth = self.remaining_depth(poses.accepting(node))?;
+            self.graph_classes[node] = self.intern_node(poses.accepting(node), depth)?;
+        }
+        self.graph_classes
+            .first()
+            .copied()
+            .filter(|&x| x != EMPTY_REFERENCE)
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_piece_language_root_not_live",
+            ))
+    }
+
     pub fn canonicalize(&mut self, graph: &BuildOrderGraph) -> Result<u32, WasmExactSearchError> {
         self.prepare_graph_classes(graph.nodes.len())?;
 

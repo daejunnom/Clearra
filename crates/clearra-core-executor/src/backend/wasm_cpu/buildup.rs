@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod compact_snapshot;
+mod evidence_product;
 #[cfg(test)]
 mod execution_pruning_tests;
 pub mod generic_board64_search;
 #[cfg(feature = "placement-dependency-pc")]
 mod placement_dependency;
+pub(super) mod pose_dependencies;
 #[cfg(all(test, feature = "placement-dependency-pc"))]
 mod product_membership_tests;
 #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
@@ -233,6 +235,7 @@ pub fn geometric_edge_reuse_experiment_totals() -> GeometricEdgeReuseMetrics {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct BuildEdge {
+    pub(super) rotation_mask: u8,
     pub to: u32,
     operation_index: u8,
     pub piece: PieceKind,
@@ -2160,7 +2163,6 @@ impl BuildUpWorkspace {
                         "wasm_build_order_reachable_storage_unavailable",
                     )
                 })?;
-            self.graph_reachable_generations.resize(state_count, 0);
             self.graph_subset_node_ids
                 .try_reserve_exact(state_count - self.graph_subset_node_ids.len())
                 .map_err(|_| {
@@ -2168,6 +2170,7 @@ impl BuildUpWorkspace {
                         "wasm_build_order_subset_index_storage_unavailable",
                     )
                 })?;
+            self.graph_reachable_generations.resize(state_count, 0);
             self.graph_subset_node_ids.resize(state_count, 0);
         }
         self.graph_generation = self.graph_generation.wrapping_add(1);
@@ -4128,6 +4131,29 @@ fn certified_language_result(coverage: Option<StandardBagCoverageResult>) -> Can
     }
 }
 
+fn use_pose_product(_workspace: &BuildUpWorkspace) -> bool {
+    #[cfg(any(test, all(feature = "local-search-ab", feature = "parallel")))]
+    if _workspace.operation_mask_experiment_active() {
+        return false;
+    }
+    // Keep the old concrete traversal as an independent differential oracle.
+    #[cfg(any(test, feature = "local-search-ab"))]
+    if super::pc_placement_dependency_reference_requested()
+        || !semantic_pruning_enabled()
+        || super::structural_order::enabled()
+        || super::structural_order::conditional_order_enabled()
+        || super::structural_order::translation_intervals_enabled()
+        || super::structural_order::movement_clear_certificates_enabled()
+        || super::structural_order::first_kick_intervals_enabled()
+        || super::structural_order::ordered_kick_intervals_enabled()
+        || super::structural_order::ordered_kick_guard_reuse_enabled()
+        || super::placement_dependency::enabled()
+    {
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_candidate_with_projection(
     problem: &SearchProblem,
@@ -4294,6 +4320,27 @@ fn verify_candidate_with_projection(
     let chance_b2b_policy = super::pc_chance_constraints::filters_pc_chance_constraints(problem)
         .then(|| finesse_b2b_policy(problem))
         .flatten();
+    if use_pose_product(workspace) {
+        return evidence_product::verify(
+            problem,
+            catalog,
+            candidate,
+            target,
+            projection,
+            workspace,
+            evaluator,
+            completion,
+            feasibility,
+            retain_trace,
+            finesse_requested,
+            finesse_spin_coverage_requested,
+            chance_b2b_policy,
+            graph_span,
+            finesse_geometry_span,
+            profile_scale,
+            control,
+        );
+    }
     let mut graph = BuildOrderGraph::build_with_edge_policy(
         problem,
         catalog,
@@ -5427,6 +5474,7 @@ fn witness_transition(
             continue;
         }
         let edge = BuildEdge {
+            rotation_mask: 1 << realization.rotation.quarter_turns(),
             to: child as u32,
             operation_index: operation_index as u8,
             piece: row.piece,
@@ -5591,6 +5639,7 @@ impl BuildOrderGraph {
         cleared_lines: u8,
     ) -> BuildEdge {
         BuildEdge {
+            rotation_mask: 1 << (rotation as u8),
             to,
             operation_index,
             piece,
@@ -5611,7 +5660,7 @@ impl BuildOrderGraph {
         self.nodes[self.root as usize].live
     }
 
-    // Graph construction keeps admission, projection, and reachability policy explicit.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn build(
         problem: &SearchProblem,
@@ -7148,7 +7197,6 @@ pub(super) fn finesse_b2b_policy(problem: &SearchProblem) -> Option<BackToBackEd
         .then(|| BackToBackEdgePolicy::new(constraints.spin_profile()))
 }
 
-#[cfg(any(test, feature = "local-search-ab"))]
 fn b2b_build_edge_allows(
     catalog: &GeometryCatalog,
     reachability: &mut ReachabilityWorkspace,
@@ -7160,43 +7208,9 @@ fn b2b_build_edge_allows(
     match policy.before_spin_evidence(edge.piece, edge.cleared_lines, perfect_clear) {
         BeforeSpinEvidenceDecision::Preserves => true,
         BeforeSpinEvidenceDecision::Rejects => false,
-        BeforeSpinEvidenceDecision::RequiresSpinEvidence => {
-            let lock_evidence = reachability.scoring_lock_evidence(
-                catalog,
-                board,
-                edge.piece,
-                edge.rotation,
-                edge.x,
-                edge.y,
-            );
-            let (blocked_t_corners, blocked_t_front_corners) = if edge.piece == PieceKind::T {
-                t_corner_evidence(
-                    catalog.width(),
-                    catalog.height(),
-                    board,
-                    edge.rotation,
-                    edge.x,
-                    edge.y,
-                )
-            } else {
-                (0, 0)
-            };
-            policy.allows(
-                ScoringExecutionEdge::new(
-                    edge.to,
-                    edge.operation_index,
-                    edge.piece,
-                    edge.rotation,
-                    edge.x,
-                    edge.y,
-                    edge.cleared_lines,
-                    blocked_t_corners,
-                    blocked_t_front_corners,
-                    lock_evidence,
-                )
-                .with_perfect_clear(perfect_clear),
-            )
-        }
+        BeforeSpinEvidenceDecision::RequiresSpinEvidence => policy.allows(
+            evidence_product::scoring_edge(catalog, reachability, board, edge, perfect_clear),
+        ),
     }
 }
 
@@ -7239,6 +7253,7 @@ pub(super) fn exact_scoring_execution_graph(
     identity: StandardBoard64TilingIdentity,
     candidate_id: u64,
     workspace: &mut BuildUpWorkspace,
+    control: &ExecutionControl,
 ) -> Result<Option<ExactScoringExecutionGraph>, WasmExactSearchError> {
     exact_scoring_execution_graph_for_completion(
         problem,
@@ -7247,6 +7262,7 @@ pub(super) fn exact_scoring_execution_graph(
         candidate_id,
         workspace,
         BuildCompletion::ClearToEmpty,
+        control,
     )
 }
 
@@ -7382,6 +7398,7 @@ pub(super) fn exact_scoring_execution_graph_for_completion(
     candidate_id: u64,
     workspace: &mut BuildUpWorkspace,
     completion: BuildCompletion,
+    control: &ExecutionControl,
 ) -> Result<Option<ExactScoringExecutionGraph>, WasmExactSearchError> {
     let mut row_ids = Vec::new();
     row_ids
@@ -7417,6 +7434,20 @@ pub(super) fn exact_scoring_execution_graph_for_completion(
         problem.backend_policy().conditioned_reachability_enabled(),
     );
     let mut projection = CandidateProjection::compile(catalog, &candidate, workspace, completion)?;
+    if use_pose_product(workspace) {
+        let result = evidence_product::scoring(
+            problem,
+            catalog,
+            &candidate,
+            candidate_id,
+            &mut projection,
+            workspace,
+            completion,
+            control,
+        );
+        workspace.recycle_projection(projection);
+        return result;
+    }
     let b2b_policy = finesse_b2b_policy(problem);
     let graph = match BuildOrderGraph::build_with_edge_policy(
         problem,
@@ -7741,6 +7772,7 @@ fn instantiated_geometric_edge(
     cleared_lines: u8,
 ) -> BuildEdge {
     BuildEdge {
+        rotation_mask: 1 << realization.rotation.quarter_turns(),
         to: child as u32,
         operation_index: operation_index as u8,
         piece,
@@ -7751,10 +7783,27 @@ fn instantiated_geometric_edge(
     }
 }
 
+trait OrderedPaths {
+    fn accepting(&self, node: usize) -> bool;
+    fn live_edges(&self, node: usize) -> impl Iterator<Item = BuildEdge> + '_;
+}
+
+impl OrderedPaths for BuildOrderGraph {
+    fn accepting(&self, node: usize) -> bool {
+        self.nodes[node].accepting()
+    }
+    fn live_edges(&self, node: usize) -> impl Iterator<Item = BuildEdge> + '_ {
+        self.edges(node)
+            .iter()
+            .copied()
+            .filter(|edge| self.nodes[edge.to as usize].live)
+    }
+}
+
 // Path reconstruction consumes the same explicit supply-policy dimensions as search.
 #[allow(clippy::too_many_arguments)]
 fn first_pattern_path(
-    graph: &BuildOrderGraph,
+    graph: &impl OrderedPaths,
     sequence: &[PieceKind],
     hold_enabled: bool,
     projects_unplaced_lookahead: bool,
@@ -7765,7 +7814,7 @@ fn first_pattern_path(
 ) -> Vec<CorePathStep> {
     #[allow(clippy::too_many_arguments)]
     fn visit(
-        graph: &BuildOrderGraph,
+        graph: &impl OrderedPaths,
         sequence: &[PieceKind],
         hold_enabled: bool,
         projects_unplaced_lookahead: bool,
@@ -7779,16 +7828,11 @@ fn first_pattern_path(
         if !seen.insert(state) {
             return false;
         }
-        let node = &graph.nodes[state.node as usize];
-        if node.accepting() {
+        if graph.accepting(state.node as usize) {
             return accepts_pattern_path(sequence.len(), projects_unplaced_lookahead, state);
         }
-        for edge in graph
-            .edges(state.node as usize)
-            .iter()
-            .filter(|edge| graph.nodes[edge.to as usize].live)
-        {
-            if graph.nodes[edge.to as usize].accepting()
+        for edge in graph.live_edges(state.node as usize) {
+            if graph.accepting(edge.to as usize)
                 && can_release_held_at_terminal(
                     sequence,
                     hold_enabled,
