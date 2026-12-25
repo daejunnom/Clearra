@@ -12,58 +12,66 @@ pub(crate) fn parse_command(
     command: &str,
     command_args: &[String],
 ) -> Result<ParsedCliCommand, CliParseError> {
+    use super::ProductHelpTopic::*;
+    let alias = if command == "pc" {
+        clearra_cli_command::web_command_parser::canonical_pc_alias(command_args).map_err(
+            |error| CliParseError::InvalidValue {
+                option: "pc",
+                value: error.message().to_owned(),
+            },
+        )?
+    } else {
+        None
+    };
+    let command_args = alias.as_deref().map_or(command_args, |argv| &argv[2..]);
+    let first = command_args.first().map(String::as_str);
+    // A single inventory determines both execution and help. In particular,
+    // help can never advertise an unregistered compatibility mapping.
+    let topic = match (command, first) {
+        ("pc", _) => pc_product_help_topic(command_args).map(CliHelpTopic::Product),
+        ("setup", Some("score")) => Some(CliHelpTopic::Product(SetupScore)),
+        ("setup", Some("joint" | "pc" | "build")) => Some(CliHelpTopic::Setup),
+        ("recovery", Some("build")) => Some(CliHelpTopic::Product(RecoveryBuild)),
+        ("recovery", Some("boundary")) => Some(CliHelpTopic::Product(BoundaryRecovery)),
+        ("spin-structure", _) => Some(CliHelpTopic::SpinStructure),
+        ("build", _) => Some(CliHelpTopic::Product(BuildV2)),
+        ("build-probability", _) => Some(CliHelpTopic::Product(BuildProbability)),
+        ("finesse", _) => Some(CliHelpTopic::Product(Finesse)),
+        ("damage", _) => Some(CliHelpTopic::Product(Damage)),
+        ("spin-finder", _) => Some(CliHelpTopic::Product(SpinFinder)),
+        ("ren", _) => Some(CliHelpTopic::Product(Ren)),
+        ("utility", _) => Some(CliHelpTopic::Product(Utility)),
+        ("score" | "chance", _) => Some(CliHelpTopic::Sfinder),
+        _ => None,
+    };
+    if let Some(topic) = topic {
+        return Ok(if super::has_help(command_args) {
+            ParsedCliCommand::Help(topic)
+        } else {
+            ParsedCliCommand::Product(match alias {
+                Some(argv) => argv,
+                None => product_tokens(command, command_args),
+            })
+        });
+    }
     match command {
         "legal-board" => Ok(ParsedCliCommand::LegalBoard(command_args.to_vec())),
         "reachability-pack" => Ok(ParsedCliCommand::ReachabilityPack(command_args.to_vec())),
         "tablebase" => Ok(ParsedCliCommand::Tablebase(command_args.to_vec())),
-        "pc" if pc_product_help_topic(command_args).is_some() && has_help(command_args) => {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                pc_product_help_topic(command_args).expect("recognized PC product help topic"),
-            )))
-        }
-        "pc" if pc_product_help_topic(command_args).is_some()
-            || command_args.first().map(String::as_str) == Some("failed_queue") =>
+        "pc" if first == Some("failed_queue")
+            || (uses_shared_pc_command_boundary(command_args)
+                && !super::has_help(command_args)) =>
         {
             Ok(ParsedCliCommand::Product(product_tokens(
                 command,
                 command_args,
             )))
         }
-        "pc" if uses_shared_pc_command_boundary(command_args) && !has_help(command_args) => Ok(
-            ParsedCliCommand::Product(product_tokens(command, command_args)),
-        ),
         "pc" => parse_pc(command_args),
         "pc-scenario" => parse_pc_scenario(command_args),
         "pc-replay" | "path" => parse_path(command_args),
         "percent" => parse_percent(command_args),
         "failed-queue" | "failed_queue" => parse_failed_queue(command_args),
-        "setup"
-            if command_args.first().map(String::as_str) == Some("score")
-                && has_help(command_args) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                super::ProductHelpTopic::SetupScore,
-            )))
-        }
-        "setup"
-            if command_args.first().is_some_and(|value| {
-                matches!(value.as_str(), "joint" | "build" | "pc" | "score")
-            }) && has_help(command_args) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                product_help_topic(command),
-            )))
-        }
-        "setup"
-            if command_args.first().is_some_and(|value| {
-                matches!(value.as_str(), "joint" | "build" | "pc" | "score")
-            }) =>
-        {
-            Ok(ParsedCliCommand::Product(product_tokens(
-                command,
-                command_args,
-            )))
-        }
         "setup-finder" | "setup" => parse_setup(command_args),
         "build-coverage" | "cover" => parse_cover(command_args),
         "rules" => parse_rules(command_args),
@@ -71,58 +79,6 @@ pub(crate) fn parse_command(
         "convert" => parse_convert(command_args),
         "continue" => parse_continue(command_args),
         "verify" => parse_verify(command_args),
-        "spin-structure" if has_help(command_args) => {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::SpinStructure))
-        }
-        "recovery"
-            if command_args.first().map(String::as_str) == Some("build")
-                && has_help(command_args) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                super::ProductHelpTopic::RecoveryBuild,
-            )))
-        }
-        "recovery" if command_args.first().map(String::as_str) == Some("build") => Ok(
-            ParsedCliCommand::Product(product_tokens(command, command_args)),
-        ),
-        "recovery"
-            if command_args.first().map(String::as_str) == Some("boundary")
-                && has_help(command_args) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                super::ProductHelpTopic::BoundaryRecovery,
-            )))
-        }
-        "recovery" if command_args.first().map(String::as_str) == Some("boundary") => Ok(
-            ParsedCliCommand::Product(product_tokens(command, command_args)),
-        ),
-        "build" | "build-probability" | "finesse" | "damage" | "spin-finder" | "ren"
-        | "spin-structure" | "chance" | "minimals" | "score" | "special-minimals"
-        | "special_minimals" | "special-cover" | "special_cover" | "score-minimals"
-        | "score_minimals" | "saves" | "best-save" | "best_save" | "score-finder"
-        | "score_finder" | "spin-cover" | "spincover" | "setup-cover" | "setupcover"
-        | "congruent" | "congruent-cover" | "congruent_cover" | "cover-percent"
-        | "cover_percent" | "pc-setup" | "pcsetup" | "best-setup" | "bestsetup" | "dpc-finder"
-        | "dpcfinder" | "parity" | "to-gray" | "togray" | "to-fumen" | "tofumen" | "render"
-        | "utility"
-            if has_help(command_args) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
-                product_help_topic(command),
-            )))
-        }
-        "build" | "build-probability" | "finesse" | "damage" | "spin-finder" | "ren"
-        | "spin-structure" | "chance" | "minimals" | "score" | "special-minimals"
-        | "special_minimals" | "special-cover" | "special_cover" | "score-minimals"
-        | "score_minimals" | "saves" | "best-save" | "best_save" | "score-finder"
-        | "score_finder" | "spin-cover" | "spincover" | "setup-cover" | "setupcover"
-        | "congruent" | "congruent-cover" | "congruent_cover" | "cover-percent"
-        | "cover_percent" | "pc-setup" | "pcsetup" | "best-setup" | "bestsetup" | "dpc-finder"
-        | "dpcfinder" | "parity" | "to-gray" | "togray" | "to-fumen" | "tofumen" | "render"
-        | "utility" => Ok(ParsedCliCommand::Product(product_tokens(
-            command,
-            command_args,
-        ))),
         "sfinder"
             if command_args
                 .first()
@@ -163,12 +119,6 @@ fn pc_product_help_topic(command_args: &[String]) -> Option<super::ProductHelpTo
     }
 }
 
-fn has_help(command_args: &[String]) -> bool {
-    command_args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-}
-
 // These options belong to the canonical Web/Desktop PC grammar and are not
 // part of the v0.7.4 native compatibility grammar. Preserve that legacy parser
 // for legacy-only invocations while sending complete GUI/native argv envelopes
@@ -180,20 +130,6 @@ fn uses_shared_pc_command_boundary(command_args: &[String]) -> bool {
             "--count" | "--patterns" | "--pattern" | "--board-mask" | "--height" | "--pieces"
         )
     })
-}
-
-fn product_help_topic(command: &str) -> super::ProductHelpTopic {
-    use super::ProductHelpTopic;
-
-    match command {
-        "build" => ProductHelpTopic::BuildV2,
-        "build-probability" => ProductHelpTopic::BuildProbability,
-        "finesse" => ProductHelpTopic::Finesse,
-        "damage" => ProductHelpTopic::Damage,
-        "spin-finder" => ProductHelpTopic::SpinFinder,
-        "ren" => ProductHelpTopic::Ren,
-        _ => ProductHelpTopic::MappedCompatibility,
-    }
 }
 
 fn product_tokens(command: &str, command_args: &[String]) -> Vec<String> {

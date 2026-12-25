@@ -15,8 +15,6 @@ pub mod fixture;
 mod input;
 mod legal_board_assets;
 pub mod output;
-mod rules;
-mod scoring;
 mod tablebase_download;
 mod tie_snapshot;
 mod typed_document_utility_cli;

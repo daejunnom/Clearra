@@ -803,3 +803,36 @@ fn cli_product_profiles_are_request_local_and_fail_closed() {
         );
     }
 }
+
+#[test]
+fn direct_pc_spellings_compile_to_the_same_native_and_web_requests() {
+    for (canonical, alias) in [
+        ("pc score", "pc --score"),
+        ("pc score --lines 2 --queue IIOOO --hold", "pc -q IIOOO --fixed -l 2 --score --hold"),
+        ("pc score --lines 2 --patterns [TIOSZ]! --score-profile guideline", "pc --score-profile guideline --lines 2 --patterns [TIOSZ]!"),
+        ("pc score --board-mask 0x3f --height 1 --pieces 1 --lines 1 --queue I --hold empty --spin-profile all-spin --initial-b2b 3 --workers 1", "pc --height 1 --board-mask 0x3f --pieces 1 --lines 1 --queue I --hold empty --count unique --spin-profile all-spin --initial-b2b 3 --score --cpu-threads 1"),
+        ("pc tiling --lines 2 --queue IIOOO --no-hold","pc --lines 2 --queue IIOOO --no-hold --tiling-only"),
+        ("pc tiling --lines 2", "pc --objective tiling --lines 2"),
+        ("pc minimals --lines 2 --patterns P7", "pc --lines 2 --objective min-cover --patterns P7"),
+        ("pc minimals --lines 2 --queue IIOOO", "pc --lines 2 --queue IIOOO --fixed --objective minimum-cover"),
+    ] {
+        let parse = |source: &str| {
+            CliParser::parse(std::iter::once("clearra").chain(source.split_whitespace()))
+                .expect(source).into_command()
+        };
+        let assemble = |source| {
+            let command = parse(source);
+            assert!(matches!(command, ParsedCliCommand::Product(_)), "{source}");
+            CliAppRequestAssembler::assemble(command, RenderFormat::Json).unwrap().request()
+        };
+        let native = assemble(canonical);
+        assert_eq!(native, assemble(alias), "{alias}");
+        for source in [canonical, alias] {
+            let mut parsed = clearra_cli_command::CliCommandParser::parse(source).expect(source);
+            if crate::assemble::execution_policy_assembler::skip_candidate_digest() {
+                parsed = parsed.without_candidate_digest();
+            }
+            assert_eq!(parsed.to_app_request().unwrap(), native, "{source}");
+        }
+    }
+}

@@ -237,7 +237,7 @@ impl AppRenderModel {
     }
 
     /// Removes producer-owned score execution material only for a validated
-    /// typed score response. Generic `pc --score` responses do not call this
+    /// typed score response. Explicit search-objective score matrices skip this
     /// boundary and retain their established result surface.
     pub(crate) fn without_pc_score_transient_evidence(self) -> Self {
         match self {

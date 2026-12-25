@@ -192,6 +192,8 @@ fn build_v2_render_cases() -> Vec<(String, &'static str, &'static str, &'static 
 #[test]
 fn every_build_v2_app_response_renders_its_closed_public_cli_payload() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    #[cfg(feature = "wasm-cpu-runtime")]
+    crate::execution_resource_test_support::register_build_test_host();
     let app = AppContext::new(
         AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
     );
@@ -251,6 +253,8 @@ fn every_build_v2_app_response_renders_its_closed_public_cli_payload() {
 #[test]
 fn native_build_v2_text_output_exposes_only_the_public_product_summary() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    #[cfg(feature = "wasm-cpu-runtime")]
+    crate::execution_resource_test_support::register_build_test_host();
     let source = "clearra build cover --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --objective min-cover --workers 2";
     let invocation = CliParser::parse(source.split_whitespace()).expect("native Build v2 CLI");
     let request = CliAppRequestAssembler::assemble(invocation.into_command(), RenderFormat::Text)
@@ -1495,22 +1499,50 @@ fn finesse_renderer_preserves_the_typed_representative_witness() {
     );
 }
 
-#[test]
-fn fixed_queue_finesse_score_cli_json_preserves_the_typed_public_contract() {
-    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+fn fixed_queue_finesse_response(workers: u16) -> AppResponse {
     let request = CliCommandParser::parse_with_worker_limit(
-        "clearra finesse score --initial-mask 0 --height 4 \
+        &format!(
+            "clearra finesse score --initial-mask 0 --height 4 \
          --placements O:spawn:4:0 --queue O --no-hold --pattern-knowledge both \
-         --rule srs-plus --workers 2",
+         --rule srs-plus --workers {workers}"
+        ),
         4,
     )
     .expect("finesse score CLI command")
     .to_app_request()
     .expect("typed score request");
-    let response = AppContext::new(
-        AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
-    )
-    .run(request);
+    assert_eq!(request.resource_budget().workers(), workers);
+    AppContext::new(AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()))
+        .run(request)
+}
+
+#[cfg(feature = "wasm-cpu-runtime")]
+#[test]
+fn native_finesse_score_rejects_an_explicit_parallel_request_without_downgrading() {
+    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    crate::execution_resource_test_support::register_build_test_host();
+    let response = fixed_queue_finesse_response(2);
+    assert_eq!(response.status(), AppStatus::Unsupported);
+    let output = AppResponseRenderer::render_with_solution_data(
+        response,
+        RenderFormat::Json,
+        CliErrorCode::ProductRuntimeUnsupported,
+        true,
+    );
+    assert_eq!(output.exit_code(), crate::exit::ExitCode::Unsupported);
+    assert!(output.stdout().is_empty());
+    assert!(output
+        .stderr()
+        .contains(CliErrorCode::ProductRuntimeUnsupported.as_str()));
+    assert!(output
+        .stderr()
+        .contains("native_build_probability_finesse_score_not_supported"));
+}
+
+#[test]
+fn fixed_queue_finesse_score_cli_json_preserves_the_typed_public_contract() {
+    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    let response = fixed_queue_finesse_response(1);
     assert_eq!(response.status(), AppStatus::Success);
 
     let rendered = AppResponseRenderer::render_with_solution_data(

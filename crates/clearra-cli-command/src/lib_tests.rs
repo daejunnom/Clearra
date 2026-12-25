@@ -238,7 +238,7 @@ fn pc_minimals_canonical_and_internal_alias_bind_one_typed_v2_contract() {
     .expect("generic advanced minimum-cover")
     .to_app_request()
     .expect("generic PC AppRequest");
-    assert_eq!(generic.product_capability_contract(), None);
+    assert_eq!(generic, canonical);
 }
 
 #[test]
@@ -567,11 +567,12 @@ fn bare_cli_pc_preserves_shared_surface_defaults_through_app_projection() {
         command.query().objective().kind(),
         clearra_core_domain::objective::objective_kind::ObjectiveKind::Unique
     );
+    let policy = command.query().execution_policy();
+    assert_eq!(policy.requested_backend(), parsed.backend());
     assert_eq!(
-        command.query().execution_policy().backend().as_str(),
-        "auto"
+        policy.allow_backend_fallback(),
+        parsed.allow_backend_fallback()
     );
-    assert!(command.query().execution_policy().allow_backend_fallback());
 }
 
 #[test]
@@ -2898,7 +2899,7 @@ fn pc_save_ingress_fails_closed_without_fixed_bag_boundary_authority() {
 }
 
 #[test]
-fn canonical_pc_tiling_binds_the_closed_projection_but_generic_tiling_does_not() {
+fn pc_tiling_spellings_share_the_closed_projection() {
     let canonical = CliCommandParser::parse(
         "clearra pc tiling --lines 2 --queue IIOOO --no-hold --backend cpu --workers 2 --max-patterns 23 --max-memory-mib 64",
     )
@@ -2931,11 +2932,17 @@ fn canonical_pc_tiling_binds_the_closed_projection_but_generic_tiling_does_not()
             .expect(source)
             .to_app_request()
             .expect(source);
-        assert_eq!(generic.product_capability_contract(), None, "{source}");
-        let AppCommand::Pc(command) = generic.command() else {
-            panic!("expected generic PC command for {source}");
-        };
-        assert_eq!(command.result_projection(), PcResultProjection::Standard);
+        assert_eq!(
+            generic.product_capability_contract(),
+            Some(ProductCapabilityContract::PcTiling),
+            "{source}"
+        );
+        let expected =
+            CliCommandParser::parse("clearra pc tiling --lines 2 --queue IIOOO --no-hold")
+                .unwrap()
+                .to_app_request()
+                .unwrap();
+        assert_eq!(generic, expected);
     }
 }
 
@@ -3062,45 +3069,52 @@ fn pc_chance_accepts_b2b_profiles_without_changing_source_or_result_semantics() 
             SpinProfileSelection::AllSpinPlus,
             SpinProfileSelection::AllMiniPlus,
         ] {
-            for scenario in [false, true] {
-                let field = if scenario {
-                    " --board-mask 0x3f0 --height 1 --pieces 1"
-                } else {
-                    ""
-                };
-                let lines = if scenario { 1 } else { 2 };
+            for (lines, field, source_window) in [
+                (2, "", 6),
+                (6, "", source_len),
+                (1, " --board-mask 0x3f0 --height 1 --pieces 1 --hold T", 1),
+            ] {
                 let command = format!(
                     "clearra pc chance --lines {lines} --patterns {source}{field} \
-                     --hold T --rule srs-plus --preserve-b2b --spin-profile {} \
+                     --rule srs-plus --preserve-b2b --spin-profile {} \
                      --auto-workers 8 --use-all-cpu-threads",
                     profile.as_str()
                 );
-                let request = CliCommandParser::parse(&command)
-                    .expect(&command)
-                    .to_app_request()
-                    .expect(&command);
+                let parsed =
+                    CliCommandParser::parse_with_worker_limit(&command, 8).expect(&command);
+                assert_eq!(parsed.patterns(), Some(source));
+                let request = parsed.to_app_request().expect(&command);
                 assert_eq!(
                     request.product_capability_contract(),
                     Some(ProductCapabilityContract::PcChance)
                 );
-                let (objective, queue_len, projection) = match request.command() {
-                    AppCommand::Pc(command) => (
+                let (objective, queue, window, projection) = match request.command() {
+                    AppCommand::Pc(command) if field.is_empty() => (
                         command.query().objective(),
-                        command.query().queue().len(),
+                        command.query().queue(),
+                        command.query().supply_window_size(),
                         command.result_projection(),
                     ),
-                    AppCommand::Scenario(command) => (
-                        command.query().objective(),
-                        command.query().remaining_queue().len(),
-                        command.result_projection(),
-                    ),
+                    AppCommand::Scenario(command) if !field.is_empty() => {
+                        assert_eq!(command.query().hold_state().piece(), Some(PieceKind::T));
+                        (
+                            command.query().objective(),
+                            command.query().remaining_queue(),
+                            command.query().supply_window_size(),
+                            command.result_projection(),
+                        )
+                    }
                     other => panic!("wrong Chance command: {other:?}"),
                 };
                 assert_eq!(
                     objective,
                     ObjectivePolicy::unique().with_back_to_back_preservation(profile)
                 );
-                assert_eq!(queue_len, source_len);
+                assert!(matches!(
+                    queue,
+                    clearra_pc_graph::request::PcQueueInput::Standard7Bag
+                ));
+                assert_eq!(window, Some(SupplyWindowSize::new(source_window)));
                 assert_eq!(
                     projection,
                     PcResultProjection::ChanceProbabilityV2(
@@ -3298,7 +3312,7 @@ fn canonical_pc_score_minimals_binds_the_score_only_exact_portfolio_contract() {
 }
 
 #[test]
-fn generic_score_flags_and_neighboring_compatibility_commands_do_not_inherit_pc_score() {
+fn explicit_objective_score_matrices_and_compatibility_commands_remain_distinct() {
     for source in [
         "clearra pc --lines 2 --patterns [TIOSZ]! --objective all --score",
         "clearra sfinder score-minimals v115@vhAAgH P7P3 4",
@@ -4664,18 +4678,13 @@ fn pc_contract_command(selections: &[SearchContractSelection<'_>]) -> String {
         ],
         _ => vec!["clearra".to_owned(), "pc".to_owned()],
     };
-    let scenario_height = selection_value(selections, "lines")
-        .filter(|lines| *lines == "1")
-        .or_else(|| {
-            selection_value(selections, "hold")
-                .filter(|hold| matches!(*hold, "empty" | "I"))
-                .map(|_| "4")
-        });
-    if let Some(height) = scenario_height {
-        let (board_mask, pieces) = if height == "1" {
-            ("0x387", "1")
-        } else {
-            ("0", "10")
+    let height = selection_value(selections, "lines").unwrap_or("4");
+    if height == "1" || matches!(selection_value(selections, "hold"), Some("empty" | "I")) {
+        let (board_mask, pieces) = match height {
+            "1" => ("0x387", "1"),
+            "4" => ("0", "10"),
+            "6" => ("0", "15"),
+            _ => panic!("unsupported PC fixture height {height}"),
         };
         tokens.extend([
             "--board-mask".to_owned(),
@@ -5112,8 +5121,6 @@ fn pc_contract_case_is_valid(selections: &[SearchContractSelection<'_>]) -> bool
         if selection_enabled(selections, "preserve-b2b")
             || selection_enabled(selections, "solution-probabilities")
             || selection_value(selections, "backend").is_some()
-            || selection_value(selections, "workers").is_some()
-            || selection_value(selections, "tablebase").is_some()
             || selection_value(selections, "dependency-dag").is_some()
             || selection_value(selections, "gpu-device").is_some()
             || matches!(
@@ -5760,7 +5767,7 @@ fn pc_allspin_forms_accept_each_explicit_clearra_spin_profile() {
 #[test]
 fn pc_allspin_exact_and_pattern_forms_preserve_a_nonempty_initial_field() {
     let exact = CliCommandParser::parse(
-        "clearra pc allspin-sol --lines 2 --board-mask 1 --height 2 --pieces 5 --queue IOTSZ --spin-profile all-spin-plus --no-hold",
+        "clearra pc allspin-sol --lines 2 --board-mask 0xf --height 2 --pieces 4 --queue IOTSZ --spin-profile all-spin-plus --no-hold",
     )
     .expect("exact initial-field All-Spin")
     .to_app_request()
@@ -5772,15 +5779,15 @@ fn pc_allspin_exact_and_pattern_forms_preserve_a_nonempty_initial_field() {
         exact.result_projection(),
         PcResultProjection::AllSpinSolution(SpinProfileSelection::AllSpinPlus)
     );
-    assert_eq!(exact.query().initial_board().occupied_mask(), 1);
+    assert_eq!(exact.query().initial_board().occupied_mask(), 0xf);
     assert_eq!(exact.query().initial_board().visible_height(), 2);
-    assert_eq!(exact.query().piece_window().max_pieces(), 5);
-    assert_eq!(exact.query().exact_pieces(), Some(5));
+    assert_eq!(exact.query().piece_window().max_pieces(), 4);
+    assert_eq!(exact.query().exact_pieces(), Some(4));
     assert!(!exact.query().allow_hold());
     assert_eq!(exact.query().completion_goal().as_str(), "clear-to-empty");
 
     let chance = CliCommandParser::parse(
-        "clearra pc allspin-pres-chance --board-mask 1 --height 1 --pieces 1 --patterns [TI]! --spin-profile all-mini-plus",
+        "clearra pc allspin-pres-chance --board-mask 0x3f0 --height 1 --pieces 1 --patterns [TI]! --spin-profile all-mini-plus",
     )
     .expect("pattern initial-field All-Spin")
     .to_app_request()
@@ -5792,7 +5799,7 @@ fn pc_allspin_exact_and_pattern_forms_preserve_a_nonempty_initial_field() {
         chance.result_projection(),
         PcResultProjection::AllSpinPreservationChance(SpinProfileSelection::AllMiniPlus)
     );
-    assert_eq!(chance.query().initial_board().occupied_mask(), 1);
+    assert_eq!(chance.query().initial_board().occupied_mask(), 0x3f0);
     assert_eq!(chance.query().initial_board().visible_height(), 1);
     assert_eq!(chance.query().piece_window().max_pieces(), 1);
     assert_eq!(chance.query().completion_goal().as_str(), "clear-to-empty");
@@ -5956,14 +5963,14 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
         .is_ok());
     assert!(CliCommandRequest::pc(2, RequestedSearchBackend::Cpu)
         .with_queue("IOTSZ")
-        .with_scenario(WebPcScenarioInput::new(1, 2, 5))
+        .with_scenario(WebPcScenarioInput::new(0xf, 2, 4))
         .with_objective(b2b())
         .with_pc_allspin_product_capability(ProductCapabilityContract::PcAllSpinSolution, profile,)
         .to_app_request()
         .is_ok());
     assert!(CliCommandRequest::pc(1, RequestedSearchBackend::Cpu)
         .with_patterns("[TI]!")
-        .with_scenario(WebPcScenarioInput::new(1, 1, 1).with_allow_hold(false))
+        .with_scenario(WebPcScenarioInput::new(0x3f0, 1, 1).with_allow_hold(false))
         .with_hold_enabled(false)
         .with_objective(b2b())
         .with_pc_allspin_product_capability(
@@ -6090,6 +6097,14 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             exact_request().with_scenario(WebPcScenarioInput::new(0, 2, 5)),
         ),
         (
+            "unaligned-initial-field",
+            exact_request().with_scenario(WebPcScenarioInput::new(1, 2, 5)),
+        ),
+        (
+            "wrong-piece-window",
+            exact_request().with_scenario(WebPcScenarioInput::new(0xf, 2, 5)),
+        ),
+        (
             "initial-height-domain",
             exact_request().with_scenario(WebPcScenarioInput::new(1, 7, 5)),
         ),
@@ -6097,7 +6112,7 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             "exact-scenario-lines-height-mismatch",
             CliCommandRequest::pc(4, RequestedSearchBackend::Cpu)
                 .with_queue("IOTSZ")
-                .with_scenario(WebPcScenarioInput::new(1, 2, 5))
+                .with_scenario(WebPcScenarioInput::new(0xf, 2, 4))
                 .with_objective(b2b())
                 .with_pc_allspin_product_capability(
                     ProductCapabilityContract::PcAllSpinSolution,
@@ -6108,7 +6123,7 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             "chance-scenario-lines-height-mismatch",
             CliCommandRequest::pc(4, RequestedSearchBackend::Cpu)
                 .with_patterns("[TI]!")
-                .with_scenario(WebPcScenarioInput::new(1, 1, 1).with_allow_hold(false))
+                .with_scenario(WebPcScenarioInput::new(0x3f0, 1, 1).with_allow_hold(false))
                 .with_hold_enabled(false)
                 .with_objective(b2b())
                 .with_pc_allspin_product_capability(
@@ -6120,7 +6135,7 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             "outer-no-hold-inner-hold",
             CliCommandRequest::pc(2, RequestedSearchBackend::Cpu)
                 .with_queue("IOTSZ")
-                .with_scenario(WebPcScenarioInput::new(1, 2, 5))
+                .with_scenario(WebPcScenarioInput::new(0xf, 2, 4))
                 .with_hold_enabled(false)
                 .with_objective(b2b())
                 .with_pc_allspin_product_capability(
@@ -6132,7 +6147,7 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             "outer-hold-inner-no-hold",
             CliCommandRequest::pc(2, RequestedSearchBackend::Cpu)
                 .with_queue("IOTSZ")
-                .with_scenario(WebPcScenarioInput::new(1, 2, 5).with_allow_hold(false))
+                .with_scenario(WebPcScenarioInput::new(0xf, 2, 4).with_allow_hold(false))
                 .with_objective(b2b())
                 .with_pc_allspin_product_capability(
                     ProductCapabilityContract::PcAllSpinSolution,
@@ -6142,24 +6157,24 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
         (
             "occupied-scenario-hold",
             exact_request().with_scenario(
-                WebPcScenarioInput::new(1, 2, 5).with_hold_piece(Some(PieceKind::T)),
+                WebPcScenarioInput::new(0xf, 2, 4).with_hold_piece(Some(PieceKind::T)),
             ),
         ),
         (
             "scenario-source-window",
             exact_request()
-                .with_scenario(WebPcScenarioInput::new(1, 2, 5).with_source_piece_count(5)),
+                .with_scenario(WebPcScenarioInput::new(0xf, 2, 4).with_source_piece_count(5)),
         ),
         (
             "scenario-count-policy",
             exact_request().with_scenario(
-                WebPcScenarioInput::new(1, 2, 5).with_count_policy(PcCountPolicy::CountAll),
+                WebPcScenarioInput::new(0xf, 2, 4).with_count_policy(PcCountPolicy::CountAll),
             ),
         ),
         (
             "scenario-target-identities",
             exact_request().with_scenario(
-                WebPcScenarioInput::new(1, 2, 5)
+                WebPcScenarioInput::new(0xf, 2, 4)
                     .with_allowed_colored_solution_identities([selected_identity]),
             ),
         ),

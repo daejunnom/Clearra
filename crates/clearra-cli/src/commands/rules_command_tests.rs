@@ -157,11 +157,15 @@ fn rules_verify_input_reports_issues_without_failing() {
 
 #[test]
 fn rules_import_rejects_unverified_imported_profiles() {
-    let output = RulesCommand::run(
-        &RulesArgs::new(RulesAction::Import).with_input(Some(incomplete_import_json())),
-        RenderFormat::Text,
-    );
+    let args = RulesArgs::new(RulesAction::Import).with_input(Some(incomplete_import_json()));
+    let brief = RulesCommand::run(&args, RenderFormat::Text);
+    assert_eq!(brief.exit_code(), ExitCode::ValidationFailed);
+    assert!(brief
+        .stderr()
+        .contains(CliErrorCode::RulesInputInvalid.as_str()));
+    assert!(!brief.stderr().contains("missing_transition_count="));
 
+    let output = RulesCommand::run(&args, RenderFormat::TextVerbose);
     assert_eq!(output.exit_code(), ExitCode::ValidationFailed);
     assert!(output
         .stderr()

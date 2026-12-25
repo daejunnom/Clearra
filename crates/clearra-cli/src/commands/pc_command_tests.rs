@@ -1,4 +1,4 @@
-use crate::{error::CliErrorCode, exit::ExitCode};
+use crate::{assemble::PcQueryAssembler, error::CliErrorCode, exit::ExitCode};
 use serde_json::Value;
 
 use super::*;
@@ -12,6 +12,13 @@ fn exact_pc_args(lines: u8, queue: &str) -> PcArgs {
 }
 
 fn pc_json(args: PcArgs) -> Value {
+    // The result reports execution evidence. Input settings belong to the
+    // assembled request and need not be repeated in the output summary.
+    let query = PcQueryAssembler::assemble(&args).expect("fixed PC request");
+    assert_eq!(query.target().lines(), args.lines());
+    assert_eq!(query.queue().mode(), "fixed");
+    assert_eq!(query.queue().len(), args.queue().len());
+    assert!(!query.hold_policy().is_enabled());
     let output = PcCommand::run(args, RenderFormat::Json);
     assert_eq!(output.exit_code(), ExitCode::Success, "{}", output.stderr());
     let result: Value = serde_json::from_str(output.stdout()).expect("PC JSON");
@@ -26,10 +33,7 @@ fn pc_json(args: PcArgs) -> Value {
 fn pc_command_validates_supported_query_and_preserves_exact_fields() {
     let result = pc_json(exact_pc_args(2, "IIOOO"));
     let summary = &result["summary"];
-    assert_eq!(summary["lines"], 2);
     assert_eq!(summary["rule_profile"], "srs-plus");
-    assert_eq!(summary["queue_mode"], "fixed");
-    assert_eq!(summary["hold_enabled"], false);
     assert_eq!(summary["covered_pattern_count"], 1);
     assert_eq!(summary["coverage_probability"].as_f64(), Some(1.0));
     assert_eq!(summary["normalized_unique_solution_count"], 4);
@@ -42,13 +46,13 @@ fn pc_command_renders_json_when_selected() {
     let result = pc_json(exact_pc_args(2, "IIOOO"));
     assert_eq!(result["schema_version"], 2);
     assert!(result["contract"]["pc"]["search"].is_object());
-    assert_eq!(result["summary"]["status"], "searched");
+    assert_eq!(result["contract"]["pc"]["search"]["solution_found"], true);
 }
 
 #[test]
 fn pc_command_routes_non_two_line_targets_to_generic_search() {
     let result = pc_json(exact_pc_args(4, "IIOOOIIOOO"));
-    assert_eq!(result["summary"]["lines"], 4);
+    assert_eq!(result["summary"]["trace_steps"], 10);
     assert_eq!(result["summary"]["solution_found"], true);
     assert_eq!(result["summary"]["covered_pattern_count"], 1);
     assert_eq!(
@@ -70,7 +74,6 @@ fn pc_command_reports_unsupported_target() {
 fn pc_command_routes_disabled_hold_to_generic_search() {
     let result = pc_json(exact_pc_args(2, "IIOOO").with_objective("unique"));
     assert_eq!(result["summary"]["objective"], "unique");
-    assert_eq!(result["summary"]["hold_enabled"], false);
     assert_eq!(result["summary"]["normalized_unique_solution_count"], 4);
 }
 

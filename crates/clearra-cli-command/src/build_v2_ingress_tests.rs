@@ -154,10 +154,12 @@ fn every_canonical_build_v2_path_lowers_to_its_exact_app_request_variant() {
 
 #[test]
 fn build_minimals_pin_is_bound_to_a_candidate_from_the_supplied_document() {
+    // This parser crate does not install the native parallel Build host.
+    // Keep the one-piece execution independent of workspace feature unification.
     let document = colored_target_document();
     let base = format!(
         "clearra build evaluate minimals --solution-format ctk3 \
-         --solution-document {document} --queue I --no-hold"
+         --solution-document {document} --queue I --no-hold --workers 1"
     );
     let ordinary = CliCommandParser::parse(&base)
         .unwrap()
@@ -233,7 +235,7 @@ fn build_minimals_pin_is_bound_to_a_candidate_from_the_supplied_document() {
 fn build_pinned_minimals_replays_the_full_source_with_a_separate_required_document() {
     let document = colored_target_document();
     let base = "clearra build pinned-minimals --base-mask 0 --target-mask 15 \
-                --height 4 --queue I --no-hold";
+                --height 4 --queue I --no-hold --workers 1";
     assert!(CliCommandParser::parse(base).is_err());
     assert!(CliCommandParser::parse(&format!(
         "{base} --required-format ctk3 --required-document {document} --pin-candidate 1"

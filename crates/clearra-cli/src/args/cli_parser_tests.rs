@@ -61,7 +61,7 @@ fn ordinary_help_never_exposes_versioned_contracts_or_internal_identity_terms() 
         CliHelpTopic::Product(ProductHelpTopic::Damage),
         CliHelpTopic::Product(ProductHelpTopic::SpinFinder),
         CliHelpTopic::Product(ProductHelpTopic::Ren),
-        CliHelpTopic::Product(ProductHelpTopic::MappedCompatibility),
+        CliHelpTopic::Product(ProductHelpTopic::Utility),
     ];
     let forbidden_identity_terms = [
         "ctk1",
@@ -453,7 +453,7 @@ fn pc_chance_routes_only_the_grouped_canonical_spelling_to_product_help_and_toke
 }
 
 #[test]
-fn pc_score_routes_only_the_grouped_canonical_spelling_to_product_help_and_tokens() {
+fn pc_score_routes_direct_spellings_to_the_same_help_and_tokens() {
     let help = CliParser::parse(["clearra", "pc", "score", "--help"])
         .expect("canonical pc score help")
         .into_command();
@@ -483,11 +483,19 @@ fn pc_score_routes_only_the_grouped_canonical_spelling_to_product_help_and_token
     ] {
         assert!(output.stdout().contains(worker_option), "{worker_option}");
     }
-    assert!(output.stdout().contains("16 source pieces"));
+    assert!(output
+        .stdout()
+        .contains("65,535-piece queue identity range"));
     assert!(output
         .stdout()
         .contains("one factorized pattern expression"));
-    assert!(output.stdout().contains("P7P7P2"));
+    assert!(output.stdout().contains("pc --score"));
+    assert_eq!(
+        help,
+        CliParser::parse(["clearra", "pc", "--score", "--help"])
+            .unwrap()
+            .into_command()
+    );
     for hidden in [
         "objective",
         "diagnostic",
@@ -767,62 +775,38 @@ fn exact_accelerators_default_on_and_can_be_disabled_independently() {
 }
 
 #[test]
-fn tiling_only_rejects_enabled_exact_accelerators() {
-    for option in ["--legal-board", "--conditioned-reachability"] {
-        let error = CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", option])
-            .expect_err("tiling-only accelerator must fail closed");
-        assert_eq!(
-            error,
-            CliParseError::InvalidValue {
-                option,
-                value: "not available with tiling-only search".to_owned(),
-            }
-        );
+fn native_tiling_alias_uses_the_same_hold_and_execution_checks() {
+    for option in [
+        "--legal-board",
+        "--conditioned-reachability",
+        "--build-dependency-dag",
+        "--preserve-b2b",
+    ] {
+        let ParsedCliCommand::Product(tokens) =
+            CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", option])
+                .unwrap()
+                .into_command()
+        else {
+            panic!("typed tiling")
+        };
+        let error = clearra_cli_command::CliCommandParser::parse_tokens(&tokens).expect_err(option);
+        assert!(error.message().contains(option));
     }
-}
-
-#[test]
-fn tiling_only_rejects_build_dependency_preanalysis() {
-    assert_eq!(
-        CliParser::parse([
-            "clearra",
-            "pc",
-            "--lines",
-            "4",
-            "--tiling-only",
-            "--build-dependency-dag",
-        ]),
-        Err(CliParseError::InvalidValue {
-            option: "--build-dependency-dag",
-            value: "not available with tiling-only search".to_owned(),
-        })
-    );
-}
-
-#[test]
-fn tiling_only_preserves_explicit_hold_policy() {
-    let with_hold = CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", "--hold"])
-        .expect("tiling-only with hold")
-        .into_command();
-    let ParsedCliCommand::Pc(with_hold) = with_hold else {
-        panic!("expected PC command");
-    };
-    assert!(with_hold.hold_enabled());
-
-    let without_hold = CliParser::parse([
-        "clearra",
-        "pc",
-        "--lines",
-        "4",
-        "--tiling-only",
-        "--no-hold",
-    ])
-    .expect("tiling-only without hold")
-    .into_command();
-    let ParsedCliCommand::Pc(without_hold) = without_hold else {
-        panic!("expected PC command");
-    };
-    assert!(!without_hold.hold_enabled());
+    for (option, enabled) in [("--hold", true), ("--no-hold", false)] {
+        let ParsedCliCommand::Product(tokens) =
+            CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", option])
+                .unwrap()
+                .into_command()
+        else {
+            panic!("typed tiling")
+        };
+        let request = clearra_cli_command::CliCommandParser::parse_tokens(&tokens).expect(option);
+        let request = request.to_app_request().unwrap();
+        let clearra_app::AppCommand::Pc(pc) = request.command() else {
+            panic!("PC")
+        };
+        assert_eq!(pc.query().hold_policy().is_enabled(), enabled);
+    }
 }
 
 #[test]
@@ -1278,22 +1262,28 @@ fn native_pc_backend_fallback_override_is_explicit_and_conflict_checked() {
 
 #[test]
 fn native_pc_initial_b2b_uses_the_cross_surface_u16_domain() {
-    let ParsedCliCommand::Pc(maximum) =
-        CliParser::parse(["clearra", "pc", "--score", "--initial-b2b", "65535"])
-            .expect("maximum initial B2B")
-            .into_command()
-    else {
-        panic!("PC command");
-    };
-    assert_eq!(maximum.initial_b2b(), Some(65_535));
-
-    assert_eq!(
-        CliParser::parse(["clearra", "pc", "--score", "--initial-b2b", "65536"]),
-        Err(CliParseError::InvalidValue {
-            option: "--initial-b2b",
-            value: "65536".to_owned(),
-        })
-    );
+    for value in ["65535", "65536"] {
+        let parse = |selector| {
+            CliParser::parse(["clearra", "pc", selector, "--initial-b2b", value])
+                .unwrap()
+                .into_command()
+        };
+        let command = parse("--score");
+        assert_eq!(command, parse("score"));
+        let ParsedCliCommand::Product(tokens) = command else {
+            panic!("pc score")
+        };
+        let request = clearra_cli_command::CliCommandParser::parse_tokens(&tokens);
+        if value == "65535" {
+            let request = request.unwrap().to_app_request().unwrap();
+            let clearra_app::AppCommand::Pc(pc) = request.command() else {
+                panic!("PC")
+            };
+            assert_eq!(pc.query().objective().score().initial_b2b(), 65_535);
+        } else {
+            assert!(request.is_err());
+        }
+    }
 }
 
 #[test]
@@ -1436,8 +1426,31 @@ fn every_generic_product_command_routes_help_without_executing_the_product() {
         "spin-finder",
         "spin-structure",
         "chance",
-        "minimals",
         "score",
+        "utility",
+        "build",
+        "ren",
+    ];
+
+    for command in commands {
+        for flag in ["--help", "-h"] {
+            let parsed = CliParser::parse(["clearra", command, flag])
+                .unwrap_or_else(|error| panic!("{command} {flag}: {error:?}"));
+            let ParsedCliCommand::Help(topic) = parsed.into_command() else {
+                panic!("{command} {flag} executed instead of returning help");
+            };
+            let output = topic.into_output(LanguageId::En);
+            assert!(output.stderr().is_empty(), "{command} {flag}");
+            assert!(!output.stdout().is_empty(), "{command} {flag}");
+            assert!(!output.stdout().contains("unsupported"), "{command} {flag}");
+        }
+    }
+}
+
+#[test]
+fn retired_top_level_mappings_are_absent_from_execution_and_help_on_both_hosts() {
+    for command in [
+        "minimals",
         "special-minimals",
         "special_minimals",
         "special-cover",
@@ -1470,19 +1483,22 @@ fn every_generic_product_command_routes_help_without_executing_the_product() {
         "to-fumen",
         "tofumen",
         "render",
-    ];
-
-    for command in commands {
-        for flag in ["--help", "-h"] {
-            let parsed = CliParser::parse(["clearra", command, flag])
-                .unwrap_or_else(|error| panic!("{command} {flag}: {error:?}"));
-            let ParsedCliCommand::Help(topic) = parsed.into_command() else {
-                panic!("{command} {flag} executed instead of returning help");
-            };
-            let output = topic.into_output(LanguageId::En);
-            assert!(output.stderr().is_empty(), "{command} {flag}");
-            assert!(!output.stdout().is_empty(), "{command} {flag}");
-            assert!(!output.stdout().contains("unsupported"), "{command} {flag}");
+    ] {
+        for args in [vec!["clearra", command], vec!["clearra", command, "--help"]] {
+            assert!(
+                matches!(
+                    CliParser::parse(args.iter().copied()),
+                    Err(CliParseError::UnknownCommand { .. })
+                ),
+                "{args:?}"
+            );
+            let error =
+                clearra_cli_command::CliCommandParser::parse(&args.join(" ")).expect_err(command);
+            assert_eq!(
+                error.code(),
+                clearra_cli_command::CliCommandErrorCode::UnsupportedCommand,
+                "{args:?}"
+            );
         }
     }
 }
@@ -1540,24 +1556,6 @@ fn native_pc_initial_b2b_remains_a_scoring_only_option() {
         Err(CliParseError::InvalidValue {
             option: "--initial-b2b",
             value: "requires --score".to_owned(),
-        })
-    );
-}
-
-#[test]
-fn native_pc_tiling_rejects_b2b_preservation() {
-    assert_eq!(
-        CliParser::parse([
-            "clearra",
-            "pc",
-            "--lines",
-            "4",
-            "--tiling-only",
-            "--preserve-b2b",
-        ]),
-        Err(CliParseError::InvalidValue {
-            option: "--preserve-b2b",
-            value: "not available with tiling-only search".to_owned(),
         })
     );
 }
@@ -1623,7 +1621,7 @@ fn sfinder_namespace_does_not_collide_with_clearra_legacy_aliases() {
     assert!(!mapped_commands.contains("spin-cover"));
     assert!(!mapped_commands.contains(", spin,"));
 
-    let score_finder = CliParser::parse(["clearra", "score-finder"])
+    let score_finder = CliParser::parse(["clearra", "pc", "score-finder"])
         .expect("score-finder product command")
         .into_command();
     assert!(matches!(score_finder, ParsedCliCommand::Product(_)));

@@ -347,6 +347,15 @@ impl WebCommandRequest {
     pub fn with_finesse_score(mut self, score: clearra_problem::FinesseScoreRequest) -> Self {
         if let Some(input) = self.build_probability.take() {
             self.build_probability = Some(input.with_finesse_score(score));
+            // Fixed placements have one serial replay. Choose a supported
+            // default before constructing either budget, never rewrite an
+            // explicit worker request after admission or on failure.
+            if self.workers.is_none()
+                && self.automatic_worker_limit.is_none()
+                && !self.use_all_logical_processors
+            {
+                self.workers = Some(1);
+            }
         }
         self
     }

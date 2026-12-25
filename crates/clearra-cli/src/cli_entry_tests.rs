@@ -249,7 +249,7 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
     }
 
     #[test]
-    fn generic_tiling_aliases_quote_probability_and_fail_closed_as_noncanonical() {
+    fn direct_tiling_aliases_return_complete_typed_families() {
         for objective in ["--tiling-only", "--objective"] {
             let mut args = vec![
                 "clearra",
@@ -273,31 +273,12 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             }
             let value = run_json(&args);
 
-            assert_eq!(value["kind"], "pc", "{objective}");
+            assert_eq!(value["kind"], "pc-tiling-family.v1", "{objective}");
+            assert_eq!(value["contract"]["pc"]["tiling"]["family_complete"], true);
+            assert_eq!(value["resource_report"]["truncated"], false);
             assert_eq!(
-                value["summary"]["coverage_probability"], "not-calculated",
-                "{objective}"
-            );
-            assert_eq!(
-                value["summary"]["probability_calculated"], false,
-                "{objective}"
-            );
-            assert_eq!(
-                value["summary"]["probability_complete"], false,
-                "{objective}"
-            );
-            assert_eq!(
-                value["summary"]["supply_probability_complete"], false,
-                "{objective}"
-            );
-            assert_eq!(
-                value["summary"]["resource_probability_complete"], false,
-                "{objective}"
-            );
-            assert_eq!(value["resource_report"]["truncated"], true, "{objective}");
-            assert_eq!(
-                value["resource_report"]["truncation_reason"], "noncanonical-tiling-objective",
-                "{objective}"
+                value["resource_report"]["truncation_reason"],
+                serde_json::Value::Null
             );
         }
     }

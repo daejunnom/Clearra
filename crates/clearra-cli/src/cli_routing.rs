@@ -366,8 +366,8 @@ fn tablebase_lookup_failure_message(reason: &str, language: LanguageId) -> &'sta
         (LanguageId::Ja, _) => "テーブルベースの照会を完了できませんでした。オフライン探索は開始していません。--tablebaseを外すか--no-tablebaseで再実行するとオフラインで探索でき、Ctrl+Cで中断できます。",
         (LanguageId::En, 0) => "The selected tablebase has no entry for this field. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
         (LanguageId::En, 1) => "The tablebase service could not be reached. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 2) => "The tablebase service rate limit was reached. Offline search was not started. Wait and retry, or re-run without --tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 3) => "The tablebase request timed out. Offline search was not started. Retry, or re-run without --tablebase to search offline; press Ctrl+C to stop it.",
+        (LanguageId::En, 2) => "The tablebase service rate limit was reached. Offline search was not started. Wait and retry, or re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
+        (LanguageId::En, 3) => "The tablebase request timed out. Offline search was not started. Retry, or re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
         (LanguageId::En, 4) => "No qualified tablebase is available for this rule and target. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
         (LanguageId::En, _) => "The tablebase lookup could not be completed. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
     }

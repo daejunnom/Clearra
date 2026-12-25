@@ -1,4 +1,4 @@
-use crate::{args::PcArgs, exit::ExitCode};
+use crate::{args::PcArgs, error::CliErrorCode, exit::ExitCode};
 
 use super::*;
 
@@ -35,7 +35,7 @@ fn path_command_reports_trace_requirement_when_no_solution_trace_exists() {
                 .with_queue("TTTTT", true)
                 .with_hold_enabled(false),
         ),
-        RenderFormat::Text,
+        RenderFormat::TextVerbose,
     );
 
     assert_eq!(output.exit_code(), ExitCode::ValidationFailed);

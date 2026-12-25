@@ -4,7 +4,7 @@ use super::{CliHelpTopic, ProductHelpTopic};
 pub(super) fn help_body(topic: CliHelpTopic) -> &'static str {
     match topic {
         CliHelpTopic::TopLevel => {
-            r#"使い方: clearra [--format text|json|ctk3|fumen] [--lang en|ko|ja] [--verbose] [--verbose-paths] [--include-solution-data] [--solution-output PATH] [--solution-artifact-format compact|json|ctk3|fumen] <pc|pc-scenario|pc-replay|percent|failed-queue|setup-finder|build|build-probability|finesse|damage|spin-finder|ren|spin-structure|build-coverage|rules|scoring|convert|continue|tablebase|legal-board|reachability-pack|sfinder> [オプション]
+            r#"使い方: clearra [--format text|json|ctk3|fumen] [--lang en|ko|ja] [--verbose] [--verbose-paths] [--include-solution-data] [--solution-output PATH] [--solution-artifact-format compact|json|ctk3|fumen] <pc|pc-scenario|pc-replay|percent|failed-queue|setup|setup-finder|build|build-probability|finesse|damage|spin-finder|ren|spin-structure|build-coverage|rules|scoring|convert|continue|utility|tablebase|legal-board|reachability-pack|sfinder> [オプション]
 グローバルオプションはコマンドの前後のどちらにも指定できます。
 finesseの検索: clearra finesse search --base-mask HEX --target-mask HEX --height N (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]
 finesseの評価: clearra finesse score --initial-mask HEX --height N --placements PIECE:rotation:x:y,... (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]
@@ -112,18 +112,19 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
         }
         ProductHelpTopic::PcScore => {
             r#"使い方: clearra pc score --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase]
+目的を明示しない pc --score と pc --score-profile は pc score と同じ固定キューと集計規則を使います。
   または: clearra pc score --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--tablebase|--no-tablebase]
-ネイティブCPU実行には通常のローカルワーカー設定を使用します。自動実行は--use-all-cpu-threadsがない限り論理プロセッサを1個予約し、--workersは固定並列数を指定します。ブラウザーでは管理側がNを保持し、分離された各WASM子処理を1ワーカーに正規化してワーカープールの入れ子を防ぎます。--tablebaseは適格化された完全候補ソースだけを置換し、このスコアreducerを維持します。オフライン探索は自動開始しません。供給は65,535ミノまでのキュー識別範囲と、因数分解されたパターン式1個を使用します。記号的なパターンは元の全供給集合を保持し、盤面の表現形式とメモリー受付条件に従って実行します。PC盤面ごとの平均スコアを返します。スコアは基本的な近似値であり、プロファイルごとの厳密値ではありません。トップレベルのscoreとsfinder scoreは従来互換の汎用結果を返します。"#
+--tablebaseは適格化された完全候補ソースだけを置換し、このスコアreducerを維持します。オフライン探索は自動開始しません。供給は65,535ミノまでのキュー識別範囲と、因数分解されたパターン式1個を使用します。記号的なパターンは元の全供給集合を保持し、盤面の表現形式とメモリー受付条件に従って実行します。PC盤面ごとの平均スコアを返します。スコアは基本的な近似値であり、プロファイルごとの厳密値ではありません。トップレベルのscoreとsfinder scoreは従来互換の汎用結果を返します。"#
         }
         ProductHelpTopic::PcScoreFinder => {
             r#"使い方: clearra pc score-finder --lines 2|4|6 --queue QUEUE [--hold|--no-hold] [--initial-b2b 0|1] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--ties]
-  または: clearra pc score-finder --board-mask HEX --height 1..6 --pieces N --lines same-as-height --queue QUEUE [--hold empty|PIECE|--no-hold] [--initial-b2b 0|1] [--rule RULE] [CPUワーカーオプション] [--ties]
-専用のjstris-ultraスコアプロファイルとt-spinsスピンプロファイルを使用し、固定ミノ順の最高スコアを検索します。ネイティブCPU実行は通常のローカルワーカー設定を使用します。自動実行は--use-all-cpu-threadsがない限り論理プロセッサを1個予約し、--workersは固定並列数を指定します。ブラウザーでは管理側がNを保持し、分離された各WASM子処理は1ワーカーを使用します。最高スコアの同率判定と順序には整数のスコアだけを使用します。攻撃力は参考値であり、同率の順位決定には使用しません。通常の結果に最適集合の同率メタデータはありません。--tiesを明示すると同じ最高スコアを持つすべての手順を通常の解法群として表示します。--tie-snapshotは使用できません。"#
+  または: clearra pc score-finder --board-mask HEX --height 1..24 --pieces N --lines same-as-height --queue QUEUE [--hold empty|PIECE|--no-hold] [--initial-b2b 0|1] [--rule RULE] [CPUワーカーオプション] [--ties]
+専用のjstris-ultraスコアプロファイルとt-spinsスピンプロファイルを使用し、固定ミノ順の最高スコアを検索します。最高スコアの同率判定と順序には整数のスコアだけを使用します。攻撃力は参考値であり、同率の順位決定には使用しません。通常の結果に最適集合の同率メタデータはありません。--tiesを明示すると同じ最高スコアを持つすべての手順を通常の解法群として表示します。--tie-snapshotは使用できません。"#
         }
         ProductHelpTopic::PcScoreMinimals => {
             r#"使い方: clearra pc score-minimals --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase] [--ties --tie-snapshot PATH]
-  または: clearra pc score-minimals --board-mask HEX --height 1..6 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--tablebase|--no-tablebase] [--ties --tie-snapshot PATH]
-スコアだけを基準とするB-optionの最高スコア最小集合検索を実行します。ネイティブCPU実行は通常のローカルワーカー設定を使用します。自動実行は--use-all-cpu-threadsがない限り論理プロセッサを1個予約し、--workersは固定並列数を指定します。ブラウザーでは管理側がNを保持し、分離された各WASM子処理は1ワーカーを使用します。--tablebaseは適格化された完全候補ソースだけを置換し、スコアだけのreducerを維持します。オフライン探索は自動開始しません。スコアの同率判定、候補の適格性、並び順、集合の構成、決定的な選択に攻撃力は使わず、参考値としてのみ扱います。--tiesがなければ一定の規則で並べた最初の集合を表示します。--tiesを明示すると、再開可能な正確なスナップショットを作成します。同じ最小個数を持つすべての最適集合を`clearra continue --tie-snapshot PATH --tie-cursor TOKEN`でページ単位で取得できます。"#
+  または: clearra pc score-minimals --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--tablebase|--no-tablebase] [--ties --tie-snapshot PATH]
+スコアだけを基準とするB-optionの最高スコア最小集合検索を実行します。--tablebaseは適格化された完全候補ソースだけを置換し、スコアだけのreducerを維持します。オフライン探索は自動開始しません。スコアの同率判定、候補の適格性、並び順、集合の構成、決定的な選択に攻撃力は使わず、参考値としてのみ扱います。--tiesがなければ一定の規則で並べた最初の集合を表示します。--tiesを明示すると、再開可能な正確なスナップショットを作成します。同じ最小個数を持つすべての最適集合を`clearra continue --tie-snapshot PATH --tie-cursor TOKEN`でページ単位で取得できます。"#
         }
         ProductHelpTopic::PcSaves => {
             r#"使い方: clearra pc saves --lines 2|4|6 [--patterns PATTERN] [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [検索オプション]
@@ -167,7 +168,8 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
         }
         ProductHelpTopic::Finesse => {
             r#"使い方: clearra finesse search --base-mask HEX --target-mask HEX --height N (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE] [--workers N|--auto-workers N]
-  または: clearra finesse score --initial-mask HEX --height N --placements PIECE:rotation:x:y,... (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]"#
+  または: clearra finesse score --initial-mask HEX --height N --placements PIECE:rotation:x:y,... (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]
+配置済みの操作の採点は既定で1ワーカーを使用します。ネイティブ版では並列採点は未対応です。"#
         }
         ProductHelpTopic::Damage => {
             r#"使い方: clearra damage --board-mask HEX --height 1..24 --queue QUEUE [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
@@ -181,9 +183,8 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
             r#"使い方: clearra ren --board-mask HEX --height 1..24 --queue QUEUE [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
 最大22個の固定ミノ順について、厳密に最大のRENを持つ正規化された手順をすべて探します。初期盤面で埋まっている行は正規化時に消去し、RENには数えません。採用する各固定で1行以上を消去する必要があり、最初の固定でラインを消去できなければ解法はありません。ホールドは空で開始し、既定で有効です。スピンと攻撃力のスコア設定は利用できません。"#
         }
-        ProductHelpTopic::MappedCompatibility => {
-            r#"使い方: clearra <mapped-command> [従来互換オプション]
-このコマンドは選定された互換マッピングです。対応するコマンド一覧は`clearra sfinder --help`を参照してください。対象外のパラメーターは明示的にエラーになります。"#
+        ProductHelpTopic::Utility => {
+            "使い方: clearra utility <sequence|sequence-dependencies|parity|render|to-gray|mirror|fumen> [オプション]\n操作に応じてCTK3またはFumenの文書を指定します。"
         }
     }
 }
@@ -230,7 +231,7 @@ mod tests {
             CliHelpTopic::Product(ProductHelpTopic::Damage),
             CliHelpTopic::Product(ProductHelpTopic::SpinFinder),
             CliHelpTopic::Product(ProductHelpTopic::Ren),
-            CliHelpTopic::Product(ProductHelpTopic::MappedCompatibility),
+            CliHelpTopic::Product(ProductHelpTopic::Utility),
         ];
         for topic in topics {
             let body = help_body(topic);

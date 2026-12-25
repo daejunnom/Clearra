@@ -137,17 +137,17 @@ pub(crate) fn translate_command(tokens: &[String]) -> Result<Vec<String>, WebCom
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TranslatedWebCommand {
-    tokens: Vec<String>,
+pub(crate) struct TranslatedWebCommand<'a> {
+    tokens: std::borrow::Cow<'a, [String]>,
     pc_chance_origin: Option<PcChanceIngressOrigin>,
     pc_score_origin: Option<PcScoreIngressOrigin>,
     pc_save_origin: Option<PcSaveIngressOrigin>,
 }
 
-impl TranslatedWebCommand {
-    fn unchanged(tokens: &[String]) -> Self {
+impl<'a> TranslatedWebCommand<'a> {
+    fn unchanged(tokens: &'a [String]) -> Self {
         Self {
-            tokens: tokens.to_vec(),
+            tokens: std::borrow::Cow::Borrowed(tokens),
             pc_chance_origin: None,
             pc_score_origin: None,
             pc_save_origin: None,
@@ -172,14 +172,14 @@ impl TranslatedWebCommand {
 
     #[cfg(test)]
     fn into_tokens(self) -> Vec<String> {
-        self.tokens
+        self.tokens.into_owned()
     }
 }
 
 pub(crate) fn translate_command_with_origin(
     tokens: &[String],
     compatibility_authority: WebCompatibilityAuthority,
-) -> Result<TranslatedWebCommand, WebCommandError> {
+) -> Result<TranslatedWebCommand<'_>, WebCommandError> {
     crate::web_command_parser::validate_pretranslation_pc_score_tokens(
         tokens,
         compatibility_authority,
@@ -188,7 +188,15 @@ pub(crate) fn translate_command_with_origin(
     let Some(command) = tokens.get(command_index) else {
         return Ok(TranslatedWebCommand::unchanged(tokens));
     };
-    let mut command = normalized_command(command);
+    // Only the two documented standalone compatibility presets survive.
+    // All other positional dialects require the explicit sfinder namespace.
+    if !["sfinder", "score", "chance"]
+        .iter()
+        .any(|name| command.eq_ignore_ascii_case(name))
+    {
+        return Ok(TranslatedWebCommand::unchanged(tokens));
+    }
+    let mut command = command.to_ascii_lowercase();
     command_index += 1;
 
     let mut sfinder_namespace = false;
@@ -202,8 +210,6 @@ pub(crate) fn translate_command_with_origin(
         };
         command = normalized_command(subcommand);
         command_index += 1;
-    } else if !is_compatibility_command(&command) {
-        return Ok(TranslatedWebCommand::unchanged(tokens));
     }
 
     let (args, worker_options) = CompatibilityWorkerOptions::extract(&tokens[command_index..])?;
@@ -275,7 +281,7 @@ pub(crate) fn translate_command_with_origin(
         _ => None,
     };
     Ok(TranslatedWebCommand {
-        tokens: output,
+        tokens: std::borrow::Cow::Owned(output),
         pc_chance_origin,
         pc_score_origin,
         pc_save_origin,
@@ -384,33 +390,6 @@ fn normalized_command(command: &str) -> String {
         "togray" => "to-gray".to_owned(),
         _ => normalized,
     }
-}
-
-fn is_compatibility_command(command: &str) -> bool {
-    matches!(
-        command,
-        "chance"
-            | "minimals"
-            | "special-minimals"
-            | "special-cover"
-            | "score"
-            | "score-minimals"
-            | "congruent"
-            | "congruent-cover"
-            | "cover-percent"
-            | "saves"
-            | "best-save"
-            | "score-finder"
-            | "spin-cover"
-            | "setup-cover"
-            | "pc-setup"
-            | "best-setup"
-            | "dpc-finder"
-            | "parity"
-            | "to-gray"
-            | "to-fumen"
-            | "render"
-    )
 }
 
 #[derive(Debug)]

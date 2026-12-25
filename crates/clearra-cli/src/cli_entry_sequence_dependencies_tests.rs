@@ -6,8 +6,7 @@ use clearra_app::{
 use super::*;
 use crate::exit::ExitCode;
 
-#[test]
-fn cli_sequence_dependencies_executes_the_exact_document_contract() {
+fn one_operation_document() -> String {
     let mut page = Ctk3Page::new(0, Vec::new());
     page.flags = Ctk3PageFlags::default();
     page.operation = Some(Ctk3Operation {
@@ -16,22 +15,40 @@ fn cli_sequence_dependencies_executes_the_exact_document_contract() {
         x: 0,
         y: 0,
     });
-    let document =
-        encode_ctk3_compact(&Ctk3Document::new(10, vec![page])).expect("one-operation CTK3");
-    let output = run_with_args([
+    encode_ctk3_compact(&Ctk3Document::new(10, vec![page])).expect("one-operation CTK3")
+}
+
+fn sequence_report(command: &str, document: &str) -> CliOutput {
+    let args = [
         "clearra",
         "utility",
-        "sequence-dependencies",
+        command,
         "--document",
-        document.as_str(),
+        document,
         "--rule-profile",
         "srs-plus",
         "--kick-profile",
         "srs-plus",
         "--timeout-seconds",
         "900",
-    ]);
+    ];
+    let brief = run_with_args(args);
+    assert_eq!(brief.exit_code(), ExitCode::Success, "{}", brief.stderr());
+    assert!(brief.stdout().contains("operation_count: 1"));
+    assert!(brief.stdout().contains("complete: true"));
+    assert!(!brief.stdout().contains("contract_id:"));
+    assert!(!brief.stdout().contains("normalized_trace:"));
+    if command == "sequence-dependencies" {
+        assert!(brief.stdout().contains("exact_order_count: 1"));
+    }
+    let output = run_with_args(args.into_iter().chain(["--verbose"]));
     assert_eq!(output.exit_code(), ExitCode::Success, "{}", output.stderr());
+    output
+}
+
+#[test]
+fn cli_sequence_dependencies_executes_the_exact_document_contract() {
+    let output = sequence_report("sequence-dependencies", &one_operation_document());
     assert!(output
         .stdout()
         .contains("contract_id: operation-dependency-report.v1"));
@@ -40,30 +57,8 @@ fn cli_sequence_dependencies_executes_the_exact_document_contract() {
 
 #[test]
 fn cli_sequence_losslessly_normalizes_and_replays_the_document_trace() {
-    let mut page = Ctk3Page::new(0, Vec::new());
-    page.flags = Ctk3PageFlags::default();
-    page.operation = Some(Ctk3Operation {
-        piece: Ctk3Piece::O,
-        rotation: Ctk3Rotation::Spawn,
-        x: 0,
-        y: 0,
-    });
-    let document =
-        encode_ctk3_compact(&Ctk3Document::new(10, vec![page])).expect("one-operation CTK3");
-    let output = run_with_args([
-        "clearra",
-        "utility",
-        "sequence",
-        "--document",
-        document.as_str(),
-        "--rule-profile",
-        "srs-plus",
-        "--kick-profile",
-        "srs-plus",
-        "--timeout-seconds",
-        "900",
-    ]);
-    assert_eq!(output.exit_code(), ExitCode::Success, "{}", output.stderr());
+    let document = one_operation_document();
+    let output = sequence_report("sequence", &document);
     assert!(output
         .stdout()
         .contains("contract_id: operation-sequence.v1"));

@@ -26,19 +26,15 @@ are never summed because multiple variants may cover the same queue pattern.
 
 ## CLI
 
-```text
-clearra pc
-clearra pc-replay
-clearra percent
-clearra failed-queue
-clearra build-coverage
-clearra setup-finder
-clearra continue
-clearra rules
-clearra scoring
-clearra convert
-clearra inspect
-```
+The [command inventory and migration guide](docs/research/command-inventory-2026-12-25.md)
+lists the Web, desktop, Discord and native routes. Common entry points include
+`pc`, `build`, `build-probability`, `setup`, `recovery`, `damage`, `ren`,
+`spin-finder`, `spin-structure` and `utility`.
+
+For PC field scores, `pc --score` and `pc score` now use the same fixed
+queue, worker policy and result. This also applies to `--score-profile` alone.
+Use `pc tiling` for geometry and `pc minimals` for minimum cover. The migration
+guide describes the older flag forms and the separate score matrix.
 
 `clearra failed-queue` runs the reverse PC search and returns the exact
 complement of queues that reach the target. Use `--failed-count N` to bound the
@@ -57,14 +53,11 @@ clearra sfinder setup <colored-target-fumen> <pattern>
 clearra sfinder --help
 ```
 
-The product GUI exposes seven tools: PC search, setup finder, build probability,
-maximum damage, spin finder, CTK, and a local Player. The Player can invoke PC
-or setup search from its own drawer without changing pages; those requests still
-use the existing typed search boundary. The compatibility boundary translates
-input and output contracts; it does not run a Java process or bundle another
-solver.
+The Player can invoke PC or setup search from its own drawer using the
+same request compiler. The compatibility boundary translates input and
+output contracts in Rust.
 
-Global options such as `--format text|json|fumen-like`, `--lang en|ko`,
+Global options such as `--format text|json|ctk3|fumen`, `--lang en|ko|ja`,
 `--verbose`, and `--verbose-paths` may appear before or after the command.
 Default text output is a short human summary; JSON is the complete stable
 contract.

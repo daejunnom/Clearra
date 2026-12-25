@@ -220,40 +220,38 @@ mod cli_request_parser {
             ));
         }
         let root = arguments.get(1).map(String::as_str).unwrap_or_default();
-        if !matches!(
-            root,
-            "pc" | "failed-queue"
-                | "build-probability"
-                | "build"
-                | "finesse"
-                | "setup-finder"
-                | "setup"
-                | "damage"
-                | "spin-finder"
-                | "ren"
-                | "spin-structure"
-                | "utility"
-        ) {
+        let subcommand = arguments.get(2).map(String::as_str);
+        let exposed = match root {
+            "pc" | "build-probability" | "build" | "damage" | "spin-finder" | "ren" | "utility" => {
+                true
+            }
+            "setup-finder" => arguments.iter().any(|token| token == "--paths-for"),
+            "setup" => matches!(subcommand, Some("joint" | "build" | "pc" | "score")),
+            "spin-structure" => matches!(subcommand, Some("search" | "cover" | "guaranteed")),
+            "recovery" => subcommand == Some("build"),
+            _ => false,
+        };
+        if !exposed {
             return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop GUI does not expose CLI command root '{root}'"
+                "desktop GUI does not expose this '{root}' command"
             )));
         }
-        if root == "pc"
-            && matches!(
-                arguments.get(2).map(String::as_str),
-                Some("saves" | "best-save")
-            )
-        {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop GUI does not expose pc saves or pc best-save",
-            ));
-        }
-
         let parsed = CliCommandParser::parse_tokens(&arguments).map_err(|error| {
             DesktopTauriCommandError::invalid_request(format!(
                 "invalid canonical desktop CLI arguments: {error}"
             ))
         })?;
+        // Check the resolved capability, including inputs with structural
+        // profile options before the subcommand.
+        use clearra_app::ProductCapabilityContract::*;
+        if matches!(
+            parsed.product_capability_contract(),
+            Some(PcChance | PcSaves | PcBestSave | PcAllSpinSolution | PcAllSpinPreservationChance)
+        ) {
+            return Err(DesktopTauriCommandError::invalid_request(
+                "desktop GUI does not expose this PC mode",
+            ));
+        }
         parsed
             .without_candidate_digest()
             .to_app_request()
@@ -278,6 +276,73 @@ mod cli_request_parser {
         use serde_json::json;
 
         use super::desktop_request_builds_app_request;
+
+        #[test]
+        #[ignore = "cross-language test requires Node 24 with TypeScript support"]
+        fn live_gui_command_inventory_matches_web_and_desktop_requests() {
+            let output = std::process::Command::new("node")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args([
+                    "../../packages/clearra-ui/test/commandInventory.test.mjs",
+                    "--emit-argv",
+                ])
+                .output()
+                .expect("Node 24");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let commands: Vec<(Vec<String>, String)> =
+                serde_json::from_slice(&output.stdout).unwrap();
+            assert!(!commands.is_empty());
+            let mut errors = Vec::new();
+            for (arguments, text) in commands {
+                let desktop = desktop_request_builds_app_request(
+                    &json!({
+                        "app_request_model":"clearra-cli/CommandRequest",
+                        "command":"cli", "language":"en", "arguments":arguments,
+                    })
+                    .to_string(),
+                );
+                let web = CliCommandParser::parse(&text)
+                    .and_then(|request| request.without_candidate_digest().to_app_request())
+                    .map(|request| request.with_language(LanguageId::En));
+                match (desktop, web) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{text}"),
+                    (a, b) => {
+                        errors.push(format!("{text} desktop={:?} web={:?}", a.err(), b.err()))
+                    }
+                }
+            }
+            assert!(errors.is_empty(), "{}", errors.join("\n"));
+        }
+
+        #[test]
+        fn desktop_rejects_unmounted_commands_including_profile_prefixed_pc_modes() {
+            for source in [
+                "clearra pc --board-profile standard-10 chance --lines 2 --queue IIOOO",
+                "clearra pc saves --lines 2 --patterns P7",
+                "clearra failed-queue --lines 2 --queue IIOOO",
+                "clearra finesse search --base-mask 0 --target-mask 15 --height 4 --queue I",
+                "clearra setup-finder --remaining IOTS",
+                "clearra recovery boundary --height 4",
+            ] {
+                let arguments: Vec<_> = source.split_whitespace().collect();
+                let error = desktop_request_builds_app_request(
+                    &json!({
+                        "app_request_model":"clearra-cli/CommandRequest",
+                        "command":"cli", "language":"en", "arguments":arguments,
+                    })
+                    .to_string(),
+                )
+                .expect_err(source);
+                assert!(
+                    error.message().contains("does not expose"),
+                    "{source}: {error}"
+                );
+            }
+        }
 
         #[test]
         fn production_desktop_parser_is_identical_to_shared_cli_lowering() {
@@ -536,20 +601,28 @@ mod cli_request_parser {
         }
 
         #[test]
-        fn generic_pc_score_flag_does_not_gain_the_named_all_solution_product_contract() {
+        fn direct_pc_score_flag_has_the_same_all_solution_contract() {
             let request = CliCommandParser::parse(
                 "clearra pc --lines 2 --score --score-profile tetrio --spin-profile t-spins",
             )
-            .expect("generic score-aware PC command")
+            .expect("PC score alias")
             .to_app_request()
-            .expect("generic score-aware PC request");
-
-            assert_eq!(request.product_capability_contract(), None);
+            .expect("PC score request");
+            let canonical = CliCommandParser::parse(
+                "clearra pc score --lines 2 --score-profile tetrio --spin-profile t-spins",
+            )
+            .unwrap()
+            .to_app_request()
+            .unwrap();
+            assert_eq!(request, canonical);
             let AppCommand::Pc(command) = request.command() else {
                 panic!("expected opening PC command");
             };
-            assert_eq!(command.result_projection(), PcResultProjection::Standard);
-            assert_eq!(command.query().objective().kind(), ObjectiveKind::Unique);
+            assert_eq!(
+                command.result_projection(),
+                PcResultProjection::ScoreSummaryV2(PcScoreIngressOrigin::CanonicalPcScore)
+            );
+            assert_eq!(command.query().objective().kind(), ObjectiveKind::All);
             assert_eq!(command.query().count_policy(), PcCountPolicy::CountAll);
         }
 

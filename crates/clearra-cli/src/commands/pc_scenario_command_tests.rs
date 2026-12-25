@@ -41,6 +41,22 @@ fn successful_scenario_json(output: &CliOutput) -> Value {
     result
 }
 
+fn assert_expected_mismatch(output: &CliOutput, field: &str) {
+    assert_eq!(output.exit_code(), ExitCode::ValidationFailed);
+    assert!(output.stderr().is_empty(), "{}", output.stderr());
+    let result: Value = serde_json::from_str(output.stdout()).expect("scenario mismatch JSON");
+    assert_eq!(result["kind"], "execution-failed");
+    let error = &result["summary"]["error"];
+    assert_eq!(
+        error["code"],
+        CliErrorCode::PcScenarioExpectedMismatch.as_str()
+    );
+    assert!(
+        error["message"].as_str().unwrap().contains(field),
+        "{error}"
+    );
+}
+
 fn assert_one_line_pc(result: &Value) {
     let pc = &result["contract"]["pc"];
     assert_eq!(pc["search"]["solution_found"], true);
@@ -233,11 +249,7 @@ mod case_pc_scenario_command_verifies_fixture_expected_contract_when_requested {
             RenderFormat::Json,
         );
         std::fs::remove_file(path).expect("remove test fixture");
-        assert_eq!(output.exit_code(), ExitCode::ValidationFailed);
-        assert!(output
-            .stderr()
-            .contains(CliErrorCode::PcScenarioExpectedMismatch.as_str()));
-        assert!(output.stderr().contains("retained_trace_keys"));
+        assert_expected_mismatch(&output, "retained_trace_keys");
     }
 }
 
@@ -384,11 +396,7 @@ mod case_pc_scenario_command_fails_verify_expected_on_count_mismatch {
             RenderFormat::Json,
         );
 
-        assert_eq!(output.exit_code(), ExitCode::ValidationFailed);
-        assert!(output
-            .stderr()
-            .contains(CliErrorCode::PcScenarioExpectedMismatch.as_str()));
-        assert!(output.stderr().contains("total_solution_count"));
+        assert_expected_mismatch(&output, "total_solution_count");
         let _ = std::fs::remove_file(path);
     }
 }
