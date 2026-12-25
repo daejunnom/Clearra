@@ -260,14 +260,23 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         .map_err(|_| CoreExecutionError::RuntimeUnavailable {
             component: "pc_score_pattern_weight_allocation_failed",
         })?;
+    let mut previous = None;
     for value in result.postprocess_pattern_weights() {
-        let weight = value
-            .parse::<f64>()
-            .ok()
-            .filter(|weight| weight.is_finite() && *weight >= 0.0)
-            .ok_or(CoreExecutionError::RuntimeUnavailable {
-                component: "pc_score_pattern_weight_invalid",
-            })?;
+        let raw: &str = value;
+        let weight = match previous {
+            Some((last, weight)) if last == raw => weight,
+            _ => {
+                let weight = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|weight| weight.is_finite() && *weight >= 0.0)
+                    .ok_or(CoreExecutionError::RuntimeUnavailable {
+                        component: "pc_score_pattern_weight_invalid",
+                    })?;
+                previous = Some((raw, weight));
+                weight
+            }
+        };
         pattern_weights.push(weight);
     }
     let pattern_weight_bytes = checked_score_product(
@@ -658,6 +667,7 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
     let pattern_winners = Arc::new(try_materialize_pattern_winners(
         &matrix,
         &identities,
+        projected_pattern_winner_count,
         |reserved_capacity| {
             let actual_pattern_winner_retained_bytes =
                 checked_pattern_winner_retained_bytes(reserved_capacity)?;
@@ -1003,9 +1013,10 @@ fn checked_solution_field_average_retained_bytes(
 fn try_materialize_pattern_winners(
     matrix: &ScoreMatrix,
     identities: &(impl PcScoreIdentityLookup + ?Sized),
+    winner_count: usize,
     authorize_reserved_capacity: impl FnOnce(usize) -> Result<(), CoreExecutionError>,
 ) -> Result<Vec<PcScorePatternWinnerV1>, CoreExecutionError> {
-    let winner_count = checked_pattern_winner_count(matrix)?;
+    // The memory projection already counted every tie in this same immutable matrix.
     let mut winners = Vec::new();
     winners.try_reserve_exact(winner_count).map_err(|_| {
         CoreExecutionError::RuntimeUnavailable {
@@ -1741,10 +1752,12 @@ mod tests {
             true,
         );
 
-        assert_eq!(checked_pattern_winner_count(&matrix).unwrap(), 3);
+        let count = checked_pattern_winner_count(&matrix).unwrap();
+        assert_eq!(count, 3);
         let winners = try_materialize_pattern_winners(
             &matrix,
             &PcScoreIdentitySource::Compact(identities),
+            count,
             |_| Ok(()),
         )
         .unwrap();
@@ -1816,6 +1829,7 @@ mod tests {
         let winner_error = try_materialize_pattern_winners(
             &matrix,
             &PcScoreIdentitySource::Compact(Vec::new()),
+            checked_pattern_winner_count(&matrix).unwrap(),
             |capacity| {
                 let fake_overallocated_capacity = capacity.checked_add(1).unwrap();
                 assert!(
