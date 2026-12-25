@@ -60,7 +60,7 @@ jobs:
               /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' \
               "$dir/clearra" --format json --verbose pc score --height 4 --board-mask 0 --pieces 10 --lines 4 \
               --rule srs-plus --no-tablebase --hold empty --score-profile tetrio --spin-profile t-spins --initial-b2b 0 \
-              --workers "$workers" "$@" >"$out/$name.json" 2>"$out/$name.log" || rc=$?
+              --workers "$workers" --use-all-cpu-threads "$@" >"$out/$name.json" 2>"$out/$name.log" || rc=$?
             echo "case=$name exit=$rc"
             tail -c 1200 "$out/$name.log"
             echo
@@ -72,6 +72,6 @@ jobs:
             fi
             return "$rc"
           }
-          run_case control 90 --queue IIOOOIIOOO
+          run_case control 90 --queue IIOOOIIOOO || echo 'Fixed control incomplete'
           run_case fixed_prefix 180 --patterns TIJLSZOP4 || echo 'Prefix control incomplete'
           run_case full 900 --patterns P7P4
