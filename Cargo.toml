@@ -87,3 +87,17 @@ overflow-checks = true
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep the search, movement and coverage crates at release speed. Restrict
+# size-oriented code generation to command parsing and presentation.
+[profile.release.package.clearra-cli]
+opt-level = "s"
+strip = "symbols"
+
+[profile.release.package.clearra-cli-command]
+opt-level = "s"
+strip = "symbols"
+
+[profile.release.package.clearra-output]
+opt-level = "s"
+strip = "symbols"

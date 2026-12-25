@@ -53,6 +53,7 @@ mod geometry_separator;
 mod graph_probability_integration_tests;
 mod inverse_projection;
 mod kick_profiles;
+mod operation_dependencies;
 #[cfg(feature = "parallel")]
 mod parallel_coverage;
 #[cfg(all(feature = "local-search-ab", feature = "parallel", target_os = "linux"))]

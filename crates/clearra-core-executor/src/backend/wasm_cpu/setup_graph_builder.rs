@@ -622,7 +622,7 @@ impl SetupGraphBuildSession {
                         let session = SetupSuffixCoverageSession::new(
                             prefix,
                             Arc::clone(catalog),
-                            self.conditions[0].problem(),
+                            builder.into_reachability(),
                         )?;
                         self.stage = SetupGraphBuildStage::SuffixCoverage {
                             session,

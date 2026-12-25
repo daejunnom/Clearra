@@ -285,3 +285,153 @@ fn dependency_product_selects_trace_and_summary_for_every_builtin_without_legacy
         }
     }
 }
+
+fn compare_complete_language(run: impl Fn() -> CoreExecutionResult) {
+    let (reference, (concrete, bypass)) =
+        with_pc_placement_dependency_reference(|| with_product_verifier_counts(&run));
+    let (product, (graph, language)) = with_product_verifier_counts(run);
+    assert!(concrete > 0 && bypass == 0);
+    assert!(graph == 0 && language > 0);
+    assert_eq!(product.usize_field("total_build_order_nodes"), Some(0));
+    assert_eq!(product.solution_found(), reference.solution_found());
+    assert_eq!(product.path_steps(), reference.path_steps());
+    assert_eq!(
+        product.coverage_pattern_words(),
+        reference.coverage_pattern_words()
+    );
+    assert_eq!(product.solution_coverages(), reference.solution_coverages());
+    assert_eq!(
+        product.normalized_solution_coverages(),
+        reference.normalized_solution_coverages()
+    );
+    assert_eq!(
+        product.solution_probabilities(),
+        reference.solution_probabilities()
+    );
+    assert_eq!(
+        product.normalized_solution_identities(),
+        reference.normalized_solution_identities()
+    );
+    for name in [
+        "normalized_solution_set_hash",
+        "unique_solution_count",
+        "count_complete",
+        "coverage_pattern_count",
+        "covered_pattern_count",
+        "coverage_probability",
+        "probability_complete",
+        "queue_knowledge",
+        "resource_truncated",
+        "observation_policy_states",
+        "observation_policy_action_checks",
+        "build_final_board_mask",
+        "representative_pattern_id",
+    ] {
+        assert_eq!(product.field(name), reference.field(name), "{name}");
+    }
+}
+
+#[test]
+fn complete_language_preserves_build_targets_hold_and_cleared_gaps() {
+    use super::build_probability::{BuildProbabilityAdvance, WasmBuildProbabilitySession};
+    use clearra_problem::{
+        BuildProbabilityAggregation, BuildProbabilityField, BuildProbabilityFinesseRequest,
+    };
+    use clearra_rules::profile::builtin_rules;
+    let _guard = product_test_guard();
+    for rule in [
+        builtin_rules::srs(),
+        builtin_rules::srs_plus(),
+        builtin_rules::srs_x(),
+        builtin_rules::jstris_180(),
+        builtin_rules::no_kick(),
+    ] {
+        for (base, target, source, depth) in [
+            // Partial field, one completed row, and an O split by a prior I clear.
+            (0, 0xc03 | 0xc030, "OO;II;IO", 2),
+            (0x803f0, 15, "I;O", 1),
+            ((0x3f0 << 10) | 4, (15 << 10) | 3 | (3 << 20), "IO;OI;OO", 2),
+            (0, 0xfffff, "IIOOO;OOOII;OOOOO;TTTTT", 5),
+        ] {
+            for hold in [false, true] {
+                let problem = ProblemCompiler::compile_scenario_pc(
+                    &PcScenarioQuery::new(
+                        PcScenarioBoard::standard_10(4, base),
+                        PcQueueInput::pattern_expression(
+                            QueuePatternExpression::parse(source, 0).unwrap(),
+                        ),
+                        PieceWindow::new(depth),
+                    )
+                    .with_rule(rule)
+                    .with_exact_pieces(Some(depth))
+                    .with_allow_hold(hold)
+                    .with_count_policy(PcCountPolicy::CountUnique)
+                    .with_solution_probability_policy(PcSolutionProbabilityPolicy::Include)
+                    .with_execution_policy(PcExecutionPolicy::mvp_default().with_workers(1)),
+                )
+                .unwrap();
+                let field = BuildProbabilityField::from_words_preserving_height(
+                    4,
+                    [base, 0, 0, 0],
+                    [target, 0, 0, 0],
+                )
+                .unwrap();
+                compare_complete_language(|| {
+                    let mut session = WasmBuildProbabilitySession::new(
+                        &problem,
+                        field,
+                        BuildProbabilityAggregation::Buildability,
+                        BuildProbabilityFinesseRequest::Off,
+                    )
+                    .unwrap();
+                    loop {
+                        match session.advance(1024, &ExecutionControl::default()).unwrap() {
+                            BuildProbabilityAdvance::Pending => {}
+                            BuildProbabilityAdvance::Completed(result) => break result,
+                            BuildProbabilityAdvance::Cancelled => panic!("unexpected cancellation"),
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn complete_language_pins_visible_seven_roots_and_preserves_minimum_rows() {
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    use clearra_supply::QueueObservationPolicy;
+    let _guard = product_test_guard();
+    for observed in [false, true] {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(2, 0),
+            PcQueueInput::pattern_expression(
+                QueuePatternExpression::parse("IIOOO;OOOII;OOOOO;TTTTT", 0).unwrap(),
+            ),
+            PieceWindow::new(5),
+        )
+        .with_allow_hold(true)
+        .with_exact_pieces(Some(5))
+        .with_count_policy(PcCountPolicy::CountUnique)
+        .with_objective(ObjectivePolicy::unique())
+        .with_execution_policy(PcExecutionPolicy::mvp_default().with_workers(1));
+        let problem = if observed {
+            ProblemCompiler::compile_scenario_percent(
+                &query.with_queue_observation_policy(QueueObservationPolicy::VisibleSeven),
+            )
+            .unwrap()
+            .with_pc_chance_probability_v2_evidence()
+        } else {
+            ProblemCompiler::compile_scenario_pc(&query)
+                .unwrap()
+                .with_pc_minimum_cover_v2_evidence()
+        };
+        compare_complete_language(|| {
+            let result =
+                WasmCpuSearchBackend::execute_with_control(&problem, &ExecutionControl::default())
+                    .unwrap();
+            assert!(result.usize_field("covered_pattern_count").unwrap() > 0);
+            result
+        });
+    }
+}

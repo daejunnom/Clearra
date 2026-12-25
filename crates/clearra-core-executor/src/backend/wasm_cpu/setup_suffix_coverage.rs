@@ -8,10 +8,8 @@ use std::{
 };
 
 use clearra_core_domain::execution_cancellation::ExecutionControl;
-use clearra_problem::SearchProblem;
 
 use super::{
-    buildup::{merge_deleted_rows, place_and_clear},
     catalog::GeometryCatalog,
     exact_collections::ExactHashMap,
     geometry::{add_packed_piece, AvailableRowSlice, GeometryCompletionOracle},
@@ -19,7 +17,7 @@ use super::{
     setup_coverage_graph::{
         SetupCoverageEdge, SetupCoverageGraph, SetupCoverageInterner, EMPTY_COVERAGE_REFERENCE,
     },
-    setup_partial_build::SetupPartialBuildPrefix,
+    setup_partial_build::{SetupLocks, SetupPartialBuildPrefix},
     WasmExactSearchError,
 };
 
@@ -122,7 +120,7 @@ impl SetupSuffixCoverageSession {
     pub(super) fn new(
         mut prefix: SetupPartialBuildPrefix,
         catalog: Arc<GeometryCatalog>,
-        problem: &SearchProblem,
+        reachability: ReachabilityWorkspace,
     ) -> Result<Self, WasmExactSearchError> {
         if prefix.nodes.len() != prefix.residuals.len() {
             return Err(WasmExactSearchError::InvalidProblem(
@@ -183,12 +181,6 @@ impl SetupSuffixCoverageSession {
             terminal_state_indices.push(state_index);
         }
 
-        let mut reachability = ReachabilityWorkspace::default();
-        reachability.configure(catalog.skeleton_count());
-        reachability.configure_kick_profile(
-            problem.kick_profile().profile_id(),
-            problem.backend_policy().conditioned_reachability_enabled(),
-        );
         let prefix_node_count = prefix.nodes.len();
         let mut layers = Vec::new();
         layers
@@ -369,51 +361,37 @@ impl SetupSuffixCoverageSession {
                 "setup_suffix_piece_count_overflow",
             ))?;
         let remaining = state.remaining ^ row.cells;
-        let realization_count = self
-            .catalog
-            .instantiated_realizations(row_id, state.deleted_rows)
-            .map_or(usize::from(row.realization_count), <[_]>::len);
+        let Some(mut locks) =
+            SetupLocks::grounded(&self.catalog, row_id, state.board, state.deleted_rows)
+        else {
+            return Ok(());
+        };
+        // The suffix keeps only (piece, child). All reachable poses of
+        // this row contribute precisely that same edge to its language.
+        if locks.next_reachable(&mut self.reachability).is_none() {
+            return Ok(());
+        }
+        let Some((board, _, deleted_rows)) = locks.project() else {
+            return Ok(());
+        };
         ensure_vec_additional_capacity(
             &mut self.source_edges,
-            realization_count,
+            1,
             "setup_suffix_source_edge_storage_unavailable",
         )?;
-        for realization in self.catalog.instantiations(row_id, state.deleted_rows) {
-            if state.board & realization.lock_mask != 0 {
-                continue;
-            }
-            if !self.reachability.lock_reachable_instantiated(
-                &self.catalog,
-                state.board,
-                row.piece,
-                realization,
-            ) {
-                continue;
-            }
-            let (board, cleared_current, _) = place_and_clear(
-                self.catalog.width(),
-                self.catalog.height(),
-                state.board | realization.lock_mask,
-            );
-            let Some(deleted_rows) =
-                merge_deleted_rows(self.catalog.height(), state.deleted_rows, cleared_current)
-            else {
-                continue;
-            };
-            let child = SuffixState {
-                board,
-                remaining,
-                packed_counts,
-                deleted_rows,
-            };
-            let (child_index, _) =
-                intern_next_state(&mut self.next_layer, &mut self.next_states, child)?;
-            push_source_edge(
-                &mut self.source_edges,
-                &mut self.source_edges_need_sort,
-                SetupCoverageEdge::new(child_index, row.piece)?,
-            );
-        }
+        let child = SuffixState {
+            board,
+            remaining,
+            packed_counts,
+            deleted_rows,
+        };
+        let (child_index, _) =
+            intern_next_state(&mut self.next_layer, &mut self.next_states, child)?;
+        push_source_edge(
+            &mut self.source_edges,
+            &mut self.source_edges_need_sort,
+            SetupCoverageEdge::new(child_index, row.piece)?,
+        );
         Ok(())
     }
 

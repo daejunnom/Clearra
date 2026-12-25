@@ -45,6 +45,165 @@ fn target(piece: PieceKind, target_cells: u64) -> GenericBuildUpPlacement {
 }
 
 #[test]
+fn generic_board64_dependency_domains_match_every_four_cell_mask_and_clear_frame() {
+    use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
+    // Independent scalar oracle: compact each surviving row and compare
+    // physical cells with all four true rotations in the registry.
+    fn scalar(piece: PieceKind, cells: u64, deleted: u16) -> Option<ProjectedLock> {
+        let mut physical = 0_u64;
+        let mut next = 0;
+        for row in 0..4 {
+            let bits = (cells >> (4 * row)) & 15;
+            if deleted & (1 << row) == 0 {
+                physical |= bits << (4 * next);
+                next += 1;
+            } else if bits != 0 {
+                return None;
+            }
+        }
+        let y = physical.trailing_zeros() as u8 / 4;
+        let x = (0_u8..4)
+            .find(|&column| physical & (0x1111_u64 << column) != 0)
+            .unwrap();
+        let definition = standard_tetromino_registry().get(piece).unwrap();
+        let mut rotations = 0;
+        for (index, rotation) in RotationState::ALL.into_iter().enumerate() {
+            if definition.shape(rotation).cells().iter().all(|cell| {
+                let col = x + cell.x() as u8;
+                let row = y + cell.y() as u8;
+                col < 4 && row < 4 && physical & (1 << (row * 4 + col)) != 0
+            }) {
+                rotations |= 1 << index;
+            }
+        }
+        (rotations != 0).then_some(ProjectedLock {
+            cells: physical,
+            x,
+            y,
+            rotations,
+        })
+    }
+    let frame = layout(4, 4);
+    for mask in (0..=0xffff_u64).filter(|m| m.count_ones() == 4) {
+        for piece in PieceKind::STANDARD_TETROMINOES {
+            let plan = LockDependencies::compile(frame, 0xffff, &[target(piece, mask)]);
+            for deleted in 0..16 {
+                let projected = if plan.stalled {
+                    None
+                } else {
+                    plan.domains[0].project(4, deleted)
+                };
+                assert_eq!(
+                    projected,
+                    scalar(piece, mask, deleted),
+                    "{piece:?} {mask:x}/{deleted:x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_board64_cycle_fails_before_exploring_an_independent_floor_lock() {
+    use PieceKind::{I, O};
+    let mut worker =
+        GenericBoard64BuildUpWorkspace::new(layout(8, 5), KickTableProfileId::NoKick).unwrap();
+    // The lower O needs row 2 cleared by the higher O, which needs row 3
+    // cleared by the lower O. I on row 0 would otherwise consume the budget.
+    let entries = [
+        target(I, 0xf0),
+        target(O, (3 << 8) | (3 << 24)),
+        target(O, (12 << 16) | (12 << 32)),
+        target(I, 0xf0 << 8),
+        target(I, 0xf0 << 16),
+        target(I, 0xf0 << 24),
+        target(I, 0xf0 << 32),
+    ];
+    let initial = ((1_u64 << 40) - 1) ^ entries.iter().fold(0, |board, p| board | p.target_cells);
+    assert_eq!(harddrop_path_mask(0xf0, 8) & initial, 0);
+    let report = worker
+        .count_all(
+            initial,
+            &entries,
+            source(&[I, O, O, I, I, I, I], HoldPolicy::Forbidden),
+            GenericBuildUpLimits {
+                max_states: 1,
+                ..LIMITS
+            },
+            None,
+            &ExecutionControl::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        report,
+        GenericBuildUpCountReport {
+            variants: 0,
+            expanded_states: 1
+        }
+    );
+}
+
+#[test]
+fn generic_board64_internal_gap_and_hold_multiplicity_survive_suffix_reuse() {
+    use PieceKind::{I, O};
+    let mut worker =
+        GenericBoard64BuildUpWorkspace::new(layout(6, 3), KickTableProfileId::NoKick).unwrap();
+    // I clears row 1, O then spans original rows 0 and 2. The final I
+    // descends by two rows. Each rotation of the same mask still counts.
+    let initial = 0x3c | (0x30 << 6);
+    let entries = [
+        target(O, 3 | (3 << 12)),
+        target(I, 15 << 6),
+        target(I, 0x3c << 12),
+    ];
+    let control = ExecutionControl::default();
+    let mut bag = source_state(HoldPolicy::Allowed);
+    bag.hold_piece = Some(I);
+    bag.hold_empty = false;
+    for input in [
+        source(&[I, O, I], HoldPolicy::Forbidden),
+        source(&[I, I, O, I], HoldPolicy::Allowed),
+        GenericBuildUpSource::StandardBag { initial: bag },
+    ] {
+        let counted = worker
+            .count_all(initial, &entries, input, LIMITS, None, &control)
+            .unwrap();
+        let plain = worker
+            .count_all(
+                initial,
+                &entries,
+                input,
+                GenericBuildUpLimits {
+                    max_memo_entries: 0,
+                    ..LIMITS
+                },
+                None,
+                &control,
+            )
+            .unwrap();
+        assert_eq!(counted.variants, plain.variants);
+        assert!(counted.variants >= 16);
+        if matches!(input, GenericBuildUpSource::Concrete { initial, .. } if initial.hold_policy == HoldPolicy::Forbidden)
+        {
+            assert_eq!(counted.variants, 16);
+        }
+        let report = worker
+            .verify(initial, &entries, input, LIMITS, &control)
+            .unwrap();
+        let GenericBuildUpOutcome::Buildable { steps } = report.outcome else {
+            panic!("expected a witness");
+        };
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| (step.placement_index, step.y, step.cleared_original_rows))
+                .collect::<Vec<_>>(),
+            [(1, 1, 2), (0, 0, 1), (2, 0, 4)]
+        );
+    }
+}
+
+#[test]
 fn generic_board64_builds_custom_two_row_candidate_with_remapped_original_rows() {
     use PieceKind::I;
     let mut worker =

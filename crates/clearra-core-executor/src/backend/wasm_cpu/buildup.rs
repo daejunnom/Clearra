@@ -68,6 +68,7 @@ use super::{
     exact_collections::ExactHashSet,
     extended_board::ExtendedBoard,
     geometry::{GeometryCandidate, TargetGroup},
+    operation_dependencies::OperationDependencies,
     piece_order_language::{CoverageCacheLookup, PieceOrderLanguageCache},
     queue_observation_policy::{
         QueueObservationCoverage, QueueObservationPolicyEvaluator, RootedPieceLanguageUnion,
@@ -344,6 +345,7 @@ pub(super) struct CompactRelationAdapter<'a> {
     legal_admission_checked: bool,
     share_piece_edges: bool,
     single_pose_per_operation: bool,
+    grounded: bool,
     b2b_policy: Option<BackToBackEdgePolicy>,
     #[cfg(any(test, feature = "local-search-ab"))]
     accepting_reached: &'a mut bool,
@@ -395,7 +397,11 @@ impl CompactRelationAdapter<'_> {
             node_index,
             board: ExtendedBoard::from_words([board, 0, 0, 0]),
             deleted_rows: u32::from(deleted_rows),
-            permitted_operations: u64::from(permitted_operations),
+            permitted_operations: self.projection.dependencies.permitted(
+                subset as u64,
+                u64::from(permitted_operations),
+                self.grounded,
+            ),
         }))
     }
 
@@ -1231,13 +1237,29 @@ pub(super) enum BuildCompletion {
 }
 
 impl BuildCompletion {
-    pub(super) fn accepts(self, projection: &mut CandidateProjection, subset: usize) -> bool {
-        let (board, _deleted_rows) = projection.state(subset);
+    fn final_board(self) -> u64 {
         match self {
-            Self::ClearToEmpty => board == 0,
-            Self::ExactBoardAfterLineClears(expected) => board == expected,
+            Self::ClearToEmpty => 0,
+            Self::ExactBoardAfterLineClears(expected) => expected,
         }
     }
+
+    pub(super) fn accepts(self, projection: &mut CandidateProjection, subset: usize) -> bool {
+        projection.state(subset).0 == self.final_board()
+    }
+}
+
+/// Separate from PC admission: this gives no authority to project an
+/// extra draw, skip original ordinals, accept an import or change a budget.
+/// A memory-capped request retains its existing measured graph admission.
+pub(super) fn uses_complete_placement_language(problem: &SearchProblem) -> bool {
+    cfg!(feature = "placement-dependency-pc")
+        && !super::pc_placement_dependency_reference_requested()
+        && problem.count_policy() == PcCountPolicy::CountUnique
+        && problem.backend_policy().max_memory_mib().is_none()
+        && !super::pc_chance_constraints::filters_pc_chance_constraints(problem)
+        && problem.output_policy() != clearra_problem::SearchOutputPolicy::TilingOnly
+        && problem.piece_source().materialized_universe().is_some()
 }
 
 #[cfg(feature = "parallel")]
@@ -1981,17 +2003,24 @@ impl BuildUpWorkspace {
                 return Ok(result);
             }
         }
+        // An observation root belongs to the original physical language,
+        // even when no original queue can realize it. Pin it until reduction.
+        let observation = problem
+            .queue_observation_policy()
+            .requires_observation_policy()
+            .then_some(language_root);
         if let Some(coverage) = self.cover_standard_bag_language(
             problem,
             language_root,
             Some(target.key.counts()),
             control,
         )? {
-            let result = certified_language_result(Some(coverage));
+            let mut result = certified_language_result(Some(coverage));
+            result.observation_language_root = observation;
             // An exact physical order can have no legal source. Such a
             // result carries no decision root to merge, so it must also
             // reach the recycling check during long runs of negatives.
-            if result.symbolic_coverage_root.is_none() {
+            if observation.is_none() && result.symbolic_coverage_root.is_none() {
                 self.recycle_symbolic_caches_if_needed()?;
             }
             return Ok(result);
@@ -2004,12 +2033,11 @@ impl BuildUpWorkspace {
             evaluator,
             control,
         )?;
-        let result = indexed_product_result(product);
-        // The materialized result owns its original-ordinal words. No suffix
-        // ID escapes this branch, so its accelerator arena may be recycled
-        // under the same existing bound as the standard-bag consumer. The
-        // latter returns above and keeps its root alive until merge_global.
-        self.recycle_symbolic_caches_if_needed()?;
+        let mut result = indexed_product_result(product);
+        result.observation_language_root = observation;
+        if observation.is_none() {
+            self.recycle_symbolic_caches_if_needed()?;
+        }
         Ok(result)
     }
 
@@ -2213,6 +2241,7 @@ impl BuildUpWorkspace {
 }
 
 pub(super) struct CandidateProjection {
+    dependencies: OperationDependencies<{ super::MAX_BOARD64_PIECES }>,
     inventory: Option<super::grounded_cut::Inventory>,
     #[cfg(any(test, feature = "local-search-ab"))]
     shared_row_conditions: Option<super::placement_conditions::GroupedClearConditions>,
@@ -2414,7 +2443,16 @@ impl CandidateProjection {
                     .max(conditions.retained_bytes() as u64);
             });
         }
+        let dependencies = OperationDependencies::compile(
+            catalog,
+            candidate.row_ids(),
+            &row_projection,
+            CandidateCells::Compact(&operation_cells[..operation_count]),
+            ExtendedBoard::from_words([catalog.initial_board(), 0, 0, 0]),
+            catalog.width(),
+        );
         Ok(Self {
+            dependencies,
             #[cfg(any(test, feature = "local-search-ab"))]
             shared_row_conditions,
             operation_cells,
@@ -2622,12 +2660,9 @@ fn reserve_state_storage<T: Copy>(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum CachedWitnessTransition {
-    Unknown,
-    Impossible,
-    Legal(BuildEdge),
-}
+// One candidate owns this direct-mapped cache. Compare the entire edge
+// key on a hit. A collision evicts a fact and never proves impossibility.
+type CachedWitnessTransition = Option<(usize, Option<BuildEdge>)>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct WitnessProductState {
@@ -2932,24 +2967,36 @@ pub(super) fn verify_candidate_for_completion_mode(
     } else {
         None
     };
-    // This Boolean route owns only contracts admitted by SearchProblem.
-    // Score, B2B, CountAll, finesse, observation policies and exact Build
-    // completion continue through their existing concrete producer below.
+    // Reuse the complete physical language for distinct-order coverage,
+    // including nonempty Build terminals. Execution policy, pose multiplicity
+    // and spawn-sensitive costs still need their own concrete edge evidence.
     #[cfg(feature = "placement-dependency-pc")]
+    if !finesse_requested
+        && !finesse_spin_coverage_requested
+        && placement_dependency::supports_candidate(catalog, candidate)
     {
-        let use_dependency = matches!(completion, BuildCompletion::ClearToEmpty)
-            && !finesse_requested
-            && !finesse_spin_coverage_requested
-            && super::uses_pc_placement_dependency(problem)
-            && placement_dependency::supports_candidate(catalog, candidate);
+        use placement_dependency::ProductScope;
+        let qualified = completion == BuildCompletion::ClearToEmpty
+            && super::uses_pc_placement_dependency(problem);
+        let use_language = qualified
+            || (uses_complete_placement_language(problem)
+            // A supply-directed single witness already avoids a complete graph.
+            && !(witness_mode.enabled() && target.pattern_index.is_some()));
         #[cfg(any(test, all(feature = "local-search-ab", feature = "parallel")))]
-        let use_dependency = use_dependency && !workspace.operation_mask_experiment_active();
-        if use_dependency {
+        let use_language = use_language && !workspace.operation_mask_experiment_active();
+        if use_language {
             if !workspace.has_local_import() {
                 if let Some(authority) = super::dependency_kick_authority(problem)? {
                     workspace.bind_local_import(authority, catalog)?;
                 }
             }
+            let scope = if qualified {
+                ProductScope::QualifiedPc(inventory)
+            } else {
+                ProductScope::Complete {
+                    final_board: completion.final_board(),
+                }
+            };
             return placement_dependency::verify_product(
                 problem,
                 catalog,
@@ -2957,10 +3004,14 @@ pub(super) fn verify_candidate_for_completion_mode(
                 target,
                 workspace,
                 evaluator,
-                witness_mode,
+                if qualified {
+                    witness_mode
+                } else {
+                    CandidateWitnessMode::Disabled
+                },
                 retain_trace,
                 witness_mode.enabled() && problem.piece_source().fixed_sequence().is_some(),
-                inventory,
+                scope,
                 control,
                 profile_scale,
             );
@@ -4618,13 +4669,10 @@ fn find_first_pattern_witness(
             ));
         }
     };
-    let transition_count = projection
-        .state_count()
-        .checked_mul(projection.operation_count())
-        .ok_or(WasmExactSearchError::InvalidProblem(
-            "wasm_witness_transition_storage_overflow",
-        ))?;
-    let mut transition_cache = vec![CachedWitnessTransition::Unknown; transition_count];
+    // A single witness usually visits only a few prefixes. Avoid clearing
+    // n * 2^n entries even for a 15-lock successful first branch.
+    let transition_count = projection.state_count() * projection.operation_count();
+    let mut transition_cache = vec![None; transition_count.min(512)];
     if let Some(fixed_sequence) = problem
         .piece_source()
         .fixed_sequence()
@@ -4935,6 +4983,10 @@ fn visit_fixed_witness_state(
     let permitted_operations = workspace
         .realization_feasibility
         .permitted_operation_mask(feasibility, subset);
+    let permitted_operations =
+        projection
+            .dependencies
+            .permitted(subset as u64, u64::from(permitted_operations), true) as u16;
     let branches = fixed_witness_branches(
         sequence,
         queue_position,
@@ -5038,9 +5090,13 @@ fn visit_witness_state(
         .ok_or(WasmExactSearchError::InvalidProblem(
             "wasm_witness_queue_position_overflow",
         ))?;
-    let mut permitted_operations = workspace
+    let pending = workspace
         .realization_feasibility
         .permitted_operation_mask(feasibility, subset);
+    let mut permitted_operations =
+        projection
+            .dependencies
+            .permitted(subset as u64, u64::from(pending), true);
     while permitted_operations != 0 {
         let operation_index = permitted_operations.trailing_zeros() as usize;
         permitted_operations &= permitted_operations - 1;
@@ -5336,11 +5392,12 @@ fn witness_transition(
     workspace: &mut BuildUpWorkspace,
     transition_cache: &mut [CachedWitnessTransition],
 ) -> Option<BuildEdge> {
-    let cache_index = subset * projection.operation_count() + operation_index;
-    match transition_cache[cache_index] {
-        CachedWitnessTransition::Impossible => return None,
-        CachedWitnessTransition::Legal(edge) => return Some(edge),
-        CachedWitnessTransition::Unknown => {}
+    let key = subset * projection.operation_count() + operation_index;
+    let slot = &mut transition_cache[key % transition_cache.len()];
+    if let Some((cached, edge)) = *slot {
+        if key == cached {
+            return edge;
+        }
     }
     let row_id = candidate.row_ids()[operation_index];
     let row = catalog.skeleton(row_id);
@@ -5378,10 +5435,10 @@ fn witness_transition(
             y: lock_y,
             cleared_lines,
         };
-        transition_cache[cache_index] = CachedWitnessTransition::Legal(edge);
+        *slot = Some((key, Some(edge)));
         return Some(edge);
     }
-    transition_cache[cache_index] = CachedWitnessTransition::Impossible;
+    *slot = Some((key, None));
     None
 }
 
@@ -5944,6 +6001,7 @@ impl BuildOrderGraph {
                 legal_admission_checked: false,
                 share_piece_edges,
                 single_pose_per_operation,
+                grounded: reachability_mode != BuildReachabilityMode::GeometryOnly,
                 b2b_policy,
                 #[cfg(any(test, feature = "local-search-ab"))]
                 accepting_reached: &mut accepting_reached,

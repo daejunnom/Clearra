@@ -3,17 +3,83 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::conditioned_local_relation::LocalRelationRowFrame;
 use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind};
 use clearra_problem::{SearchProblem, SetupPathDetail};
 
 use super::{
-    buildup::{merge_deleted_rows, place_and_clear},
-    catalog::GeometryCatalog,
+    buildup::{merge_deleted_rows, place_and_clear, placement_is_grounded},
+    catalog::{GeometryCatalog, InstantiatedRealization, InstantiatedRealizationIter},
     exact_collections::ExactHashMap,
     geometry::{add_packed_piece, CompiledGeometryFamily, GeometryCompletionOracle},
     reachability::ReachabilityWorkspace,
     WasmExactSearchError,
 };
+
+/// Within one original-row deletion frame, the surviving rows map
+/// bijectively to physical rows. All poses for one catalog row therefore
+/// have the same cells, support requirement and clear transition. Movement
+/// through kicks can still depend on the rotation and anchor.
+pub(super) struct SetupLocks<'a> {
+    catalog: &'a GeometryCatalog,
+    board: u64,
+    deleted_rows: u16,
+    piece: PieceKind,
+    lock_mask: u64,
+    poses:
+        std::iter::Chain<std::iter::Once<InstantiatedRealization>, InstantiatedRealizationIter<'a>>,
+}
+
+impl<'a> SetupLocks<'a> {
+    pub(super) fn grounded(
+        catalog: &'a GeometryCatalog,
+        row_id: u32,
+        board: u64,
+        deleted_rows: u16,
+    ) -> Option<Self> {
+        let mut poses = catalog.instantiations(row_id, deleted_rows);
+        let first = poses.next()?;
+        let lock_mask = first.lock_mask;
+        if board & lock_mask != 0 || !placement_is_grounded(catalog.width(), board, lock_mask) {
+            return None;
+        }
+        Some(Self {
+            catalog,
+            board,
+            deleted_rows,
+            piece: catalog.skeleton(row_id).piece,
+            lock_mask,
+            poses: std::iter::once(first).chain(poses),
+        })
+    }
+
+    pub(super) fn next_reachable(
+        &mut self,
+        workspace: &mut ReachabilityWorkspace,
+    ) -> Option<InstantiatedRealization> {
+        let frame = LocalRelationRowFrame::new(self.catalog.height(), self.deleted_rows);
+        self.poses.find(|&pose| {
+            debug_assert_eq!(pose.lock_mask, self.lock_mask);
+            workspace.lock_reachable_instantiated_in_frame(
+                self.catalog,
+                self.board,
+                self.piece,
+                pose,
+                frame,
+            )
+        })
+    }
+
+    pub(super) fn project(&self) -> Option<(u64, u8, u16)> {
+        let (board, cleared, lines) = place_and_clear(
+            self.catalog.width(),
+            self.catalog.height(),
+            self.board | self.lock_mask,
+        );
+        let deleted = merge_deleted_rows(self.catalog.height(), self.deleted_rows, cleared)?;
+        Some((board, lines, deleted))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PartialStateKey {
@@ -524,11 +590,15 @@ pub(super) struct PartialBuildGraphBuilder {
     selected_detail: Option<SelectedSetupDetail>,
     prefix_only: bool,
     resource_truncated: bool,
-    #[cfg(test)]
-    reachability_query_count: usize,
 }
 
 impl PartialBuildGraphBuilder {
+    /// The continuation uses the same catalog, rule and pinned relation
+    /// snapshot. Move its templates and exact lock cache with that request.
+    pub(super) fn into_reachability(self) -> ReachabilityWorkspace {
+        self.reachability
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         compiled: CompiledGeometryFamily,
@@ -567,6 +637,9 @@ impl PartialBuildGraphBuilder {
             deleted_rows: detail.deleted_rows(),
             depth,
         });
+        builder
+            .reachability
+            .configure_conditioned_boolean_shortcuts(false);
         builder.preserve_edge_row_identity_depth = 10;
         Ok(builder)
     }
@@ -632,8 +705,6 @@ impl PartialBuildGraphBuilder {
             selected_detail: None,
             prefix_only,
             resource_truncated: false,
-            #[cfg(test)]
-            reachability_query_count: 0,
         })
     }
 
@@ -811,114 +882,93 @@ impl PartialBuildGraphBuilder {
             add_packed_piece(source_residual.packed_counts, super::piece_index(row.piece)).ok_or(
                 WasmExactSearchError::InvalidProblem("setup_partial_build_piece_count_overflow"),
             )?;
-        // Do not retain an identity for a row with no accepted realization.
-        // The first surviving pose interns it; additional poses reuse that ID.
-        let mut placement_set_id = (source.depth >= self.placement_identity_depth).then_some(0);
+        let Some(mut locks) =
+            SetupLocks::grounded(catalog, row_id, source.board, source.deleted_rows)
+        else {
+            return Ok(());
+        };
+        // The selected detail can reject every pose before movement. For
+        // other rows defer projection until we have at least one legal pose.
+        let projected = if let Some(detail) = self
+            .selected_detail
+            .filter(|detail| source.depth < detail.depth)
+        {
+            let Some(projected) = locks.project() else {
+                return Ok(());
+            };
+            if !detail.permits_prefix(projected.0, projected.2, source.depth + 1) {
+                return Ok(());
+            }
+            Some(projected)
+        } else {
+            None
+        };
+        let Some(mut realization) = locks.next_reachable(&mut self.reachability) else {
+            return Ok(());
+        };
+        let Some((board, lines, deleted_rows)) = projected.or_else(|| locks.project()) else {
+            return Ok(());
+        };
+        let placement_set_id = if source.depth >= self.placement_identity_depth {
+            0
+        } else {
+            self.extend_placement_set(source.placement_set_id(), source.depth, row_id)?
+        };
         let remaining = source_residual.remaining ^ row.cells;
-        for realization in catalog.instantiations(row_id, source.deleted_rows) {
-            if source.board & realization.lock_mask != 0 {
-                continue;
-            }
-            let project = || {
-                let (board, cleared_current, _) = place_and_clear(
-                    catalog.width(),
-                    catalog.height(),
-                    source.board | realization.lock_mask,
-                );
-                merge_deleted_rows(catalog.height(), source.deleted_rows, cleared_current)
-                    .map(|deleted_rows| (board, cleared_current, deleted_rows))
-            };
-            // For an exact detail, reject impossible prefix edges before any
-            // motion search or identity/node allocation. Ordinary setup search
-            // and post-detail continuations still project only reachable poses.
-            let projected = if let Some(detail) = self
-                .selected_detail
-                .filter(|detail| source.depth < detail.depth)
-            {
-                let Some(projected) = project() else {
-                    continue;
-                };
-                if !detail.permits_prefix(projected.0, projected.2, source.depth + 1) {
-                    continue;
-                }
-                Some(projected)
-            } else {
-                None
-            };
-            #[cfg(test)]
-            {
-                self.reachability_query_count += 1;
-            }
-            if !self.reachability.lock_reachable_instantiated(
-                catalog,
-                source.board,
-                row.piece,
-                realization,
-            ) {
-                continue;
-            }
-            let Some((board, cleared_current, deleted_rows)) = projected.or_else(project) else {
-                continue;
-            };
-            let placement_set_id = match placement_set_id {
-                Some(id) => id,
-                None => {
-                    let id =
-                        self.extend_placement_set(source.placement_set_id(), source.depth, row_id)?;
-                    placement_set_id = Some(id);
-                    id
-                }
-            };
-            let key = PartialStateKey::new(
-                board,
-                remaining,
-                placement_set_id,
-                packed_counts,
-                deleted_rows,
-            )?;
-            let target = if let Some(target) = self.next_layer.get(&key).copied() {
-                target
-            } else {
-                let target = u32::try_from(self.nodes.len()).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("setup_partial_build_node_index_overflow")
-                })?;
-                self.nodes.try_reserve(1).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem(
-                        "setup_partial_build_node_storage_unavailable",
-                    )
-                })?;
-                self.next_states.try_reserve(1).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem(
-                        "setup_partial_build_frontier_storage_unavailable",
-                    )
-                })?;
-                self.next_layer.try_reserve(1).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem(
-                        "setup_partial_build_dedupe_storage_unavailable",
-                    )
-                })?;
-                self.nodes.push(PartialBuildNode {
-                    board,
-                    edge_start: 0,
-                    edge_count: 0,
-                    placement_set_or_shape_index: placement_set_id,
-                    deleted_rows,
-                    depth: source.depth + 1,
-                    flags: 0,
-                });
-                self.residuals.push(PartialBuildResidual {
-                    remaining,
-                    packed_counts,
-                });
-                self.next_layer.insert(key, target);
-                self.next_states.push(ActivePartialState { node: target });
-                target
-            };
-            let row_id = u16::try_from(row_id).map_err(|_| {
+        let key = PartialStateKey::new(
+            board,
+            remaining,
+            placement_set_id,
+            packed_counts,
+            deleted_rows,
+        )?;
+        let target = if let Some(target) = self.next_layer.get(&key).copied() {
+            target
+        } else {
+            let target = u32::try_from(self.nodes.len()).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("setup_partial_build_node_index_overflow")
+            })?;
+            self.nodes.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("setup_partial_build_node_storage_unavailable")
+            })?;
+            self.next_states.try_reserve(1).map_err(|_| {
                 WasmExactSearchError::InvalidProblem(
-                    "setup_partial_build_edge_row_identity_overflow",
+                    "setup_partial_build_frontier_storage_unavailable",
                 )
             })?;
+            self.next_layer.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem(
+                    "setup_partial_build_dedupe_storage_unavailable",
+                )
+            })?;
+            self.nodes.push(PartialBuildNode {
+                board,
+                edge_start: 0,
+                edge_count: 0,
+                placement_set_or_shape_index: placement_set_id,
+                deleted_rows,
+                depth: source.depth + 1,
+                flags: 0,
+            });
+            self.residuals.push(PartialBuildResidual {
+                remaining,
+                packed_counts,
+            });
+            self.next_layer.insert(key, target);
+            self.next_states.push(ActivePartialState { node: target });
+            target
+        };
+        // A dense row slice is sorted by (mask, rotation, x, y), so the
+        // first reachable pose is exactly the one flush_source_edges keeps
+        // for compact coverage. Retain all poses for detail and raw iterators.
+        let first_only = source.depth >= self.preserve_edge_row_identity_depth
+            && catalog
+                .instantiated_realizations(row_id, source.deleted_rows)
+                .is_some();
+        let row_id = u16::try_from(row_id).map_err(|_| {
+            WasmExactSearchError::InvalidProblem("setup_partial_build_edge_row_identity_overflow")
+        })?;
+        loop {
             self.source_edges.push(PendingPartialBuildEdge {
                 edge: PartialBuildEdge::new(
                     target,
@@ -926,10 +976,17 @@ impl PartialBuildGraphBuilder {
                     realization.rotation.quarter_turns(),
                     realization.x,
                     realization.lock_y,
-                    cleared_current.count_ones() as u8,
+                    lines,
                 )?,
                 row_id,
             });
+            if first_only {
+                break;
+            }
+            let Some(next) = locks.next_reachable(&mut self.reachability) else {
+                break;
+            };
+            realization = next;
         }
         Ok(())
     }
@@ -1460,6 +1517,158 @@ mod tests {
     }
 
     #[test]
+    fn setup_lock_dependencies_match_every_pose_and_board_in_a_small_catalog() {
+        // Exhaust all compact boards of the surviving height, even boards
+        // which no legal prefix would produce. Compare against the previous
+        // independent per-pose motion and physical line-clear procedure.
+        let catalog =
+            GeometryCatalog::compile_for_required_cells_on_dimensions(4, 3, 0, 0xfff).unwrap();
+        let mut reference = ReachabilityWorkspace::default();
+        let mut optimized = ReachabilityWorkspace::default();
+        reference.configure(catalog.skeleton_count());
+        optimized.configure(catalog.skeleton_count());
+        let mut shifted = 0;
+        let mut rejected = 0;
+        let mut multiple = 0;
+        for row_id in 0..catalog.skeleton_count() as u32 {
+            let row = catalog.skeleton(row_id);
+            for deleted in 0_u16..8 {
+                let poses = catalog.instantiations(row_id, deleted).collect::<Vec<_>>();
+                for board in 0..(1_u64 << (4 * (3 - deleted.count_ones()))) {
+                    let mut locks = SetupLocks::grounded(&catalog, row_id, board, deleted);
+                    let mut accepted = 0;
+                    for &pose in &poses {
+                        if board & pose.lock_mask != 0 {
+                            continue;
+                        }
+                        if !reference.lock_reachable_instantiated(&catalog, board, row.piece, pose)
+                        {
+                            rejected += 1;
+                            continue;
+                        }
+                        let locks = locks.as_mut().expect("reachable pose must be supported");
+                        assert_eq!(locks.next_reachable(&mut optimized), Some(pose));
+                        let (next, cleared, lines) = place_and_clear(4, 3, board | pose.lock_mask);
+                        let original = merge_deleted_rows(3, deleted, cleared).unwrap();
+                        assert_eq!(locks.project(), Some((next, lines, original)));
+                        shifted += usize::from(deleted != 0 && cleared != 0);
+                        accepted += 1;
+                    }
+                    assert!(locks
+                        .and_then(|mut iter| iter.next_reachable(&mut optimized))
+                        .is_none());
+                    multiple += usize::from(accepted > 1);
+                }
+            }
+        }
+        assert!(rejected > 0 && shifted > 0 && multiple > 0);
+        assert!(optimized.metrics().lock_queries < reference.metrics().lock_queries);
+    }
+
+    #[test]
+    fn compact_setup_keeps_the_first_sorted_pose_and_detail_keeps_all() {
+        let (catalog, mut compact, control) = isolated_setup_edge_fixture();
+        let (_, mut detail, _) = isolated_setup_edge_fixture();
+        detail.preserve_edge_row_identity_depth = 10;
+        for builder in [&mut compact, &mut detail] {
+            builder.emit_edge_task(&catalog, &control).unwrap();
+            builder.flush_source_edges().unwrap();
+            assert_eq!(builder.nodes.len(), 2);
+            assert_eq!(builder.placement_sets.len(), 2);
+        }
+        assert!(detail.edges.len() > 1);
+        assert_eq!(compact.edges, &detail.edges[..1]);
+        assert_eq!(compact.edge_rows, &detail.edge_rows[..1]);
+        assert_eq!(compact.reachability.metrics().lock_queries, 1);
+        assert_eq!(
+            detail.reachability.metrics().lock_queries,
+            detail.edges.len()
+        );
+    }
+
+    #[test]
+    fn floating_setup_row_does_not_query_movement() {
+        let (catalog, mut builder, control) = isolated_setup_edge_fixture();
+        builder.available_rows[0] = catalog.skeleton_id(PieceKind::I, 0xf << 10).unwrap();
+        builder.emit_edge_task(&catalog, &control).unwrap();
+        assert_eq!(builder.reachability.metrics().lock_queries, 0);
+        assert_eq!(builder.placement_sets.len(), 1);
+        assert!(builder.source_edges.is_empty());
+    }
+
+    #[test]
+    fn prefix_and_suffix_share_motion_but_keep_five_distinct_first_placements() {
+        use crate::backend::wasm_cpu::setup_suffix_coverage::{
+            SetupSuffixCoverageAdvance, SetupSuffixCoverageSession,
+        };
+        use clearra_core_domain::pc::pc_target::PcTarget;
+        use clearra_pc_graph::request::OpeningPcSearchQuery;
+        use clearra_problem::ProblemCompiler;
+        use std::sync::Arc;
+
+        // Use only the opening catalog and movement profile. A synthetic
+        // inventory of ten Os bounds the graph independently of bag policy.
+        let problem =
+            ProblemCompiler::compile_opening_pc(&OpeningPcSearchQuery::new(PcTarget::four_lines()))
+                .unwrap();
+        let catalog = Arc::new(GeometryCatalog::compile(&problem).unwrap());
+        let counts = |n| {
+            let mut c = [0; 7];
+            c[super::super::piece_index(PieceKind::O)] = n;
+            c
+        };
+        let control = ExecutionControl::default();
+        let mut geometry = GeometryFamilyCompileSession::new(
+            catalog.required_cells(),
+            vec![PieceMultisetKey::from_counts(counts(10))],
+            (0..=10).map(|n| pack_piece_counts(counts(n))).collect(),
+        )
+        .unwrap();
+        let family = loop {
+            match geometry.advance(&catalog, 512, &control) {
+                GeometryFamilyCompileAdvance::Pending => {}
+                GeometryFamilyCompileAdvance::Complete(family) => break family,
+                _ => panic!("setup geometry incomplete"),
+            }
+        };
+        let mut builder =
+            PartialBuildGraphBuilder::new_candidate_prefix(family, &catalog, &problem, 1).unwrap();
+        let prefix = loop {
+            match builder.advance(&catalog, 32, &control).unwrap() {
+                PartialBuildAdvance::Pending => {}
+                PartialBuildAdvance::PrefixComplete { prefix, .. } => break prefix,
+                _ => panic!("missing setup prefix"),
+            }
+        };
+        let mut session =
+            SetupSuffixCoverageSession::new(prefix, catalog, builder.into_reachability()).unwrap();
+        let (graph, coverage) = loop {
+            match session.advance(128, &control).unwrap() {
+                SetupSuffixCoverageAdvance::Pending => {}
+                SetupSuffixCoverageAdvance::Complete {
+                    graph,
+                    coverage_graph,
+                } => break (graph, coverage_graph),
+                SetupSuffixCoverageAdvance::Cancelled => panic!("setup suffix cancelled"),
+            }
+        };
+        assert_eq!(graph.shapes.len(), 5);
+        let starts = coverage.edges_for_node(coverage.nodes[coverage.root as usize]);
+        assert_eq!(starts.len(), 5);
+        for edge in starts {
+            let mut node = coverage.nodes[edge.child() as usize];
+            for depth in 1..10 {
+                assert_eq!(node.depth, depth);
+                let edges = coverage.edges_for_node(node);
+                assert_eq!(edges.len(), 1);
+                assert_eq!(edges[0].piece_code(), edge.piece_code());
+                node = coverage.nodes[edges[0].child() as usize];
+            }
+            assert!(node.accepting());
+        }
+    }
+
+    #[test]
     fn setup_rows_without_accepted_poses_do_not_intern_placement_sets() {
         let (catalog, mut blocked, control) = isolated_setup_edge_fixture();
         blocked.nodes[0].board = catalog.required_cells();
@@ -1475,7 +1684,7 @@ mod tests {
             .expect("reachable edge");
         assert!(!reachable.source_edges.is_empty());
         assert_eq!(reachable.placement_sets.len(), 2);
-        assert!(reachable.reachability_query_count > 0);
+        assert!(reachable.reachability.metrics().lock_queries > 0);
         assert!(reachable
             .source_edges
             .iter()
@@ -1489,7 +1698,7 @@ mod tests {
         builder
             .emit_edge_task(&catalog, &control)
             .expect("detail edge");
-        assert_eq!(builder.reachability_query_count, 0);
+        assert_eq!(builder.reachability.metrics().lock_queries, 0);
         assert_eq!(builder.placement_sets.len(), 1);
         assert!(builder.source_edges.is_empty());
     }

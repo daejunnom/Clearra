@@ -86,7 +86,17 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     // Force recycling at the next safe boundary without a large fixture.
     // An impossible supply has no root to merge. A successful supply must
     // keep its root alive until the merge consumes it.
+    // Bind the one-bag owner before forcing the test limit. Normal lazy
+    // initialization resets the divisor to one for non-permutation sources.
     let mut tiny = BuildUpWorkspace {
+        standard_bag_coverage: StandardBagCoverage::for_universe(
+            universe,
+            problem.initial_hold(),
+            problem.supply().hold_enabled(),
+            problem.supply().projects_unplaced_lookahead(),
+        )
+        .unwrap(),
+        standard_bag_coverage_initialized: true,
         shared_symbolic_workers: SYMBOLIC_CACHE_LIVE_LIMIT,
         ..Default::default()
     };

@@ -73,6 +73,14 @@ fn candidate_ilc_rejects(
     rejected
 }
 
+/// Full languages can be shared by consumers which subsequently attach
+/// their own execution evidence. Only the original qualified PC scope may
+/// intersect supply early or stop at a certified membership answer.
+pub(super) enum ProductScope {
+    QualifiedPc(Option<super::super::grounded_cut::Inventory>),
+    Complete { final_board: u64 },
+}
+
 pub(super) fn supports_candidate(catalog: &GeometryCatalog, candidate: &GeometryCandidate) -> bool {
     catalog.width() == 10
         && (1..=6).contains(&catalog.height())
@@ -99,7 +107,7 @@ pub(super) fn verify_product(
     witness_mode: CandidateWitnessMode,
     retain_trace: bool,
     supply_first: bool,
-    inventory: Option<super::super::grounded_cut::Inventory>,
+    scope: ProductScope,
     control: &ExecutionControl,
     profile_scale: u64,
 ) -> Result<CandidateBuildResult, WasmExactSearchError> {
@@ -119,10 +127,15 @@ pub(super) fn verify_product(
             work.candidates_certified += 1;
             return Ok(infeasible_candidate_result(0));
         }
-        let source_constraint =
-            super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_candidate(
-                problem, inventory,
-            );
+        let (final_board, source_constraint) = match scope {
+            ProductScope::QualifiedPc(inventory) => (
+                0,
+                super::super::symbolic_prefix_orders::SourcePrefixConstraint::for_candidate(
+                    problem, inventory,
+                ),
+            ),
+            ProductScope::Complete { final_board } => (final_board, None),
+        };
         // A complete shared block suffices only when every possible queue
         // for this candidate starts with its covered draw. The restricted
         // certificate checks the operation masks again inside the visitor.
@@ -190,7 +203,7 @@ pub(super) fn verify_product(
             &mut workspace.reachability,
             work,
             profile_scale,
-            0,
+            final_board,
             source_constraint,
         )
         .map_err(map_prefix_refusal)?;

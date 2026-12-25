@@ -35,7 +35,9 @@ use super::{
     extended_reachability::{
         ExtendedHarddropReachability, ExtendedReachabilityWorkspace, ExtendedReachableLocks,
     },
-    mix_digest, piece_index,
+    mix_digest,
+    operation_dependencies::OperationDependencies,
+    piece_index,
     subset_node_index::SubsetNodeIndex,
     WasmExactSearchError,
 };
@@ -315,7 +317,6 @@ impl ExtendedBuildOrderWorkspace {
 
 struct CandidateProjection {
     operation_cells: Vec<ExtendedBoard>,
-    operation_pieces: Vec<PieceKind>,
     row_projection: CandidateRowProjection,
     completed_target_rows: u32,
     initial_board: ExtendedBoard,
@@ -337,11 +338,8 @@ impl CandidateProjection {
             ));
         }
         let mut operation_cells = Vec::with_capacity(rows.len());
-        let mut operation_pieces = Vec::with_capacity(rows.len());
         for row_id in rows.iter().copied() {
-            let row = catalog.skeleton(row_id);
-            operation_cells.push(row.cells);
-            operation_pieces.push(row.piece);
+            operation_cells.push(catalog.skeleton(row_id).cells);
         }
         let logical_target = catalog.initial_board().union(catalog.required_cells());
         let row_projection = CandidateRowProjection::compile(
@@ -352,14 +350,9 @@ impl CandidateProjection {
         );
         let completed_target_rows = row_projection.completed_rows();
         let final_board = row_projection.compact(logical_target, completed_target_rows);
-        let all_operations = if rows.len() == 64 {
-            u64::MAX
-        } else {
-            (1_u64 << rows.len()) - 1
-        };
+        let all_operations = (1_u64 << rows.len()) - 1;
         Ok(Self {
             operation_cells,
-            operation_pieces,
             row_projection,
             completed_target_rows,
             initial_board: catalog.initial_board(),
@@ -380,7 +373,6 @@ impl CandidateProjection {
 
     fn retained_bytes(&self) -> usize {
         self.operation_cells.capacity() * core::mem::size_of::<ExtendedBoard>()
-            + self.operation_pieces.capacity() * core::mem::size_of::<PieceKind>()
     }
 }
 
@@ -389,6 +381,7 @@ impl CandidateProjection {
 pub(super) struct ExtendedRelationAdapter<'a> {
     catalog: &'a ExtendedInverseCatalog,
     projection: &'a CandidateProjection,
+    dependencies: &'a OperationDependencies<60>,
     rows: &'a [u32],
     workspace: &'a mut ExtendedBuildOrderWorkspace,
     specs: &'a mut Vec<BuildOrderNodeSpec>,
@@ -445,27 +438,59 @@ impl ExtendedRelationAdapter<'_> {
             .then(|| ExtendedHarddropReachability::new(self.projection.width, board));
         self.lock_sets = std::array::from_fn(|_| None);
         self.child_projection = None;
-        self.reserve_children(subset)?;
+        let pending = self.projection.all_operations & !subset;
+        let permitted_operations = if self.reachability_prefilter {
+            self.dependencies
+                .permitted(subset, pending, !self.geometric_only)
+        } else {
+            pending
+        };
+        self.reserve_children(subset, permitted_operations)?;
         Ok(RelationSubsetStart::Expand(RelationSubset {
             subset,
             node_index: node,
             board,
             deleted_rows,
-            permitted_operations: self.projection.all_operations & !subset,
+            permitted_operations,
         }))
     }
 
-    fn reserve_children(&mut self, subset: u64) -> Result<(), WasmExactSearchError> {
-        let remaining = self.rows.len() - subset.count_ones() as usize;
-        let concrete_edges = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(operation, _)| subset & (1_u64 << operation) == 0)
-            .try_fold(0_usize, |count, (_, row)| {
-                count.checked_add(self.catalog.realization_count(*row))
-            })
-            .ok_or_else(build_memory_projection_error)?;
+    fn reserve_children(
+        &mut self,
+        subset: u64,
+        permitted: u64,
+    ) -> Result<(), WasmExactSearchError> {
+        // Admission and traversal consume precisely the same operation set.
+        // Count every realization (including scoring alternatives) of each
+        // survivor, and reserve each possible lock query once per kind.
+        let remaining = permitted.count_ones() as usize;
+        let mut pending = permitted;
+        let mut concrete_edges = 0_usize;
+        let mut pieces = [false; 7];
+        let mut future = 0_u128;
+        while pending != 0 {
+            let operation = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let row = self.rows[operation];
+            concrete_edges = concrete_edges
+                .checked_add(self.catalog.realization_count(row))
+                .ok_or_else(build_memory_projection_error)?;
+            if !self.geometric_only || self.retain_scoring {
+                let piece = self.catalog.skeleton(row).piece;
+                let index = piece_index(piece);
+                if !pieces[index] {
+                    pieces[index] = true;
+                    future = future
+                        .checked_add(
+                            self.workspace
+                                .reachability
+                                .checked_query_future_bytes(piece, self.capture_lock_evidence)
+                                .ok_or_else(build_memory_projection_error)?,
+                        )
+                        .ok_or_else(build_memory_projection_error)?;
+                }
+            }
+        }
         let graph_live = checked_build_storage_bytes(
             self.projection,
             self.specs.capacity(),
@@ -473,7 +498,6 @@ impl ExtendedRelationAdapter<'_> {
             self.spin_node_spans.capacity(),
             self.spin_edges.capacity(),
         )?;
-        let mut future = 0_u128;
         for (capacity, len, additional, item) in [
             (
                 self.specs.capacity(),
@@ -523,7 +547,7 @@ impl ExtendedRelationAdapter<'_> {
         let index_growth = self
             .workspace
             .subset_nodes
-            .growth_for_children(subset, self.projection.all_operations & !subset);
+            .growth_for_children(subset, permitted);
         future = future
             .checked_add(
                 self.workspace
@@ -532,23 +556,6 @@ impl ExtendedRelationAdapter<'_> {
                     .ok_or_else(build_memory_projection_error)?,
             )
             .ok_or_else(build_memory_projection_error)?;
-        let mut pieces = [false; 7];
-        if !self.geometric_only || self.retain_scoring {
-            for (operation, &piece) in self.projection.operation_pieces.iter().enumerate() {
-                if subset & (1_u64 << operation) != 0 || pieces[piece_index(piece)] {
-                    continue;
-                }
-                pieces[piece_index(piece)] = true;
-                future = future
-                    .checked_add(
-                        self.workspace
-                            .reachability
-                            .checked_query_future_bytes(piece, self.capture_lock_evidence)
-                            .ok_or_else(build_memory_projection_error)?,
-                    )
-                    .ok_or_else(build_memory_projection_error)?;
-            }
-        }
         self.workspace.ensure_children_allocation(
             graph_live,
             future,
@@ -574,10 +581,8 @@ impl ExtendedRelationAdapter<'_> {
         &mut self,
         _state: RelationSubset,
         _operation: usize,
-        child: u64,
+        _child: u64,
     ) -> Result<bool, WasmExactSearchError> {
-        let (board, deleted) = self.projection.state_for_subset(child);
-        self.child_projection = Some((child, board, deleted));
         Ok(true)
     }
 
@@ -587,7 +592,9 @@ impl ExtendedRelationAdapter<'_> {
                 return (board, deleted);
             }
         }
-        self.projection.state_for_subset(child)
+        let (board, deleted) = self.projection.state_for_subset(child);
+        self.child_projection = Some((child, board, deleted));
+        (board, deleted)
     }
 
     pub(super) fn confirm_transition(
@@ -872,12 +879,18 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
     workspace.ensure_graph_allocation(
         0,
         (rows.len() as u128)
-            .checked_mul(
-                (core::mem::size_of::<ExtendedBoard>() + core::mem::size_of::<PieceKind>()) as u128,
-            )
+            .checked_mul(core::mem::size_of::<ExtendedBoard>() as u128)
             .ok_or_else(build_memory_projection_error)?,
     )?;
     let projection = CandidateProjection::compile(catalog, candidate)?;
+    let dependencies = OperationDependencies::compile(
+        catalog,
+        rows,
+        &projection.row_projection,
+        CandidateCells::Extended(&projection.operation_cells),
+        projection.initial_board,
+        projection.width,
+    );
     workspace.subset_nodes.clear();
     let root_growth = workspace.subset_nodes.growth_for_key(0);
     let initial_future = workspace
@@ -918,6 +931,7 @@ fn build_extended_order_graph_mode_with_options<const EARLY_B2B_PRUNING: bool>(
     let mut adapter = ExtendedRelationAdapter {
         catalog,
         projection: &projection,
+        dependencies: &dependencies,
         rows,
         workspace,
         specs: &mut specs,
@@ -1941,6 +1955,61 @@ mod finesse_tests {
     }
 
     #[test]
+    fn extended_dependencies_preserve_node_limits_and_scored_edges() {
+        use PieceKind::{I, O};
+        for (base, placements) in [
+            // The upper O needs the lower O as a support.
+            (0, [(O, 0xc03), (O, 0xc03 << 20)]),
+            // I clears the gap, making the remaining O physically contiguous.
+            ((0x3f0 << 10) | 4, [(I, 15 << 10), (O, 3 | (3 << 20))]),
+        ] {
+            let (catalog, candidate) = extended_b2b_candidate(base, &placements);
+            let run = |prefilter, budget| {
+                let mut workspace =
+                    ExtendedBuildOrderWorkspace::new(10, 7, KickTableProfileId::SrsPlus);
+                build_extended_order_graph_mode_with_options::<true>(
+                    &catalog,
+                    &candidate,
+                    &mut workspace,
+                    budget,
+                    Some((0, "dependency-order".to_owned())),
+                    None,
+                    false,
+                    None,
+                    &ExecutionControl::default(),
+                    prefilter,
+                    false,
+                )
+                .unwrap()
+            };
+            for limit in [1, 2] {
+                for prefilter in [false, true] {
+                    assert!(matches!(
+                        run(prefilter, limit),
+                        ExtendedBuildOrderResult::Incomplete { searched_nodes, .. }
+                            if searched_nodes == limit
+                    ));
+                }
+            }
+            let complete = |prefilter| {
+                let ExtendedBuildOrderResult::Complete {
+                    graph,
+                    spin_graph,
+                    searched_nodes,
+                    ..
+                } = run(prefilter, 3)
+                else {
+                    panic!("the unique operation order has exactly three prefixes")
+                };
+                assert_eq!(searched_nodes, 3);
+                assert!(graph.nodes[graph.root as usize].live);
+                spin_graph.unwrap()
+            };
+            assert_eq!(complete(false), complete(true));
+        }
+    }
+
+    #[test]
     fn extended_b2b_early_clear_pruning_matches_late_filter_across_rules_and_spins() {
         use PieceKind::{I, O, T};
         let o = 0xc03;
@@ -2068,7 +2137,6 @@ mod finesse_tests {
         }
         CandidateProjection {
             operation_cells: vec![cells],
-            operation_pieces: vec![PieceKind::T],
             row_projection: CandidateRowProjection::compile(
                 10,
                 height,
@@ -2257,7 +2325,6 @@ mod finesse_tests {
         }
         let projection = CandidateProjection {
             operation_cells: vec![cells],
-            operation_pieces: vec![PieceKind::O],
             row_projection: CandidateRowProjection::compile(
                 10,
                 7,

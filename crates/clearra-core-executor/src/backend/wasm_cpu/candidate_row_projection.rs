@@ -16,7 +16,7 @@ impl CandidateCells<'_> {
         }
     }
 
-    fn board(self, operation: usize) -> ExtendedBoard {
+    pub(super) fn board(self, operation: usize) -> ExtendedBoard {
         match self {
             Self::Compact(cells) => ExtendedBoard::from_words([cells[operation], 0, 0, 0]),
             Self::Extended(cells) => cells[operation],

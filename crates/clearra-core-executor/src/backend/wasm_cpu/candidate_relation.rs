@@ -158,6 +158,58 @@ forward_owner_methods! {
     finish_subset(state: RelationSubset) -> Result<(), WasmExactSearchError>;
 }
 
+#[derive(Clone, Copy)]
+struct FootprintFacts {
+    cleared_lines: u8,
+    perfect_clear: bool,
+    needs_b2b_evidence: bool,
+}
+
+// For fixed parent, operation and lock cells, every rotation places the
+// same union. Only that union determines line clears and the child board.
+// Never cache movement, corners, ordered kicks or a pose-dependent award.
+fn footprint_facts(
+    owner: &mut CandidateRelationOwner<'_, '_>,
+    catalog: CandidateRelationCatalog<'_>,
+    state: RelationSubset,
+    child: u64,
+    piece: PieceKind,
+    cells: ExtendedBoard,
+    mode: &CandidateRelationMode,
+) -> Option<FootprintFacts> {
+    let width = catalog.width();
+    let height = catalog.height();
+    if state.board.intersects(cells)
+        || (mode.grounded && !placement_is_grounded(width, height, state.board, cells))
+    {
+        return None;
+    }
+    let (board, physical_clears, cleared_lines) =
+        place_and_clear(width, height, state.board.union(cells));
+    let deleted = merge_deleted_rows(height, state.deleted_rows, physical_clears)?;
+    if !owner.confirm_transition(child, board, deleted) {
+        return None;
+    }
+    let perfect_clear = cleared_lines > 0 && board.is_empty();
+    let decision = mode
+        .b2b_policy
+        .map(|policy| policy.before_spin_evidence(piece, cleared_lines, perfect_clear));
+    if mode.early_b2b && decision == Some(BeforeSpinEvidenceDecision::Rejects) {
+        return None;
+    }
+    Some(FootprintFacts {
+        cleared_lines,
+        perfect_clear,
+        needs_b2b_evidence: matches!(
+            decision,
+            Some(
+                BeforeSpinEvidenceDecision::RequiresSpinEvidence
+                    | BeforeSpinEvidenceDecision::Rejects
+            )
+        ),
+    })
+}
+
 /// One exact candidate relation traversal. Pose multiplicity and scoring are
 /// requested-output policies; the field size never chooses another algorithm.
 pub(super) fn traverse_candidate_relation(
@@ -207,39 +259,36 @@ pub(super) fn traverse_candidate_relation(
             owner.prepare_realizations(state, piece);
             let mut build_edge_added = false;
             let mut child_admitted = false;
+            let mut prepared = None;
             for pose in catalog.instantiations(row, state.deleted_rows) {
-                let known_reachable = owner.known_reachable(state, piece, pose);
-                if (!mode.geometric_only && known_reachable == Some(false))
-                    || state.board.intersects(pose.lock_mask)
-                    || (mode.grounded
-                        && !placement_is_grounded(width, height, state.board, pose.lock_mask))
+                if !mode.geometric_only && owner.known_reachable(state, piece, pose) == Some(false)
                 {
                     continue;
                 }
-                let (next_board, physical_clears, cleared_lines) =
-                    place_and_clear(width, height, state.board.union(pose.lock_mask));
-                let Some(next_deleted) =
-                    merge_deleted_rows(height, state.deleted_rows, physical_clears)
+                let facts = match prepared {
+                    Some((mask, facts)) if mask == pose.lock_mask => facts,
+                    _ => {
+                        let facts = footprint_facts(
+                            owner,
+                            catalog,
+                            state,
+                            child,
+                            piece,
+                            pose.lock_mask,
+                            &mode,
+                        );
+                        prepared = Some((pose.lock_mask, facts));
+                        facts
+                    }
+                };
+                let Some(FootprintFacts {
+                    cleared_lines,
+                    perfect_clear,
+                    needs_b2b_evidence,
+                }) = facts
                 else {
                     continue;
                 };
-                if !owner.confirm_transition(child, next_board, next_deleted) {
-                    continue;
-                }
-                let b2b_decision = mode.b2b_policy.map(|policy| {
-                    policy.before_spin_evidence(
-                        piece,
-                        cleared_lines,
-                        cleared_lines > 0 && next_board.is_empty(),
-                    )
-                });
-                if mode.early_b2b && b2b_decision == Some(BeforeSpinEvidenceDecision::Rejects) {
-                    continue;
-                }
-                let needs_b2b_evidence = b2b_decision
-                    == Some(BeforeSpinEvidenceDecision::RequiresSpinEvidence)
-                    || (!mode.early_b2b
-                        && b2b_decision == Some(BeforeSpinEvidenceDecision::Rejects));
                 let capture_evidence = mode.capture_scoring || needs_b2b_evidence;
                 if !child_admitted {
                     if !owner.admit_child(child) {
@@ -287,7 +336,7 @@ pub(super) fn traverse_candidate_relation(
                                 .evidence
                                 .expect("scoring query retains exact lock evidence"),
                         )
-                        .with_perfect_clear(cleared_lines > 0 && next_board.is_empty()),
+                        .with_perfect_clear(perfect_clear),
                     )
                 } else {
                     None

@@ -9,7 +9,6 @@ use clearra_core_domain::{
     resource::ResourceTruncationReason,
 };
 use clearra_geometry::layout::board64_layout::Board64Layout;
-use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_replay::ScoringLockEvidence;
 use clearra_rules::kicks::KickTableProfileId;
 use clearra_supply::{
@@ -17,10 +16,15 @@ use clearra_supply::{
     SupplyBranchKind, SupplyExecutionAutomaton, SupplyExecutionState, SupplyHoldState,
 };
 
-use super::{compact_target_board, merge_deleted_rows, place_and_clear};
+use super::super::{
+    generic_geometry::GeometryRealization,
+    prefix_dependency::{DependencyCatalog, PrefixDependencies},
+    reachability::harddrop_path_mask,
+    MAX_BOARD64_PIECES as MAX_CANDIDATE_PLACEMENTS,
+};
+use super::{merge_deleted_rows, place_and_clear, placement_is_grounded};
 use crate::backend::{generic_geometry::GeometryCover, DocumentReachabilityEngine};
 
-const MAX_CANDIDATE_PLACEMENTS: usize = 15;
 const MAX_ORIGINAL_ROWS: usize = u16::BITS as usize;
 const MAX_SUPPLY_BRANCHES: usize = 1 + PieceKind::STANDARD_TETROMINOES.len();
 
@@ -316,14 +320,16 @@ impl GenericBoard64BuildUpWorkspace {
         if control.partition().count() != 1 || placements.len() > MAX_CANDIDATE_PLACEMENTS {
             return Err(GenericBuildUpError::UnsupportedScope);
         }
-        self.validate_placements(initial_board, placements)?;
+        let target = self.validate_placements(initial_board, placements)?;
         let (supply, initial_supply) = Supply::prepare(source, placements.len())?;
+        let dependencies = LockDependencies::compile(self.layout, target, placements);
         Ok((
             Search {
                 workspace: self,
                 supply,
                 control,
                 placements,
+                dependencies,
                 limits,
                 expanded: 0,
                 memo,
@@ -376,7 +382,7 @@ impl GenericBoard64BuildUpWorkspace {
         &self,
         initial_board: u64,
         placements: &[GenericBuildUpPlacement],
-    ) -> Result<(), GenericBuildUpError> {
+    ) -> Result<u64, GenericBuildUpError> {
         let layout_mask = self.layout.all_cells_mask();
         let mut occupied = initial_board;
         if occupied & !layout_mask != 0 {
@@ -397,28 +403,186 @@ impl GenericBoard64BuildUpWorkspace {
             }
             occupied |= cells;
         }
-        Ok(())
+        Ok(occupied)
     }
 
-    fn lock_reaches(
+    fn reachable_rotations(
         &mut self,
         board: u64,
         piece: PieceKind,
-        rotation: RotationState,
-        x: u8,
-        y: u8,
-        cells: u64,
-    ) -> bool {
-        if cells & board != 0 {
-            return false;
+        lock: ProjectedLock,
+        count_all: bool,
+    ) -> u8 {
+        let ProjectedLock {
+            cells,
+            x,
+            y,
+            mut rotations,
+        } = lock;
+        let width = self.layout.width() as u8;
+        if cells & board != 0 || !placement_is_grounded(width, board, cells) {
+            return 0;
         }
         if self.harddrop_only {
-            return has_harddrop_path(self.layout.width(), board, cells, y);
+            // Identical masks have the same vertical sweep, even when each
+            // distinct true rotation must contribute a separate history.
+            return if harddrop_path_mask(cells, width) & board == 0 {
+                rotations
+            } else {
+                0
+            };
         }
-        let reached = self
-            .reachability
-            .check_lock(board, piece, rotation, x as i8, y as i8);
-        reached.reachable && reached.lock_mask == cells
+        let mut result = 0;
+        while rotations != 0 {
+            let index = rotations.trailing_zeros() as usize;
+            rotations &= rotations - 1;
+            let reached = self.reachability.check_lock(
+                board,
+                piece,
+                RotationState::ALL[index],
+                x as i8,
+                y as i8,
+            );
+            if reached.reachable && reached.lock_mask == cells {
+                result |= 1 << index;
+                if !count_all {
+                    break;
+                }
+            }
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ProjectedLock {
+    cells: u64,
+    x: u8,
+    y: u8,
+    rotations: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LockDomain {
+    occupied: u16,
+    gaps: u16,
+    // Pose with exactly the internal gaps removed, no lower rows removed.
+    lock: ProjectedLock,
+}
+
+impl LockDomain {
+    fn project(&self, width: u8, deleted: u16) -> Option<ProjectedLock> {
+        if self.occupied & deleted != 0 || self.gaps & !deleted != 0 {
+            return None;
+        }
+        // Connected tetrominoes span consecutive physical rows. Once the
+        // internal gaps are gone, any other deletion is above the footprint
+        // or translates all four cells by the same number of rows.
+        let below = (deleted & ((1_u16 << self.lock.y) - 1)).count_ones() as u8;
+        Some(ProjectedLock {
+            cells: self.lock.cells >> (width * below),
+            y: self.lock.y - below,
+            ..self.lock
+        })
+    }
+}
+
+struct LockDependencies {
+    domains: [LockDomain; MAX_CANDIDATE_PLACEMENTS],
+    completed: u16,
+    stalled: bool,
+}
+
+impl DependencyCatalog for LockDependencies {
+    fn occupied(&self, id: u32) -> u32 {
+        u32::from(self.domains[id as usize].occupied)
+    }
+
+    fn completable(&self) -> u32 {
+        u32::from(self.completed)
+    }
+}
+
+impl LockDependencies {
+    fn compile(layout: Board64Layout, target: u64, placements: &[GenericBuildUpPlacement]) -> Self {
+        let width = layout.width() as u8;
+        // Disjoint target ownership and stable compaction imply that each
+        // nonempty final row must be full, irrespective of the lock order.
+        let (residue, completed, _) = place_and_clear(width, layout.height() as u8, target);
+        let mut plan = Self {
+            domains: [LockDomain::default(); MAX_CANDIDATE_PLACEMENTS],
+            completed,
+            stalled: residue != 0,
+        };
+        if plan.stalled {
+            return plan;
+        }
+        let mut order = PrefixDependencies::default();
+        let mut indices = [0; MAX_CANDIDATE_PLACEMENTS];
+        for (index, placement) in placements.iter().enumerate() {
+            let mut cells = placement.target_cells;
+            let mut x = width;
+            let mut occupied = 0_u16;
+            while cells != 0 {
+                let bit = cells.trailing_zeros() as u8;
+                x = x.min(bit % width);
+                occupied |= 1 << (bit / width);
+                cells &= cells - 1;
+            }
+            let y = occupied.trailing_zeros() as u8;
+            plan.domains[index].occupied = occupied;
+            indices[index] = index as u32;
+            order.append(&plan, &indices);
+            let gaps = plan.deletion_edges(index as u32).1 as u16;
+            // Surviving original rows project injectively, so an exact
+            // anchor cannot become equal to a different surviving anchor.
+            if order.stalled()
+                || placement.exact_pose.is_some_and(|pose| {
+                    pose.x != x
+                        || pose.y != y
+                        || gaps & !pose.required_deleted_rows != 0
+                        || pose.required_deleted_rows & (!completed | occupied) != 0
+                })
+            {
+                plan.stalled = true;
+                break;
+            }
+            let mut lock = ProjectedLock {
+                x,
+                y,
+                ..Default::default()
+            };
+            for rotation in RotationState::ALL {
+                if placement
+                    .exact_pose
+                    .is_some_and(|pose| pose.rotation != rotation)
+                {
+                    continue;
+                }
+                let realization = GeometryRealization {
+                    piece: placement.piece,
+                    target_cells: placement.target_cells,
+                    minimum_deleted_rows: gaps,
+                    rotation,
+                    target_x: x as i8,
+                    target_anchor_y: y as i8,
+                };
+                if let Some(valid) = realization.instantiate(layout, gaps) {
+                    lock.cells = valid.mask;
+                    lock.rotations |= 1 << rotation.quarter_turns();
+                }
+            }
+            if lock.rotations == 0 {
+                plan.stalled = true;
+                break;
+            }
+            plan.domains[index] = LockDomain {
+                occupied,
+                gaps,
+                lock,
+            };
+        }
+        plan
     }
 }
 
@@ -574,7 +738,7 @@ impl<'a> Supply<'a> {
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy)]
 struct SearchState {
     board: u64,
     deleted_rows: u16,
@@ -582,16 +746,42 @@ struct SearchState {
     supply: SupplyExecutionState,
 }
 
+// This memo belongs to exactly one validated input. For every non-root
+// subset the original full rows of (initial | executed) are precisely the
+// deleted rows, and compacting the rest yields the board. The root is the
+// sole state with no executed operations, including on a prefilled field.
+// Source, observation, provenance and hold policy are request constants.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SuffixKey {
+    bag_remainder: u64,
+    remaining: u16,
+    cursor: u16,
+    bag_epoch: u16,
+    hold_piece: Option<PieceKind>,
+}
+
+impl SearchState {
+    fn suffix_key(&self) -> SuffixKey {
+        SuffixKey {
+            remaining: self.remaining,
+            cursor: self.supply.cursor,
+            hold_piece: self.supply.hold_piece,
+            bag_epoch: self.supply.bag_epoch,
+            bag_remainder: self.supply.bag_remainder_key,
+        }
+    }
+}
+
 enum SearchMemo {
-    Failed(HashSet<SearchState>),
+    Failed(HashSet<SuffixKey>),
     Completions {
-        counts: HashMap<SearchState, u64>,
+        counts: HashMap<SuffixKey, u64>,
         variant_limit: u64,
     },
 }
 
 impl SearchMemo {
-    fn lookup(&self, state: &SearchState) -> Option<u64> {
+    fn lookup(&self, state: &SuffixKey) -> Option<u64> {
         match self {
             Self::Failed(states) => states.contains(state).then_some(0),
             Self::Completions { counts, .. } => counts.get(state).copied(),
@@ -612,7 +802,7 @@ impl SearchMemo {
 
     fn remember(
         &mut self,
-        state: SearchState,
+        state: SuffixKey,
         count: u64,
         limit: usize,
     ) -> Result<(), GenericBuildUpError> {
@@ -635,6 +825,7 @@ impl SearchMemo {
 struct Search<'workspace, 'request, 'queue> {
     workspace: &'workspace mut GenericBoard64BuildUpWorkspace,
     placements: &'request [GenericBuildUpPlacement],
+    dependencies: LockDependencies,
     control: &'request ExecutionControl,
     supply: Supply<'queue>,
     limits: GenericBuildUpLimits,
@@ -659,7 +850,8 @@ impl Search<'_, '_, '_> {
                 Ok(count)
             };
         }
-        if let Some(count) = self.memo.lookup(&state) {
+        let key = state.suffix_key();
+        if let Some(count) = self.memo.lookup(&key) {
             return Ok(count);
         }
         if self.expanded == self.limits.max_states {
@@ -668,6 +860,9 @@ impl Search<'_, '_, '_> {
             ));
         }
         self.expanded += 1;
+        if self.dependencies.stalled {
+            return Ok(0);
+        }
         let width = self.workspace.layout.width() as u8;
         let height = self.workspace.layout.height() as u8;
         let mut count = 0_u64;
@@ -676,6 +871,17 @@ impl Search<'_, '_, '_> {
             let placement_index = remaining.trailing_zeros() as usize;
             remaining &= remaining - 1;
             let placement = self.placements[placement_index];
+            if placement
+                .exact_pose
+                .is_some_and(|pose| pose.required_deleted_rows != state.deleted_rows)
+            {
+                continue;
+            }
+            let Some(lock) =
+                self.dependencies.domains[placement_index].project(width, state.deleted_rows)
+            else {
+                continue;
+            };
             let next_remaining = state.remaining & !(1_u16 << placement_index);
             let branches =
                 self.supply
@@ -683,66 +889,14 @@ impl Search<'_, '_, '_> {
             if branches[0].is_none() {
                 continue;
             }
-            let Some(cells) =
-                project_cells(width, height, placement.target_cells, state.deleted_rows)
-            else {
+            let reachable =
+                self.workspace
+                    .reachable_rotations(state.board, placement.piece, lock, COUNT_ALL);
+            if reachable == 0 {
                 continue;
-            };
-            let (x, y) = normalized_anchor(width, cells);
-            let definition = standard_tetromino_registry()
-                .get(placement.piece)
-                .expect("PieceKind contains only standard pieces");
-            let mut first_reachable_rotation = None;
-            let mut reachable_rotations = 0;
-            for rotation in RotationState::ALL {
-                if placement.exact_pose.is_some_and(|pose| {
-                    rotation != pose.rotation
-                        || x != pose.x
-                        || y != pose.y.saturating_sub(
-                            (state.deleted_rows & ((1_u16 << pose.y) - 1)).count_ones() as u8,
-                        )
-                        || pose.required_deleted_rows != state.deleted_rows
-                        || state.deleted_rows & (1_u16 << pose.y) != 0
-                }) {
-                    continue;
-                }
-                let shape = definition.shape(rotation);
-                let cell_mask = shape.cells().iter().try_fold(0_u64, |mask, cell| {
-                    let column = i16::from(x) + i16::from(cell.x());
-                    let row = i16::from(y) + i16::from(cell.y());
-                    (0..i16::from(width))
-                        .contains(&column)
-                        .then_some(())
-                        .filter(|_| (0..i16::from(height)).contains(&row))
-                        .map(|_| {
-                            mask | (1_u64 << (row as usize * usize::from(width) + column as usize))
-                        })
-                });
-                if cell_mask == Some(cells)
-                    && self.workspace.lock_reaches(
-                        state.board,
-                        placement.piece,
-                        rotation,
-                        x,
-                        y,
-                        cells,
-                    )
-                {
-                    // Equal occupied cells yield the same physical child.
-                    // The exact count nevertheless includes each valid true
-                    // rotation, matching C's geometry-variant multiplicity.
-                    first_reachable_rotation.get_or_insert(rotation);
-                    reachable_rotations += 1;
-                    if !COUNT_ALL {
-                        break;
-                    }
-                }
             }
-            let Some(rotation) = first_reachable_rotation else {
-                continue;
-            };
             let (board, cleared_current_rows, _) =
-                place_and_clear(width, height, state.board | cells);
+                place_and_clear(width, height, state.board | lock.cells);
             let deleted_rows = merge_deleted_rows(height, state.deleted_rows, cleared_current_rows)
                 .ok_or(GenericBuildUpError::InvalidRequest)?;
             for branch in branches.into_iter().flatten() {
@@ -755,16 +909,16 @@ impl Search<'_, '_, '_> {
                 if COUNT_ALL {
                     let child = self.visit::<true>(next)?;
                     let total = child
-                        .checked_mul(reachable_rotations)
+                        .checked_mul(u64::from(reachable.count_ones()))
                         .and_then(|contribution| count.checked_add(contribution));
                     count = self.memo.accept_count(total)?;
                 } else {
                     self.path.push(GenericBuildUpStep {
                         placement_index,
-                        rotation,
-                        x,
-                        y,
-                        physical_cells: cells,
+                        rotation: RotationState::ALL[reachable.trailing_zeros() as usize],
+                        x: lock.x,
+                        y: lock.y,
+                        physical_cells: lock.cells,
                         cleared_original_rows: deleted_rows & !state.deleted_rows,
                         supply_action: branch.action,
                         supply_after: branch.next,
@@ -777,49 +931,9 @@ impl Search<'_, '_, '_> {
             }
         }
         self.memo
-            .remember(state, count, self.limits.max_memo_entries)?;
+            .remember(key, count, self.limits.max_memo_entries)?;
         Ok(count)
     }
-}
-
-fn project_cells(width: u8, height: u8, cells: u64, deleted_rows: u16) -> Option<u64> {
-    let mut remaining = cells;
-    while remaining != 0 {
-        let index = remaining.trailing_zeros();
-        if deleted_rows & (1_u16 << (index / u32::from(width))) != 0 {
-            return None;
-        }
-        remaining &= remaining - 1;
-    }
-    Some(compact_target_board(width, height, cells, deleted_rows))
-}
-
-fn normalized_anchor(width: u8, cells: u64) -> (u8, u8) {
-    let width = u32::from(width);
-    let y = cells.trailing_zeros() / width;
-    let mut x = width;
-    let mut remaining = cells;
-    while remaining != 0 {
-        x = x.min(remaining.trailing_zeros() % width);
-        remaining &= remaining - 1;
-    }
-    (x as u8, y as u8)
-}
-
-fn has_harddrop_path(width: u16, board: u64, cells: u64, y: u8) -> bool {
-    let width = u32::from(width);
-    let grounded = y == 0 || (cells.checked_shr(width).unwrap_or(0) & board) != 0;
-    if !grounded {
-        return false;
-    }
-    let mut raised = cells.checked_shl(width).unwrap_or(0);
-    while raised != 0 {
-        if raised & board != 0 {
-            return false;
-        }
-        raised = raised.checked_shl(width).unwrap_or(0);
-    }
-    true
 }
 
 #[cfg(test)]

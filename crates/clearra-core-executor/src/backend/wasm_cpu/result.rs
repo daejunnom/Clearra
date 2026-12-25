@@ -5755,7 +5755,8 @@ impl WasmExactSearchSession {
             field("search_traversal", "canonical-skeleton-exact-cover"),
             field(
                 "pc_placement_dependency_selected",
-                super::uses_pc_placement_dependency(&self.problem),
+                super::uses_pc_placement_dependency(&self.problem)
+                    || super::buildup::uses_complete_placement_language(&self.problem),
             ),
             field("tablebase_requested", self.tablebase_requested),
             field("tablebase_status", self.tablebase_status),
