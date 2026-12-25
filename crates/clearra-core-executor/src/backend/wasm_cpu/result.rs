@@ -6592,7 +6592,9 @@ impl WasmExactSearchSession {
                     weight.push_str(last);
                 } else {
                     write!(&mut weight, "{value}").map_err(|_| {
-                        WasmExactSearchError::InvalidProblem("wasm_pattern_weight_format_unavailable")
+                        WasmExactSearchError::InvalidProblem(
+                            "wasm_pattern_weight_format_unavailable",
+                        )
                     })?;
                     previous_bits = Some(bits);
                 }

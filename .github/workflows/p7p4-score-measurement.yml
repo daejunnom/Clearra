@@ -33,16 +33,15 @@ jobs:
         run: |
           set -eu
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt
-          rustfmt +1.98.1 --edition 2021 --config skip_children=true --check crates/clearra-postprocess/src/score_batch/score_combinations.rs crates/clearra-postprocess/src/score_batch/score_words.rs crates/clearra-postprocess/src/score_batch/score_dependency_tests.rs crates/clearra-app/src/pc_score_postprocess.rs crates/clearra-core-executor/src/backend/wasm_cpu/result.rs || echo 'Review rustfmt output'
-          rustfmt +1.98.1 --edition 2021 crates/clearra-core-executor/examples/p7p4_score.rs
-          sed 's/^/BENCH_RS /' crates/clearra-core-executor/examples/p7p4_score.rs
+          rustfmt +1.98.1 --edition 2021 --config skip_children=true --check crates/clearra-postprocess/src/score_batch/score_combinations.rs crates/clearra-postprocess/src/score_batch/score_words.rs crates/clearra-postprocess/src/score_batch/score_dependency_tests.rs crates/clearra-app/src/pc_score_postprocess.rs crates/clearra-core-executor/src/backend/wasm_cpu/result.rs
+          rustfmt +1.98.1 --edition 2021 --check crates/clearra-core-executor/examples/p7p4_score.rs
           cargo +1.98.1 check --locked -p clearra-core-executor --features parallel --example p7p4_score
       - name: Verify score regressions in all affected crates
         run: |
           set -eu
           cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
-          cargo +1.98.1 test --locked -p clearra-core-executor --features parallel --lib -- score_patterns_reuse --test-threads=1
-          cargo +1.98.1 test --locked -p clearra-app --lib -- pc_score_postprocess --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-core-executor --features parallel --lib -- score --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-app --lib -- score --test-threads=1
   score:
     needs: verify
     concurrency:
@@ -88,7 +87,8 @@ jobs:
           workers="$(nproc)"
           echo "workers=$workers"
           grep MemTotal /proc/meminfo
-          for idx in A1 B1 B2 A2; do
+          lscpu | grep -E 'Model name|Core\(s\)|Thread\(s\)'
+          for idx in A1 B1 B2 A2 B3 A3 A4 B4; do
             binary="$dir/examples/p7p4_score"
             if [[ "$idx" == A* ]]; then binary=build/cargo/score-reference/release/examples/p7p4_score; fi
             rc=0
@@ -96,7 +96,7 @@ jobs:
               /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' "$binary" "$workers" >"$out/$idx.txt" 2>"$out/$idx.log" || rc=$?
             echo "sample=$idx exit=$rc"
             tail -c 2400 "$out/$idx.log"
-            head -c 1200 "$out/$idx.txt"
+            head -c 2200 "$out/$idx.txt"
             echo
             if (( rc != 0 )); then exit "$rc"; fi
             grep -E '^(graphs=|field_scores=)' "$out/$idx.txt" >"$out/$idx.result"
