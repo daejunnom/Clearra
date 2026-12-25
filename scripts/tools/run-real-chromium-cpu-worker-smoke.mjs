@@ -203,6 +203,7 @@ try {
   if (process.env.CLEARRA_GUI_OPTION_MATRIX === '1') {
     const { checkPcControls } = await import('./pc-controls-browser-acceptance.mjs');
     await checkPcControls(context);
+    await verifyScoreWords(page);
     await verifyWorkspaceOptions(page);
   }
   await readbackLocalSr3(page);
@@ -276,6 +277,37 @@ try {
       // recovery. The outer supervisor still owns the entire process tree.
       if (browserDrained) await scratch.release();
     }
+  }
+}
+
+// A nontrivial tail word (5,040 % 64 = 48) with 24 failed patterns.
+// Check all ordered field averages and the denominator across worker counts.
+async function verifyScoreWords(page) {
+  let serial;
+  for (const workers of [1, 2]) {
+    const label = 'score-p7-' + workers;
+    const command = 'clearra pc score --lines 4 --height 4 --board-mask 0xf03c0f --pieces 7' +
+      ' --patterns P7 --hold empty --rule srs-plus --score-profile tetrio --spin-profile t-spins' +
+      ' --initial-b2b 0 --no-tablebase --workers ' + workers;
+    const { terminal } = await page.evaluate(runWorker, {
+      rootWorker: ROOT_WORKER, command, workers, timeoutMs: CASE_TIMEOUT_MS, label
+    });
+    assert.equal(terminal.event, 'final_response', label + ' ' + JSON.stringify(terminal.diagnostics));
+    assert.equal(terminal.response.status, 'success', JSON.stringify(terminal.response.diagnostics));
+    const product = terminal.response.product_result_payload;
+    assert.equal(product.result_kind, 'pc-score-summary.v2');
+    const result = product.content.payload;
+    assert.equal(result.complete, true);
+    assert.equal(Number(result.materialized_pattern_count), 5040);
+    assert.equal(Number(result.scored_pattern_count), 5016);
+    assert.equal(Number(result.failed_pc_pattern_count), 24);
+    assert.equal(result.fields.length, 21);
+    assert.ok(result.fields.every(field => field.score_complete && Number(field.pattern_count) === 5040));
+    assert.ok(Math.abs(Number(result.overall_score) - 4150.238095238018) < 1e-8, result.overall_score);
+    serial ??= result;
+    assert.deepEqual(result, serial, label);
+    console.log('chromium_score_p7=passed workers_requested=' + workers +
+      ' fields=' + result.fields.length + ' average=' + result.overall_score);
   }
 }
 

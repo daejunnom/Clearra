@@ -3097,6 +3097,31 @@ fn reverse_lock_reachable_large_with_mode<
     }
 }
 
+#[inline]
+fn scoring_predecessor_reachable(
+    template: &ReachabilityTemplate,
+    board: u64,
+    source_index: usize,
+    scratch: &mut ReachabilityScratch,
+) -> bool {
+    let Some(&mask) = template.state_masks.get(source_index) else {
+        return false;
+    };
+    if mask == INVALID_STATE_MASK || board & mask != 0 {
+        return false;
+    }
+    // Every valid pose at y >= height is a sky seed. Raising this pose keeps
+    // x and rotation fixed. Clipped cells stay above the board, so the upward
+    // sweep covers every mask on a descent even for an airborne predecessor.
+    // If blocked, slides and kicks can still make the predecessor reachable.
+    if i16::from(template.ceiling) >= i16::from(template.height)
+        && board & harddrop_path_mask(mask, template.width) == 0
+    {
+        return true;
+    }
+    reverse_lock_reachable_large(template, board, source_index, scratch).reachable
+}
+
 fn best_scoring_lock_evidence(
     template: &ReachabilityTemplate,
     board: u64,
@@ -3155,10 +3180,7 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
         if best.as_ref().is_some_and(|(current, _)| rank <= *current) {
             continue;
         }
-        if template.state_masks[source_index] == INVALID_STATE_MASK
-            || board & template.state_masks[source_index] != 0
-            || !reverse_lock_reachable_large(template, board, source_index, scratch).reachable
-        {
+        if !scoring_predecessor_reachable(template, board, source_index, scratch) {
             continue;
         }
         let predecessor = state_from_index(template.width, template.ceiling, source_index);
@@ -3567,6 +3589,45 @@ fn global_kick_pruning_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn scoring_predecessor_vertical_entry_preserves_blocked_and_airborne_cases() {
+        use super::{
+            grounded_index, scoring_predecessor_reachable as reachable, INVALID_STATE_MASK,
+        };
+        let t = ReachabilityTemplate::compile(10, 4, PieceKind::O, KickTableProfileId::NoKick);
+        let source = t
+            .state_masks
+            .iter()
+            .position(|&mask| mask.count_ones() == 4 && (10..20).contains(&mask.trailing_zeros()))
+            .unwrap();
+        let mask = t.state_masks[source];
+        let invalid = t
+            .state_masks
+            .iter()
+            .position(|&mask| mask == INVALID_STATE_MASK)
+            .unwrap();
+        let mut scratch = ReachabilityScratch::default();
+        assert!(!grounded_index(&t, 0, source));
+        assert!(!reachable(&t, mask, source, &mut scratch));
+        assert!(!reachable(&t, 0, invalid, &mut scratch));
+        assert!(!reachable(&t, 0, usize::MAX, &mut scratch));
+        assert!(reachable(&t, 0, source, &mut scratch));
+        assert!(scratch.queue.is_empty());
+
+        // A single overhang permits a slide. A full roof prevents entry.
+        let overhang = 1_u64 << (mask.trailing_zeros() + 20);
+        assert!(reachable(&t, overhang, source, &mut scratch));
+        assert!(!scratch.queue.is_empty());
+        let roof = 0x3ff_u64 << 30;
+        assert!(!reachable(&t, roof, source, &mut scratch));
+
+        // A truncated topology has no sky seed even on an empty board.
+        let low =
+            ReachabilityTemplate::compile_normalized(10, 4, PieceKind::O, false, 3, [&[]; 12]);
+        let source = low.state_masks.iter().position(|&m| m == mask).unwrap();
+        assert!(!reachable(&low, 0, source, &mut scratch));
+    }
 
     #[test]
     fn scoring_proofs_match_all_forward_first_kicks_after_cache_reuse() {

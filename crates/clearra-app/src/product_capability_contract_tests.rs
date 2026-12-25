@@ -2747,6 +2747,74 @@ fn pc_chance_b2b_profiles_and_occupied_hold_keep_one_exact_public_probability() 
 }
 
 #[test]
+fn distributed_pc_score_uses_guarded_local_cells_and_preserves_replay_evidence() {
+    use clearra_core_executor::CoreExecutionError;
+    use clearra_postprocess::ExactScoringExecutionMaterializer;
+    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    let raw = raw_score_execution(PieceKind::I, srs_plus()).result;
+    let service = AppCoreExecutorService::wasm_cpu();
+    let control = ExecutionControl::default();
+    let policy = crate::pc_score_postprocess::score_policy_from_result(&raw);
+    let batch = &raw.exact_scoring_execution_batches()[0];
+    let (expected, report) =
+        ExactScoringExecutionMaterializer::materialize_score_cells_with_memory_limit(
+            batch,
+            policy,
+            &control,
+            0,
+            u128::MAX,
+        )
+        .unwrap();
+    let [local] = expected.scored_executions() else {
+        panic!("single I placement must produce one local cell");
+    };
+    let denied = service.materialize_distributed_postprocess_partition_with_memory_guard(
+        raw.clone(),
+        clearra_problem::BuildSolutionProbabilityPolicy::Omit,
+        &control,
+        |_, bytes| {
+            if bytes >= report.projection.required_peak_bytes {
+                return Err(CoreExecutionError::RuntimeUnavailable {
+                    component: "denied_pc_score_partition",
+                });
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        denied,
+        Err(CoreExecutionError::RuntimeUnavailable {
+            component: "denied_pc_score_partition"
+        })
+    ));
+    let repeated = raw
+        .clone()
+        .with_exact_scoring_execution_batches(vec![batch.clone(), batch.clone()]);
+    let worker = service
+        .materialize_distributed_postprocess_partition(repeated, &control)
+        .unwrap();
+    assert!(worker.postprocess_score_cells_complete());
+    assert_eq!(
+        worker.postprocess_replay_trace(),
+        raw.postprocess_replay_trace()
+    );
+    let [cell] = worker.postprocess_score_cells() else {
+        panic!("repeated batches must transport a single cell");
+    };
+    assert_eq!(cell.candidate_identity(), local.candidate_identity());
+    assert_eq!(cell.pattern_id(), local.pattern_id());
+    assert_eq!(cell.trace_identity(), local.trace_identity());
+    assert_eq!(cell.score(), local.score());
+    assert_eq!(cell.attack(), local.attack());
+    let stop = ExecutionCancellationToken::new();
+    stop.handle().cancel();
+    assert!(matches!(
+        service.materialize_pc_scoring_partition(raw, &ExecutionControl::new(stop)),
+        Err(CoreExecutionError::Cancelled)
+    ));
+}
+
+#[test]
 fn pc_score_raw_authority_rejects_foreign_problem_and_replay_profile_swaps() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     let RawScoreExecution {

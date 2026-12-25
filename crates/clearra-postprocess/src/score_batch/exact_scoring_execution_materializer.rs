@@ -25,7 +25,6 @@ use clearra_scoring::{
     state::ScoreState,
 };
 
-use super::score_cell_traversal::CompactScoreCellProjection;
 use super::{
     candidate_execution_aggregate::{CandidateExecution, CandidateExecutionAggregate},
     execution_supply::{
@@ -36,6 +35,9 @@ use super::{
 
 #[path = "parallel_score_cells.rs"]
 mod parallel_score_cells;
+
+#[path = "score_words.rs"]
+mod score_words;
 
 #[path = "terminal_replay_parallel.rs"]
 mod terminal_replay_parallel;
@@ -324,8 +326,8 @@ pub(super) const COMPACT_SCORE_CELL_TRACE_ID_BYTES: usize = 63;
 /// Checked peak projection for the typed score-cell-only path.
 ///
 /// The retained cell vector has at most one entry for every graph/pattern
-/// pair. Path and hold storage are one reusable traversal scratch pair, so
-/// they are charged once at the largest graph depth rather than once per cell.
+/// pair. Each worker reuses a bounded prefix table, lane results and draw
+/// masks. No replay path or Hold history is needed for compact output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExactScoreCellMemoryProjection {
     pub graph_count: usize,
@@ -1097,113 +1099,16 @@ impl ExactScoringExecutionMaterializer {
         (ExactScoreCellMaterialization, ExactScoreCellMemoryReport),
         ExactScoreCellMaterializationError,
     > {
-        if parallel_score_cells::workspace_count(projection.cell_capacity, control.parallelism())
-            > 1
-        {
-            return parallel_score_cells::materialize(
-                batch,
-                score_policy,
-                profile,
-                projection,
-                0,
-                control,
-                already_retained_bytes,
-                max_memory_bytes,
-            );
-        }
-        let evaluation_policy = ScoreEvaluationPolicy::tetrio_pc(score_policy.initial_b2b());
-        let mut scored_executions = Vec::new();
-        scored_executions
-            .try_reserve_exact(projection.cell_capacity)
-            .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-        let mut path = Vec::new();
-        path.try_reserve_exact(projection.max_path_len)
-            .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-        let mut holds = Vec::new();
-        holds
-            .try_reserve_exact(projection.max_path_len)
-            .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-        let mut memo = CompactScoreCellProjection::try_new(projection.max_path_len)
-            .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-        let mut complete = batch.complete();
-
-        for (graph_index, graph) in batch.graphs().iter().enumerate() {
-            if control.is_cancelled() {
-                return Err(ExactScoreCellMaterializationError::Cancelled);
-            }
-            control.report_progress(
-                "score-cell-execution",
-                graph_index as u64,
-                Some(batch.graphs().len() as u64),
-            );
-            for (pattern_id, sequence) in batch.patterns().iter().enumerate() {
-                path.clear();
-                holds.clear();
-                let mut best = None;
-                let traversal_complete = visit_score_cell_paths(
-                    &mut memo,
-                    batch,
-                    graph,
-                    sequence,
-                    SupplyState {
-                        node: graph.root(),
-                        cursor: batch.initial_cursor(),
-                        hold: batch.initial_hold(),
-                    },
-                    &mut path,
-                    &mut holds,
-                    projection.max_path_len,
-                    profile,
-                    ScoreModelEvaluator::initial_state(evaluation_policy),
-                    &mut best,
-                    control,
-                )?;
-                complete &= traversal_complete;
-                if let Some(best) = best {
-                    if scored_executions.len() >= projection.cell_capacity {
-                        return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
-                    }
-                    let trace_identity =
-                        compact_score_cell_trace_identity(graph.candidate_id(), pattern_id)?;
-                    scored_executions.push(ExactScoredExecution {
-                        source_ordinal: graph_index * batch.patterns().len() + pattern_id,
-                        candidate_identity: graph.identity(),
-                        pattern_id,
-                        trace_identity,
-                        score: best.score,
-                        attack: best.attack,
-                    });
-                }
-            }
-        }
-        control.report_progress(
-            "score-cell-execution",
-            batch.graphs().len() as u64,
-            Some(batch.graphs().len() as u64),
-        );
-        let materialized = ExactScoreCellMaterialization {
-            scored_executions,
-            complete,
-        };
-        let retained_bytes = materialized
-            .checked_retained_bytes()
-            .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
-        let actual_required_memory_bytes = already_retained_bytes
-            .checked_add(retained_bytes)
-            .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
-        if actual_required_memory_bytes > max_memory_bytes {
-            return Err(ExactScoreCellMaterializationError::LimitExceeded {
-                required_memory_bytes: actual_required_memory_bytes,
-                max_memory_bytes,
-            });
-        }
-        Ok((
-            materialized,
-            ExactScoreCellMemoryReport {
-                projection,
-                retained_bytes,
-            },
-        ))
+        parallel_score_cells::materialize(
+            batch,
+            score_policy,
+            profile,
+            projection,
+            0,
+            control,
+            already_retained_bytes,
+            max_memory_bytes,
+        )
     }
 
     pub fn materialize(
@@ -1822,12 +1727,8 @@ fn checked_score_cell_memory_projection_for_shape(
         (cell_capacity as u128).checked_mul(core::mem::size_of::<ExactScoredExecution>() as u128)?;
     let trace_identity_storage_bytes =
         (cell_capacity as u128).checked_mul(COMPACT_SCORE_CELL_TRACE_ID_BYTES as u128)?;
-    // Include the bounded prefix table in the per-worker path workspace.
-    let path_scratch_bytes = (max_path_len as u128)
-        .checked_mul(core::mem::size_of::<ScoringExecutionEdge>() as u128)?
-        .checked_add(CompactScoreCellProjection::scratch_bytes(max_path_len))?;
-    let hold_scratch_bytes =
-        (max_path_len as u128).checked_mul(core::mem::size_of::<HoldDecision>() as u128)?;
+    let (path_scratch_bytes, hold_scratch_bytes) =
+        score_words::WordWorkspace::scratch_bytes(max_path_len, cell_capacity);
     let required_peak_bytes = outer_storage_bytes
         .checked_add(trace_identity_storage_bytes)?
         .checked_add(path_scratch_bytes)?
@@ -1863,59 +1764,6 @@ pub(super) fn compact_score_cell_trace_identity(
     .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
     debug_assert_eq!(identity.len(), COMPACT_SCORE_CELL_TRACE_ID_BYTES);
     Ok(identity)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn visit_score_cell_paths(
-    memo: &mut CompactScoreCellProjection,
-    batch: &ExactScoringExecutionBatch,
-    graph: &ExactScoringExecutionGraph,
-    sequence: &[PieceKind],
-    state: SupplyState,
-    path: &mut Vec<ScoringExecutionEdge>,
-    holds: &mut Vec<HoldDecision>,
-    max_path_len: usize,
-    profile: &ScoreProfile,
-    score_state: ScoreState,
-    best: &mut Option<ScoreCellBestExecution>,
-    control: &ExecutionControl,
-) -> Result<bool, ExactScoreCellMaterializationError> {
-    use super::score_cell_traversal::ScoreCellTraversalError;
-    memo.begin_cell(graph.node_count());
-    super::score_cell_traversal::visit_score_cell_paths(
-        batch,
-        graph,
-        sequence,
-        state,
-        (),
-        memo,
-        path,
-        holds,
-        max_path_len,
-        profile,
-        score_state,
-        &mut |_, _, score_state| {
-            let candidate = ScoreCellBestExecution {
-                score: score_state.score(),
-                attack: score_state.attack(),
-            };
-            // Preserve compact score-only tie behavior. Never rank by attack.
-            if best
-                .as_ref()
-                .is_none_or(|current| candidate.score > current.score)
-            {
-                *best = Some(candidate);
-            }
-            Ok(())
-        },
-        control,
-    )
-    .map_err(|error| match error {
-        ScoreCellTraversalError::Cancelled => ExactScoreCellMaterializationError::Cancelled,
-        ScoreCellTraversalError::InvalidEvidence | ScoreCellTraversalError::ScratchCapacity => {
-            ExactScoreCellMaterializationError::ProjectionOverflow
-        }
-    })
 }
 
 // The trk1 step key writes Hold before the single rotation digit. At

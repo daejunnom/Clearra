@@ -2,7 +2,9 @@ use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece
 use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_rules::spawn::SpawnProfile;
 use clearra_supply::{
-    hold_automaton::HoldAutomatonState, pattern_universe::PatternPiecePositionIndex,
+    execution_automaton::{piece_tag as piece_code, SupplyWord},
+    hold_automaton::HoldAutomatonState,
+    pattern_universe::PatternPiecePositionIndex,
 };
 
 use super::{
@@ -766,35 +768,29 @@ impl CoverageProductEvaluator {
                                 &mut count_complete,
                             )?;
                         }
-                        let use_current = active & draws.mask(queue_position, desired_piece);
+                        let supply = SupplyWord::matching(
+                            active,
+                            desired_piece,
+                            hold_code,
+                            hold_enabled,
+                            draws.mask(queue_position, desired_piece),
+                            || draws.mask(queue_position + 1, desired_piece),
+                        );
                         self.activate_transition(
                             edge.to,
                             child.depth,
                             hold_code,
-                            use_current,
+                            supply.current,
                             state_index,
                             graph,
                             count_paths,
                             edge.multiplicity,
                             &mut count_complete,
                         )?;
-                        if !hold_enabled {
+                        if supply.exchange == 0 {
                             continue;
                         }
-
-                        // Swap and Store consume the same possible current pieces.
-                        // Store additionally requires the desired piece one draw later.
-                        let held = if hold_code == desired_piece {
-                            active
-                        } else if hold_code == 0 {
-                            active & draws.mask(queue_position + 1, desired_piece)
-                        } else {
-                            0
-                        };
-                        if held == 0 {
-                            continue;
-                        }
-                        let mut eligible = *spawnable.get_or_insert_with(|| {
+                        let eligible = *spawnable.get_or_insert_with(|| {
                             let mut choices = 0_u8;
                             for code in 1..=7 {
                                 if active & draws.mask(queue_position, code) != 0
@@ -807,20 +803,16 @@ impl CoverageProductEvaluator {
                             }
                             choices
                         });
-                        // At equal Current and Held, Store is impossible and Swap
-                        // has exactly the Current destination. Preserve both
-                        // contributions for counts; Boolean union is idempotent.
-                        if !count_paths {
-                            eligible &= !(1 << hold_code);
-                        }
-                        while eligible != 0 {
-                            let code = eligible.trailing_zeros() as u8;
-                            eligible &= eligible - 1;
+                        for (code, patterns) in
+                            supply.exchanges(eligible, hold_code, count_paths, |code| {
+                                draws.mask(queue_position, code)
+                            })
+                        {
                             self.activate_transition(
                                 edge.to,
                                 child.depth,
                                 code,
-                                held & draws.mask(queue_position, code),
+                                patterns,
                                 state_index,
                                 graph,
                                 count_paths,
@@ -1127,18 +1119,6 @@ fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
         bits &= bits - 1;
         Some(bit)
     })
-}
-
-const fn piece_code(piece: PieceKind) -> u8 {
-    match piece {
-        PieceKind::I => 1,
-        PieceKind::O => 2,
-        PieceKind::T => 3,
-        PieceKind::S => 4,
-        PieceKind::Z => 5,
-        PieceKind::J => 6,
-        PieceKind::L => 7,
-    }
 }
 
 const fn piece_from_code(code: u8) -> Option<PieceKind> {

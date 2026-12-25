@@ -247,3 +247,93 @@ fn fixed_pattern_and_observed_memo_identities_do_not_collide() {
         observed.memo_key().stable_hash()
     );
 }
+
+#[test]
+fn word_matches_every_fixed_queue_transition_and_multiplicity() {
+    use SupplyBranchKind::{Current, StoreCurrent, SwapHeld};
+    const PIECES: [PieceKind; 7] = PieceKind::STANDARD_TETROMINOES;
+    // 7 current draws x (7 next draws + end of queue) fit in one word.
+    let draws: Vec<_> = PIECES
+        .into_iter()
+        .flat_map(|piece| {
+            std::iter::once(None)
+                .chain(PIECES.map(Some))
+                .map(move |next| (piece, next))
+        })
+        .collect();
+    let mut current = [0u64; 8];
+    let mut following = [0u64; 8];
+    for (i, &(piece, next)) in draws.iter().enumerate() {
+        current[usize::from(piece_tag(piece))] |= 1 << i;
+        following[usize::from(next.map_or(0, piece_tag))] |= 1 << i;
+    }
+    let machine = SupplyExecutionAutomaton::sequence();
+    for held in std::iter::once(None).chain(PIECES.map(Some)) {
+        let code = held.map_or(0, piece_tag);
+        for enabled in [false, true] {
+            if !enabled && held.is_some() {
+                continue;
+            }
+            let mut initial = state(held);
+            if !enabled {
+                initial.hold_policy = HoldPolicy::Forbidden;
+            }
+            for required in PIECES {
+                let piece = piece_tag(required);
+                for active in [u64::MAX, 0xaa55_55aa_55aa_aa55] {
+                    let word = SupplyWord::matching(
+                        active,
+                        piece,
+                        code,
+                        enabled,
+                        current[usize::from(piece)],
+                        || following[usize::from(piece)],
+                    );
+                    for count_paths in [false, true] {
+                        let swaps: Vec<_> = word
+                            .exchanges(0xfe, code, count_paths, |p| current[usize::from(p)])
+                            .collect();
+                        for (i, &(draw, next)) in draws.iter().enumerate() {
+                            let bit = 1u64 << i;
+                            let mut expected = Vec::new();
+                            if active & bit != 0 {
+                                for action in [Current, SwapHeld, StoreCurrent] {
+                                    if let Ok(step) =
+                                        machine.transition(initial, action, draw, next)
+                                    {
+                                        if step.used_piece == required {
+                                            let end = step.next_state;
+                                            expected.push((
+                                                end.cursor,
+                                                end.hold_piece.map_or(0, piece_tag),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if !count_paths {
+                                expected.dedup();
+                            }
+                            let mut actual = Vec::new();
+                            if word.current & bit != 0 {
+                                actual.push((initial.cursor + 1, code));
+                            }
+                            for &(incoming, mask) in &swaps {
+                                if mask & bit != 0 {
+                                    actual.push((
+                                        initial.cursor + 1 + u16::from(code == 0),
+                                        incoming,
+                                    ));
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "{initial:?} {required:?} {draw:?} {next:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

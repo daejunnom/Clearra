@@ -706,7 +706,7 @@ const fn hold_policy_tag(policy: HoldPolicy) -> u8 {
     }
 }
 
-const fn piece_tag(piece: PieceKind) -> u8 {
+pub const fn piece_tag(piece: PieceKind) -> u8 {
     match piece {
         PieceKind::I => 1,
         PieceKind::O => 2,

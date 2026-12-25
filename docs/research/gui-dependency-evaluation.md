@@ -59,14 +59,14 @@ flowchart TD
   E -->|켬| F["허용 간선과 성공 가능한 후속 경로 선별"]
   E -->|끔| G{"요청 결과"}
   F --> G
-  G -->|점수| H["큐와 홀드 및 누적 점수 상태 전개"]
+  G -->|점수| H["최대 64개 큐의 공급과 점수 상태 전개"]
   G -->|입력 비용| I["스폰과 입력 경로 검증 후 다시 선별"]
   G -->|성공 여부| J["조건을 만족한 큐 집계"]
   H --> K["평균 또는 최고점과 최소 집합"]
 ```
 
 - [회전별 증거 처리](../../crates/clearra-core-executor/src/backend/wasm_cpu/buildup/evidence_product.rs)는 합법 회전과 실제 종료까지 이어지는 회전을 구분한다. [공통 T 코너 판정](../../crates/clearra-core-executor/src/backend/wasm_cpu/candidate_relation.rs)은 모서리 네 곳을 한 번씩 읽고 방향에 맞는 앞쪽 두 비트만 추린다. B2B 유지가 꺼져도 점수 계산에는 초기 B2B와 콤보가 반영된다.
-- [점수 순회](../../crates/clearra-postprocess/src/score_batch/score_cell_traversal.rs)는 보드가 같은 경우에도 공급과 누적 점수 상태를 구분한다. 소형 PC의 [직렬](../../crates/clearra-core-executor/src/backend/wasm_cpu/result.rs)·[병렬](../../crates/clearra-core-executor/src/backend/wasm_cpu/scoring_graph_parallel.rs) 경로는 메모리 사전 검사에서 찾은 최대 15개 행 번호를 `ScoringRows::execute`에 그대로 넘긴다. 병렬 작업자는 개별 작업 공간을 재사용하고 총 메모리 한도를 공유한다.
+- [소형 보드 점수 계산](score-queue-product-2026-12-25.md)은 성공 큐와 홀드 전이를 공유한다. 같은 큐에서 후속 배치, 콤보, B2B 활성 여부가 같고 앞선 점수가 동점 이상인 경우만 생략한다. 확장 높이는 모든 잠금을 확인하는 [물리 순회](../../crates/clearra-postprocess/src/score_batch/score_cell_traversal.rs)를 사용한다. 소형 PC의 [직렬](../../crates/clearra-core-executor/src/backend/wasm_cpu/result.rs)·[병렬](../../crates/clearra-core-executor/src/backend/wasm_cpu/scoring_graph_parallel.rs) 경로는 메모리 사전 검사에서 찾은 최대 15개 행 번호를 `ScoringRows::execute`에 그대로 넘긴다. 병렬 작업자는 개별 작업 공간을 재사용하고 총 메모리 한도를 공유한다.
 - [PC 최고점 최소 집합](../../crates/clearra-app/src/pc_score_minimum_cover_result.rs)은 입력한 **모든 큐**에서 PC가 가능해야 한다. 예를 들어 한 줄에서 왼쪽 네 칸만 비운 `0x3f0`과 빈 홀드에 `[IT]`를 주면 I는 성공하고 T는 실패한다. 이때 `pc-score-portfolio-coverage-incomplete`로 거절하는 동작은 [완전성 검사](../../crates/clearra-app/src/pc_score_minimum_cover_contract_tests.rs)의 요구사항이다.
 - PC는 [확장 높이의 점수 결과](../../crates/clearra-app/src/pc_score_summary_result.rs)도 별도로 검증한다. 구축 확률의 필드 평균·고정 큐 최고점·최고점 최소 집합과 전체 재생은 소형 보드만 허용한다. 고정 큐 최고점은 정확한 한 순서가 필요하다. 타일링 또는 피네스와 이 결과들을 결합하면 앱에서 거절한다. 피네스의 큐 관측 설정은 기본 구축 확률의 관측과 구분한다. [이미 정해진 배치의 피네스 평가](../../crates/clearra-core-executor/src/backend/wasm_cpu/finesse_score.rs)는 배치를 다시 열거하지 않고 주어진 순서의 각 배치가 가능한지 확인하며 입력 비용을 구한다.
 

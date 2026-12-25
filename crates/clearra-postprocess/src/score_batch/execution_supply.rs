@@ -4,7 +4,7 @@ use clearra_replay::{
 };
 use clearra_supply::{
     execution_automaton::{
-        SupplyBranchKind, SupplyExecutionAutomaton, SupplyExecutionState,
+        piece_tag, SupplyBranchKind, SupplyExecutionAutomaton, SupplyExecutionState,
         SupplyObservationIdentity, SupplyProvenanceId,
     },
     hold::hold_policy::HoldPolicy,
@@ -89,6 +89,14 @@ pub(super) fn for_each_supply_successor(
     let Some(current) = available_piece(batch, sequence, cursor) else {
         return Ok(());
     };
+    let swap = batch.hold_enabled() && state.hold == Some(required_piece);
+    let store = batch.hold_enabled()
+        && state.hold.is_none()
+        && available_piece(batch, sequence, cursor + 1) == Some(required_piece);
+    // A rejected edge needs neither queue provenance nor bag reconstruction.
+    if current != required_piece && !swap && !store {
+        return Ok(());
+    }
     let execution_state = execution_state(batch, sequence, state);
     let automaton = SupplyExecutionAutomaton::sequence();
 
@@ -103,37 +111,20 @@ pub(super) fn for_each_supply_successor(
             &mut visit,
         )?;
     }
-    if !batch.hold_enabled() {
-        return Ok(());
-    }
-    if state.hold == Some(required_piece) {
+    if swap || store {
         emit_transition(
             &automaton,
             execution_state,
             state.node,
-            SupplyBranchKind::SwapHeld,
+            if swap {
+                SupplyBranchKind::SwapHeld
+            } else {
+                SupplyBranchKind::StoreCurrent
+            },
             current,
-            None,
+            store.then_some(required_piece),
             &mut visit,
         )?;
-    }
-    if state.hold.is_none() {
-        if let Some(next) = cursor
-            .checked_add(1)
-            .and_then(|next_cursor| available_piece(batch, sequence, next_cursor))
-        {
-            if next == required_piece {
-                emit_transition(
-                    &automaton,
-                    execution_state,
-                    state.node,
-                    SupplyBranchKind::StoreCurrent,
-                    current,
-                    Some(next),
-                    &mut visit,
-                )?;
-            }
-        }
     }
     Ok(())
 }
@@ -204,7 +195,7 @@ fn execution_state(
     )
 }
 
-fn available_piece(
+pub(super) fn available_piece(
     batch: &impl ExecutionSupplyBatch,
     sequence: &[PieceKind],
     index: usize,
@@ -288,18 +279,6 @@ pub(super) fn first_standard_bag_lookahead(sequence: &[PieceKind]) -> Option<Pie
     });
     let piece = missing.next()?;
     missing.next().is_none().then_some(piece)
-}
-
-const fn piece_tag(piece: PieceKind) -> u8 {
-    match piece {
-        PieceKind::I => 1,
-        PieceKind::O => 2,
-        PieceKind::T => 3,
-        PieceKind::S => 4,
-        PieceKind::Z => 5,
-        PieceKind::J => 6,
-        PieceKind::L => 7,
-    }
 }
 
 const fn fnv_seed() -> u64 {

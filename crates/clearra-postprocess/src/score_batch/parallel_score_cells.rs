@@ -1,5 +1,6 @@
 //! Independent graph/pattern cells share immutable source data and one score
 //! profile. Results return to their original ordinal before public reduction.
+use super::score_words::{WordWorkspace, LANES};
 use super::*;
 use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
 use std::sync::{
@@ -7,19 +8,13 @@ use std::sync::{
     Mutex,
 };
 
-// Each cell can contain a very different number of legal physical paths.
-// Claim them individually so a worker cannot retain a sixteen-cell tail.
-const CELLS_PER_CHUNK: usize = 1;
-
 pub(super) fn workspace_count(cells: usize, parallelism: usize) -> usize {
     #[cfg(target_family = "wasm")]
     let parallelism = {
         let _ = parallelism;
         1
     };
-    parallelism
-        .max(1)
-        .min(cells.div_ceil(CELLS_PER_CHUNK).max(1))
+    parallelism.max(1).min(cells.max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,72 +39,75 @@ pub(super) fn materialize(
     let complete = AtomicBool::new(batch.complete());
     let done = AtomicUsize::new(0);
     let evaluation_policy = ScoreEvaluationPolicy::tetrio_pc(policy.initial_b2b());
+    let cells = projection.cell_capacity;
+    let workers = workspace_count(cells, control.parallelism());
+    let patterns = projection.pattern_count;
+    let graphs = projection.graph_count;
+    let width = (cells / workers).min(patterns).clamp(1, LANES);
+    // Whole batches traverse adjacent graphs with the same transposed word.
+    // Partial ranges keep the caller's sparse ordinals, even across a graph
+    // boundary, without scheduling work outside the requested range.
+    let whole = source_start == 0 && graphs.checked_mul(patterns) == Some(cells);
+    let jobs = if whole {
+        graphs * patterns.div_ceil(width)
+    } else {
+        cells.div_ceil(width)
+    };
     try_for_each_chunk(
         control,
-        projection.cell_capacity,
-        CELLS_PER_CHUNK,
-        || {
-            let mut path = Vec::new();
-            let mut holds = Vec::new();
-            path.try_reserve_exact(projection.max_path_len)
-                .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-            holds
-                .try_reserve_exact(projection.max_path_len)
-                .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-            let memo = CompactScoreCellProjection::try_new(projection.max_path_len)
-                .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-            Ok((path, holds, memo))
-        },
-        |(path, holds, memo), range| {
-            let count = range.len();
-            for local_ordinal in range {
-                let ordinal = source_start + local_ordinal;
-                let graph = &batch.graphs()[ordinal / projection.pattern_count];
-                let pattern_id = ordinal % projection.pattern_count;
-                let sequence = &batch.patterns()[pattern_id];
-                path.clear();
-                holds.clear();
-                let mut best = None;
-                if !visit_score_cell_paths(
-                    memo,
+        jobs,
+        1,
+        || WordWorkspace::try_new(projection),
+        |workspace, range| {
+            let job = range.start;
+            let (mut ordinal, count) = if whole {
+                let start = job / graphs * width;
+                (job % graphs * patterns + start, width.min(patterns - start))
+            } else {
+                let offset = job * width;
+                (source_start + offset, width.min(cells - offset))
+            };
+            let end = ordinal + count;
+            while ordinal < end {
+                let graph = &batch.graphs()[ordinal / patterns];
+                let start = ordinal % patterns;
+                let n = (end - ordinal).min(patterns - start);
+                if !workspace.run(
                     batch,
                     graph,
-                    sequence,
-                    SupplyState {
-                        node: graph.root(),
-                        cursor: batch.initial_cursor(),
-                        hold: batch.initial_hold(),
-                    },
-                    path,
-                    holds,
-                    projection.max_path_len,
+                    start,
+                    n,
                     profile,
                     ScoreModelEvaluator::initial_state(evaluation_policy),
-                    &mut best,
                     control,
                 )? {
                     complete.store(false, Ordering::Relaxed);
                 }
-                if let Some(best) = best {
-                    let execution = ExactScoredExecution {
-                        source_ordinal: ordinal,
-                        candidate_identity: graph.identity(),
-                        pattern_id,
-                        trace_identity: compact_score_cell_trace_identity(
-                            graph.candidate_id(),
-                            pattern_id,
-                        )?,
-                        score: best.score,
-                        attack: best.attack,
-                    };
+                let winners = &workspace.best[..n];
+                if winners.iter().any(Option::is_some) {
                     let mut output = output
                         .lock()
                         .map_err(|_| ExactScoreCellMaterializationError::ParallelWorkerFailed)?;
-                    if output.len() == output.capacity() {
-                        return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
+                    for (offset, best) in winners.iter().enumerate() {
+                        let Some(best) = best else { continue };
+                        if output.len() == output.capacity() {
+                            return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
+                        }
+                        let pattern_id = start + offset;
+                        output.push(ExactScoredExecution {
+                            source_ordinal: ordinal + offset,
+                            candidate_identity: graph.identity(),
+                            pattern_id,
+                            trace_identity: compact_score_cell_trace_identity(
+                                graph.candidate_id(),
+                                pattern_id,
+                            )?,
+                            score: best.score,
+                            attack: best.attack,
+                        });
                     }
-                    output.push(execution);
                 }
+                ordinal += n;
             }
             let completed = done.fetch_add(count, Ordering::AcqRel) + count;
             control.report_progress(

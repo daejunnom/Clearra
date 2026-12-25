@@ -1,7 +1,7 @@
 //! Compare the compact score reduction with visiting every execution in DFS order.
 use clearra_core_domain::{
     piece::{
-        piece_kind::PieceKind::{I, J, O, S, T, Z},
+        piece_kind::PieceKind::{I, J, L, O, S, T, Z},
         rotation::RotationState,
     },
     solution::normalized_tiling_solution::PiecePlacementMask,
@@ -35,49 +35,69 @@ fn compare(
     batch: &ExactScoringExecutionBatch,
     policy: ScoreObjectivePolicy,
 ) -> Vec<Vec<(u64, u32)>> {
+    compare_ranges(batch, policy, &[])
+}
+
+fn compare_ranges(
+    batch: &ExactScoringExecutionBatch,
+    policy: ScoreObjectivePolicy,
+    ranges: &[std::ops::Range<usize>],
+) -> Vec<Vec<(u64, u32)>> {
     let control = ExecutionControl::default();
-    let profile = crate::score_profile_selection::score_profile(policy);
-    let graph = &batch.graphs()[0];
-    let limit = graph.node_count();
-    assert!(CompactScoreCellProjection::scratch_bytes(limit) > 0);
+    let (profile, memory) = crate::score_profile_with_memory_guard(policy, 0, 1024 * 1024).unwrap();
     let mut all = Vec::new();
     let mut expected = Vec::new();
-    for (pattern_id, sequence) in batch.patterns().iter().enumerate() {
-        let mut terminals = Vec::new();
-        let mut best = None;
-        let complete = exhaustive_paths(
-            batch,
-            graph,
-            sequence,
-            SupplyState {
-                node: graph.root(),
-                cursor: batch.initial_cursor(),
-                hold: batch.initial_hold(),
-            },
-            (),
-            &EveryPath,
-            &mut Vec::with_capacity(limit),
-            &mut Vec::with_capacity(limit),
-            limit,
-            &profile,
-            ScoreModelEvaluator::initial_state(ScoreEvaluationPolicy::tetrio_pc(
-                policy.initial_b2b(),
-            )),
-            &mut |_, _, state| {
-                terminals.push((state.score(), state.attack()));
-                if best.is_none_or(|score: ScoreState| state.score() > score.score()) {
-                    best = Some(state);
-                }
-                Ok(())
-            },
-            &control,
-        )
-        .unwrap();
-        assert!(complete);
-        if let Some(state) = best {
-            expected.push((pattern_id, state.score(), state.attack()));
+    for (graph_id, graph) in batch.graphs().iter().enumerate() {
+        let limit = graph.node_count();
+        assert!(limit > 0);
+        for (pattern_id, sequence) in batch.patterns().iter().enumerate() {
+            let mut terminals = Vec::new();
+            let mut best = None;
+            let complete = exhaustive_paths(
+                batch,
+                graph,
+                sequence,
+                SupplyState {
+                    node: graph.root(),
+                    cursor: batch.initial_cursor(),
+                    hold: batch.initial_hold(),
+                },
+                (),
+                &EveryPath,
+                &mut Vec::with_capacity(limit),
+                &mut Vec::with_capacity(limit),
+                limit,
+                &profile,
+                ScoreModelEvaluator::initial_state(ScoreEvaluationPolicy::tetrio_pc(
+                    policy.initial_b2b(),
+                )),
+                &mut |_, _, state| {
+                    terminals.push((state.score(), state.attack()));
+                    if best.is_none_or(|score: ScoreState| state.score() > score.score()) {
+                        best = Some(state);
+                    }
+                    Ok(())
+                },
+                &control,
+            )
+            .unwrap();
+            assert!(complete);
+            if let Some(state) = best {
+                expected.push(ExactScoredExecution {
+                    source_ordinal: graph_id * batch.patterns().len() + pattern_id,
+                    candidate_identity: graph.identity(),
+                    pattern_id,
+                    trace_identity: compact_score_cell_trace_identity(
+                        graph.candidate_id(),
+                        pattern_id,
+                    )
+                    .unwrap(),
+                    score: state.score(),
+                    attack: state.attack(),
+                });
+            }
+            all.push(terminals);
         }
-        all.push(terminals);
     }
     let (result, _) = ExactScoringExecutionMaterializer::materialize_score_cells_with_memory_limit(
         batch,
@@ -88,12 +108,21 @@ fn compare(
     )
     .unwrap();
     assert!(result.complete());
-    let actual = result
-        .scored_executions()
-        .iter()
-        .map(|cell| (cell.pattern_id(), cell.score(), cell.attack()))
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected, "{policy:?}");
+    assert_eq!(result.scored_executions(), expected, "{policy:?}");
+    let parallel = ExecutionControl::default().with_parallelism(2);
+    for range in ranges {
+        let (part, _) = ExactScoringExecutionMaterializer::materialize_score_cell_range_with_profile_and_memory_limit(
+            batch, range.clone(), policy, &profile, memory.retained_bytes,
+            &parallel, 0, u128::MAX,
+        ).unwrap();
+        let sparse: Vec<_> = expected
+            .iter()
+            .filter(|cell| range.contains(&cell.source_ordinal()))
+            .cloned()
+            .collect();
+        assert!(part.complete());
+        assert_eq!(part.scored_executions(), sparse, "{policy:?} {range:?}");
+    }
     all
 }
 
@@ -105,6 +134,27 @@ fn fixture(
     patterns: Vec<Vec<PieceKind>>,
     hold: bool,
 ) -> ExactScoringExecutionBatch {
+    ExactScoringExecutionBatch::new(
+        Board64Layout::standard_10_by_lines(4).unwrap(),
+        0,
+        patterns,
+        0,
+        None,
+        hold,
+        hold,
+        false,
+        1,
+        1,
+        vec![fixture_graph(1, operations, outgoing)],
+        true,
+    )
+}
+
+fn fixture_graph(
+    id: u64,
+    operations: &[PieceKind],
+    outgoing: Vec<Vec<ScoringExecutionEdge>>,
+) -> ExactScoringExecutionGraph {
     let identity = StandardBoard64TilingIdentity::from_placements(
         0,
         operations
@@ -124,22 +174,7 @@ fn fixture(
         edges.extend(row);
     }
     nodes.push(ScoringExecutionNode::new(edges.len() as u32, 0, true));
-    ExactScoringExecutionBatch::new(
-        Board64Layout::standard_10_by_lines(4).unwrap(),
-        0,
-        patterns,
-        0,
-        None,
-        hold,
-        hold,
-        false,
-        1,
-        1,
-        vec![ExactScoringExecutionGraph::new(
-            1, identity, 0, nodes, edges,
-        )],
-        true,
-    )
+    ExactScoringExecutionGraph::new(id, identity, 0, nodes, edges)
 }
 
 #[derive(Clone, Copy)]
@@ -186,7 +221,6 @@ fn lock(to: u32, op: u8, piece: PieceKind, lines: u8, action: Action) -> Scoring
 
 #[test]
 fn compact_score_matches_every_rotation_kick_and_hold_for_all_profiles() {
-    // The fixed prefix brings the graph above the compact memo threshold.
     let operations = [J, S, Z, T, I, I, O];
     let rows = vec![
         vec![lock(1, 0, J, 0, Plain)],
@@ -263,6 +297,18 @@ fn diamond(
     second: &[(Action, u8)],
     suffix: (Action, u8),
 ) -> Vec<(u64, u32)> {
+    let (pieces, rows) = diamond_rows(first, second, suffix);
+    let batch = fixture(&pieces, rows, vec![pieces.clone()], false);
+    compare(&batch, ScoreObjectivePolicy::summary())
+        .pop()
+        .unwrap()
+}
+
+fn diamond_rows(
+    first: &[(Action, u8)],
+    second: &[(Action, u8)],
+    suffix: (Action, u8),
+) -> (Vec<PieceKind>, Vec<Vec<ScoringExecutionEdge>>) {
     assert_eq!(first.len(), second.len());
     let n = first.len().max(4);
     let join = 2 * n - 1;
@@ -281,11 +327,7 @@ fn diamond(
         }
     }
     rows[join].push(lock((join + 1) as u32, n as u8, T, suffix.1, suffix.0));
-    let pieces = vec![T; n + 1];
-    let batch = fixture(&pieces, rows, vec![pieces.clone()], false);
-    compare(&batch, ScoreObjectivePolicy::summary())
-        .pop()
-        .unwrap()
+    (vec![T; n + 1], rows)
 }
 
 #[test]
@@ -323,28 +365,90 @@ fn equal_scores_keep_first_attack_in_both_traversal_orders() {
 }
 
 #[test]
-fn memo_checks_the_entire_prefix_and_resets_between_cells() {
-    let mut memo = CompactScoreCellProjection::try_new(16).unwrap();
-    memo.begin_cell(16);
-    let supply = SupplyState {
-        node: 4,
-        cursor: 3,
-        hold: Some(T),
-    };
-    let score = ScoreState::new(750, 1);
-    assert!(!memo.seen(supply, score, 2));
-    assert!(memo.seen(supply, score, 2));
-    // Attack and depth can collide in the same slot. Neither is an exact hit.
-    assert!(!memo.seen(supply, score.add_attack(1), 2));
-    assert!(!memo.seen(supply, score.add_attack(1), 3));
-    let swapped = SupplyState {
-        hold: Some(I),
-        ..supply
-    };
-    assert!(!memo.seen(swapped, score.add_attack(1), 3));
-    assert!(memo.seen(swapped, score.add_attack(1), 3));
-    memo.begin_cell(16);
-    assert!(!memo.seen(swapped, score.add_attack(1), 3));
+fn sparse_score_ranges_match_exhaustive_paths_across_words_graphs_and_supply_modes() {
+    let operations = [I, O, T, S, Z, L];
+    let rows = vec![
+        vec![lock(1, 0, I, 0, Plain)],
+        vec![lock(2, 1, O, 0, Plain)],
+        [Plain, Mini, FifthKick]
+            .map(|a| lock(3, 2, T, 1, a))
+            .to_vec(),
+        vec![lock(4, 3, S, 0, Plain)],
+        vec![lock(5, 4, Z, 1, Immobile)],
+        vec![lock(6, 5, L, 2, Plain).with_perfect_clear(true)],
+    ];
+    let single = (Plain, 1);
+    let mini = (Mini, 1);
+    let (pieces, diamond) = diamond_rows(
+        &[single, single, (FifthKick, 0), single],
+        &[mini, mini, (Mini, 0), single],
+        (Plain, 0),
+    );
+    let graphs = vec![
+        fixture_graph(17, &operations, rows),
+        fixture_graph(29, &pieces, diamond),
+    ];
+
+    // The 11-pattern cycle shifts across word boundaries. Both graphs end
+    // with a partial word, and identical queues keep distinct source IDs.
+    let patterns: Vec<_> = [
+        operations.to_vec(),
+        vec![I, O, T, S, Z, J], // store J and infer L from a standard bag
+        vec![L, I, O, T, S, Z], // release L or swap with the inferred J
+        vec![I, O, T, S, Z, T], // a duplicate prevents seventh-piece inference
+        vec![I, O, T, S, Z, L, J],
+        vec![T; 5],
+        vec![T; 6],
+        vec![I, O, T, S, Z],
+        vec![],
+        vec![I, T, O, S, Z, L],
+        vec![I, O, T, S, L, Z],
+    ]
+    .into_iter()
+    .cycle()
+    .take(133)
+    .collect();
+    for (hold, projected, standard, cursor, held) in [
+        (false, false, false, 0, None),
+        (true, false, false, 0, None),
+        (true, true, false, 0, None),
+        (true, true, true, 0, None),
+        (true, true, true, 1, Some(I)),
+    ] {
+        let batch = ExactScoringExecutionBatch::new(
+            Board64Layout::standard_10_by_lines(4).unwrap(),
+            0,
+            patterns.clone(),
+            cursor,
+            held,
+            hold,
+            projected,
+            standard,
+            1,
+            1,
+            graphs.clone(),
+            true,
+        );
+        let policy = if standard {
+            ScoreObjectivePolicy::summary()
+                .with_profile(ScoreProfileSelection::Tetrio)
+                .with_spin_profile(SpinProfileSelection::AllSpinPlus)
+                .with_initial_b2b(3)
+        } else {
+            ScoreObjectivePolicy::summary()
+        };
+        let paths = compare_ranges(&batch, policy, &[1..66, 62..132, 127..205, 198..266]);
+        assert!(!paths[0].is_empty());
+        if cursor == 0 {
+            assert_eq!(!paths[1].is_empty(), standard);
+            assert_eq!(!paths[2].is_empty(), projected);
+            assert!(paths[3].is_empty());
+            assert_eq!(paths[4].is_empty(), projected);
+        }
+        if !hold {
+            assert_eq!(paths[patterns.len() + 5], [(750, 1), (750, 2)]);
+        }
+    }
 }
 
 #[test]

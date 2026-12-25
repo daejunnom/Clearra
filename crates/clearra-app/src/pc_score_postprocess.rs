@@ -1378,7 +1378,7 @@ pub(crate) fn apply_pc_postprocess(
         .with_replaced_fields(fields))
 }
 
-fn checked_score_product(
+pub(crate) fn checked_score_product(
     count: usize,
     element_size: usize,
     component: &'static str,
@@ -1397,13 +1397,16 @@ fn checked_score_add(
         .ok_or(CoreExecutionError::RuntimeUnavailable { component })
 }
 
-fn checked_score_sum(values: &[u128], component: &'static str) -> Result<u128, CoreExecutionError> {
+pub(crate) fn checked_score_sum(
+    values: &[u128],
+    component: &'static str,
+) -> Result<u128, CoreExecutionError> {
     values.iter().try_fold(0_u128, |total, value| {
         checked_score_add(total, *value, component)
     })
 }
 
-fn try_score_string(value: &str) -> Result<String, CoreExecutionError> {
+pub(crate) fn try_score_string(value: &str) -> Result<String, CoreExecutionError> {
     let mut owned = String::new();
     owned
         .try_reserve_exact(value.len())
@@ -1433,7 +1436,9 @@ fn try_score_usize_string(mut value: usize) -> Result<String, CoreExecutionError
     try_score_string(text)
 }
 
-fn map_score_profile_memory_error(error: ScoreProfileMemoryGuardError) -> CoreExecutionError {
+pub(crate) fn map_score_profile_memory_error(
+    error: ScoreProfileMemoryGuardError,
+) -> CoreExecutionError {
     match error {
         ScoreProfileMemoryGuardError::ProjectionOverflow => {
             CoreExecutionError::RuntimeUnavailable {
@@ -1451,7 +1456,7 @@ fn map_score_profile_memory_error(error: ScoreProfileMemoryGuardError) -> CoreEx
     }
 }
 
-fn map_score_cell_materialization_error(
+pub(crate) fn map_score_cell_materialization_error(
     error: ExactScoreCellMaterializationError,
 ) -> CoreExecutionError {
     match error {

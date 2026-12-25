@@ -26,6 +26,7 @@ use clearra_objectives::policy::score_objective_policy::SpinProfileSelection;
 #[cfg(not(target_family = "wasm"))]
 use clearra_pc_graph::request::WorkerPolicy;
 use clearra_postprocess::{
+    checked_score_profile_memory_projection, score_profile_with_memory_guard,
     ExactReplayMaterializationError, ExactReplayMaterializationLimits,
     ExactScoringExecutionMaterialization, ExactScoringExecutionMaterializer, SpinCoverageTarget,
     TSpinCoverageMaterializationError, TSpinCoverageOnlyMaterializer,
@@ -51,7 +52,9 @@ use crate::{
     pc_score_minimum_cover_result::ValidatedPcScorePortfolioExecutionEvidence,
     pc_score_postprocess::{
         apply_pc_postprocess, apply_pc_postprocess_with_derivation_and_memory_guard,
-        score_policy_from_result, score_profile_for_policy, PcScoreDerivation,
+        checked_score_product, checked_score_sum, map_score_cell_materialization_error,
+        map_score_profile_memory_error, score_policy_from_result, try_score_string,
+        PcScoreDerivation,
     },
     pc_score_summary_result::{PcScoreCompiledAuthority, ValidatedPcScoreExecutionEvidence},
     pc_tiling_family_result::PcTilingCompiledAuthority,
@@ -772,33 +775,103 @@ impl AppCoreExecutorService {
         result: CoreExecutionResult,
         control: &ExecutionControl,
     ) -> Result<CoreExecutionResult, CoreExecutionError> {
+        Self::materialize_pc_scoring_partition_with_memory_guard(result, control, |_, _| Ok(()))
+    }
+
+    fn materialize_pc_scoring_partition_with_memory_guard(
+        result: CoreExecutionResult,
+        control: &ExecutionControl,
+        mut memory_guard: impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    ) -> Result<CoreExecutionResult, CoreExecutionError> {
         if result.field("search_kind") == Some("build-probability")
             || result.field("postprocess_scoring_requested") != Some("true")
         {
             return Ok(result);
         }
+        if control.is_cancelled() {
+            return Err(CoreExecutionError::Cancelled);
+        }
+        const OVERFLOW: &str = "pc_score_cell_memory_projection_overflow";
+        let overflow = || CoreExecutionError::RuntimeUnavailable {
+            component: OVERFLOW,
+        };
+        let outer_bytes = |capacity| {
+            checked_score_product(
+                capacity,
+                core::mem::size_of::<CorePostProcessScoreCell>(),
+                OVERFLOW,
+            )
+        };
         let score_policy = score_policy_from_result(&result);
-        let profile_id = score_profile_for_policy(score_policy).id().to_owned();
+        let profile_peak = checked_score_profile_memory_projection(score_policy)
+            .ok_or_else(overflow)?
+            .required_memory_bytes;
+        memory_guard(&result, profile_peak)?;
+        let (profile, profile_report) =
+            score_profile_with_memory_guard(score_policy, 0, profile_peak)
+                .map_err(map_score_profile_memory_error)?;
+        let profile_bytes = profile_report.retained_bytes;
         let mut cells = Vec::new();
+        let mut trace_bytes = 0_u128;
         let mut complete = !result.exact_scoring_execution_batches().is_empty();
         for batch in result.exact_scoring_execution_batches() {
-            let materialized = ExactScoringExecutionMaterializer::materialize_score_cells(
-                batch,
-                score_policy,
-                control,
-            )
-            .map_err(|_| CoreExecutionError::Cancelled)?;
+            // Score cells use the local compact tie rule. Replay evidence stays in
+            // the core result and never depends on this worker's cell labels.
+            let carried =
+                checked_score_sum(&[outer_bytes(cells.capacity())?, trace_bytes], OVERFLOW)?;
+            let projection = ExactScoringExecutionMaterializer::checked_score_cell_memory_projection_with_parallelism(
+                batch, profile_bytes, control.parallelism(),
+            ).ok_or_else(overflow)?;
+            let peak = checked_score_sum(&[carried, projection.required_peak_bytes], OVERFLOW)?;
+            memory_guard(&result, peak)?;
+            let (materialized, report) = ExactScoringExecutionMaterializer::materialize_score_cells_with_profile_and_memory_limit(
+                batch, score_policy, &profile, profile_bytes, control, carried, peak,
+            ).map_err(map_score_cell_materialization_error)?;
             complete &= materialized.complete();
-            cells.extend(materialized.scored_executions().iter().map(|execution| {
-                CorePostProcessScoreCell::new(
-                    execution.candidate_identity(),
-                    execution.pattern_id(),
-                    execution.trace_identity(),
-                    execution.score(),
-                    execution.attack(),
-                )
-            }));
+            // During growth both outer vectors may coexist with the previous
+            // destination allocation. Move the strings so each is charged once.
+            let count = materialized.scored_executions().len();
+            let required = cells.len().checked_add(count).ok_or_else(overflow)?;
+            if required > cells.capacity() {
+                let transfer_peak = checked_score_sum(
+                    &[
+                        carried,
+                        profile_bytes,
+                        report.retained_bytes,
+                        outer_bytes(required)?,
+                    ],
+                    OVERFLOW,
+                )?;
+                memory_guard(&result, transfer_peak)?;
+                cells.try_reserve_exact(count).map_err(|_| {
+                    CoreExecutionError::RuntimeUnavailable {
+                        component: "pc_score_matrix_cell_allocation_failed",
+                    }
+                })?;
+            }
+            for execution in materialized.into_scored_executions() {
+                let (identity, pattern, trace, score, attack) = execution.into_parts();
+                trace_bytes = trace_bytes
+                    .checked_add(trace.capacity() as u128)
+                    .ok_or_else(overflow)?;
+                cells.push(CorePostProcessScoreCell::new(
+                    identity, pattern, trace, score, attack,
+                ));
+            }
         }
+        memory_guard(
+            &result,
+            checked_score_sum(
+                &[
+                    outer_bytes(cells.capacity())?,
+                    trace_bytes,
+                    profile_bytes,
+                    profile.id().len() as u128,
+                ],
+                OVERFLOW,
+            )?,
+        )?;
+        let profile_id = try_score_string(profile.id())?;
         cells.sort_unstable();
         cells.dedup();
         Ok(result.with_postprocess_score_cells(cells, complete, profile_id))
@@ -860,7 +933,11 @@ impl AppCoreExecutorService {
         };
         memory_guard(&result, 0)?;
         if result.field("search_kind") != Some("build-probability") {
-            let result = self.materialize_pc_scoring_partition(result, control)?;
+            let result = Self::materialize_pc_scoring_partition_with_memory_guard(
+                result,
+                control,
+                &mut memory_guard,
+            )?;
             memory_guard(&result, 0)?;
             return Ok(result);
         }
