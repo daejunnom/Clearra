@@ -84,12 +84,74 @@ fn fumen_roundtrip_is_lossless_and_json_is_a_typed_document() {
 }
 
 #[test]
+fn gui_document_format_is_checked_as_input_and_preserves_global_output_format() {
+    let document = "v115@vhAAgH";
+    let combined = run_with_args([
+        "clearra",
+        "utility",
+        "fumen",
+        "combine",
+        "--format",
+        "fumen",
+        "--document",
+        document,
+    ]);
+    assert_eq!(
+        combined.exit_code(),
+        ExitCode::Success,
+        "{}",
+        combined.stderr()
+    );
+    assert_eq!(combined.stdout(), document);
+
+    let source = two_page_ctk3();
+    let json = run_with_args([
+        "clearra",
+        "--format",
+        "json",
+        "utility",
+        "mirror",
+        "--format",
+        "ctk3",
+        "--document",
+        source.as_str(),
+    ]);
+    assert_eq!(json.exit_code(), ExitCode::Success, "{}", json.stderr());
+    let value: serde_json::Value = serde_json::from_str(json.stdout()).expect("typed JSON");
+    assert_eq!(value["payload"]["format"], "ctk3");
+
+    for options in [
+        vec!["--format", "fumen"],
+        vec!["--format", "ctk3", "--format", "ctk3"],
+    ] {
+        let mut args = vec![
+            "clearra",
+            "utility",
+            "parity",
+            "--document",
+            source.as_str(),
+        ];
+        args.extend(options);
+        let rejected = run_with_args(args);
+        assert_eq!(rejected.exit_code(), ExitCode::ValidationFailed);
+        assert!(
+            rejected.stderr().contains("--format"),
+            "{}",
+            rejected.stderr()
+        );
+        assert!(rejected.stdout().is_empty());
+    }
+}
+
+#[test]
 fn render_returns_only_metadata_and_requires_an_extension_matching_output() {
     let document = two_page_ctk3();
     let output = run_with_args([
         "clearra",
         "utility",
         "render",
+        "--format",
+        "ctk3",
         "--document",
         document.as_str(),
         "--artifact-format",
@@ -153,6 +215,8 @@ fn native_document_file_accepts_canonical_content_and_rejects_plain_grid_text() 
         "clearra",
         "utility",
         "parity",
+        "--format",
+        "ctk3",
         "--document-file",
         canonical.to_str().expect("UTF-8 path"),
     ]);

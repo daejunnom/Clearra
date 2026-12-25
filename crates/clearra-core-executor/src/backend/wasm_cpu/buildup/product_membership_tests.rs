@@ -382,9 +382,16 @@ fn graph_and_dependency_share_only_the_same_indexed_ordinals() {
             (IndexedCoverageSource::Dependency, 1),
             (IndexedCoverageSource::Graph(&graph), 0),
         ] {
-            let result = workspace
-                .cover_indexed_language(&problem, &target, root, source, &mut evaluator, &control)
-                .unwrap();
+            let result = BuildUpWorkspace::cover_indexed_language(
+                &mut workspace.piece_order_languages,
+                &problem,
+                &target,
+                root,
+                source,
+                &mut evaluator,
+                &control,
+            )
+            .unwrap();
             assert_eq!(&result.coverage_bits, target.possible_patterns.as_ref());
             assert_eq!(result.processed_words, expected_words);
         }

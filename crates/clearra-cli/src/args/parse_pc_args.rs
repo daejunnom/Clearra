@@ -3,8 +3,8 @@ use super::{
     execution_backend_aliases::resolve_cpu_execution_aliases,
     has_help,
     parse_option_value::{
-        option_value, parse_u16_option, parse_u8_option, parse_usize_option,
-        select_exact_accelerator_once, unknown_option,
+        option_value, parse_u8_option, parse_usize_option, select_exact_accelerator_once,
+        unknown_option,
     },
     CliHelpTopic, CliParseError, ParsedCliCommand, PcArgs,
 };
@@ -23,12 +23,8 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
     let mut fixed_queue = false;
     let mut hold_enabled = true;
     let mut objective: Option<String> = None;
-    let mut tiling_only = false;
-    let mut score_requested = false;
-    let mut score_profile = None;
     let mut spin_profile = None;
     let mut preserve_back_to_back = false;
-    let mut initial_b2b = None;
     let mut rule = None;
     let mut kick_profile_json = None;
     let mut backend = None;
@@ -84,19 +80,6 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
                 objective = Some(option_value(args, index, "--objective")?.to_owned());
                 index += 2;
             }
-            "--tiling-only" => {
-                tiling_only = true;
-                index += 1;
-            }
-            "--score" => {
-                score_requested = true;
-                index += 1;
-            }
-            "--score-profile" => {
-                score_profile = Some(option_value(args, index, "--score-profile")?.to_owned());
-                score_requested = true;
-                index += 2;
-            }
             "--spin-profile" => {
                 spin_profile = Some(option_value(args, index, "--spin-profile")?.to_owned());
                 index += 2;
@@ -104,10 +87,6 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
             "--preserve-b2b" => {
                 preserve_back_to_back = true;
                 index += 1;
-            }
-            "--initial-b2b" => {
-                initial_b2b = Some(u32::from(parse_u16_option(args, index, "--initial-b2b")?));
-                index += 2;
             }
             "--rule" => {
                 rule = Some(option_value(args, index, "--rule")?.to_owned());
@@ -263,78 +242,28 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
             value: "cannot be combined with --workers or --cpu-threads".to_owned(),
         });
     }
-    if tiling_only
-        && objective.as_deref().is_some_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().replace('_', "-").as_str(),
-                "tiling"
-            )
-        })
-    {
+    let objective = objective.unwrap_or_else(|| "all".to_owned());
+    if !matches!(
+        objective.trim().to_ascii_lowercase().as_str(),
+        "all" | "unique"
+    ) {
         return Err(CliParseError::InvalidValue {
             option: "--objective",
-            value: objective.unwrap_or_default(),
+            value: objective,
         });
     }
-    let objective = if tiling_only {
-        "tiling".to_owned()
-    } else {
-        objective.unwrap_or_else(|| "all".to_owned())
-    };
-    if spin_profile.is_some() && !score_requested && !preserve_back_to_back {
+    if spin_profile.is_some() && !preserve_back_to_back {
         return Err(CliParseError::InvalidValue {
             option: "--spin-profile",
-            value: "requires --score or --preserve-b2b".to_owned(),
+            value: "requires pc score or --preserve-b2b".to_owned(),
         });
     }
-    if initial_b2b.is_some() && !score_requested {
-        return Err(CliParseError::InvalidValue {
-            option: "--initial-b2b",
-            value: "requires --score".to_owned(),
-        });
-    }
-    if objective.trim().to_ascii_lowercase().replace('_', "-") == "tiling" {
-        let incompatible = [
-            (score_requested, "--score"),
-            (score_profile.is_some(), "--score-profile"),
-            (spin_profile.is_some(), "--spin-profile"),
-            (preserve_back_to_back, "--preserve-b2b"),
-            (initial_b2b.is_some(), "--initial-b2b"),
-            (rule.is_some(), "--rule"),
-            (kick_profile_json.is_some(), "--kick-profile-json"),
-            (tablebase_requested == Some(true), "--tablebase"),
-            (
-                precompute_build_dependencies == Some(true),
-                "--build-dependency-dag",
-            ),
-            (exact_legal_board_enabled == Some(true), "--legal-board"),
-            (
-                conditioned_reachability_enabled == Some(true),
-                "--conditioned-reachability",
-            ),
-            (solution_probabilities, "--solution-probabilities"),
-            (
-                queue_observation_policy.requires_observation_policy(),
-                "--queue-knowledge",
-            ),
-        ];
-        if let Some((_, option)) = incompatible.into_iter().find(|(enabled, _)| *enabled) {
-            return Err(CliParseError::InvalidValue {
-                option,
-                value: "not available with tiling-only search".to_owned(),
-            });
-        }
-    }
-
     Ok(PcArgs::new(lines)
         .with_queue(queue, fixed_queue)
         .with_hold_enabled(hold_enabled)
         .with_objective(objective)
-        .with_score_requested(score_requested)
-        .with_score_profile(score_profile)
         .with_spin_profile(spin_profile)
         .with_back_to_back_preservation(preserve_back_to_back)
-        .with_initial_b2b(initial_b2b)
         .with_rule(rule)
         .with_kick_profile_json(kick_profile_json)
         .with_backend(backend)

@@ -100,6 +100,10 @@ mod tests {
     };
 
     fn query(limit: usize) -> ExactAtMostQuery {
+        query_with_rows(limit, &[3, 5, 6])
+    }
+
+    fn query_with_rows(limit: usize, rows: &[u64]) -> ExactAtMostQuery {
         ExactAtMostQuery::new(
             ExactAtMostQueryIdentity {
                 matrix_id: [17; 32],
@@ -107,9 +111,8 @@ mod tests {
                 query_id: 9,
             },
             PatternBitSet::from_words(3, vec![7]).unwrap(),
-            [3, 5, 6]
-                .into_iter()
-                .map(|mask| PatternBitSet::from_words(3, vec![mask]).unwrap())
+            rows.iter()
+                .map(|&mask| PatternBitSet::from_words(3, vec![mask]).unwrap())
                 .collect(),
             limit,
         )
@@ -119,7 +122,9 @@ mod tests {
     #[test]
     fn exact_parallel_wire_roundtrip_drives_positive_and_all_negative_shards() {
         for limit in [1, 2] {
-            let original = query(limit);
+            // Four residual candidates can share one shard. Adding the three
+            // singletons forces a real split while keeping the optimum at two.
+            let original = query_with_rows(limit, &[3, 5, 6, 1, 2, 4]);
             let bytes = encode_query(&original).unwrap();
             let decoded = decode_query(&bytes).unwrap();
             assert_eq!(decoded.identity(), original.identity());
@@ -203,7 +208,7 @@ mod tests {
                 ExactAtMostParallelDecision::ProvedNone => assert_eq!(limit, 1),
                 ExactAtMostParallelDecision::Found(rows) => {
                     assert_eq!(limit, 2);
-                    assert!(rows.len() <= 2);
+                    assert_eq!(rows.len(), 2);
                 }
                 other => panic!("all receipts must complete exact decision: {other:?}"),
             }

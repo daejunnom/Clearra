@@ -7,14 +7,11 @@ import {
   inspectCtk3,
   operationCells,
 } from "ctk3";
-import { encoder as fumenEncoder, Field } from "tetris-fumen";
 
 import {
   buildCtk3Result,
   Ctk3ResultError,
 } from "../src/clearra/ctk3-result.mjs";
-import { findSlashCommand } from "../src/discord/slash-command-catalog.mjs";
-import { buildSlashCommandArguments } from "../src/discord/slash-command-input.mjs";
 
 const ARTIFACT_SCHEMA = "clearra.solution-data.v1";
 const SIMPLE_KEY =
@@ -696,53 +693,6 @@ test("finesse score paths become color-preserving CTK3 page operations", () => {
   assert.equal(pages[1].comment, undefined);
   assert.deepEqual(pages[2].cells.slice(0, 2), ["O", "O"]);
   assert.deepEqual(pages[2].cells.slice(10, 12), ["O", "O"]);
-});
-
-test("Fumen operation canonicalization crosses typed score argv and CTK3 report output", () => {
-  const fumen = fumenEncoder.encode([{
-    field: Field.create("XXXXXX____"),
-    operation: { type: "I", rotation: "spawn", x: 7, y: 0 },
-    comment: "input comment must not become authoritative output",
-  }]);
-  const arguments_ = buildSlashCommandArguments(
-    findSlashCommand("finesse").subcommands.score,
-    [
-      { name: "document", value: fumen },
-      { name: "next", value: "I" },
-      { name: "options", value: "hold=avoid knowledge=oracle" },
-    ],
-  );
-  assert.deepEqual(arguments_, [
-    "finesse", "score",
-    "--initial-mask", `${"0".repeat(58)}3f`,
-    "--height", "1",
-    "--placements", "I:spawn:6:0",
-    "--queue", "I",
-    "--no-hold",
-    "--pattern-knowledge", "oracle",
-  ]);
-  assert.equal(arguments_.includes(fumen), false);
-
-  const result = buildCtk3Result({
-    schema_version: ARTIFACT_SCHEMA,
-    finesse_report: scoreReport("1"),
-    finesse_score: {
-      initial_board: words(0x3fn),
-      height: 1,
-      representative_path: [
-        { piece: "I", rotation: 0, x: 6, y: 0, cleared_lines: 1 },
-      ],
-    },
-  });
-  assert.ok(result);
-  const [page] = decodeCtk3(result.source).pages;
-  assert.deepEqual(page.cells, [
-    "G", "G", "G", "G", "G", "G", null, null, null, null,
-  ]);
-  assert.deepEqual(page.operation, {
-    piece: "I", rotation: "spawn", x: 7, y: 0,
-  });
-  assert.equal(page.comment, "F=1");
 });
 
 test("finesse score operations use only the declared canonical orientation", () => {

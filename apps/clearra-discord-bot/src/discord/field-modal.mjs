@@ -1,7 +1,6 @@
 import {
   BUILTIN_KICKTABLES,
   NATIVE_BUILTIN_KICKTABLES,
-  findShadowedTextCommand,
   findSlashCommand,
   localizedSlashCommandName,
   resolveSlashCommandInvocation,
@@ -42,42 +41,13 @@ const PC_TARGET_ROWS = Object.freeze(Array.from(
 ));
 
 const INPUT_SCHEMAS = Object.freeze({
-  pc: schema(["field", "next", "lines", "kicktable", "options"], ["field", "next"], ["field"]),
   "pc-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
   "pc-path-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
-  "pc-chance-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
-  "pc-save-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
-  "pc-allspin-exact-v1": schema(
-    ["field", "next", "lines", "spin-profile", "kicktable"],
-    ["field", "next", "spin-profile"],
-    ["field"],
-  ),
-  "pc-allspin-pattern-v1": schema(
-    ["field", "next", "lines", "spin-profile", "kicktable"],
-    ["field", "next", "spin-profile"],
-    ["field"],
-  ),
   "pc-score-v2": schema(["field", "next", "lines", "score-profile", "kicktable"], ["field", "next"], ["field"]),
   "pc-tiling-v2": schema(["field", "next", "lines", "hold"], ["field", "next"], ["field"]),
   "pc-failed-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
-  cover: schema(["base", "target", "next", "kicktable", "options"], ["base", "target", "next"], ["base", "target"]),
   "build-cover": schema(["base", "target", "next", "kicktable", "hold"], ["base", "target", "next"], ["base", "target"]),
-  colored: schema(["field", "next", "kicktable"], ["field", "next"], ["field"]),
-  spin: schema(["field", "next", "kicktable", "options"], ["field", "next"], ["field"]),
-  "fixed-next": schema(["field", "next", "kicktable", "options"], ["field", "next"], ["field"]),
-  "score-fixed-next": schema(["field", "next", "lines", "kicktable", "options"], ["field", "next"], ["field"]),
-  "score-fixed-next-v2": schema(["field", "next", "lines", "kicktable", "initial-b2b"], ["field", "next"], ["field"]),
   "pc-score-finder-v2": schema(["field", "next", "lines", "hold", "kicktable"], ["field", "next"], ["field"]),
-  "spin-structure": schema(
-    ["pieces", "field", "lines", "profile", "kicktable"],
-    ["pieces", "field"],
-    ["field"],
-  ),
-  remaining: schema(
-    ["remaining", "kicktable", "priority", "max-setup-pieces", "queue-knowledge"],
-    ["remaining"],
-    [],
-  ),
   "setup-v2": schema(
     ["remaining", "mode", "qb", "queue-knowledge", "kicktable"],
     ["remaining"],
@@ -117,21 +87,6 @@ const INPUT_SCHEMAS = Object.freeze({
     ["pieces", "field", "lines", "spin-profile", "kicktable"],
     ["pieces", "field"],
     ["field"],
-  ),
-  "finesse-search": schema(
-    ["target", "next", "base", "kicktable", "options"],
-    ["target", "next", "base"],
-    ["target", "base"],
-  ),
-  "finesse-score": schema(
-    ["document", "next", "kicktable", "options"],
-    ["document", "next"],
-    [],
-  ),
-  "finesse-score-v2": schema(
-    ["document", "next", "kicktable", "hold", "knowledge"],
-    ["document", "next"],
-    [],
   ),
   "operation-document-v1": schema(
     ["document", "rule-profile", "kick-profile", "timeout-seconds"],
@@ -355,7 +310,6 @@ function localizedSubcommand(subcommand, locale) {
     search: "탐색",
     score: "계산",
     path: "경로",
-    chance: "확률",
     minimals: "최소집합",
     joint: "종합",
     build: "구축",
@@ -393,7 +347,7 @@ function commandModalRoute(interaction) {
   const command = subcommand
     ? root?.subcommands?.[subcommand] ?? null
     : root?.subcommands
-      ? findShadowedTextCommand(rootName)
+      ? null
       : root;
   const inputSchema = inputSchemaForVersion(command, version);
   if (!command || !inputSchema) return null;
@@ -572,8 +526,6 @@ function modalSelectSpec(command, name, locale = "en") {
   if ([
     "pc-v2",
     "pc-path-v2",
-    "pc-chance-v2",
-    "pc-save-v2",
     "pc-tiling-v2",
     "pc-failed-v2",
     "pc-score-finder-v2",
@@ -625,8 +577,6 @@ function modalSelectSpec(command, name, locale = "en") {
     [
       "forward-spin-v2",
       "forward-damage-v2",
-      "pc-allspin-exact-v1",
-      "pc-allspin-pattern-v1",
     ].includes(input) &&
     name === "spin-profile"
   ) {
@@ -643,9 +593,7 @@ function modalSelectSpec(command, name, locale = "en") {
     }
     const defaultValue = input === "forward-damage-v2"
       ? "all-mini-plus"
-      : input.startsWith("pc-allspin-")
-        ? "all-spin-plus"
-        : "t-spins";
+      : "t-spins";
     return selectSpec(
       defaultValue,
       korean ? "스핀 판정 프로필 선택" : "Choose a spin-recognition profile",
@@ -788,7 +736,7 @@ function modalSelectSpec(command, name, locale = "en") {
       })),
     );
   }
-  if (["build-cover", "finesse-score-v2"].includes(input) && name === "hold") {
+  if (input === "build-cover" && name === "hold") {
     return selectSpec(
       "empty",
       korean ? "초기 홀드 상태 선택" : "Choose initial hold state",
@@ -801,13 +749,6 @@ function modalSelectSpec(command, name, locale = "en") {
         })),
       ],
     );
-  }
-  if (input === "finesse-score-v2" && name === "knowledge") {
-    return selectSpec("both", korean ? "큐 공개 범위 선택" : "Choose queue knowledge", [
-      { label: korean ? "전체 큐 및 공개 7개 (기본값)" : "Full queue and visible 7 (default)", value: "both" },
-      { label: korean ? "전체 큐" : "Full queue oracle", value: "oracle" },
-      { label: korean ? "공개 7개" : "Visible 7 pieces", value: "visible-7" },
-    ]);
   }
   if (input === "remaining" && name === "priority") {
     const defaultValue = command.setupPriority ?? "all";
@@ -887,29 +828,6 @@ function modalSelectSpec(command, name, locale = "en") {
       { label: korean ? "홀드 사용 안 함" : "Avoid hold", value: "hold=avoid" },
     ]);
   }
-  if (name === "options" && (input === "finesse-search" || input === "finesse-score")) {
-    const choices = [];
-    for (const [holdLabel, hold] of [
-      [korean ? "홀드 사용" : "Use hold", "use"],
-      [korean ? "홀드 사용 안 함" : "Avoid hold", "avoid"],
-    ]) {
-      for (const [knowledgeLabel, knowledge] of [
-        [korean ? "전체 큐 및 공개 7개" : "Full queue and visible 7", "both"],
-        [korean ? "전체 큐" : "Full queue", "oracle"],
-        [korean ? "공개 7개" : "Visible 7", "visible-7"],
-      ]) {
-        choices.push({
-          label: `${holdLabel} · ${knowledgeLabel}`,
-          value: `hold=${hold} knowledge=${knowledge}`,
-        });
-      }
-    }
-    return selectSpec(
-      "hold=use knowledge=both",
-      korean ? "홀드 및 큐 공개 정책 선택" : "Choose hold and queue knowledge",
-      choices,
-    );
-  }
   return null;
 }
 
@@ -925,10 +843,6 @@ function nativeKicktableInput(input) {
   return [
     "build-cover",
     "pc-v2",
-    "pc-chance-v2",
-    "pc-save-v2",
-    "pc-allspin-exact-v1",
-    "pc-allspin-pattern-v1",
     "pc-score-v2",
     "pc-failed-v2",
     "fixed-next",
@@ -941,9 +855,6 @@ function nativeKicktableInput(input) {
     "spin-structure-v2",
     "spin-structure-cover-v1",
     "spin-structure-guaranteed-v1",
-    "finesse-search",
-    "finesse-score",
-    "finesse-score-v2",
   ].includes(input);
 }
 
@@ -964,15 +875,6 @@ function normalizeSelectValue(input, name, raw) {
     if (["hold=use", "hold=true", "hold=yes", "hold=on"].includes(value)) return "hold=use";
     if (["hold=avoid", "hold=false", "hold=no", "hold=off"].includes(value)) return "hold=avoid";
     return value;
-  }
-  if (name === "options" && (input === "finesse-search" || input === "finesse-score")) {
-    const value = String(raw).trim().toLowerCase().replaceAll("_", "-");
-    const fields = new Map(value.split(/\s+/).map((token) => token.split("=", 2)));
-    const hold = ["avoid", "false", "no", "off"].includes(fields.get("hold"))
-      ? "avoid"
-      : "use";
-    const knowledge = fields.get("knowledge") ?? "both";
-    return `hold=${hold} knowledge=${knowledge}`;
   }
   if (name === "options" && input === "spin") {
     const value = String(raw).trim().toUpperCase();
@@ -1188,18 +1090,15 @@ function modalPlaceholder(input, name) {
 }
 
 function defaultBoardRows(input) {
-  return ["pc", "pc-v2", "pc-path-v2", "pc-chance-v2", "pc-save-v2", "pc-score-v2", "pc-tiling-v2", "pc-failed-v2", "pc-score-finder-v2", "pc-allspin-exact-v1", "pc-allspin-pattern-v1", "score-fixed-next", "score-fixed-next-v2"].includes(input) ? 4 : 8;
+  return input.startsWith("pc-") ? 4 : 8;
 }
 
 function maximumBoardRows(input) {
-  if (["pc-tiling-v2", "pc-v2", "pc-path-v2", "pc-chance-v2", "pc-failed-v2", "pc-score-v2", "pc-score-finder-v2"].includes(input)) return discordPcMaxRows(input);
-  return ["pc", "pc-v2", "pc-path-v2", "pc-chance-v2", "pc-save-v2", "pc-score-v2", "pc-tiling-v2", "pc-failed-v2", "pc-score-finder-v2", "pc-allspin-exact-v1", "pc-allspin-pattern-v1", "score-fixed-next", "score-fixed-next-v2"].includes(input)
-    ? DISCORD_PC_FIELD_MAX_ROWS
-    : DISCORD_WIDE_FIELD_MAX_ROWS;
+  return input.startsWith("pc-") ? discordPcMaxRows(input) : DISCORD_WIDE_FIELD_MAX_ROWS;
 }
 
 function isFixedQueueInput(input) {
-  return ["fixed-next", "forward-damage-v2", "forward-ren-v1", "pc-allspin-exact-v1", "pc-score-finder-v2", "score-fixed-next", "score-fixed-next-v2"].includes(input);
+  return ["forward-damage-v2", "forward-ren-v1", "pc-score-finder-v2"].includes(input);
 }
 
 function emptyGrid(rows) {

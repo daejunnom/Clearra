@@ -8,6 +8,8 @@ import {
   stripAttackFields,
 } from "./plain-result-snapshot.mjs";
 
+import { DISCORD_PC_FIELD_MAX_ROWS, mirrorMask } from "./field-limits.mjs";
+
 const DISPLAY_FAMILY_LIMIT = 24;
 const SCORE_ONLY_EQUALITY = "score-only-attack-informational";
 const SCORE_ONLY_SUMMARY_EQUALITY = "score-only";
@@ -98,9 +100,16 @@ function projectPcPath(structured, semantics = "pc") {
     (!build && Object.hasOwn(summary, "target_terminal_board_mask"))
   ) throw invalid(capabilityId, "terminal contract");
 
+  // Build may include reflected solutions. Accept only the exact reflection
+  // of the declared terminal, and only if the producer explicitly declares it.
+  const mirror = summary.mirrored_terminal_board_mask ?? null;
+  if (mirror !== null && (!build || !canonicalBoardMask(mirror) ||
+      mirrorMask(BigInt(targetTerminal), DISCORD_PC_FIELD_MAX_ROWS) !== BigInt(mirror))) {
+    throw invalid(capabilityId, "mirrored terminal contract");
+  }
   let previous = null;
   for (const witness of summary.witnesses) {
-    validatePathWitness(witness, capabilityId, targetTerminal);
+    validatePathWitness(witness, capabilityId, targetTerminal, mirror);
     const key = [BigInt(witness.candidate_id), BigInt(witness.pattern_id), witness.normalized_trace_key];
     if (previous !== null && comparePathKey(previous, key) > 0) {
       throw invalid(capabilityId, "ordering");
@@ -135,7 +144,11 @@ function projectPcPath(structured, semantics = "pc") {
     canonical_selection: summary.canonical_selection,
     problem_id: summary.problem_id,
     complete: true,
-    ...(build ? { target_terminal_board_mask: targetTerminal } : {}),
+    // The renderer receives just the validated canonical replay and the
+    // corresponding terminal, even when the first solution was reflected.
+    ...(build ? {
+      target_terminal_board_mask: suppliedCanonical?.steps.at(-1).board_after_line_clear_mask ?? targetTerminal,
+    } : {}),
     canonical_witness: suppliedCanonical === null
       ? null
       : clonePlain(suppliedCanonical),
@@ -223,7 +236,7 @@ function preserveCanonicalPath(structured, semantics = "pc") {
   return deepFreeze(clonePlain(structured));
 }
 
-function validatePathWitness(witness, capabilityId, targetTerminal) {
+function validatePathWitness(witness, capabilityId, targetTerminal, mirror = null) {
   if (
     !plainObject(witness) ||
     !canonicalPositiveDecimalU64(witness.candidate_id) ||
@@ -259,7 +272,8 @@ function validatePathWitness(witness, capabilityId, targetTerminal) {
     }
   }
   const expectedTerminal = targetTerminal ?? `0x${"0".repeat(maskDigits)}`;
-  if (witness.steps.at(-1)?.board_after_line_clear_mask !== expectedTerminal) {
+  const terminal = witness.steps.at(-1)?.board_after_line_clear_mask;
+  if (terminal !== expectedTerminal && (mirror === null || terminal !== mirror)) {
     throw invalid(capabilityId, "terminal witness");
   }
 }

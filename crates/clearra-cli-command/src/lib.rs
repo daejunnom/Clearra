@@ -7,7 +7,7 @@
 mod ctk3_mask_input;
 mod exact_accelerator_options;
 mod operation_document;
-mod sfinder_compat;
+
 mod web_build_v2_input;
 pub mod web_command_error;
 pub mod web_command_parser;

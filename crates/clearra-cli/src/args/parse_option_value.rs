@@ -10,6 +10,7 @@ pub(crate) fn option_value<'a>(
         .ok_or(CliParseError::MissingValue { option })
 }
 
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn unknown_option(command: &'static str, option: &str) -> CliParseError {
     CliParseError::UnknownOption {
         command,
@@ -19,6 +20,7 @@ pub(crate) fn unknown_option(command: &'static str, option: &str) -> CliParseErr
 
 /// Native compatibility requests retain their own grammar, but must not give
 /// the same two accelerator selectors a last-option-wins meaning.
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn select_exact_accelerator_once(
     slot: &mut Option<bool>,
     enabled: bool,
@@ -34,6 +36,7 @@ pub(crate) fn select_exact_accelerator_once(
     Ok(())
 }
 
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn parse_u8_option(
     args: &[String],
     index: usize,
@@ -48,6 +51,7 @@ pub(crate) fn parse_u8_option(
         })
 }
 
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn parse_u16_option(
     args: &[String],
     index: usize,
@@ -62,6 +66,7 @@ pub(crate) fn parse_u16_option(
         })
 }
 
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn parse_usize_option(
     args: &[String],
     index: usize,

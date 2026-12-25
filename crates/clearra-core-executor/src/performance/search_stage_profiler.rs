@@ -134,6 +134,7 @@ pub(crate) enum ExecutorSearchStage {
     WasmCoveredDraw,
     #[cfg(feature = "placement-dependency-pc")]
     WasmLazyMembership,
+    #[cfg(any(test, feature = "local-search-ab"))]
     WasmLegacyConcreteBuild,
     #[cfg(feature = "parallel")]
     WasmFamilyRaw,
@@ -289,6 +290,7 @@ impl ExecutorSearchStage {
         Self::WasmCoveredDraw,
         #[cfg(feature = "placement-dependency-pc")]
         Self::WasmLazyMembership,
+        #[cfg(any(test, feature = "local-search-ab"))]
         Self::WasmLegacyConcreteBuild,
         #[cfg(feature = "parallel")]
         Self::WasmFamilyRaw,
@@ -437,6 +439,7 @@ impl ExecutorSearchStage {
             Self::WasmCoveredDraw => "wasm.candidate.covered_draw",
             #[cfg(feature = "placement-dependency-pc")]
             Self::WasmLazyMembership => "wasm.candidate.lazy_membership",
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::WasmLegacyConcreteBuild => "wasm.candidate.legacy_concrete_build",
             #[cfg(feature = "parallel")]
             Self::WasmFamilyRaw => "wasm.parallel.family_raw",

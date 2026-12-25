@@ -156,9 +156,7 @@ pub fn assemble_policy(
 
 /// The Discord job host opts out in its child process. Ordinary CLI JSON
 /// consumers, including diagnostics, retain the raw candidate digest.
-pub(super) fn skip_candidate_digest() -> bool {
-    std::env::var_os("CLEARRA_SKIP_CANDIDATE_DIGEST").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
+use crate::skip_candidate_digest;
 
 fn assemble_policy_on(
     mut policy: PcExecutionPolicy,

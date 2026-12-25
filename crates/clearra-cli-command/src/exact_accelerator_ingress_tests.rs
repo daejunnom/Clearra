@@ -98,8 +98,8 @@ fn exact_accelerator_ingress_rejects_duplicates_and_both_conflict_orders() {
 #[test]
 fn exact_accelerator_ingress_keeps_tiling_inactive_option_rejection() {
     for command in [
-        "clearra pc --lines 2 --queue IIOOO --tiling-only",
-        "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --tiling-only",
+        "clearra pc tiling --lines 2 --queue IIOOO",
+        "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --aggregate tiling",
     ] {
         for flag in ["--legal-board", "--conditioned-reachability"] {
             let source = format!("{command} {flag}");

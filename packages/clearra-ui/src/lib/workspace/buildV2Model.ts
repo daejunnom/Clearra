@@ -1,3 +1,4 @@
+import { cpuCommandArguments } from './searchExecutionModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
 import {
@@ -5,6 +6,7 @@ import {
   defaultWorkerCount,
   occupiedCellCount,
   parseBrowserQueueInput,
+  trimBoardMask as trimBuildV2Mask,
   type RuleProfile
 } from './solverWorkspaceModel.ts';
 import {
@@ -172,7 +174,14 @@ export function updateBuildV2Draft(
   request: BuildV2Request,
   change: Partial<BuildV2Request>
 ): BuildV2Request {
-  return { ...request, ...change };
+  const next = { ...request, ...change };
+  if (next.capability !== request.capability) {
+    // Drawings selected against a target catalog and supplied solution pages
+    // have different provenance. A hidden selector cannot carry its pins across.
+    next.pinSolutionDocument = '';
+    next.pinSolutionFormat = 'ctk3';
+  }
+  return next;
 }
 
 export function normalizeBuildV2Request(request: BuildV2Request): BuildV2Request {
@@ -266,31 +275,58 @@ export function buildV2ValidationCodes(request: BuildV2Request): BuildV2Validati
   return [...new Set(errors)];
 }
 
+type BuildSearchOptions = Pick<BuildV2Request,
+  'queue' | 'holdEnabled' | 'holdPiece' | 'queueKnowledge' | 'objective' | 'rule' |
+  'workers' | 'useAllLogicalProcessors'>;
+
+function appendBuildSearch(tokens: string[], request: BuildSearchOptions) {
+  const parsedQueue = parseBrowserQueueInput(request.queue);
+  tokens.push(
+    parsedQueue?.kind === 'pattern' ? '--patterns' : '--queue',
+    parsedQueue?.source ?? request.queue.trim()
+  );
+  if (request.holdEnabled) tokens.push('--hold', request.holdPiece);
+  else tokens.push('--no-hold');
+  tokens.push(
+    '--queue-knowledge',
+    request.queueKnowledge,
+    '--objective',
+    request.objective,
+    '--rule',
+    request.rule,
+    ...cpuCommandArguments(request)
+  );
+}
+
+/** Both mask-based Build workspaces use the same minimum-cover command. */
+export function buildMaskCoverCommandArguments(
+  request: BuildSearchOptions & Pick<BuildV2Request,
+    'baseMask' | 'targetMask' | 'height' | 'sourcePieceCount' | 'pinSolutionFormat' | 'pinSolutionDocument'>,
+  pinned: boolean
+): string[] {
+  const tokens = [
+    'clearra', 'build', pinned ? 'pinned-minimals' : 'cover',
+    '--base-mask', boardMaskHex(trimBuildV2Mask(request.baseMask, request.height)),
+    '--target-mask', boardMaskHex(trimBuildV2Mask(request.targetMask, request.height)),
+    '--height', String(request.height)
+  ];
+  if (request.sourcePieceCount !== null) tokens.push('--source-pieces', String(request.sourcePieceCount));
+  if (pinned) {
+    tokens.push('--required-format', request.pinSolutionFormat,
+      '--required-document', request.pinSolutionDocument.trim());
+  }
+  appendBuildSearch(tokens, request);
+  return tokens;
+}
+
 export function buildV2CommandArguments(request: BuildV2Request): string[] {
   request = normalizeBuildV2Request(request);
-  const tokens = ['clearra', 'build', ...buildV2CommandPath(request.capability)];
   const source = buildV2SourceKind(request.capability);
   if (source === 'mask') {
-    tokens.push(
-      '--base-mask',
-      boardMaskHex(trimBuildV2Mask(request.baseMask, request.height)),
-      '--target-mask',
-      boardMaskHex(trimBuildV2Mask(request.targetMask, request.height)),
-      '--height',
-      String(request.height)
-    );
-    if (request.sourcePieceCount !== null) {
-      tokens.push('--source-pieces', String(request.sourcePieceCount));
-    }
-    if (request.capability === 'build.pinned-minimals') {
-      tokens.push(
-        '--required-format',
-        request.pinSolutionFormat,
-        '--required-document',
-        request.pinSolutionDocument.trim()
-      );
-    }
-  } else if (source === 'target-document') {
+    return buildMaskCoverCommandArguments(request, request.capability === 'build.pinned-minimals');
+  }
+  const tokens = ['clearra', 'build', ...buildV2CommandPath(request.capability)];
+  if (source === 'target-document') {
     tokens.push(
       '--target-format',
       request.targetFormat,
@@ -313,29 +349,7 @@ export function buildV2CommandArguments(request: BuildV2Request): string[] {
       );
     }
   }
-  const parsedQueue = parseBrowserQueueInput(request.queue);
-  tokens.push(
-    parsedQueue?.kind === 'pattern' ? '--patterns' : '--queue',
-    parsedQueue?.source ?? request.queue.trim()
-  );
-  if (request.holdEnabled) tokens.push('--hold', request.holdPiece);
-  else tokens.push('--no-hold');
-  tokens.push(
-    '--queue-knowledge',
-    request.queueKnowledge,
-    '--objective',
-    request.objective,
-    '--rule',
-    request.rule,
-    '--backend',
-    'cpu',
-    '--no-backend-fallback',
-    '--workers',
-    String(request.workers)
-  );
-  // Background workspace prewarm is opportunistic. A hidden native warmup
-  // flag would join the entire pool before any ready worker can execute.
-  if (request.useAllLogicalProcessors) tokens.push('--use-all-logical-processors');
+  appendBuildSearch(tokens, request);
   if (buildV2ScoreCapable(request.capability)) {
     tokens.push(
       '--score-profile',
@@ -358,10 +372,7 @@ export function buildV2RequestForDesktop(
   return cliCommandRequestForDesktop(buildV2CommandArguments(request), language);
 }
 
-export function trimBuildV2Mask(mask: bigint, height: number): bigint {
-  const cells = Math.max(0, Math.min(240, Math.trunc(height) * 10));
-  return cells === 0 ? 0n : mask & ((1n << BigInt(cells)) - 1n);
-}
+export { trimBuildV2Mask };
 
 function buildV2CommandPath(capability: BuildV2Capability): string[] {
   return capability.startsWith('build.evaluate.')

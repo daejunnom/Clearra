@@ -10,7 +10,7 @@ fn build_replay_accepts_only_query_authorized_original_and_mirror_targets() {
         .spawn(|| {
             let base = "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 \
                 --hold empty --queue I --aggregate buildability --rule srs-plus \
-                --no-build-dependency-dag --result-mode complete-replay-paths \
+                --result-mode complete-replay-paths \
                 --backend cpu --no-backend-fallback --workers 1";
             for (option, expected_mirror) in [
                 ("--no-mirror", None),

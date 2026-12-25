@@ -249,38 +249,30 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
     }
 
     #[test]
-    fn direct_tiling_aliases_return_complete_typed_families() {
-        for objective in ["--tiling-only", "--objective"] {
-            let mut args = vec![
-                "clearra",
-                "--format",
-                "json",
-                "pc",
-                "--lines",
-                "2",
-                "--queue",
-                "IJLOO",
-                "--fixed",
-                "--backend",
-                "cpu",
-                "--workers",
-                "1",
-                "--no-hold",
-                objective,
-            ];
-            if objective == "--objective" {
-                args.push("tiling");
-            }
-            let value = run_json(&args);
-
-            assert_eq!(value["kind"], "pc-tiling-family.v1", "{objective}");
-            assert_eq!(value["contract"]["pc"]["tiling"]["family_complete"], true);
-            assert_eq!(value["resource_report"]["truncated"], false);
-            assert_eq!(
-                value["resource_report"]["truncation_reason"],
-                serde_json::Value::Null
-            );
-        }
+    fn named_tiling_returns_complete_typed_families() {
+        let value = run_json(&[
+            "clearra",
+            "--format",
+            "json",
+            "pc",
+            "tiling",
+            "--lines",
+            "2",
+            "--queue",
+            "IJLOO",
+            "--backend",
+            "cpu",
+            "--workers",
+            "1",
+            "--no-hold",
+        ]);
+        assert_eq!(value["kind"], "pc-tiling-family.v1");
+        assert_eq!(value["contract"]["pc"]["tiling"]["family_complete"], true);
+        assert_eq!(value["resource_report"]["truncated"], false);
+        assert_eq!(
+            value["resource_report"]["truncation_reason"],
+            serde_json::Value::Null
+        );
     }
 
     #[cfg(feature = "wasm-cpu-runtime")]
@@ -301,7 +293,8 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             "I",
             "--no-hold",
             "--no-mirror",
-            "--tiling-only",
+            "--aggregate",
+            "tiling",
             "--backend",
             "cpu",
             "--workers",
@@ -447,7 +440,8 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             "I",
             "--no-hold",
             "--no-mirror",
-            "--tiling-only",
+            "--aggregate",
+            "tiling",
             "--backend",
             "cpu",
             "--workers",
@@ -498,12 +492,18 @@ mod case_run_with_args_selects_korean_help_label_without_translating_contract_ke
         assert!(output.stdout().contains("Clearra 명령줄"));
         assert!(output.stdout().contains("--lang en|ko|ja"));
         assert!(output.stdout().contains("usage: clearra"));
-        assert!(output
-            .stdout()
-            .contains("finesse search: clearra finesse search"));
-        assert!(output
-            .stdout()
-            .contains("finesse score: clearra finesse score"));
+        assert_eq!(
+            output
+                .stdout()
+                .contains("finesse search: clearra finesse search"),
+            cfg!(feature = "native-tools")
+        );
+        assert_eq!(
+            output
+                .stdout()
+                .contains("finesse score: clearra finesse score"),
+            cfg!(feature = "native-tools")
+        );
         assert!(output
             .stdout()
             .contains("build-probability finesse: add --finesse inputs"));

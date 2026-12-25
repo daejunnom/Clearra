@@ -603,6 +603,21 @@ fn materialize_response(
     {
         return Err(SolutionArtifactOutputError::ArtifactModelCapacityExceeded);
     }
+    let extended_hash;
+    let set_hash = if matches!(
+        response.render_model(),
+        Some(clearra_app::AppRenderModel::BuildProbability(_))
+    ) && result.unique_field("board_storage") == Some("board256-canonical")
+        && result.unique_field("search_kind") == Some("build-probability")
+        && fields.actual_solution_set_contract.transpose()?
+            == Some(NORMALIZED_TILING_SOURCE_CONTRACT)
+        && set_hash.starts_with("ctks1:")
+    {
+        extended_hash = extended_build_artifact_hash(set_hash, result.normalized_solution_keys())?;
+        extended_hash.as_str()
+    } else {
+        set_hash
+    };
     let view = ArtifactSourceView {
         source_contract,
         key_algorithm,
@@ -1173,6 +1188,24 @@ impl<'a> ArtifactFields<'a> {
     }
 }
 
+/// Build uses the string-owner ctks1 envelope for pinned extended families.
+/// The document contract uses cts1 over the same sorted NUL-delimited keys.
+/// Keep the producer's digest intact: SolutionSetArtifact::try_new parses every
+/// key and independently recomputes that digest before any document is written.
+fn extended_build_artifact_hash(
+    set_hash: &str,
+    keys: &[String],
+) -> Result<String, SolutionArtifactOutputError> {
+    let digest = set_hash
+        .strip_prefix("ctks1:")
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or(SolutionArtifactOutputError::IdentityMetadataMismatch)?;
+    if !keys.iter().all(|key| key.starts_with("ctk2|")) {
+        return Err(SolutionArtifactOutputError::IdentityMetadataMismatch);
+    }
+    Ok(format!("cts1:{digest}"))
+}
+
 fn required_metadata(field: ArtifactField<'_>) -> Result<&str, SolutionArtifactOutputError> {
     field
         .transpose()?
@@ -1404,6 +1437,43 @@ mod tests {
                 complete: false,
             }],
         }
+    }
+
+    #[test]
+    fn extended_build_artifact_preserves_the_digest_and_rejects_tampering() {
+        use clearra_core_domain::solution::normalized_tiling_solution_key_set_hash_from_sorted_strings;
+        let keys = vec![format!(
+            "ctk2|height=8|initial={:064x}|placements=I:{:064x}",
+            1_u128 << 60,
+            15_u128 << 70
+        )];
+        let hash = normalized_tiling_solution_key_set_hash_from_sorted_strings(&keys);
+        let mut source = TestSource {
+            source_contract: NORMALIZED_TILING_SOURCE_CONTRACT.to_owned(),
+            key_algorithm: NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM.to_owned(),
+            set_hash_algorithm: NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM.to_owned(),
+            set_hash: extended_build_artifact_hash(&hash, &keys).unwrap(),
+            expected_solution_count: keys.len(),
+            keys,
+            probabilities: vec![],
+            scores: vec![],
+        };
+        source.artifact().expect("canonical extended artifact");
+        assert_eq!(
+            extended_build_artifact_hash(
+                &hash,
+                &["ctk1|initial=0000000000000000|placements=".to_owned()]
+            ),
+            Err(SolutionArtifactOutputError::IdentityMetadataMismatch)
+        );
+        let mut changed = hash;
+        let last = changed.pop().unwrap();
+        changed.push(if last == '0' { '1' } else { '0' });
+        source.set_hash = extended_build_artifact_hash(&changed, &source.keys).unwrap();
+        assert_eq!(
+            source.artifact(),
+            Err(SolutionArtifactOutputError::ArtifactModelInvalid)
+        );
     }
 
     fn explicit_portfolio(

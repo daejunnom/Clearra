@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::{fmt, time::Duration};
 
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -11,6 +8,7 @@ use clearra_core_domain::{
 use clearra_rules::{kicks::KickTableProfileId, profile::rule_profile::RuleProfileId};
 
 use crate::backend::DocumentReachabilityEngine;
+use crate::performance::{host_elapsed_ns, host_now, HostInstant};
 
 use super::{
     build_order_language::{MAX_OPERATION_ORDER_OPERATIONS, MAX_OPERATION_ORDER_TIMEOUT_SECONDS},
@@ -95,7 +93,7 @@ impl OperationSequenceAnalyzer {
         control: &ExecutionControl,
     ) -> Result<OperationSequenceReport, OperationSequenceError> {
         validate_problem(problem)?;
-        let started = Instant::now();
+        let started = host_now();
         let deadline = Duration::from_secs(u64::from(problem.timeout_seconds));
         let mut reachability =
             DocumentReachabilityEngine::new(problem.width, problem.height, problem.kick_profile)
@@ -287,14 +285,14 @@ fn row_mask(width: u8) -> u64 {
 
 fn poll(
     control: &ExecutionControl,
-    started: Instant,
+    started: HostInstant,
     deadline: Duration,
     timeout_seconds: u16,
 ) -> Result<(), OperationSequenceError> {
     if control.is_cancelled() {
         return Err(OperationSequenceError::Cancelled);
     }
-    if started.elapsed() >= deadline {
+    if Duration::from_nanos(host_elapsed_ns(started)) >= deadline {
         return Err(OperationSequenceError::TimedOut { timeout_seconds });
     }
     Ok(())

@@ -111,11 +111,11 @@ test("all twelve Build v2 capabilities have an active product-authorized Discord
   }
 
   const registeredBuild = globalCommands.find(({ name }) => name === "build");
-  assert.equal(registeredBuild.options.length, 14);
+  assert.equal(registeredBuild.options.length, 13);
   assert.ok(registeredBuild.options.every(({ options }) => options.length <= 25));
 });
 
-test("Build probability is a separate seven-mode capability without changing either cover route", () => {
+test("Build probability is a separate seven-mode capability distinct from Build cover", () => {
   const build = findSlashCommand("build").subcommands;
   const probability = build.probability;
   const capability = findProductCapability("build.probability");
@@ -151,8 +151,7 @@ test("Build probability is a separate seven-mode capability without changing eit
 
   assert.deepEqual(build.cover.argvPrefix, ["build", "cover"]);
   assert.equal(build.cover.input, "build-v2-cover");
-  assert.deepEqual(findSlashCommand("cover").argvPrefix, ["build-probability"]);
-  assert.equal(findSlashCommand("cover").input, "cover");
+  assert.equal(findSlashCommand("cover"), null);
 });
 
 test("all twelve slash forms lower to the frozen Web grammar and capability-closed defaults", () => {
@@ -310,7 +309,7 @@ test("command client accepts only registered CPU Build v2 execution paths", () =
   }
   assert.throws(
     () => prepareClearraArguments(["build", "unknown"]),
-    /registered Build v2 capability path/u,
+    /registered Clearra GUI/u,
   );
   assert.throws(
     () => prepareClearraArguments(["build", "cover", "--backend", "gpu"]),

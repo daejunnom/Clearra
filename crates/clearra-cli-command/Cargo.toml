@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+native-tools = []
+
 [dependencies]
 clearra-app = { path = "../clearra-app", default-features = false, features = ["bitmap-render"] }
 clearra-core-domain = { path = "../clearra-core-domain" }

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use clearra_core_domain::{
@@ -13,6 +13,7 @@ use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_reg
 use clearra_rules::{kicks::KickTableProfileId, profile::rule_profile::RuleProfileId};
 
 use crate::backend::{DocumentLockReachability, DocumentReachabilityEngine};
+use crate::performance::{host_elapsed_ns, host_now, HostInstant};
 
 use super::build_order_language::{
     CandidateId, ExactDecimalCount, ExactOperationOrderAutomaton, OperationBitSet,
@@ -185,7 +186,7 @@ impl SequenceDependenciesAnalyzer {
         control: &ExecutionControl,
     ) -> Result<SequenceDependencyReport, SequenceDependenciesError> {
         validate_problem(problem)?;
-        let started = Instant::now();
+        let started = host_now();
         let deadline = Duration::from_secs(u64::from(problem.timeout_seconds));
         let mut reachability =
             DocumentReachabilityEngine::new(problem.width, problem.height, problem.kick_profile)
@@ -718,14 +719,14 @@ fn row_mask(width: u8) -> u64 {
 }
 fn poll(
     control: &ExecutionControl,
-    started: Instant,
+    started: HostInstant,
     deadline: Duration,
     timeout_seconds: u16,
 ) -> Result<(), SequenceDependenciesError> {
     if control.is_cancelled() {
         return Err(SequenceDependenciesError::Cancelled);
     }
-    if started.elapsed() >= deadline {
+    if Duration::from_nanos(host_elapsed_ns(started)) >= deadline {
         return Err(SequenceDependenciesError::TimedOut { timeout_seconds });
     }
     Ok(())

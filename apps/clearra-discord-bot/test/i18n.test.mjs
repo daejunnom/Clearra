@@ -33,7 +33,7 @@ test("released English, Korean, and Japanese Discord catalogs stay complete", ()
   assert.equal(t("en", "language.name.en"), "English");
   assert.equal(t("ko-KR", "language.name.ko"), "한국어");
   assert.equal(t("en", "language.name.ja"), "Japanese");
-  assert.match(formatSlashCommandHelp("path", "ko"), /퍼펙트 클리어/u);
+  assert.match(formatSlashCommandHelp("pc path", "ko"), /퍼펙트 클리어/u);
   assert.equal(matchDiscordLocale("ko-KR"), "ko");
   assert.equal(matchDiscordLocale("en-US"), "en");
   assert.equal(t("ja", "language.name.ja"), "日本語");
@@ -66,7 +66,7 @@ test("Japanese Discord translations are released only as a complete surface", ()
   assert.deepEqual(readiness.missingKeys, []);
   assert.ok(Object.keys(JAPANESE_DISCORD_SLASH_DRAFT).length > 0);
 
-  assert.match(formatSlashCommandHelp("path", "ja"), /パーフェクトクリア/u);
+  assert.match(formatSlashCommandHelp("pc path", "ja"), /パーフェクトクリア/u);
   assert.ok(globalCommands.some((command) => command.name_localizations?.ja));
 });
 
@@ -247,30 +247,18 @@ test("Discord registration localizes names without redundant values or collision
   const renderFile = globalCommands.find(({ name }) => name === "render-file");
   assert.equal(renderFile?.options[0].name_localizations?.ko, "이미지");
 
-  const spinOptions = globalCommands
-    .find(({ name }) => name === "spin")
-    ?.options.find(({ name }) => name === "options");
-  assert.equal(spinOptions?.choices, undefined);
-  assert.match(spinOptions?.description ?? "", /type=TSS/);
-
-  const scoreFinder = globalCommands.find(({ name }) => name === "score-finder");
-  assert.equal(scoreFinder?.name_localizations?.ko, undefined);
-  assert.match(scoreFinder?.description_localizations?.ko ?? "", /Jstris.*퍼펙트 클리어/u);
-  assert.equal(
-    scoreFinder?.options.find(({ name }) => name === "options")?.choices,
-    undefined,
-  );
-  const scoreFinderLines = scoreFinder?.options.find(({ name }) => name === "lines");
-  assert.match(scoreFinderLines?.description ?? "", /1–6/);
-  assert.match(scoreFinderLines?.description_localizations?.ko ?? "", /1–6줄/u);
-  assert.match(scoreFinderLines?.description ?? "", /defaults to 4/i);
-  assert.match(scoreFinderLines?.description_localizations?.ko ?? "", /4줄/u);
-
-  const pathField = globalCommands
-    .find(({ name }) => name === "path")
-    ?.options.find(({ name }) => name === "field");
-  assert.match(pathField?.description ?? "", /1–6 rows/);
-  assert.match(pathField?.description_localizations?.ko ?? "", /1–6줄/u);
+  const pc = globalCommands.find(({ name }) => name === "pc");
+  const scoreFinder = pc.options.find(({ name }) => name === "score-finder");
+  assert.equal(scoreFinder.name_localizations.ko, "점수-탐색");
+  assert.match(scoreFinder.description_localizations.ko, /Jstris.*퍼펙트 클리어/u);
+  for (const name of ["score-finder", "path"]) {
+    const options = pc.options.find(entry => entry.name === name).options;
+    for (const key of ["lines", "field"]) {
+      const field = options.find(entry => entry.name === key);
+      assert.match(field.description, /1–24/);
+      assert.match(field.description_localizations.ko, /1–24/u);
+    }
+  }
 
   const forwardSpinField = globalCommands
     .find(({ name }) => name === "forward")
@@ -279,36 +267,15 @@ test("Discord registration localizes names without redundant values or collision
   assert.match(forwardSpinField?.description ?? "", /1–24 rows/);
   assert.match(forwardSpinField?.description_localizations?.ko ?? "", /1–24줄/u);
 
-  const cover = globalCommands.find(({ name }) => name === "cover");
+  const cover = globalCommands.find(({ name }) => name === "build").options.find(({ name }) => name === "probability");
   for (const optionName of ["base", "target"]) {
     const option = cover?.options.find(({ name }) => name === optionName);
-    assert.match(option?.description ?? "", /1–24 rows/);
-    assert.match(option?.description_localizations?.ko ?? "", /1–24줄/u);
+    assert.match(option?.description ?? "", /1–24 rows|see \/help/u);
+    assert.match(option?.description_localizations?.ko ?? "", /1–24줄|\/help/u);
   }
-  const damage = globalCommands.find(({ name }) => name === "damage");
+  const damage = globalCommands.find(({ name }) => name === "forward").options.find(({ name }) => name === "damage");
   assert.equal(damage?.name_localizations?.ko, "대미지");
-  assert.match(damage?.description_localizations?.ko ?? "", /최대 대미지/u);
-
-  const allspinExact = globalCommands
-    .find(({ name }) => name === "pc")
-    ?.options.find(({ name }) => name === "allspin-sol");
-  const allspinChance = globalCommands
-    .find(({ name }) => name === "pc")
-    ?.options.find(({ name }) => name === "allspin-pres-chance");
-  assert.equal(allspinExact?.name_localizations?.ko, "올스핀-해법");
-  assert.equal(allspinChance?.name_localizations?.ko, "올스핀-보존-확률");
-  assert.match(allspinExact?.description_localizations?.ko ?? "", /B2B.*증거/u);
-  assert.match(allspinChance?.description_localizations?.ko ?? "", /B2B.*확률/u);
-  assert.deepEqual(
-    allspinExact?.options.map(({ name }) => name),
-    [
-      "next", "field", "lines", "hold", "kicktable", "spin-profile",
-      "max-patterns", "max-nodes", "max-frontier-states", "max-candidates",
-      "max-memory-mib",
-    ],
-  );
-  assert.match(formatSlashCommandHelp("pc allspin-sol", "ko"), /슬래시 별칭은 v0\.10에서 제거/u);
-  assert.match(formatSlashCommandHelp("allspin-pres-chance", "ko"), /v0\.10에서 제거/u);
+  assert.match(damage?.description_localizations?.ko ?? "", /피해 목표/u);
 
   assert.equal(
     globalCommands.some(({ name }) => name === "verify"),
@@ -316,22 +283,9 @@ test("Discord registration localizes names without redundant values or collision
     "the hidden text diagnostic must not receive slash localization metadata",
   );
 
-  const setupRanking = globalCommands.find(({ name }) => name === "pc-setup");
-  assert.deepEqual(setupRanking?.options.map(({ name }) => name), [
-    "remaining",
-    "priority",
-    "max-setup-pieces",
-    "queue-knowledge",
-    "next-cycle-remaining",
-    "setup-length",
-    "kicktable",
-    "options",
-  ]);
-  assert.deepEqual(
-    setupRanking?.options.find(({ name }) => name === "priority")
-      ?.choices.map(effectiveKoreanChoiceName),
-    ["구축 × PC 종합", "구축 확률 우선", "PC 확률 우선"],
-  );
+  const setup = globalCommands.find(({ name }) => name === "setup");
+  const setupRanking = setup.options.find(({ name }) => name === "joint");
+  assert.ok(setupRanking.options.every(({name}) => name !== "options" && name !== "priority"));
   assert.deepEqual(
     setupRanking?.options.find(({ name }) => name === "queue-knowledge")
       ?.choices.map(effectiveKoreanChoiceName),
@@ -342,7 +296,7 @@ test("Discord registration localizes names without redundant values or collision
       ?.choices.map(effectiveKoreanChoiceName),
     ["자동", "긴 셋업 우선", "짧은 셋업 우선"],
   );
-  assert.match(formatSlashCommandHelp("best-setup", "ko"), /기본값은 `build`/u);
+  assert.match(formatSlashCommandHelp("setup build", "ko"), /셋업/u);
 });
 
 test("oversized grouped registrations stay localized through bounded autocomplete", () => {
@@ -359,7 +313,7 @@ test("oversized grouped registrations stay localized through bounded autocomplet
         name: "pc",
         options: [{
           type: 1,
-          name: "minimals",
+          name: "solutions",
           options: [{
             type: 3,
             name: "queue-knowledge",

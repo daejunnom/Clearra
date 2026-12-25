@@ -219,39 +219,11 @@ mod cli_request_parser {
                 "desktop CLI arguments must begin with the canonical 'clearra' token",
             ));
         }
-        let root = arguments.get(1).map(String::as_str).unwrap_or_default();
-        let subcommand = arguments.get(2).map(String::as_str);
-        let exposed = match root {
-            "pc" | "build-probability" | "build" | "damage" | "spin-finder" | "ren" | "utility" => {
-                true
-            }
-            "setup-finder" => arguments.iter().any(|token| token == "--paths-for"),
-            "setup" => matches!(subcommand, Some("joint" | "build" | "pc" | "score")),
-            "spin-structure" => matches!(subcommand, Some("search" | "cover" | "guaranteed")),
-            "recovery" => subcommand == Some("build"),
-            _ => false,
-        };
-        if !exposed {
-            return Err(DesktopTauriCommandError::invalid_request(format!(
-                "desktop GUI does not expose this '{root}' command"
-            )));
-        }
-        let parsed = CliCommandParser::parse_tokens(&arguments).map_err(|error| {
+        let parsed = CliCommandParser::parse_gui_tokens(&arguments).map_err(|error| {
             DesktopTauriCommandError::invalid_request(format!(
                 "invalid canonical desktop CLI arguments: {error}"
             ))
         })?;
-        // Check the resolved capability, including inputs with structural
-        // profile options before the subcommand.
-        use clearra_app::ProductCapabilityContract::*;
-        if matches!(
-            parsed.product_capability_contract(),
-            Some(PcChance | PcSaves | PcBestSave | PcAllSpinSolution | PcAllSpinPreservationChance)
-        ) {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop GUI does not expose this PC mode",
-            ));
-        }
         parsed
             .without_candidate_digest()
             .to_app_request()
@@ -284,7 +256,7 @@ mod cli_request_parser {
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
                 .args([
                     "../../packages/clearra-ui/test/commandInventory.test.mjs",
-                    "--emit-argv",
+                    "--emit-options",
                 ])
                 .output()
                 .expect("Node 24");
@@ -305,9 +277,12 @@ mod cli_request_parser {
                     })
                     .to_string(),
                 );
-                let web = CliCommandParser::parse(&text)
-                    .and_then(|request| request.without_candidate_digest().to_app_request())
-                    .map(|request| request.with_language(LanguageId::En));
+                let web = CliCommandParser::parse_web_with_worker_limit(
+                    &text,
+                    WorkerPolicy::hardware_worker_limit(),
+                )
+                .and_then(|request| request.without_candidate_digest().to_app_request())
+                .map(|request| request.with_language(LanguageId::En));
                 match (desktop, web) {
                     (Ok(a), Ok(b)) => assert_eq!(a, b, "{text}"),
                     (a, b) => {
@@ -601,20 +576,17 @@ mod cli_request_parser {
         }
 
         #[test]
-        fn direct_pc_score_flag_has_the_same_all_solution_contract() {
-            let request = CliCommandParser::parse(
-                "clearra pc --lines 2 --score --score-profile tetrio --spin-profile t-spins",
+        fn pc_score_uses_only_the_named_all_solution_contract() {
+            assert!(CliCommandParser::parse_gui_tokens(
+                &["clearra", "pc", "--lines", "2", "--score"].map(String::from)
             )
-            .expect("PC score alias")
-            .to_app_request()
-            .expect("PC score request");
-            let canonical = CliCommandParser::parse(
+            .is_err());
+            let request = CliCommandParser::parse(
                 "clearra pc score --lines 2 --score-profile tetrio --spin-profile t-spins",
             )
             .unwrap()
             .to_app_request()
             .unwrap();
-            assert_eq!(request, canonical);
             let AppCommand::Pc(command) = request.command() else {
                 panic!("expected opening PC command");
             };

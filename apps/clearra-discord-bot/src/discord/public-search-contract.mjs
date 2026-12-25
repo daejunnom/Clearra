@@ -1,62 +1,15 @@
-import {
-  activeDiscordSearchCapabilities,
-  activeDiscordGenericCompatibilityRoutes,
-  hiddenTextSearchCapabilities,
-} from "./capability-registry.mjs";
+import { activeDiscordSearchCapabilities } from "./capability-registry.mjs";
 
-/**
- * Result projection is generated from typed product capabilities plus the
- * separately governed generic-compatibility routes. Discord owns ingress and
- * bounded presentation; executable semantics lower through the CLI command
- * authority. Route authority IDs keep identical user-facing labels from
- * cross-accepting engine result kinds.
- */
+// Every executable capability has exactly one route and one result authority.
 export const DISCORD_PUBLIC_SEARCH_CONTRACT = Object.freeze(
-  resultRows(
-    activeDiscordSearchCapabilities(),
-    activeDiscordGenericCompatibilityRoutes(),
-  ),
+  activeDiscordSearchCapabilities().map(capability => {
+    const route = capability.canonical;
+    const kind = route.publicResultKind ?? capability.publicResultKind;
+    return row(route.resultAuthorityId ?? kind, kind, capability, route);
+  }),
 );
 
-// Hidden text diagnostics use the same fail-closed result translator without
-// becoming public slash/help capabilities.
-export const DISCORD_HIDDEN_TEXT_SEARCH_CONTRACT = Object.freeze(
-  resultRows(hiddenTextSearchCapabilities()),
-);
-
-function resultRows(capabilities, genericRoutes = []) {
-  const rows = new Map();
-  for (const capability of capabilities) {
-    for (const route of [capability.canonical, ...capability.aliases]) {
-      if (!route.slash && !route.text) continue;
-      const publicResultKind = route.publicResultKind ??
-        (route.subcommand ? capability.publicResultKind : route.root);
-      const id = route.resultAuthorityId ?? publicResultKind;
-      if (!id || !publicResultKind) continue;
-      const candidate = row(id, publicResultKind, capability, route);
-      const previous = rows.get(id);
-      if (previous && !sameContract(previous, candidate)) {
-        throw new Error(`Discord result identity '${id}' has conflicting capability contracts.`);
-      }
-      rows.set(id, candidate);
-    }
-  }
-  for (const route of genericRoutes) {
-    const candidate = row(
-      route.resultAuthorityId,
-      route.publicResultKind,
-      route,
-    );
-    const previous = rows.get(candidate.id);
-    if (previous && !sameContract(previous, candidate)) {
-      throw new Error(
-        `Discord result identity '${candidate.id}' has conflicting route contracts.`,
-      );
-    }
-    rows.set(candidate.id, candidate);
-  }
-  return [...rows.values()];
-}
+export const DISCORD_HIDDEN_TEXT_SEARCH_CONTRACT = Object.freeze([]);
 
 function row(id, publicResultKind, capability, route = null) {
   const problemContractId = route?.problemContractId ?? capability.problemContractId;
@@ -78,17 +31,4 @@ function row(id, publicResultKind, capability, route = null) {
     loweringAuthority: capability.loweringAuthority,
     resultKey: publicResultKind.replaceAll("-", "_"),
   });
-}
-
-function sameContract(left, right) {
-  return left.publicResultKind === right.publicResultKind &&
-    left.problemContractId === right.problemContractId &&
-    left.resultContractId === right.resultContractId &&
-    left.algorithmFamily === right.algorithmFamily &&
-    JSON.stringify(left.effectClasses) === JSON.stringify(right.effectClasses) &&
-    left.productTimeoutClass === right.productTimeoutClass &&
-    left.timeoutClass === right.timeoutClass &&
-    JSON.stringify(left.engineKinds) === JSON.stringify(right.engineKinds) &&
-    left.telemetryIdentity === right.telemetryIdentity &&
-    left.loweringAuthority === right.loweringAuthority;
 }

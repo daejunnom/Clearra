@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "files": ["src", "scripts"],
   "scripts": {
     "start": "node ./src/main.mjs",
     "start:job-service": "node ./src/job-service/main.mjs",

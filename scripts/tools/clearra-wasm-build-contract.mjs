@@ -13,8 +13,8 @@ export const CLEARRA_WASM_MANIFEST_BYTES = 1280;
 export const CLEARRA_WASM_REQUIRED_CAPABILITIES = Object.freeze([
   'command-envelope/v1',
   'build-probability/finesse-inputs/v1',
-  'finesse/search/v1',
-  'finesse/score/v1',
+  'gui-command-scope/v1',
+  'build-probability/score-spin-profile/v1',
   'wasm-abi/availability-exactness/v1',
   'product-build-identity/v1',
 ]);

@@ -10,6 +10,7 @@ import {
   buildV2SourceKind,
   buildV2ValidationCodes,
   createDefaultBuildV2Request,
+  updateBuildV2Draft,
   type BuildV2Capability,
   type BuildV2Request
 } from '../src/lib/workspace/buildV2Model';
@@ -140,3 +141,7 @@ assert.deepEqual(buildV2AllowedObjectives('build.cover'), [
   'max-probability-minimum'
 ]);
 console.log(JSON.stringify({ build_v2_capabilities: 13, finite_memory_option: 'rejected' }));
+
+const changedTargetCatalog = updateBuildV2Draft(fullSourcePinned, { capability: 'build.evaluate.minimals' });
+assert.equal(changedTargetCatalog.pinSolutionDocument, '');
+assert.equal(updateBuildV2Draft(fullSourcePinned, { workers: 2 }).pinSolutionDocument, 'ctk3_selected');

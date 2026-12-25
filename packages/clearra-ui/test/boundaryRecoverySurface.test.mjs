@@ -11,6 +11,8 @@ const workspace = new URL('../src/lib/workspace/', import.meta.url);
 test('boundary recovery and pinned Build selectors compile for browser use', async () => {
   const surfaces = [
     new URL('BoundaryRecoveryWorkspace.svelte', workspace),
+    new URL('RecoveryBuildFields.svelte', workspace),
+    new URL('RecoveryBuildControls.svelte', workspace),
     new URL('BuildV2PinnedSelector.svelte', workspace),
     new URL('WorkspaceToolRouter.svelte', workspace),
     new URL('../../../apps/clearra-web/src/routes/+page.svelte', import.meta.url),

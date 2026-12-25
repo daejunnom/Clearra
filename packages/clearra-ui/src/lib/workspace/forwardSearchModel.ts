@@ -1,5 +1,6 @@
 import {
   boardMaskHex,
+  trimBoardMask as trimForwardBoardMask,
   normalizeQueueInput,
   parseBrowserQueueInput,
   type RuleProfile,
@@ -176,10 +177,7 @@ export function forwardSourcePieceCount(request: ForwardSearchRequest): number |
   return parseBrowserQueueInput(request.queue)?.sequenceLength ?? null;
 }
 
-export function trimForwardBoardMask(mask: bigint, height: number): bigint {
-  const cells = Math.max(0, Math.min(240, Math.trunc(height) * 10));
-  return cells === 0 ? 0n : mask & ((1n << BigInt(cells)) - 1n);
-}
+export { trimForwardBoardMask };
 
 export function spinCategoryOptions(spinProfile: SpinProfile): ForwardSpinCategory[] {
   if (

@@ -12,7 +12,7 @@ use clearra_replay::ExactScoringExecutionGraph;
 
 use crate::resource::{ExecutionMemoryBound, ExecutionMemoryOwner, SharedExecutionMemoryBudget};
 
-use super::super::buildup::{exact_scoring_execution_graph_for_completion, BuildCompletion};
+use super::super::buildup::BuildCompletion;
 use super::{
     exact_scoring_execution_graph_memory_projection, BuildUpWorkspace, ExecutionControl,
     GeometryCatalog, SearchProblem, StandardBoard64TilingIdentity, WasmExactSearchError,
@@ -125,10 +125,9 @@ pub(in crate::backend::wasm_cpu) fn fill_graphs_parallel(
                     .ok()
                     .and_then(|value| value.checked_add(1))
                     .ok_or_else(contract_error)?;
-                let graph = exact_scoring_execution_graph_for_completion(
+                let graph = projection.rows.execute(
                     problem,
                     catalog,
-                    identity,
                     candidate_id,
                     &mut worker.workspace,
                     completion,

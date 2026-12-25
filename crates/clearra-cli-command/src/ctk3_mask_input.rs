@@ -1,5 +1,6 @@
 use crate::{WebCommandError, WebCommandErrorCode};
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Ctk3FieldMask {
     occupied_mask: u64,
@@ -15,14 +16,12 @@ impl Ctk3BoardMask {
         self.words
     }
 
-    pub(crate) const fn is_empty(self) -> bool {
-        self.words[0] == 0 && self.words[1] == 0 && self.words[2] == 0 && self.words[3] == 0
-    }
-
+    #[cfg(test)]
     pub(crate) fn count_ones(self) -> u32 {
         self.words.iter().map(|word| word.count_ones()).sum()
     }
 
+    #[cfg(test)]
     pub(crate) fn intersects(self, other: Self) -> bool {
         self.words
             .iter()
@@ -39,10 +38,12 @@ impl Ctk3BoardMask {
         0
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_completed_row(self, height: u8) -> bool {
         (0..usize::from(height)).any(|y| (0..10usize).all(|x| self.contains(y * 10 + x)))
     }
 
+    #[cfg(test)]
     pub(crate) fn cli_hex(self) -> String {
         let canonical = format!(
             "{:016x}{:016x}{:016x}{:016x}",
@@ -59,6 +60,7 @@ impl Ctk3BoardMask {
     }
 }
 
+#[cfg(test)]
 impl Ctk3FieldMask {
     pub(crate) const fn occupied_mask(self) -> u64 {
         self.occupied_mask
@@ -73,6 +75,7 @@ impl Ctk3FieldMask {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_ctk3_field_mask(value: &str) -> Result<Ctk3FieldMask, WebCommandError> {
     if value.len() != 16
         || !value

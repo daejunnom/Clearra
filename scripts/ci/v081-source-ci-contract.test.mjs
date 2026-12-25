@@ -97,7 +97,7 @@ test('full-height native and Discord score inputs obey product-owned execution b
   assert.deepEqual([...new Set(realCliFullHeightInputs.map(input => input.height))].sort((a, b) => a - b),
     [7, 8, 12, 24]);
   const products = [
-    ['', 'pc-scenario'], ['chance', 'pc-probability.v2'],
+    ['', 'pc-scenario'],
     ['failed-queue', 'pc-failed-queue.v2'], ['minimals', 'pc-minimum-cover.v2'],
     ['score', 'pc-score-summary.v2'], ['score-minimals', 'pc-score-portfolio.v2'],
     ['score-finder', 'pc-fixed-score-witness.v2'], ['path', 'pc-path-family.v2'],

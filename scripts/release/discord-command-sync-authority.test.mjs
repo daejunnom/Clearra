@@ -313,6 +313,7 @@ function createAcceptanceEvidence(ctk3ManifestSha256) {
     accepted_inputs: {
       ctk3_manifest_sha256: ctk3ManifestSha256,
       pages_identity_sha256: "b".repeat(64),
+      wasm_build_receipt_sha256: "d".repeat(64),
       gate_index_sha256: "c".repeat(64),
     },
     final_source_fragments: {

@@ -161,8 +161,14 @@ test("native artifact reader rejects a replaced link before consuming its target
 test("typed PC Path retains its bounded replay contract instead of a materialized solution export", () => {
   assert.equal(usesNativeSolutionArtifact(["pc", "path"]), false);
   assert.equal(usesNativeSolutionArtifact(["pc", "score"]), false);
-  assert.equal(usesNativeSolutionArtifact(["pc-scenario"]), true);
+  assert.equal(usesNativeSolutionArtifact(["pc-scenario"]), false);
   assert.equal(usesNativeSolutionArtifact(["build-probability"]), true);
+  for (const mode of ["all-solutions", "complete-replay-paths", "minimum-solutions", "field-average-score",
+    "fixed-queue-maximum-score", "highest-score-minimum-set", "failed-queues"]) {
+    const materialized = mode === "all-solutions";
+    assert.equal(usesNativeSolutionArtifact(["build-probability", "--result-mode", mode]), materialized);
+    assert.equal(usesNativeSolutionArtifact(["build-probability", "--result-mode=" + mode]), materialized);
+  }
   for (const command of ["percent", "cover", "build-coverage"]) {
     assert.equal(usesNativeSolutionArtifact([command]), false);
   }

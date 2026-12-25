@@ -8,9 +8,9 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const BOOKWORM_CLI_PROBES = Object.freeze([
-  Object.freeze(['--format', 'json', 'rules', 'list']),
-  Object.freeze(['--format', 'json', 'pc', '--lines', '2', '--queue', 'IJLOO', '--fixed', '--no-hold']),
-  Object.freeze(['finesse', 'search', '--base-mask', '0', '--target-mask', '0xf',
+  Object.freeze(['--format', 'json', 'pc', 'score', '--lines', '2', '--queue', 'IIOOO', '--no-hold', '--workers', '1']),
+  Object.freeze(['--format', 'json', 'pc', '--lines', '2', '--queue', 'IJLOO', '--no-hold']),
+  Object.freeze(['build-probability', '--finesse', 'inputs', '--base-mask', '0', '--target-mask', '0xf',
     '--height', '1', '--queue', 'I', '--no-hold', '--pattern-knowledge', 'oracle',
     '--rule', 'srs-plus', '--workers', '1', '--format', 'json']),
 ]);

@@ -14,7 +14,6 @@ import {
   buildSlashCommandArgumentPlan,
   buildSlashCommandArgumentSets,
   buildSlashCommandArguments,
-  normalizeFinesseDocument,
   normalizeSearchField,
   queuePatternPieceCount,
 } from "../src/discord/slash-command-input.mjs";
@@ -53,7 +52,7 @@ function compactGridFromMask(mask) {
 }
 
 test("Discord 7..24L Tiling, Minimum, Chance, Failed Queue and Replay retain all field words and normalize the explicit or automatic target once", () => {
-  for (const product of ["tiling", "minimals", "chance", "failed-queue", "path"]) {
+  for (const product of ["tiling", "minimals", "failed-queue", "path"]) {
   const command = findSlashCommand("pc").subcommands[product];
   const rows = readFileSync(new URL("../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv", import.meta.url), "utf8")
     .split(/\r?\n/u).filter(line => line && !line.startsWith("#"));
@@ -129,14 +128,14 @@ test("typed score products retain the same 7..24L inputs without widening legacy
   }
 });
 
-test("24L Failed Queue refuses disconnected observation instead of dropping it", () => {
+test("Failed Queue rejects unsupported observation at registration", () => {
   const command = findSlashCommand("pc").subcommands["failed-queue"];
   const options = [
     { name: "field", value: "grid:__________" }, { name: "next", value: "I".repeat(20) },
     { name: "lines", value: 8 },
   ];
   assert.throws(() => buildSlashCommandArguments(command,
-    [...options, { name: "queue-knowledge", value: "visible-7" }]), /Visible-7 evaluation above 6 PC lines/u);
+    [...options, { name: "queue-knowledge", value: "visible-7" }]), /unsupported option/u);
 });
 
 test("Discord PC input shares the 1..6L target-frame and initial-clear corpus", () => {
@@ -197,181 +196,6 @@ test("advanced objective selection is absent from slash input contracts", () => 
     ]),
     /unsupported option 'objective'/,
   );
-});
-
-test("All-Spin PC slash contracts separate exact witnesses from pattern probability", () => {
-  const pc = findSlashCommand("pc");
-  const exact = pc.subcommands["allspin-sol"];
-  const chance = pc.subcommands["allspin-pres-chance"];
-  const optionNames = [
-    "next", "field", "lines", "hold", "kicktable", "spin-profile",
-    "max-patterns", "max-nodes", "max-frontier-states", "max-candidates",
-    "max-memory-mib",
-  ];
-  assert.deepEqual(exact.registration.options.map(({ name }) => name), optionNames);
-  assert.deepEqual(chance.registration.options.map(({ name }) => name), optionNames);
-  for (const forbidden of [
-    "target", "queue-knowledge", "score", "score-profile", "objective",
-    "source-pieces", "solution-probabilities", "preserve-b2b",
-  ]) {
-    assert.equal(optionNames.includes(forbidden), false, forbidden);
-  }
-
-  const field = "grid:__________/####______";
-  const base = [
-    { name: "field", value: field },
-    { name: "lines", value: 2 },
-    { name: "spin-profile", value: "all-spin-plus" },
-  ];
-  const exactArguments = buildSlashCommandArguments(exact, [
-    ...base,
-    { name: "next", value: "iots" },
-    { name: "hold", value: "off" },
-    { name: "kicktable", value: "no-kick" },
-    { name: "max-patterns", value: 3 },
-    { name: "max-nodes", value: 5 },
-    { name: "max-frontier-states", value: 7 },
-    { name: "max-candidates", value: 11 },
-    { name: "max-memory-mib", value: 13 },
-  ]);
-  assert.deepEqual(exactArguments, [
-    "pc", "allspin-sol",
-    "--lines", "2",
-    "--board-mask", "0xf",
-    "--height", "2",
-    "--pieces", "4",
-    "--queue", "IOTS",
-    "--no-hold",
-    "--spin-profile", "all-spin-plus",
-    "--rule", "no-kick",
-    "--max-patterns", "3",
-    "--max-nodes", "5",
-    "--max-frontier-states", "7",
-    "--max-candidates", "11",
-    "--max-memory-mib", "13",
-  ]);
-  assert.equal(exactArguments.includes("--preserve-b2b"), false);
-
-  const chanceArguments = buildSlashCommandArguments(chance, [
-    ...base,
-    { name: "next", value: "[IOTS]!" },
-    { name: "hold", value: "on" },
-  ]);
-  assert.deepEqual(chanceArguments.slice(0, 14), [
-    "pc", "allspin-pres-chance",
-    "--lines", "2",
-    "--board-mask", "0xf",
-    "--height", "2",
-    "--pieces", "4",
-    "--patterns", "[IOTS]!",
-    "--spin-profile", "all-spin-plus",
-  ]);
-  assert.equal(chanceArguments.includes("--queue"), false);
-  assert.equal(chanceArguments.includes("--hold"), false);
-  assert.equal(chanceArguments.includes("--preserve-b2b"), false);
-
-  const openingExact = buildSlashCommandArguments(exact, [
-    { name: "field", value: "grid:__________/__________" },
-    { name: "next", value: "iiooo" },
-    { name: "lines", value: 2 },
-    { name: "spin-profile", value: "all-spin-plus" },
-  ]);
-  assert.deepEqual(openingExact, [
-    "pc", "allspin-sol",
-    "--lines", "2",
-    "--queue", "IIOOO",
-    "--spin-profile", "all-spin-plus",
-    "--rule", "srs-plus",
-  ]);
-  assert.equal(openingExact.includes("--board-mask"), false);
-  assert.equal(openingExact.includes("--height"), false);
-  assert.equal(openingExact.includes("--pieces"), false);
-
-  const openingChance = buildSlashCommandArguments(chance, [
-    { name: "field", value: "grid:__________/__________" },
-    { name: "next", value: "[IO]!OOO" },
-    { name: "lines", value: 2 },
-    { name: "spin-profile", value: "all-mini-plus" },
-    { name: "hold", value: "off" },
-  ]);
-  assert.deepEqual(openingChance, [
-    "pc", "allspin-pres-chance",
-    "--lines", "2",
-    "--patterns", "[IO]!OOO",
-    "--no-hold",
-    "--spin-profile", "all-mini-plus",
-    "--rule", "srs-plus",
-  ]);
-
-  const automaticOpening = buildSlashCommandArgumentPlan(exact, [
-    { name: "field", value: "grid:__________/__________" },
-    { name: "next", value: "IIOOO" },
-    { name: "spin-profile", value: "t-spins" },
-  ]);
-  assert.equal(automaticOpening.automaticPcTargets, true);
-  assert.equal(automaticOpening.argumentSets.length, 1);
-  assert.equal(automaticOpening.argumentSets[0].includes("--board-mask"), false);
-  assert.equal(
-    automaticOpening.argumentSets[0][
-      automaticOpening.argumentSets[0].indexOf("--lines") + 1
-    ],
-    "2",
-  );
-
-  assert.deepEqual(
-    buildSlashCommandArgumentPlan(exact, [
-      { name: "field", value: field },
-      { name: "next", value: "IOTS" },
-      { name: "spin-profile", value: "all-mini-plus" },
-    ]).argumentSets.map((arguments_) =>
-      arguments_[arguments_.indexOf("--lines") + 1]
-    ),
-    ["2"],
-  );
-
-  assert.throws(
-    () => buildSlashCommandArguments(exact, [
-      { name: "field", value: field },
-      { name: "next", value: "[IOTS]!" },
-      { name: "lines", value: 2 },
-      { name: "spin-profile", value: "all-spin-plus" },
-    ]),
-    /exact queue/,
-  );
-  assert.throws(
-    () => buildSlashCommandArguments(exact, [
-      { name: "field", value: field },
-      { name: "next", value: "IOTS" },
-      { name: "lines", value: 2 },
-    ]),
-    /spin-profile input is required/,
-  );
-  assert.throws(
-    () => buildSlashCommandArguments(exact, [
-      ...base,
-      { name: "next", value: "IOTS" },
-      { name: "spin-profile", value: "t-spins" },
-    ]),
-    /spin-profile.*more than once/,
-  );
-  for (const [command, name, value] of [
-    [exact, "target", "####______"],
-    [exact, "patterns", "[IOTS]!"],
-    [chance, "queue", "IOTS"],
-    [exact, "preserve-b2b", "on"],
-    [chance, "objective", "unique"],
-    [chance, "solution-probabilities", "on"],
-  ]) {
-    assert.throws(
-      () => buildSlashCommandArguments(command, [
-        ...base,
-        { name: "next", value: command === exact ? "IOTS" : "[IOTS]!" },
-        { name, value },
-      ]),
-      /unsupported option/,
-      name,
-    );
-  }
 });
 
 test("Build v2 cover source-pieces lowers once after hold", () => {
@@ -633,143 +457,6 @@ test("Build replay and score modes bound occupied rows without rejecting empty d
   }
 });
 
-test("finesse search forwards canonical masks, height, queue class, and policies", () => {
-  const command = findSlashCommand("finesse");
-  const direct = buildSlashCommandArguments(command, [{
-    type: 1,
-    name: "search",
-    options: [
-      { name: "target", value: "XXXX______" },
-      { name: "next", value: "i" },
-      { name: "base", value: "__________" },
-      { name: "kicktable", value: "srs-x" },
-    ],
-  }]);
-  assert.deepEqual(direct, [
-    "build-probability",
-    "--base-mask", "0".repeat(60),
-    "--target-mask", `${"0".repeat(59)}f`,
-    "--height", "8",
-    "--queue", "I",
-    "--hold", "empty",
-    "--pattern-knowledge", "both",
-    "--finesse", "inputs",
-    "--no-mirror",
-    "--rule", "srs-x",
-  ]);
-
-  const pattern = buildSlashCommandArguments(command.subcommands.search, [
-    { name: "target", value: "XXXX______" },
-    { name: "next", value: "*!" },
-    { name: "base", value: "__________" },
-    { name: "options", value: "hold=avoid knowledge=visible-7" },
-  ]);
-  assert.deepEqual(pattern.slice(-8), [
-    "--patterns", "*!", "--no-hold", "--pattern-knowledge", "visible-7",
-    "--finesse", "inputs", "--no-mirror",
-  ]);
-});
-
-test("finesse search forwards completed base rows for core-only initial clearing", () => {
-  const base = "__________\n##########";
-  const target = "####______\n__________";
-  const values = [
-    { name: "base", value: base },
-    { name: "target", value: target },
-    { name: "next", value: "I" },
-  ];
-  const arguments_ = buildSlashCommandArguments(
-    findSlashCommand("finesse").subcommands.search,
-    values,
-  );
-
-  assert.deepEqual(arguments_.slice(0, 7), [
-    "build-probability",
-    "--base-mask", `${"0".repeat(57)}3ff`,
-    "--target-mask", `${"0".repeat(56)}3c00`,
-    "--height", "8",
-  ]);
-  assert.throws(
-    () => buildSlashCommandArguments(findSlashCommand("cover"), values),
-    /completed row/,
-  );
-});
-
-test("finesse score canonicalizes operation documents without forwarding source text", () => {
-  const source = encodeCtk3({
-    width: 10,
-    pages: [
-      {
-        height: 1,
-        cells: ["G", ...Array(9).fill(null)],
-        operation: { piece: "T", rotation: "spawn", x: 4, y: 1 },
-      },
-      {
-        height: 0,
-        cells: [],
-        operation: { piece: "I", rotation: "right", x: 4, y: 2 },
-      },
-    ],
-  });
-  const normalized = normalizeFinesseDocument(source);
-  assert.equal(normalized.initialMask, `${"0".repeat(59)}1`);
-  assert.deepEqual(normalized.placements, ["T:spawn:3:1", "I:right:4:0"]);
-
-  const arguments_ = buildSlashCommandArguments(
-    findSlashCommand("finesse").subcommands.score,
-    [
-      { name: "document", value: source },
-      { name: "next", value: "[TI]!" },
-      { name: "options", value: "hold=use knowledge=full-queue" },
-    ],
-  );
-  assert.equal(arguments_.includes(source), false);
-  assert.deepEqual(arguments_.slice(0, 8), [
-    "finesse", "score",
-    "--initial-mask", `${"0".repeat(59)}1`,
-    "--height", "4",
-    "--placements", "T:spawn:3:1,I:right:4:0",
-  ]);
-  assert.deepEqual(arguments_.slice(8), [
-    "--patterns", "[TI]!",
-    "--hold", "empty",
-    "--pattern-knowledge", "oracle",
-  ]);
-});
-
-test("progressive Fumen keeps later operations in their post-clear page coordinates", () => {
-  const source = fumenEncoder.encode([
-    {
-      field: Field.create("XXXXXXXXXX__________"),
-      operation: { type: "O", rotation: "spawn", x: 1, y: 2 },
-    },
-    {
-      operation: { type: "I", rotation: "spawn", x: 4, y: 1 },
-    },
-  ]);
-
-  const normalized = normalizeFinesseDocument(source);
-
-  assert.equal(normalized.initialMask, `${"0".repeat(55)}ffc00`);
-  assert.equal(normalized.height, 4);
-  assert.deepEqual(normalized.placements, ["O:spawn:1:2", "I:spawn:3:1"]);
-});
-
-test("finesse score requires an operation on every CTK3 or Fumen page", () => {
-  const staticDocument = encodeCtk3({
-    width: 10,
-    pages: [{ height: 1, cells: ["G", ...Array(9).fill(null)] }],
-  });
-  assert.throws(
-    () => normalizeFinesseDocument(staticDocument),
-    /page 1 is missing its placement operation/,
-  );
-  assert.throws(
-    () => normalizeFinesseDocument("XXXX______"),
-    /must be one CTK3 or v115 Fumen document/,
-  );
-});
-
 test("PC text grids are top-down, colorless, case-insensitive, and limited to 6x10", () => {
   assert.deepEqual(normalizeSearchField("..........\n....xT...."), {
     format: "occupied-field",
@@ -808,115 +495,6 @@ test("compact grid:row/row syntax avoids Discord rich-text line parsing", () => 
   assert.equal(
     normalizeSearchField("grid:_#________/##_______#").mask,
     normalizeSearchField("_#________\n##_______#").mask,
-  );
-});
-
-test("cover, colored, spin, and damage commands accept 24-row text grids", () => {
-  const empty24 = textGrid(24);
-  const target24 = textGrid(24, "....####..");
-  const empty25 = textGrid(25);
-  const target25 = textGrid(25, "....####..");
-  const cases = [
-    {
-      name: "cover",
-      valid: [
-        { name: "base", value: empty24 },
-        { name: "target", value: target24 },
-        { name: "next", value: "I" },
-      ],
-      overflow: [
-        { name: "base", value: empty25 },
-        { name: "target", value: target25 },
-        { name: "next", value: "I" },
-      ],
-    },
-    {
-      name: "spin",
-      valid: [
-        { name: "field", value: empty24 },
-        { name: "next", value: "T" },
-      ],
-      overflow: [
-        { name: "field", value: empty25 },
-        { name: "next", value: "T" },
-      ],
-    },
-    {
-      name: "damage",
-      valid: [
-        { name: "field", value: empty24 },
-        { name: "next", value: "SI" },
-      ],
-      overflow: [
-        { name: "field", value: empty25 },
-        { name: "next", value: "SI" },
-      ],
-    },
-  ];
-
-  for (const fixture of cases) {
-    const arguments_ = buildSlashCommandArguments(
-      searchCommand(fixture.name),
-      fixture.valid,
-    );
-    assert.equal(
-      arguments_.some((value) => /^[0-9a-f]{60}$/.test(value)),
-      true,
-      `/${fixture.name} did not use the 240-bit field projection`,
-    );
-    if (fixture.name === "damage") {
-      assert.deepEqual(arguments_.slice(0, 5), [
-        "damage",
-        "--board-mask-v1",
-        "0".repeat(60),
-        "--queue",
-        "SI",
-      ]);
-      assert.equal(arguments_.includes("--initial-b2b"), false);
-    }
-    assert.throws(
-      () => buildSlashCommandArguments(
-        searchCommand(fixture.name),
-        fixture.overflow,
-      ),
-      /one through twenty-four rows|at most 24 rows|1.*24 rows/i,
-    );
-  }
-});
-
-test("score-finder uses the six-row fixed-queue PC field and score inputs", () => {
-  const arguments_ = buildSlashCommandArguments(findSlashCommand("score-finder"), [
-    { name: "field", value: textGrid(6) },
-    { name: "next", value: "sijstlzo" },
-    { name: "lines", value: 5 },
-    { name: "options", value: "initial_b2b=true" },
-  ]);
-  assert.deepEqual(arguments_, [
-    "sfinder",
-    "score-finder",
-    "--field-mask-v1",
-    "0000000000000000",
-    "--queue",
-    "SIJSTLZO",
-    "--lines",
-    "5",
-    "--initial-b2b",
-    "true",
-  ]);
-  assert.throws(
-    () => buildSlashCommandArguments(findSlashCommand("score-finder"), [
-      { name: "field", value: textGrid(7) },
-      { name: "next", value: "SIJSTLZO" },
-    ]),
-    /one through six rows|at most six rows|1.*6 rows/i,
-  );
-  assert.throws(
-    () => buildSlashCommandArguments(findSlashCommand("score-finder"), [
-      { name: "field", value: textGrid(5) },
-      { name: "next", value: "SIJSTLZO" },
-      { name: "options", value: "initial_combo=1" },
-    ]),
-    /does not support options key 'initial_combo'/,
   );
 });
 
@@ -1049,7 +627,7 @@ test("automatic PC targets use field blocks and the exact required piece window"
 });
 
 test("typed PC automatic targets count an occupied Hold without changing the finite next source", () => {
-  const products = ["tiling", "path", "chance", "minimals", "failed-queue", "score", "score-minimals", "score-finder"];
+  const products = ["tiling", "path", "minimals", "failed-queue", "score", "score-minimals", "score-finder"];
   const fullHeightTargets = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
   for (const product of products) {
     const command = findSlashCommand("pc").subcommands[product];
@@ -1088,7 +666,7 @@ test("typed PC automatic targets count an occupied Hold without changing the fin
 });
 
 test("occupied Hold completes a five-lock automatic target but does not invent missing supply", () => {
-  for (const product of ["tiling", "path", "chance", "minimals", "failed-queue", "score", "score-minimals", "score-finder"]) {
+  for (const product of ["tiling", "path", "minimals", "failed-queue", "score", "score-minimals", "score-finder"]) {
     const command = findSlashCommand("pc").subcommands[product];
     const options = [
       { name: "field", value: "grid:__________" },
@@ -1163,42 +741,32 @@ test("native PC slash inputs compact completed rows without shrinking explicit l
   assert.equal(scoreFinderArguments[scoreFinderArguments.indexOf("--pieces") + 1], "3");
   assert.equal(scoreFinderArguments[scoreFinderArguments.indexOf("--board-mask") + 1], "0xff");
 
-  const allspinArguments = buildSlashCommandArguments(pc.subcommands["allspin-sol"], [
-    { name: "field", value: field },
-    { name: "next", value: "IOT" },
-    { name: "lines", value: 2 },
-    { name: "spin-profile", value: "all-spin-plus" },
-  ]);
-  assert.equal(allspinArguments[allspinArguments.indexOf("--lines") + 1], "2");
-  assert.equal(allspinArguments[allspinArguments.indexOf("--height") + 1], "2");
-  assert.equal(allspinArguments[allspinArguments.indexOf("--pieces") + 1], "3");
-  assert.equal(allspinArguments[allspinArguments.indexOf("--board-mask") + 1], "0xff");
 });
 
 test("PC slash lines can be explicit or expand to serial automatic targets", () => {
   // Display padding is not field height: only the highest occupied cell
   // constrains the target. This is also the Modal's default four-row value.
   const field = "..........\n..........\n..........\n..........";
-  const auto = buildSlashCommandArgumentSets(findSlashCommand("path"), [
+  const auto = buildSlashCommandArgumentSets(findSlashCommand("pc").subcommands["path"], [
     { name: "next", value: "iotszjliotszjli" },
     { name: "field", value: field },
   ]);
-  assert.deepEqual(auto.map((arguments_) => arguments_.slice(-2)), [
+  assert.deepEqual(auto.map((arguments_) => arguments_.slice(2, 4)), [
     ["--lines", "2"],
     ["--lines", "4"],
     ["--lines", "6"],
   ]);
 
-  const oneAutomatic = buildSlashCommandArgumentPlan(findSlashCommand("path"), [
+  const oneAutomatic = buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands["path"], [
     { name: "next", value: "I" },
     { name: "field", value: "######____" },
   ]);
   assert.equal(oneAutomatic.automaticPcTargets, true);
   assert.equal(oneAutomatic.argumentSets.length, 1);
-  assert.deepEqual(oneAutomatic.argumentSets[0].slice(-2), ["--lines", "1"]);
+  assert.deepEqual(oneAutomatic.argumentSets[0].slice(2, 4), ["--lines", "1"]);
 
   for (const lineCount of [1, 3, 5]) {
-    const explicit = buildSlashCommandArgumentPlan(findSlashCommand("path"), [
+    const explicit = buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands["path"], [
       { name: "next", value: "iotszjliotszjl" },
       { name: "field", value: "........##" },
       { name: "lines", value: lineCount },
@@ -1206,14 +774,14 @@ test("PC slash lines can be explicit or expand to serial automatic targets", () 
     assert.equal(explicit.automaticPcTargets, false);
     assert.equal(explicit.argumentSets.length, 1);
     assert.deepEqual(
-      explicit.argumentSets[0].slice(-2),
+      explicit.argumentSets[0].slice(2, 4),
       ["--lines", String(lineCount)],
     );
   }
 
   const highCells = Array(50).fill(null);
   highCells.splice(40, 4, "G", "G", "G", "G");
-  const highField = buildSlashCommandArgumentSets(findSlashCommand("path"), [
+  const highField = buildSlashCommandArgumentSets(findSlashCommand("pc").subcommands["path"], [
     { name: "next", value: "iotszjliotszjl" },
     {
       name: "field",
@@ -1223,106 +791,9 @@ test("PC slash lines can be explicit or expand to serial automatic targets", () 
       }),
     },
   ]);
-  assert.deepEqual(highField.map((arguments_) => arguments_.slice(-2)), [
+  assert.deepEqual(highField.map((arguments_) => arguments_.slice(2, 4)), [
     ["--lines", "6"],
   ]);
-});
-
-test("structured PC options use CTK3 masks directly without Fumen conversion", () => {
-  const ctk3 = encodeCtk3({
-    width: 10,
-    pages: [
-      {
-        height: 1,
-        cells: ["G", "G", "G", "G", ...Array(6).fill(null)],
-      },
-    ],
-  });
-
-  const arguments_ = buildSlashCommandArguments(findSlashCommand("path"), [
-    { name: "field", value: ctk3 },
-    { name: "next", value: "*!" },
-    { name: "lines", value: 2 },
-    { name: "options", value: "hold=avoid" },
-  ]);
-
-  assert.deepEqual(arguments_, [
-    "sfinder",
-    "path",
-    "--field-mask-v1",
-    "000000000000000f",
-    "--patterns",
-    "*!",
-    "--lines",
-    "2",
-    "--hold",
-    "false",
-  ]);
-  assert.equal(arguments_.some((value) => value === "--fumen"), false);
-  assert.equal(arguments_.some((value) => /^v115@/.test(value)), false);
-});
-
-test("kicktable accepts exactly four built-ins and lowers to the sfinder rule option", () => {
-  const field = textGrid(4);
-  for (const kicktable of ["srs-plus", "srs", "srs-x", "jstris-180"]) {
-    const arguments_ = buildSlashCommandArguments(findSlashCommand("path"), [
-      { name: "field", value: field },
-      { name: "next", value: "IOTSZ" },
-      { name: "lines", value: 2 },
-      { name: "kicktable", value: kicktable },
-    ]);
-    const ruleIndex = arguments_.indexOf("--rule");
-    assert.notEqual(ruleIndex, -1);
-    assert.equal(arguments_[ruleIndex + 1], kicktable);
-  }
-
-  assert.throws(
-    () => buildSlashCommandArguments(findSlashCommand("path"), [
-      { name: "field", value: field },
-      { name: "next", value: "IOTSZ" },
-      { name: "lines", value: 2 },
-      { name: "kicktable", value: "ars" },
-    ]),
-    /kicktable.*srs-plus.*srs.*srs-x.*jstris-180|unsupported kicktable/i,
-  );
-});
-
-test("kicktable is available to every rule-aware Discord input contract", () => {
-  const inputs = [
-    ["cover", [
-      { name: "base", value: textGrid(8) },
-      { name: "target", value: textGrid(8, "....####..") },
-      { name: "next", value: "I" },
-    ]],
-    ["spin", [
-      { name: "field", value: textGrid(8) },
-      { name: "next", value: "T" },
-    ]],
-    ["score-finder", [
-      { name: "field", value: textGrid(6) },
-      { name: "next", value: "TI" },
-    ]],
-    ["damage", [
-      { name: "field", value: textGrid(8) },
-      { name: "next", value: "TI" },
-    ]],
-    ["spin-structure", [
-      { name: "pieces", value: "TTIO" },
-      { name: "field", value: textGrid(8) },
-    ]],
-    ["pc-setup", [{ name: "remaining", value: "IOTS" }]],
-  ];
-
-  for (const [name, options] of inputs) {
-    const arguments_ = buildSlashCommandArguments(searchCommand(name), [
-      ...options,
-      { name: "kicktable", value: "srs-plus" },
-    ]);
-    const ruleIndex = arguments_.indexOf("--rule");
-    assert.notEqual(ruleIndex, -1, `/${name} omitted --rule`);
-    assert.equal(arguments_[ruleIndex + 1], "srs-plus");
-  }
-
 });
 
 test("raw Fumen and an encoded Fumen URL use the same colorless field decoder", () => {
@@ -1337,50 +808,6 @@ test("raw Fumen and an encoded Fumen URL use the same colorless field decoder", 
     height: 1,
   });
   assert.deepEqual(normalizeSearchField(url), normalizeSearchField(source));
-});
-
-test("CTK3 stays single-page and cover accepts two colorless CTK3/Fumen fields", () => {
-  const source = encodeCtk3({
-    width: 10,
-    pages: [
-      { height: 1, cells: ["I", "I", "I", "I", ...Array(6).fill(null)] },
-      { height: 1, cells: ["O", "O", "O", "O", ...Array(6).fill(null)] },
-    ],
-  });
-
-  assert.throws(
-    () =>
-      buildSlashCommandArguments(findSlashCommand("path"), [
-        { name: "field", value: source },
-        { name: "next", value: "I" },
-      ]),
-    /exactly one page/,
-  );
-
-  const base = fumenEncoder.encode([{ field: Field.create("________XX") }]);
-  const target = encodeCtk3({
-    width: 10,
-    pages: [{ height: 1, cells: ["I", "I", "I", "I", ...Array(6).fill(null)] }],
-  });
-  const arguments_ = buildSlashCommandArguments(findSlashCommand("cover"), [
-    { name: "base", value: base },
-    { name: "target", value: target },
-    { name: "next", value: "I" },
-    { name: "options", value: "hold=avoid" },
-  ]);
-  assert.deepEqual(arguments_, [
-    "build-probability",
-    "--base-mask",
-    `${"0".repeat(57)}300`,
-    "--target-mask",
-    `${"0".repeat(59)}f`,
-    "--height",
-    "1",
-    "--queue",
-    "I",
-    "--no-hold",
-    "--no-mirror",
-  ]);
 });
 
 test("compressed multi-page CTK3 is rejected from metadata before full decoding", () => {
@@ -1456,130 +883,27 @@ test("CTK3 static-field projection rejects operations, garbage, and Board64 over
   assert.throws(() => normalizeSearchField(overflow), /64-bit field range|6-row limit/);
 });
 
-test("cover rejects overlap, empty/non-tetromino targets, and completed base rows", () => {
-  const field = (cells) => encodeCtk3({
-    width: 10,
-    pages: [{ height: Math.ceil(cells.length / 10), cells }],
-  });
-  const empty = field([]);
-  const one = field(["G", ...Array(9).fill(null)]);
-  const four = field(["G", "G", "G", "G", ...Array(6).fill(null)]);
-  const full = field(Array(10).fill("G"));
-  const run = (base, target) => buildSlashCommandArguments(findSlashCommand("cover"), [
-    { name: "base", value: base },
-    { name: "target", value: target },
-    { name: "next", value: "I" },
-  ]);
-
-  assert.throws(() => run(empty, empty), /at least one occupied cell/);
-  assert.throws(() => run(empty, one), /divisible by four/);
-  assert.throws(() => run(four, four), /must not overlap/);
-  assert.throws(() => run(full, field([
-    ...Array(10).fill(null),
-    "I", "I", "I", "I", ...Array(6).fill(null),
-  ])), /completed row/);
-});
-
 test("legacy CTK3 query URLs keep payload punctuation intact", () => {
   const source = "ctk3@.:)aB*t&hPEXlYu:YoUl/4cH8Ga[PB0z";
   const url = `https://example.test/view?ctk=${encodeURIComponent(source)}`;
   assert.equal(normalizeSearchField(url).format, "occupied-field");
 });
 
-test("optional settings are command-specific and cannot override host policy", () => {
-  const source = fumenEncoder.encode([{ field: Field.create() }]);
-  const base = [
-    { name: "field", value: source },
-    { name: "next", value: "I" },
-  ];
-
-  assert.throws(
-    () =>
-      buildSlashCommandArguments(findSlashCommand("path"), [
-        ...base,
-        { name: "lines", value: 4 },
-        { name: "options", value: "clear=4" },
-      ]),
-    /does not support options key 'clear'/,
-  );
-  assert.throws(
-    () =>
-      buildSlashCommandArguments(findSlashCommand("path"), [
-        ...base,
-        { name: "options", value: "workers=64" },
-      ]),
-    /does not support options key 'workers'/,
-  );
-  assert.throws(
-    () =>
-      buildSlashCommandArguments(findSlashCommand("path"), [
-        ...base,
-        { name: "options", value: "clear=4 lines=3" },
-      ]),
-    /does not support options key 'clear'/,
-  );
-  assert.throws(
-    () =>
-      buildSlashCommandArguments(findSlashCommand("spin"), [
-        ...base,
-        { name: "options", value: "type=TSM" },
-      ]),
-    /TSM is unavailable/,
-  );
-});
-
 test("fixed queues and remaining inventories fail closed", () => {
   const source = fumenEncoder.encode([{ field: Field.create() }]);
   assert.throws(
     () =>
-      buildSlashCommandArguments(findSlashCommand("score-finder"), [
+      buildSlashCommandArguments(findSlashCommand("pc").subcommands["score-finder"], [
         { name: "field", value: source },
         { name: "next", value: "*!" },
       ]),
     /exact queue/,
   );
   assert.deepEqual(
-    buildSlashCommandArguments(findSlashCommand("pc-setup"), [
+    buildSlashCommandArguments(findSlashCommand("setup").subcommands["joint"], [
       { name: "remaining", value: "tio" },
     ]),
-    ["setup-finder", "--remaining", "TIO", "--priority", "all"],
-  );
-});
-
-test("setup ranking commands preserve their defaults and expose every canonical setting", () => {
-  for (const [name, priority] of [
-    ["pc-setup", "all"],
-    ["best-setup", "build"],
-    ["dpc-finder", "pc"],
-  ]) {
-    assert.deepEqual(
-      buildSlashCommandArguments(findSlashCommand(name), [
-        { name: "remaining", value: "IOTS" },
-      ]),
-      ["setup-finder", "--remaining", "IOTS", "--priority", priority],
-    );
-  }
-
-  assert.deepEqual(
-    buildSlashCommandArguments(findSlashCommand("pc-setup"), [
-      { name: "remaining", value: "iots" },
-      { name: "priority", value: "all" },
-      { name: "max-setup-pieces", value: 10 },
-      { name: "queue-knowledge", value: "visible-7" },
-      { name: "next-cycle-remaining", value: "z" },
-      { name: "setup-length", value: "shorter" },
-      { name: "kicktable", value: "srs-x" },
-    ]),
-    [
-      "setup-finder",
-      "--remaining", "IOTS",
-      "--priority", "all",
-      "--max-setup-pieces", "10",
-      "--queue-knowledge", "visible-7",
-      "--next-cycle-remaining", "Z",
-      "--setup-length", "shorter",
-      "--rule", "srs-x",
-    ],
+    ["setup", "joint", "--remaining", "TIO", "--priority", "all"],
   );
 });
 
@@ -1620,7 +944,6 @@ const SETUP_LOGICAL_TEN_PATTERN = [..."IOTSZJLIOT"]
 function setupInputCommands() {
   return [
     ...["joint", "build", "pc"].map((name) => findSlashCommand("setup").subcommands[name]),
-    ...["pc-setup", "best-setup", "dpc-finder"].map(findSlashCommand),
   ];
 }
 
@@ -1645,28 +968,6 @@ test("setup input named QB preserves the 90-character ten-piece pattern", () => 
         { name: "remaining", value: "TI" },
         ...setupQbOptions(command, SETUP_LOGICAL_TEN_PATTERN),
       ]), (error) => error?.code === "options.setup_qb_bag_capacity");
-    }
-  }
-});
-
-test("setup input packed QB preserves 90 and 272 characters with the same logical length", () => {
-  const alternatives = Array(3).fill(SETUP_LOGICAL_TEN_PATTERN).join(";");
-  assert.equal(alternatives.length, 272);
-  for (const command of setupInputCommands().filter((entry) => entry.input === "remaining")) {
-    for (const qb of [SETUP_LOGICAL_TEN_PATTERN, alternatives]) {
-      for (const knowledge of ["full-queue", "visible-7"]) {
-        const args = buildSlashCommandArguments(command, [
-          { name: "remaining", value: "I" },
-          ...setupQbOptions(command, qb),
-          { name: "queue-knowledge", value: knowledge },
-        ]);
-        assert.equal(args[args.indexOf("--qb") + 1], qb);
-        assert.equal(args[args.indexOf("--queue-knowledge") + 1], knowledge === "full-queue" ? "oracle" : knowledge);
-        assert.throws(() => buildSlashCommandArguments(command, [
-          { name: "remaining", value: "TI" },
-          ...setupQbOptions(command, qb),
-        ]), (error) => error?.code === "options.setup_qb_bag_capacity");
-      }
     }
   }
 });
@@ -1758,25 +1059,25 @@ test("setup input accepts the 6000-character transport boundary and rejects 6001
   }
 });
 
-test("setup input registration matches its transport limit without widening other packed options", () => {
+test("setup input registration matches its transport limit and rejects packed options", () => {
   for (const command of setupInputCommands()) {
     for (const name of ["remaining", "next-cycle-remaining", command.input === "setup-v2" ? "qb" : "options"]) {
       const option = command.registration.options.find((entry) => entry.name === name);
       assert.equal(option?.max_length, 6000, `${command.name} ${name}`);
     }
   }
-  const damage = findSlashCommand("damage");
-  assert.equal(damage.registration.options.find((entry) => entry.name === "options")?.max_length, 256);
+  const damage = findSlashCommand("forward").subcommands["damage"];
+  assert.ok(!damage.registration.options.some((entry) => entry.name === "options"));
   assert.throws(() => buildSlashCommandArguments(damage, [
     { name: "field", value: "__________" },
     { name: "next", value: "IOTS" },
     { name: "options", value: `initial-combo=${"0".repeat(244)}` },
-  ]), /256-character limit/u);
+  ]), /unsupported option/u);
 });
 
 test("setup ranking inventories and enums fail closed before execution", () => {
   const build = (options) =>
-    buildSlashCommandArguments(findSlashCommand("pc-setup"), options);
+    buildSlashCommandArguments(findSlashCommand("setup").subcommands["joint"], options);
   for (const remaining of ["IOTSZJLI", "IIIO", "IIOO"]) {
     assert.throws(
       () => build([{ name: "remaining", value: remaining }]),
@@ -1805,7 +1106,7 @@ test("setup ranking inventories and enums fail closed before execution", () => {
     /IOTSZJL/,
   );
   for (const [name, value, message] of [
-    ["priority", "fast", /fixes priority=all/],
+    ["priority", "fast", /unsupported option/],
     ["max-setup-pieces", 11, /integer from 1 through 10/],
     ["queue-knowledge", "both", /queue-knowledge must be/],
     ["setup-length", "medium", /setup-length must be/],

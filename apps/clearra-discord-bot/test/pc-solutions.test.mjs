@@ -107,7 +107,7 @@ test("automatic solution targets preserve the full original queue and explicit p
     const named = parseClearraTextRequest(`${prefix}pc solutions grid:__________ P7P4`, prefix, execution);
     const advanced = parseClearraTextRequest(`${prefix}path grid:__________ P7P4 --objective unique`, prefix, execution);
     assert.equal(named.command.capabilityId, "pc.solutions");
-    assert.deepEqual(advanced.argumentSets, named.argumentSets);
+    assert.equal(advanced, null);
     assert.equal(named.automaticPcTargets, true);
     const explicit = parseClearraTextRequest(`${prefix}pc path grid:__________ P7P4`, prefix, execution);
     assert.equal(explicit.command.capabilityId, "pc.path");

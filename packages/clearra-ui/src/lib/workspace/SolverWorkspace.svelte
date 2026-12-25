@@ -81,7 +81,7 @@
   let resultScoreMode = request.scoreMode;
   let executedSourceIdentity = '';
   let pinError = false;
-  $: sourceIdentity = pcMandatorySource(request);
+  $: sourceIdentity = pcMandatorySource(normalizeWorkspaceRequest(request));
   $: if (request.pinnedSolutionKeys.length && sourceIdentity !== executedSourceIdentity) {
     clearMandatorySelection();
   }
@@ -89,7 +89,7 @@
     request = { ...request, ...emptyMandatorySelection() };
   }
   $: allowMandatorySelection = runtimeView.status === 'completed' && resultScoreMode === 'off' &&
-    sourceIdentity === executedSourceIdentity && runtimeView.searchReport?.count_complete === true &&
+    request.queueKnowledge === 'oracle' && sourceIdentity === executedSourceIdentity && runtimeView.searchReport?.count_complete === true &&
     runtimeView.searchReport?.result_completeness !== 'incomplete' && !runtimeView.resourceReport?.truncated;
 
   function toggleMandatory(key: string) {
@@ -101,7 +101,7 @@
     } catch { pinError = true; }
   }
   function runMandatory() {
-    if (active || !request.pinnedSolutionKeys.length || sourceIdentity !== executedSourceIdentity) return;
+    if (active || request.queueKnowledge !== 'oracle' || !request.pinnedSolutionKeys.length || sourceIdentity !== executedSourceIdentity) return;
     updateRequest({ ...request, scoreMode: 'minimum-cover' });
     void run();
   }

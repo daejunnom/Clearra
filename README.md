@@ -31,36 +31,28 @@ lists the Web, desktop, Discord and native routes. Common entry points include
 `pc`, `build`, `build-probability`, `setup`, `recovery`, `damage`, `ren`,
 `spin-finder`, `spin-structure` and `utility`.
 
-For PC field scores, `pc --score` and `pc score` now use the same fixed
-queue, worker policy and result. This also applies to `--score-profile` alone.
-Use `pc tiling` for geometry and `pc minimals` for minimum cover. The migration
-guide describes the older flag forms and the separate score matrix.
+Use `pc score` for field averages, `pc score-finder` for the maximum
+score of one fixed queue and `pc score-minimals` for the smallest set
+covering each pattern's best score. The old `pc --score` form is rejected.
+Use `pc tiling` for geometry, `pc minimals` for minimum cover and
+`pc failed-queue` for the exact complement of successful queues.
+`--failed-count N` limits the examples without changing the count.
 
-`clearra failed-queue` runs the reverse PC search and returns the exact
-complement of queues that reach the target. Use `--failed-count N` to bound the
-materialized queue list without changing the exact failed count or probability.
+The [GUI option map](docs/research/gui-option-map.md) documents which
+settings each screen sends and the [solver guide](docs/research/gui-dependency-evaluation.md)
+traces the requests through candidate verification. The Player uses the
+same PC and Setup input models. The old positional compatibility namespace
+has been retired from the product.
 
-The historical `path`, `cover`, and `setup` spellings remain compatibility
-aliases. Their canonical Clearra names avoid implying Sfinder command semantics.
+Desktop and the Linux service select `clearra-cli` with
+`--no-default-features --features gui-only`. The standalone developer
+build also enables native tools. In document utility arguments,
+`--format ctk3` and `--format fumen` describe the input document. Put
+`--format json` before the command to request a JSON response.
 
-Sfinder-style invocations use a separate namespace so those three names cannot
-silently change meaning:
-
-```text
-clearra sfinder path <fumen> <pattern> [lines]
-clearra sfinder cover <solution-fumen> <pattern> [lines]
-clearra sfinder setup <colored-target-fumen> <pattern>
-clearra sfinder --help
-```
-
-The Player can invoke PC or setup search from its own drawer using the
-same request compiler. The compatibility boundary translates input and
-output contracts in Rust.
-
-Global options such as `--format text|json|ctk3|fumen`, `--lang en|ko|ja`,
-`--verbose`, and `--verbose-paths` may appear before or after the command.
-Default text output is a short human summary; JSON is the complete stable
-contract.
+Global options include `--lang en|ko|ja`, `--verbose` and `--verbose-paths`.
+The default text output gives a short human summary. JSON contains the
+complete response.
 
 ## Verification
 
@@ -171,37 +163,20 @@ review or release source.
 
 ## Clearrabot
 
-`apps/clearra-discord-bot` exposes the represented Sfinder-compatible contracts
-as individual slash commands such as `/path`, `/percent`, and `/setup`, plus
-local syntax guidance through `/help`. Search commands receive structured
-`field`, `next`, or `remaining` inputs; `/cover` instead receives separate
-`base`, `target`, and `next` inputs, where `target` contains only cells to add.
-One command-specific `options` string is used only for allow-listed optional
-settings. CTK3 is decoded directly by the npm `ctk3` package and is never
-converted to Fumen. CTK3 and Fumen compute inputs must each be one static
-10-column page; every non-empty input color is projected to the same occupancy
-bit before the typed Rust validation boundary. `/cover` sends its colorless
-base and target-delta masks to the existing build-probability command.
+The [Discord registry](apps/clearra-discord-bot/src/discord/capability-registry.mjs)
+exposes 38 GUI-backed operations under `/pc`, `/build`, `/setup`,
+`/forward`, `/spin-structure` and `/utility`. Text input, slash commands,
+modal submissions and compute jobs use this same list. Old compatibility
+commands and alternate spellings are rejected. Help, channel and server
+settings, file rendering and GIF retrieval remain Discord interface actions.
 
-Discord search solution documents are emitted only as CTK3. Generated pieces
-retain their tetromino colors and cells that were occupied in the input field
-are `G`; the active Discord result path does not emit Fumen. This presentation
-contract does not change PC/build candidate generation or pruning. One Gateway
-process receives Discord slash, Modal, Message-command, `$`, and `>` events,
-acknowledges interactions within Discord's deadline, renders bounded previews,
-and owns response delivery. Heavy searches are sent to the Tokyo
-(`asia-northeast1`) `clearra-current-job` service; that compute service receives
-neither Discord credentials nor interaction delivery tokens.
-
-There is no active `/clearra` catch-all or `/view` command. Ordinary-message
-commands pass through the same curated command policy and resource limits as
-their slash equivalents. Standalone CTK3/Fumen documents and strict `#`/`_`
-grids can use the bounded image path, while search-command fields are rendered
-inside their command.
-
-The raw CLI compatibility form remains available as a separate legacy boundary:
-`clearra sfinder cover <solution-fumen> <pattern> [lines]`. It is not the
-Discord `/cover` contract and is not converted into the two-field ingress.
+Discord search results use CTK3. Generated pieces keep their colors and
+pre-existing cells use `G`. The Gateway acknowledges interactions, renders
+bounded previews and delivers responses. Heavy searches run in the Tokyo
+(`asia-northeast1`) compute service without Discord credentials or delivery
+tokens. The service image uses the GUI-scoped Linux CLI. Its startup
+scripts can provision the signed accelerator stores outside the bot command
+registry.
 
 The approved Cloud Run shape scales from zero to four instances. Each instance
 has 8 vCPUs and 16 GiB, accepts request concurrency 1, runs one native

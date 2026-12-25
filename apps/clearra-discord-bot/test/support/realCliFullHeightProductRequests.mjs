@@ -16,7 +16,7 @@ export const realCliFullHeightInputs = Object.freeze(fixture.split(/\r?\n/u)
   }));
 
 const PRODUCTS = Object.freeze([
-  ['', 'pc-scenario'], ['chance', 'pc-probability.v2'],
+  ['', 'pc-scenario'],
   ['failed-queue', 'pc-failed-queue.v2'], ['minimals', 'pc-minimum-cover.v2'],
   ['score', 'pc-score-summary.v2'], ['score-minimals', 'pc-score-portfolio.v2'],
   ['score-finder', 'pc-fixed-score-witness.v2'], ['path', 'pc-path-family.v2'],

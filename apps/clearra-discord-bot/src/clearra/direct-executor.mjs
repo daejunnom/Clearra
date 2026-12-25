@@ -2,6 +2,7 @@ import { ClearraCommandRunner } from "../job-service/runner.mjs";
 import {
   assertDiscordCanonicalOnlyResult,
   assertDiscordNoTieArguments,
+  requireDiscordCapability,
   searchTimeoutClass,
   searchTimeoutMsForArguments,
 } from "./command.mjs";
@@ -82,12 +83,11 @@ export class ClearraDirectExecutor {
           }),
     };
     const maximumSearchTimeoutMs = Math.max(
-      searchTimeoutMsForArguments(["sfinder", "verify"], this.timeoutPolicy),
       searchTimeoutMsForArguments(["pc"], this.timeoutPolicy),
       searchTimeoutMsForArguments(["build-probability"], this.timeoutPolicy),
-      searchTimeoutMsForArguments(["setup-finder"], this.timeoutPolicy),
+      searchTimeoutMsForArguments(["setup", "joint"], this.timeoutPolicy),
       searchTimeoutMsForArguments(["damage"], this.timeoutPolicy),
-      searchTimeoutMsForArguments(["spin-structure"], this.timeoutPolicy),
+      searchTimeoutMsForArguments(["spin-structure", "search"], this.timeoutPolicy),
       searchTimeoutMsForArguments(
         ["utility", "sequence"],
         this.timeoutPolicy,
@@ -130,6 +130,7 @@ export class ClearraDirectExecutor {
   execute(arguments_, options = {}) {
     validateArguments(arguments_);
     assertDiscordNoTieArguments(arguments_);
+    requireDiscordCapability(arguments_);
     const now = this.now();
     const timeoutClass = searchTimeoutClass(arguments_, options.timeoutClass);
     const commandTimeoutMs = searchTimeoutMsForArguments(

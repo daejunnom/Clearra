@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { failedQueueSupportsB2b } from "../discord/field-limits.mjs";
+import { activeDiscordSearchCapabilities, BUILD_V2_OBJECTIVES, isBuildScoreCapability } from "../discord/capability-registry.mjs";
 
 import {
   normalizeRuntimeIdentity,
@@ -15,143 +17,24 @@ const JOB_PROTOCOL = "clearra.job.v1";
 const DEFAULT_JOB_ENDPOINT = "http://127.0.0.1:8787/jobs";
 const TERMINAL_JOB_STATES = new Set(["completed", "failed", "cancelled"]);
 
-const NATIVE_COMMANDS = new Set([
-  "pc",
-  "build",
-  "failed-queue",
-  "setup",
-  "setup-finder",
-  "path",
-  "pc-replay",
-  "percent",
-  "cover",
-  "build-coverage",
-  "build-probability",
-  "damage",
-  "spin-finder",
-  "ren",
-  "recovery",
-  "spin-structure",
-  "finesse",
-  "utility",
-]);
-const SFINDER_SEARCH_COMMANDS = new Set([
-  "path",
-  "chance",
-  "percent",
-  "minimals",
-  "score",
-  "score-minimals",
-  "saves",
-  "best-save",
-  "cover",
-  "setup",
-  "congruent",
-  "congruent-cover",
-  "setup-cover",
-  "cover-percent",
-  "special-cover",
-  "spin-cover",
-  "spin",
-  "score-finder",
-]);
-const SFINDER_COMMANDS = new Set([...SFINDER_SEARCH_COMMANDS, "verify"]);
-const ALLOWED_COMMANDS = new Set([...NATIVE_COMMANDS, "sfinder"]);
-const PARALLEL_SEARCH_COMMANDS = new Set([
-  "pc",
-  "build",
-  "failed-queue",
-  "setup",
-  "setup-finder",
-  "path",
-  "pc-replay",
-  "build-probability",
-  "damage",
-  "spin-finder",
-  "ren",
-  "spin-structure",
-  "finesse",
-]);
-const REVERSE_SEARCH_COMMANDS = new Set([
-  "pc",
-  "pc-scenario",
-  "failed-queue",
-  "path",
-  "pc-replay",
-  "percent",
-]);
-const BUILD_SEARCH_COMMANDS = new Set([
-  "build",
-  "cover",
-  "build-coverage",
-  "build-probability",
-  "finesse",
-]);
-const FORWARD_SEARCH_COMMANDS = new Set([
-  "damage",
-  "spin-finder",
-  "ren",
-  "recovery",
-]);
-const STRUCTURE_SEARCH_COMMANDS = new Set([
-  "spin-structure",
-]);
-const SETUP_SEARCH_COMMANDS = new Set(["setup", "setup-finder"]);
-const SFINDER_REVERSE_SEARCH_COMMANDS = new Set([
-  "path",
-  "chance",
-  "percent",
-  "minimals",
-  "score",
-  "score-minimals",
-  "saves",
-  "best-save",
-  "score-finder",
-]);
-const SFINDER_BUILD_SEARCH_COMMANDS = new Set([
-  "cover",
-  "setup",
-  "congruent",
-  "congruent-cover",
-  "setup-cover",
-  "cover-percent",
-  "special-cover",
-]);
-const SFINDER_STRUCTURE_SEARCH_COMMANDS = new Set([
-  "spin-cover",
-  "spin",
-]);
+// The catalog owns the engine path, worker policy and timeout class at both
+// ingress and the Cloud Run job boundary. Strip fixed options (pc --count
+// unique) when indexing the path, never the positional subcommand.
+const COMMANDS = new Map();
+for (const capability of activeDiscordSearchCapabilities()) {
+  const prefix = capability.canonical.argvPrefix;
+  const end = prefix.findIndex((token) => token.startsWith("-"));
+  const path = prefix.slice(0, end < 0 ? prefix.length : end).join(".");
+  if (!path || COMMANDS.has(path)) throw new Error("Ambiguous Discord CLI path.");
+  COMMANDS.set(path, capability);
+}
+
 // The ingress supplies the remaining interaction deadline. Keep a minute for
 // delivery inside Discord's 15-minute token lifetime, without shorter PC caps.
 const DEFAULT_SEARCH_TIMEOUT_MS = 14 * 60_000;
 const DEFAULT_PC_SEARCH_TIMEOUT_MS = DEFAULT_SEARCH_TIMEOUT_MS;
 const DEFAULT_LONG_SEARCH_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_UTILITY_SEARCH_TIMEOUT_MS = 15 * 60_000;
-const DISCORD_UTILITY_SUBCOMMANDS = new Set([
-  "sequence",
-  "sequence-dependencies",
-  "parity",
-  "fumen",
-  "render",
-  "to-gray",
-  "mirror",
-]);
-const DISCORD_PC_SUBCOMMANDS = new Set([
-  "path",
-  "chance",
-  "minimals",
-  "score",
-  "saves",
-  "best-save",
-  "score-minimals",
-  "tiling",
-  "failed-queue",
-  "score-finder",
-  "allspin-sol",
-  "allspin-pres-chance",
-]);
-const DISCORD_SETUP_SUBCOMMANDS = new Set(["joint", "build", "pc", "score"]);
-const DISCORD_SPIN_STRUCTURE_SUBCOMMANDS = new Set(["search", "cover", "guaranteed"]);
 const BUILD_V2_TARGET_SUBCOMMANDS = new Set([
   "setup",
   "congruent",
@@ -167,11 +50,13 @@ const BUILD_V2_EVALUATE_SUBCOMMANDS = new Set([
   "b2b-cover",
   "cover-percent",
 ]);
-const BUILD_V2_SCORE_CAPABILITIES = new Set([
-  "build.setup-cover-score",
-  "build.evaluate.score",
-]);
 const BUILD_V2_COMMON_OPTIONS = new Set([
+  // The gateway prepares these before handing the job to the worker. Each
+  // receiving host strips them and reapplies its own execution limits.
+  "--auto-workers",
+  "--use-all-cpu-threads",
+  "--format",
+  "--include-solution-data",
   "--queue",
   "--patterns",
   "--hold",
@@ -183,23 +68,11 @@ const BUILD_V2_COMMON_OPTIONS = new Set([
   "--no-backend-fallback",
 ]);
 const BUILD_V2_FLAG_OPTIONS = new Set([
+  "--use-all-cpu-threads",
+  "--include-solution-data",
   "--no-hold",
   "--no-backend-fallback",
 ]);
-const BUILD_V2_OBJECTIVES = Object.freeze({
-  "build.cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup": Object.freeze(["unique", "all"]),
-  "build.congruent": Object.freeze(["unique", "all"]),
-  "build.congruent-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover-percent": Object.freeze(["unique", "all"]),
-  "build.setup-cover-score": Object.freeze(["max-score-cover"]),
-  "build.evaluate.cover": Object.freeze(["all"]),
-  "build.evaluate.minimals": Object.freeze(["min-cover"]),
-  "build.evaluate.score": Object.freeze(["max-score-cover"]),
-  "build.evaluate.b2b-cover": Object.freeze(["all"]),
-  "build.evaluate.cover-percent": Object.freeze(["unique"]),
-});
 const SEARCH_TIMEOUT_CLASSES = new Set([
   "pc_reverse",
   "build_long",
@@ -232,30 +105,7 @@ export function searchTimeoutClass(arguments_, routedClass = undefined) {
 }
 
 function inferSearchTimeoutClass(arguments_) {
-  if (!Array.isArray(arguments_) || arguments_.length === 0) return "default";
-  const command = normalizedSearchCommand(arguments_[0]);
-  if (!command) return "default";
-  if (SETUP_SEARCH_COMMANDS.has(command)) return "setup_long";
-  if (REVERSE_SEARCH_COMMANDS.has(command)) return "pc_reverse";
-  if (BUILD_SEARCH_COMMANDS.has(command)) return "build_long";
-  if (FORWARD_SEARCH_COMMANDS.has(command)) return "forward_long";
-  if (STRUCTURE_SEARCH_COMMANDS.has(command)) return "structure_long";
-  if (
-    command === "utility" &&
-    DISCORD_UTILITY_SUBCOMMANDS.has(normalizedSearchCommand(arguments_[1]))
-  ) {
-    return "utility_bounded";
-  }
-  if (command !== "sfinder") return "default";
-
-  const subcommand = normalizedSearchCommand(arguments_[1]);
-  if (!subcommand) return "default";
-  const canonical = normalizeSfinderCommand(subcommand);
-  if (canonical === "verify") return "diagnostic";
-  if (SFINDER_REVERSE_SEARCH_COMMANDS.has(canonical)) return "pc_reverse";
-  if (SFINDER_BUILD_SEARCH_COMMANDS.has(canonical)) return "build_long";
-  if (SFINDER_STRUCTURE_SEARCH_COMMANDS.has(canonical)) return "structure_long";
-  return "default";
+  return COMMANDS.get(canonicalClearraOperationalCommand(arguments_))?.timeoutClass ?? "default";
 }
 
 export function isSetupSearchArguments(arguments_) {
@@ -335,76 +185,61 @@ export function canonicalClearraOperationalCommand(value) {
     : pathInput
       ? value.split(".")
       : [];
-  const command = normalizedOperationalPart(tokens[0]);
-  if (!command) return null;
-  if (command === "finesse") {
-    if (pathInput && tokens.length !== 2) return null;
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    return subcommand === "search" || subcommand === "score"
-      ? `finesse.${subcommand}`
-      : null;
+  const parts = [];
+  for (const token of tokens) {
+    if (!pathInput && typeof token === "string" && token.startsWith("-")) break;
+    const part = normalizedOperationalPart(token);
+    if (!part || parts.length === 3) return null;
+    parts.push(part);
   }
-  if (command === "utility") {
-    if (pathInput && tokens.length !== 2) return null;
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    return DISCORD_UTILITY_SUBCOMMANDS.has(subcommand)
-      ? `utility.${subcommand}`
-      : null;
-  }
-  if (command === "build") {
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    if (subcommand === "cover" || BUILD_V2_TARGET_SUBCOMMANDS.has(subcommand)) {
-      return !pathInput || tokens.length === 2 ? `build.${subcommand}` : null;
-    }
-    if (subcommand !== "evaluate") return null;
-    const evaluation = normalizedOperationalPart(tokens[2]);
-    return BUILD_V2_EVALUATE_SUBCOMMANDS.has(evaluation) &&
-      (!pathInput || tokens.length === 3)
-      ? `build.evaluate.${evaluation}`
-      : null;
-  }
-  if (command === "pc") {
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    if (DISCORD_PC_SUBCOMMANDS.has(subcommand)) {
-      return !pathInput || tokens.length === 2 ? `pc.${subcommand}` : null;
-    }
-    return !pathInput || tokens.length === 1 ? command : null;
-  }
-  if (command === "recovery") {
-    return normalizedOperationalPart(tokens[1]) === "boundary" &&
-      (!pathInput || tokens.length === 2) ? "recovery.boundary" : null;
-  }
-  if (command === "setup") {
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    if (DISCORD_SETUP_SUBCOMMANDS.has(subcommand)) {
-      return !pathInput || tokens.length === 2 ? `setup.${subcommand}` : null;
-    }
-    return !pathInput || tokens.length === 1 ? command : null;
-  }
-  if (command === "spin-structure") {
-    const subcommand = normalizedOperationalPart(tokens[1]);
-    if (DISCORD_SPIN_STRUCTURE_SUBCOMMANDS.has(subcommand)) {
-      return !pathInput || tokens.length === 2
-        ? `spin-structure.${subcommand}`
-        : null;
-    }
-    return !pathInput || tokens.length === 1 ? command : null;
-  }
-  if (NATIVE_COMMANDS.has(command)) {
-    return !pathInput || tokens.length === 1 ? command : null;
-  }
-  if (command !== "sfinder" || (pathInput && tokens.length !== 2)) return null;
-  const subcommand = normalizedOperationalPart(tokens[1]);
-  if (!subcommand) return null;
-  const canonical = normalizeSfinderCommand(subcommand);
-  return SFINDER_COMMANDS.has(canonical) ? `sfinder.${canonical}` : null;
+  if (!pathInput && parts.length === 3 && parts[0] === "utility" && parts[1] === "fumen") parts.pop();
+  const path = parts.join(".");
+  return COMMANDS.has(path) ? path : null;
 }
+
+export function requireDiscordCapability(tokens) {
+  const path = canonicalClearraOperationalCommand(tokens);
+  const capability = COMMANDS.get(path);
+  if (!capability) {
+    throw new Error("Discord supports only registered Clearra GUI searches and utilities.");
+  }
+  if (Array.isArray(tokens) && tokens.some((token) =>
+    /^--(?:score|paths|tiling-only)(?:=|$)/iu.test(token)
+  )) {
+    throw new Error("Use the registered PC command or Build result mode.");
+  }
+  if (Array.isArray(tokens) && (path === "pc" || path === "pc.failed-queue")) {
+    let lines;
+    let spinOption = false;
+    for (const [index, token] of tokens.entries()) {
+      const [name, inline] = token.toLowerCase().split("=", 2);
+      const value = inline ?? tokens[index + 1];
+      if (path === "pc.failed-queue") {
+        if (name === "--lines") lines = Number(value);
+        if (name === "--preserve-b2b" || name === "--spin-profile") spinOption = true;
+        if ((name === "--queue-knowledge" || name === "--knowledge") && value !== "oracle") {
+          throw new Error("Only oracle is available for the registered Failed Queue command.");
+        }
+      } else if (name === "--score-profile" || name === "--initial-b2b" ||
+                 ((name === "--objective" || name === "--count") && value !== "unique")) {
+        throw new Error("Use the registered PC command for this objective.");
+      }
+    }
+    if (spinOption && !failedQueueSupportsB2b(lines)) {
+      throw new Error("The registered Failed Queue command supports B2B preservation only at 7–24 lines.");
+    }
+  }
+  return capability;
+}
+
 const FILE_OPTIONS = new Set([
   "--fixture",
   "--file",
   "--input",
   "--output",
   "--output-base",
+  "--solution-output",
+  "--solution-artifact-format",
   "--template-file",
   "--field-path",
   "--patterns-path",
@@ -431,6 +266,11 @@ const CONTROLLED_OPTIONS = new Map([
   ["--format", 1],
   ["--include-solution-data", 0],
 ]);
+
+export function hostControlledOptionWidth(name) {
+  return CONTROLLED_OPTIONS.get(name);
+}
+
 const FORBIDDEN_TIE_OPTIONS = new Set([
   "--ties",
   "--tie-snapshot",
@@ -516,7 +356,7 @@ export function projectDiscordCanonicalResultPayload(payload) {
 export function parseClearraMessage(content, prefix = "!", execution = {}) {
   // The catalog-aware text ingress owns every executable text alias. Keeping
   // this legacy raw parser fail-closed prevents older imports from restoring
-  // the removed `!clearra ...` or noncatalog `!sfinder ...` escape hatch.
+  // any non-catalog escape hatch.
   void content;
   void prefix;
   void execution;
@@ -529,28 +369,10 @@ export function prepareClearraArguments(tokens, execution = {}) {
   }
   if (tokens.length > 256) throw new Error("The command has too many arguments.");
   assertDiscordNoTieArguments(tokens);
+  const path = canonicalClearraOperationalCommand(tokens);
+  const capability = requireDiscordCapability(tokens);
   const command = tokens[0].toLowerCase();
-  if (!ALLOWED_COMMANDS.has(command)) {
-    throw new Error(
-      "Discord supports curated Clearra PC, build, setup, coverage, forward, and sfinder searches.",
-    );
-  }
-  const sfinderCommand = command === "sfinder"
-    ? validateSfinderCommand(tokens[1])
-    : null;
   const buildV2Contract = command === "build" ? validateBuildV2Command(tokens) : null;
-  if (command === "finesse" && !["search", "score"].includes(tokens[1]?.toLowerCase())) {
-    throw new Error("Discord finesse calculations require a search or score subcommand.");
-  }
-  if (command === "recovery" && tokens[1]?.toLowerCase() !== "boundary") {
-    throw new Error("Discord recovery execution requires the boundary subcommand.");
-  }
-  if (
-    command === "utility" &&
-    !DISCORD_UTILITY_SUBCOMMANDS.has(normalizedSearchCommand(tokens[1]))
-  ) {
-    throw new Error("Discord utility execution requires a registered typed-document subcommand.");
-  }
 
   const output = [command];
   for (let index = 1; index < tokens.length; index += 1) {
@@ -570,15 +392,14 @@ export function prepareClearraArguments(tokens, execution = {}) {
       );
     }
     const inlineOperationDocument = optionName === "--document" && (
-      command === "utility" &&
-        DISCORD_UTILITY_SUBCOMMANDS.has(normalizedSearchCommand(tokens[1])) ||
+      command === "utility" ||
       command === "setup" &&
         normalizedSearchCommand(tokens[1]) === "score"
     );
     if (FILE_OPTIONS.has(optionName) && !inlineOperationDocument) {
       throw new Error("File and custom-code inputs are not available through Discord.");
     }
-    const controlledWidth = CONTROLLED_OPTIONS.get(optionName);
+    const controlledWidth = hostControlledOptionWidth(optionName);
     if (controlledWidth !== undefined) {
       if (equalsIndex < 0) index += controlledWidth;
       continue;
@@ -586,20 +407,14 @@ export function prepareClearraArguments(tokens, execution = {}) {
     output.push(token);
   }
 
-  const canonicalPcSubcommand = command === "pc" &&
-    DISCORD_PC_SUBCOMMANDS.has(normalizedSearchCommand(tokens[1]));
-  if (command === "failed-queue" || command === "pc" && !canonicalPcSubcommand) {
-    output.push("--no-tablebase", "--no-build-dependency-dag");
-  } else if (
-    command === "setup-finder" ||
-    command === "setup" && normalizedSearchCommand(tokens[1]) !== "score"
-  ) {
+  // A controlled option must not disguise a retired positional command.
+  if (canonicalClearraOperationalCommand(output) !== path) {
+    throw new Error("Discord command path changed during option normalization.");
+  }
+  if (path === "pc" || (command === "setup" && path !== "setup.score")) {
     output.push("--no-tablebase");
   }
-  const parallelSearch = (
-    PARALLEL_SEARCH_COMMANDS.has(command) ||
-    (command === "sfinder" && SFINDER_SEARCH_COMMANDS.has(sfinderCommand))
-  );
+  const parallelSearch = capability.kind === "search";
   if (parallelSearch) {
     if (execution.workers !== undefined) {
       const workers = Number(execution.workers);
@@ -659,7 +474,7 @@ function validateBuildV2Command(tokens) {
   }
 
   const allowedOptions = new Set([...BUILD_V2_COMMON_OPTIONS, ...sourceOptions]);
-  if (BUILD_V2_SCORE_CAPABILITIES.has(capabilityId)) {
+  if (isBuildScoreCapability(capabilityId)) {
     allowedOptions.add("--score-profile");
     allowedOptions.add("--initial-b2b");
   }
@@ -768,7 +583,7 @@ function assertClosedBuildV2Execution(tokens, contract) {
   if (!["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"].includes(rule)) {
     throw new Error("Discord Build v2 requires one registered native rule profile.");
   }
-  if (BUILD_V2_SCORE_CAPABILITIES.has(contract.capabilityId)) {
+  if (isBuildScoreCapability(contract.capabilityId)) {
     for (const required of ["--score-profile", "--initial-b2b"]) {
       if (!values.has(required)) {
         throw new Error(`${contract.capabilityId} requires '${required}'.`);
@@ -784,33 +599,6 @@ function assertClosedBuildV2Execution(tokens, contract) {
   }
 }
 
-function validateSfinderCommand(value) {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error("Discord sfinder searches require a subcommand.");
-  }
-  const command = normalizeSfinderCommand(value);
-  if (!SFINDER_COMMANDS.has(command)) {
-    throw new Error(`Discord does not expose the sfinder '${command}' contract.`);
-  }
-  return command;
-}
-
-function normalizeSfinderCommand(value) {
-  const normalized = value.trim().toLowerCase().replaceAll("_", "-");
-  return ({
-    bestsave: "best-save",
-    bestsetup: "best-setup",
-    congruentcover: "congruent-cover",
-    coverpercent: "cover-percent",
-    dpcfinder: "dpc-finder",
-    pcsetup: "pc-setup",
-    scoreminimals: "score-minimals",
-    setupcover: "setup-cover",
-    specialcover: "special-cover",
-    spincover: "spin-cover",
-  })[normalized] ?? normalized;
-}
-
 function normalizedOperationalPart(value) {
   if (typeof value !== "string") return null;
   const normalized = value.trim().toLowerCase().replaceAll("_", "-");
@@ -820,24 +608,7 @@ function normalizedOperationalPart(value) {
 }
 
 export function tilingOnlyRequested(arguments_) {
-  if (!Array.isArray(arguments_)) return false;
-  if (
-    String(arguments_[0] ?? "").toLowerCase() === "pc" &&
-    String(arguments_[1] ?? "").toLowerCase().replaceAll("_", "-") === "tiling"
-  ) {
-    return true;
-  }
-  for (let index = 0; index < arguments_.length; index += 1) {
-    const token = String(arguments_[index]).toLowerCase();
-    if (token === "--tiling-only") return true;
-    if (
-      token === "--objective" &&
-      String(arguments_[index + 1] ?? "").toLowerCase() === "tiling"
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return canonicalClearraOperationalCommand(arguments_) === "pc.tiling";
 }
 
 export function tokenizeCommand(source) {
@@ -1195,6 +966,7 @@ function validateJobArguments(arguments_) {
     }
   }
   assertDiscordNoTieArguments(arguments_);
+  requireDiscordCapability(arguments_);
 }
 
 async function readJobResponse(response, maxOutputBytes, maxArtifactBytes) {

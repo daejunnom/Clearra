@@ -77,7 +77,7 @@
   let resultMode = request.resultMode;
   let executedSourceIdentity = '';
   let pinError = false;
-  $: sourceIdentity = buildMandatorySource(request);
+  $: sourceIdentity = buildMandatorySource(normalizeBuildProbabilityRequest(request));
   $: if (request.pinnedSolutionKeys?.length && sourceIdentity !== executedSourceIdentity) {
     clearMandatorySelection();
   }

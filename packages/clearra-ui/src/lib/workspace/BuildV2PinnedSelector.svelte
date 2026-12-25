@@ -22,7 +22,7 @@
   $: source = [
     request.solutionFormat, request.solutionDocument,
     request.capability, request.baseMask.toString(16), request.targetMask.toString(16),
-    request.height, request.queue, request.rule, request.queueKnowledge,
+    request.height, request.sourcePieceCount, request.queue, request.rule, request.queueKnowledge,
     request.holdEnabled, request.holdPiece
   ].join(':');
   $: if ((loadedSource && source !== loadedSource) ||

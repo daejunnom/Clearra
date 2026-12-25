@@ -1,19 +1,20 @@
-mod pc_alias;
+mod gui_scope;
+pub use gui_scope::validate as validate_gui_scope;
 mod recovery_build;
 use clearra_app::{
     BuildObjective, BuildProbabilityResultMode, BuildQueueKnowledge, BuildScoreProfile,
     FieldDocumentFormat, FieldDocumentTransformAppCommand, FieldDocumentTransformKind,
-    FumenAppCommand, FumenTransformKind, ParityAppCommand, PcChanceIngressOrigin,
-    PcFailedQueueIngressOrigin, PcMinimalsIngressOrigin, PcPathIngressOrigin, PcSaveIngressOrigin,
-    PcScoreIngressOrigin, PcScoreMinimalsIngressOrigin, PcTilingIngressOrigin, RenderAppCommand,
-    RenderArtifactFormat, RequestStructuralProfiles, SpinStructureProductMode,
-    PC_SCORE_MAX_PATTERNS, PC_SCORE_MAX_PATTERN_BYTES,
+    FumenAppCommand, FumenTransformKind, ParityAppCommand, PcFailedQueueIngressOrigin,
+    PcMinimalsIngressOrigin, PcPathIngressOrigin, PcScoreIngressOrigin,
+    PcScoreMinimalsIngressOrigin, PcTilingIngressOrigin, RenderAppCommand, RenderArtifactFormat,
+    RequestStructuralProfiles, SpinStructureProductMode, PC_SCORE_MAX_PATTERNS,
+    PC_SCORE_MAX_PATTERN_BYTES,
 };
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
-use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
+use clearra_core_domain::piece::piece_kind::PieceKind;
 use clearra_forward_search::{
-    BoundaryRecoveryQuery, ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode,
-    ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
+    ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode, ForwardSearchQuery,
+    ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
 };
 use clearra_fumen::SourceFumenColoredFieldSet;
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
@@ -21,14 +22,10 @@ use clearra_objectives::policy::score_objective_policy::{
     ScoreProfileSelection, SpinProfileSelection,
 };
 use clearra_pc_graph::request::{
-    validate_pc_observation_objective, GpuDeviceSelection, PcCountPolicy, PcExecutionPolicy,
-    PcQueueInput, PcScenarioBoard, PcScenarioQuery, PieceWindow, RequestedSearchBackend,
-    SupplyWindowSize, WorkerPolicy,
+    validate_pc_observation_objective, GpuDeviceSelection, PcCountPolicy, PcScenarioBoard,
+    RequestedSearchBackend, WorkerPolicy,
 };
-use clearra_problem::{
-    BuildProbabilityAggregation, FinesseMetric, FinessePatternKnowledge, FinessePlacement,
-    FinesseScoreRequest,
-};
+use clearra_problem::{BuildProbabilityAggregation, FinesseMetric, FinessePatternKnowledge};
 use clearra_rules::profile::{
     builtin_rules::srs_plus,
     rule_profile::{RuleProfile, RuleProfileId},
@@ -39,13 +36,21 @@ use clearra_spin_structure_search::{
     StructureBoard,
 };
 use clearra_supply::{
-    queue::{
-        queue_parser::{parse_bag_aligned_pattern, parse_fixed_sequence, parse_observed_queue},
-        queue_pattern_expression::QueuePatternExpression,
-    },
-    QueueObservationPolicy,
+    queue::queue_pattern_expression::QueuePatternExpression, QueueObservationPolicy,
 };
-pub use pc_alias::canonical_pc_alias;
+#[cfg(any(feature = "native-tools", test))]
+use {
+    clearra_app::{PcChanceIngressOrigin, PcSaveIngressOrigin},
+    clearra_core_domain::piece::rotation::RotationState,
+    clearra_forward_search::BoundaryRecoveryQuery,
+    clearra_pc_graph::request::{
+        PcExecutionPolicy, PcQueueInput, PcScenarioQuery, PieceWindow, SupplyWindowSize,
+    },
+    clearra_problem::{FinessePlacement, FinesseScoreRequest},
+    clearra_supply::queue::queue_parser::{
+        parse_bag_aligned_pattern, parse_fixed_sequence, parse_observed_queue,
+    },
+};
 
 use crate::{
     ctk3_mask_input::parse_ctk3_board_mask, exact_accelerator_options::ExactAcceleratorSelections,
@@ -62,6 +67,8 @@ pub(crate) const PC_SCORE_MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WebCompatibilityAuthority {
+    Gui,
+    WebWorker,
     /// Preserve the legacy public semantics without minting a typed product claim.
     #[default]
     PublicLegacyCompatibility,
@@ -129,6 +136,32 @@ impl BuildAggregationOverride {
 }
 
 impl WebCommandParser {
+    fn parse_text(
+        text: &str,
+        limit: usize,
+        authority: WebCompatibilityAuthority,
+    ) -> Result<WebCommandRequest, WebCommandError> {
+        validate_raw_pc_score_command_text(text)?;
+        reject_process_semantics(text)?;
+        let tokens = tokenize(text)?;
+        Self::parse_tokens_with_worker_limit_and_authority(&tokens, limit, authority)
+    }
+    /// Enforce GUI scope even if Cargo also builds a tool that enables native features.
+    pub fn parse_web_with_worker_limit(
+        text: &str,
+        limit: usize,
+    ) -> Result<WebCommandRequest, WebCommandError> {
+        Self::parse_text(text, limit, WebCompatibilityAuthority::WebWorker)
+    }
+
+    pub fn parse_gui_tokens(tokens: &[String]) -> Result<WebCommandRequest, WebCommandError> {
+        Self::parse_tokens_with_worker_limit_and_authority(
+            tokens,
+            WorkerPolicy::hardware_worker_limit(),
+            WebCompatibilityAuthority::Gui,
+        )
+    }
+
     pub fn parse(command_text: &str) -> Result<WebCommandRequest, WebCommandError> {
         Self::parse_with_worker_limit(command_text, WorkerPolicy::hardware_worker_limit())
     }
@@ -137,14 +170,8 @@ impl WebCommandParser {
         command_text: &str,
         worker_hardware_limit: usize,
     ) -> Result<WebCommandRequest, WebCommandError> {
-        validate_raw_pc_score_command_text(
+        Self::parse_text(
             command_text,
-            WebCompatibilityAuthority::PublicLegacyCompatibility,
-        )?;
-        reject_process_semantics(command_text)?;
-        let tokens = tokenize(command_text)?;
-        Self::parse_tokens_with_worker_limit_and_authority(
-            &tokens,
             worker_hardware_limit,
             WebCompatibilityAuthority::PublicLegacyCompatibility,
         )
@@ -163,14 +190,8 @@ impl WebCommandParser {
         command_text: &str,
         worker_hardware_limit: usize,
     ) -> Result<WebCommandRequest, WebCommandError> {
-        validate_raw_pc_score_command_text(
+        Self::parse_text(
             command_text,
-            WebCompatibilityAuthority::InternalTypedCandidate,
-        )?;
-        reject_process_semantics(command_text)?;
-        let tokens = tokenize(command_text)?;
-        Self::parse_tokens_with_worker_limit_and_authority(
-            &tokens,
             worker_hardware_limit,
             WebCompatibilityAuthority::InternalTypedCandidate,
         )
@@ -217,28 +238,20 @@ impl WebCommandParser {
         compatibility_authority: WebCompatibilityAuthority,
     ) -> Result<WebCommandRequest, WebCommandError> {
         reject_nul_tokens(tokens)?;
-        // Continue restores a complete replay input from the token. Do not
-        // extract profile overrides or apply compatibility translations here.
-        let command_index = usize::from(tokens.first().is_some_and(|token| token == "clearra"));
-        if tokens
-            .get(command_index)
-            .is_some_and(|token| token == "continue")
-        {
-            return parse_continue_command(&tokens[command_index + 1..]);
+        let gui = matches!(
+            compatibility_authority,
+            WebCompatibilityAuthority::Gui | WebCompatibilityAuthority::WebWorker
+        ) || !cfg!(any(feature = "native-tools", test));
+        // Existing Web replay tokens are independently tested by the Worker.
+        // Neither desktop JSON nor the service argv can restore a replay.
+        if !gui || compatibility_authority == WebCompatibilityAuthority::WebWorker {
+            let index = usize::from(tokens.first().is_some_and(|token| token == "clearra"));
+            if tokens.get(index).is_some_and(|token| token == "continue") {
+                return parse_continue_command(&tokens[index + 1..]);
+            }
         }
-        let direct = if tokens.get(command_index).is_some_and(|token| token == "pc") {
-            canonical_pc_alias(&tokens[command_index + 1..])?
-        } else {
-            None
-        };
-        let tokens = direct.as_deref().unwrap_or(tokens);
-        let translated =
-            crate::sfinder_compat::translate_command_with_origin(tokens, compatibility_authority)?;
-        let pc_chance_origin = translated.pc_chance_origin();
-        let pc_score_origin = translated.pc_score_origin();
-        let pc_save_origin = translated.pc_save_origin();
         let (tokens, request_structural_profiles) =
-            extract_request_structural_profile_options(translated.tokens())?;
+            extract_request_structural_profile_options(tokens)?;
         let tokens = tokens.as_ref();
         let mut cursor = 0usize;
 
@@ -250,6 +263,9 @@ impl WebCommandParser {
             WebCommandError::new(WebCommandErrorCode::EmptyCommand, "empty CLI command")
         })?;
         cursor += 1;
+        if gui {
+            gui_scope::validate(command, &tokens[cursor..])?;
+        }
         let request = match command.as_str() {
             "pc" => match tokens.get(cursor).map(String::as_str) {
                 Some(
@@ -260,20 +276,23 @@ impl WebCommandParser {
                 {
                     Err(invalid_web("this PC mode does not accept scoring options"))
                 }
+                #[cfg(any(feature = "native-tools", test))]
                 Some("allspin-sol") => parse_pc_allspin_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
                     PcAllSpinCommandKind::ExactQueue,
                 ),
+                #[cfg(any(feature = "native-tools", test))]
                 Some("allspin-pres-chance") => parse_pc_allspin_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
                     PcAllSpinCommandKind::PatternChance,
                 ),
+                #[cfg(any(feature = "native-tools", test))]
                 Some("chance") => parse_pc_chance_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
-                    pc_chance_origin.unwrap_or(PcChanceIngressOrigin::CanonicalPcChance),
+                    PcChanceIngressOrigin::CanonicalPcChance,
                 ),
                 Some("minimals") => {
                     parse_pc_minimals_command(&tokens[cursor + 1..], worker_hardware_limit.max(1))
@@ -288,7 +307,7 @@ impl WebCommandParser {
                 Some("score") => parse_pc_score_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
-                    pc_score_origin.unwrap_or(PcScoreIngressOrigin::CanonicalPcScore),
+                    PcScoreIngressOrigin::CanonicalPcScore,
                 ),
                 Some("score-finder") => parse_pc_score_command(
                     &tokens[cursor + 1..],
@@ -299,15 +318,17 @@ impl WebCommandParser {
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
                 ),
+                #[cfg(any(feature = "native-tools", test))]
                 Some("saves") => parse_pc_save_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
-                    pc_save_origin.unwrap_or(PcSaveIngressOrigin::CanonicalPcSaves),
+                    PcSaveIngressOrigin::CanonicalPcSaves,
                 ),
+                #[cfg(any(feature = "native-tools", test))]
                 Some("best-save") => parse_pc_save_command(
                     &tokens[cursor + 1..],
                     worker_hardware_limit.max(1),
-                    pc_save_origin.unwrap_or(PcSaveIngressOrigin::CanonicalPcBestSave),
+                    PcSaveIngressOrigin::CanonicalPcBestSave,
                 ),
                 Some("tiling") => {
                     parse_pc_tiling_command(&tokens[cursor + 1..], worker_hardware_limit.max(1))
@@ -327,11 +348,13 @@ impl WebCommandParser {
                     PcMode::Generic,
                 ),
             },
+            #[cfg(any(feature = "native-tools", test))]
             "failed-queue" => parse_pc_command(
                 &tokens[cursor..],
                 worker_hardware_limit.max(1),
-                PcMode::FailedQueue,
+                PcMode::FailedQueue(None),
             ),
+            #[cfg(any(feature = "native-tools", test))]
             "failed_queue"
                 if compatibility_authority == WebCompatibilityAuthority::InternalTypedCandidate =>
             {
@@ -341,16 +364,19 @@ impl WebCommandParser {
                     PcFailedQueueIngressOrigin::CompatibilityFailedQueueUnderscore,
                 )
             }
+            #[cfg(any(feature = "native-tools", test))]
             "failed_queue" => parse_pc_command(
                 &tokens[cursor..],
                 worker_hardware_limit.max(1),
-                PcMode::FailedQueue,
+                PcMode::FailedQueue(None),
             ),
+            #[cfg(any(feature = "native-tools", test))]
             "percent" => parse_percent_command(&tokens[cursor..], worker_hardware_limit.max(1)),
             "build-probability" => {
                 parse_build_probability_command(&tokens[cursor..], worker_hardware_limit.max(1))
             }
             "build" => parse_build_v2_command(&tokens[cursor..], worker_hardware_limit.max(1)),
+            #[cfg(any(feature = "native-tools", test))]
             "finesse" => parse_finesse_command(&tokens[cursor..], worker_hardware_limit.max(1)),
             "setup-finder" => {
                 parse_setup_command(&tokens[cursor..], worker_hardware_limit.max(1), None)
@@ -392,6 +418,7 @@ impl WebCommandParser {
                 recovery_build::parse(&tokens[cursor + 1..])
                     .map(|request| request.with_worker_hardware_limit(worker_hardware_limit.max(1)))
             }
+            #[cfg(any(feature = "native-tools", test))]
             "recovery" if tokens.get(cursor).map(String::as_str) == Some("boundary") => {
                 parse_boundary_recovery_command(&tokens[cursor + 1..])
             }
@@ -417,6 +444,7 @@ impl WebCommandParser {
                     SpinStructureRoute::Search,
                 ),
             },
+            #[cfg(any(feature = "native-tools", test))]
             "verify" => parse_verify_command(&tokens[cursor..]),
             "utility" => parse_utility_command(&tokens[cursor..]),
             _ => Err(WebCommandError::new(
@@ -466,6 +494,9 @@ fn extract_request_structural_profile_options(
             RequestStructuralProfiles::default(),
         ));
     }
+    // The ordinary path checks score bounds once at dispatch. Check before
+    // cloning if removing structural options would shrink the raw input.
+    validate_pc_score_tokens(tokens)?;
     let mut forwarded = Vec::with_capacity(tokens.len());
     let mut board = None::<String>;
     let mut piece = None::<String>;
@@ -512,6 +543,7 @@ fn extract_request_structural_profile_options(
     Ok((std::borrow::Cow::Owned(forwarded), profiles))
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_pc_save_command(
     tokens: &[String],
     worker_hardware_limit: usize,
@@ -552,7 +584,7 @@ fn parse_pc_tiling_command(
     worker_hardware_limit: usize,
 ) -> Result<WebCommandRequest, WebCommandError> {
     validate_pc_tiling_options(tokens)?;
-    // All direct tiling spellings reach this same closed option set.
+    // The closed option set excludes execution-only filters.
     parse_pc_command(tokens, worker_hardware_limit, PcMode::Generic).map(|request| {
         request
             .with_count_policy(PcCountPolicy::CountUnique)
@@ -629,6 +661,7 @@ fn validate_pc_tiling_options(tokens: &[String]) -> Result<(), WebCommandError> 
     Ok(())
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_pc_chance_command(
     tokens: &[String],
     worker_hardware_limit: usize,
@@ -791,8 +824,11 @@ fn parse_pc_failed_queue_command(
     worker_hardware_limit: usize,
     origin: PcFailedQueueIngressOrigin,
 ) -> Result<WebCommandRequest, WebCommandError> {
-    parse_pc_command(tokens, worker_hardware_limit, PcMode::FailedQueue)
-        .map(|request| request.with_pc_failed_queue_product_capability(origin))
+    parse_pc_command(
+        tokens,
+        worker_hardware_limit,
+        PcMode::FailedQueue(Some(origin)),
+    )
 }
 
 fn parse_pc_score_command(
@@ -932,10 +968,7 @@ fn validate_pc_score_options(tokens: &[String]) -> Result<(), WebCommandError> {
     Ok(())
 }
 
-fn validate_raw_pc_score_command_text(
-    command_text: &str,
-    compatibility_authority: WebCompatibilityAuthority,
-) -> Result<(), WebCommandError> {
+fn validate_raw_pc_score_command_text(command_text: &str) -> Result<(), WebCommandError> {
     let mut tokens = command_text.split_whitespace();
     let mut command = tokens.next();
     let mut prefix_bytes = 0usize;
@@ -946,33 +979,10 @@ fn validate_raw_pc_score_command_text(
     let score_prefix_bytes = match command {
         Some("pc") => match tokens.next() {
             Some("score") => Some(prefix_bytes + "pc score".len()),
-            Some(first)
-                if first.starts_with('-')
-                    && std::iter::once(first)
-                        .chain(tokens.clone())
-                        .any(|arg| matches!(arg, "--score" | "--score-profile")) =>
-            {
-                Some(prefix_bytes + "pc --score".len())
-            }
             Some("score-minimals") => Some(prefix_bytes + "pc score-minimals".len()),
             Some("score-finder") => Some(prefix_bytes + "pc score-finder".len()),
             _ => None,
         },
-        Some(command)
-            if compatibility_authority == WebCompatibilityAuthority::InternalTypedCandidate
-                && command.eq_ignore_ascii_case("score") =>
-        {
-            Some(prefix_bytes + "score".len())
-        }
-        Some(command)
-            if compatibility_authority == WebCompatibilityAuthority::InternalTypedCandidate
-                && command.eq_ignore_ascii_case("sfinder")
-                && tokens
-                    .next()
-                    .is_some_and(|command| command.eq_ignore_ascii_case("score")) =>
-        {
-            Some(prefix_bytes + "sfinder score".len())
-        }
         _ => None,
     };
     let raw_limit = score_prefix_bytes.map(|prefix_bytes| {
@@ -990,10 +1000,7 @@ fn validate_raw_pc_score_command_text(
     Ok(())
 }
 
-pub(crate) fn validate_pretranslation_pc_score_tokens(
-    tokens: &[String],
-    compatibility_authority: WebCompatibilityAuthority,
-) -> Result<(), WebCommandError> {
+fn validate_pc_score_tokens(tokens: &[String]) -> Result<(), WebCommandError> {
     let mut command_index = usize::from(tokens.first().map(String::as_str) == Some("clearra"));
     let Some(command) = tokens.get(command_index).map(String::as_str) else {
         return Ok(());
@@ -1004,17 +1011,6 @@ pub(crate) fn validate_pretranslation_pc_score_tokens(
             tokens.get(command_index).map(String::as_str),
             Some("score" | "score-minimals" | "score-finder")
         ) {
-        Some(command_index + 1)
-    } else if compatibility_authority == WebCompatibilityAuthority::InternalTypedCandidate
-        && command.eq_ignore_ascii_case("score")
-    {
-        Some(command_index)
-    } else if compatibility_authority == WebCompatibilityAuthority::InternalTypedCandidate
-        && command.eq_ignore_ascii_case("sfinder")
-        && tokens
-            .get(command_index)
-            .is_some_and(|command| command.eq_ignore_ascii_case("score"))
-    {
         Some(command_index + 1)
     } else {
         None
@@ -1110,6 +1106,7 @@ fn validate_pc_score_arguments(arguments: &[String]) -> Result<(), WebCommandErr
     Ok(())
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_finesse_command(
     tokens: &[String],
     worker_hardware_limit: usize,
@@ -1200,6 +1197,7 @@ fn parse_finesse_command(
     }
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_finesse_placements(value: &str) -> Result<FinesseScoreRequest, WebCommandError> {
     let mut placements = Vec::new();
     // `|` remains reserved for rejected process-control syntax at every
@@ -1251,6 +1249,7 @@ fn parse_finesse_placements(value: &str) -> Result<FinesseScoreRequest, WebComma
     })
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn invalid_finesse_placement(index: usize) -> WebCommandError {
     WebCommandError::new(
         WebCommandErrorCode::InvalidValue,
@@ -1623,6 +1622,7 @@ fn parse_u8_allow_zero(value: &str, option: &str) -> Result<u8, WebCommandError>
     })
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_percent_command(
     tokens: &[String],
     worker_hardware_limit: usize,
@@ -2440,6 +2440,7 @@ fn setup_next_cycle_remaining_count(cycle: u8) -> usize {
     }
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_boundary_recovery_command(
     tokens: &[String],
 ) -> Result<WebCommandRequest, WebCommandError> {
@@ -3912,68 +3913,17 @@ fn parse_build_probability_command(
                 };
                 aggregation.record(value)?;
             }
-            "--tiling-only" => {
-                aggregation.record(BuildAggregationKind::Tiling)?;
-                cursor += 1;
-            }
             "--result-mode" => {
                 let value = next_value(tokens, &mut cursor, "--result-mode")?;
-                let parsed = match value {
-                    "all" | "all-solutions" => BuildProbabilityResultMode::AllSolutions,
-                    "paths" | "complete-replay-paths" => {
-                        BuildProbabilityResultMode::CompleteReplayPaths
-                    }
-                    "score" | "field-average-score" => {
-                        BuildProbabilityResultMode::FieldAverageScore
-                    }
-                    "fixed-score" | "fixed-queue-maximum-score" => {
-                        BuildProbabilityResultMode::FixedQueueMaximumScore
-                    }
-                    "score-minimals" | "highest-score-minimum-set" => {
-                        BuildProbabilityResultMode::HighestScoreMinimumSet
-                    }
-                    "failed" | "failed-queue" | "failed-queues" => {
-                        BuildProbabilityResultMode::FailedQueues
-                    }
-                    _ => {
-                        return Err(WebCommandError::new(
-                            WebCommandErrorCode::InvalidValue,
-                            format!(
-                                "unsupported build result mode '{value}'; expected all-solutions, complete-replay-paths, minimum score products, field-average-score, or failed-queues"
-                            ),
-                        ));
-                    }
-                };
+                let parsed = BuildProbabilityResultMode::parse(value).ok_or_else(|| {
+                    invalid_web(format!("unsupported build result mode '{value}'"))
+                })?;
                 if result_mode.replace(parsed).is_some() {
                     return Err(WebCommandError::new(
                         WebCommandErrorCode::InvalidValue,
                         "build result mode may be specified only once",
                     ));
                 }
-            }
-            "--paths" => {
-                if result_mode
-                    .replace(BuildProbabilityResultMode::CompleteReplayPaths)
-                    .is_some()
-                {
-                    return Err(WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        "build result mode may be specified only once",
-                    ));
-                }
-                cursor += 1;
-            }
-            "--score" => {
-                if result_mode
-                    .replace(BuildProbabilityResultMode::FieldAverageScore)
-                    .is_some()
-                {
-                    return Err(WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        "build result mode may be specified only once",
-                    ));
-                }
-                cursor += 1;
             }
             "--score-profile" => {
                 let value = next_value(tokens, &mut cursor, "--score-profile")?;
@@ -4022,6 +3972,9 @@ fn parse_build_probability_command(
             }
             "--spin-profile" => {
                 let value = next_value(tokens, &mut cursor, "--spin-profile")?;
+                if spin_profile.is_some() {
+                    return Err(invalid_web("--spin-profile may be specified only once"));
+                }
                 spin_profile = Some(SpinProfileSelection::parse(value).ok_or_else(|| {
                     WebCommandError::new(
                         WebCommandErrorCode::InvalidValue,
@@ -4182,14 +4135,7 @@ fn parse_build_probability_command(
             "The selected Build result mode is incompatible with this engine aggregation: non-all result modes require buildability without finesse or B2B-preservation",
         ));
     }
-    if (score_profile_requested || initial_b2b_requested)
-        && !matches!(
-            result_mode,
-            BuildProbabilityResultMode::FieldAverageScore
-                | BuildProbabilityResultMode::FixedQueueMaximumScore
-                | BuildProbabilityResultMode::HighestScoreMinimumSet
-        )
-    {
+    if (score_profile_requested || initial_b2b_requested) && !result_mode.requires_score() {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
             "--score-profile and --initial-b2b require a Build score result mode",
@@ -4218,11 +4164,12 @@ fn parse_build_probability_command(
     }
     if spin_profile.is_some()
         && aggregation_kind != BuildAggregationKind::Spin
+        && !result_mode.requires_score()
         && !preserve_back_to_back
     {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
-            "--spin-profile requires --aggregate spin or --preserve-b2b",
+            "--spin-profile requires a Build score result, --aggregate spin or --preserve-b2b",
         ));
     }
     if pattern_knowledge_option_requested && !finesse_metric.requested() {
@@ -4281,18 +4228,15 @@ fn parse_build_probability_command(
         .with_conditioned_reachability_enabled(conditioned_reachability_enabled)
         .with_solution_probabilities(solution_probabilities)
         .with_queue_observation_policy(queue_knowledge);
-    if matches!(
-        result_mode,
-        BuildProbabilityResultMode::FieldAverageScore
-            | BuildProbabilityResultMode::FixedQueueMaximumScore
-            | BuildProbabilityResultMode::HighestScoreMinimumSet
-    ) {
-        request = request.with_objective(
-            ObjectivePolicy::unique()
-                .with_score_summary()
-                .with_score_profile(score_profile)
-                .with_initial_b2b(u32::from(initial_b2b)),
-        );
+    if result_mode.requires_score() {
+        let mut policy = ObjectivePolicy::unique()
+            .with_score_summary()
+            .with_score_profile(score_profile)
+            .with_initial_b2b(u32::from(initial_b2b));
+        if let Some(profile) = spin_profile {
+            policy = policy.with_spin_profile(profile);
+        }
+        request = request.with_objective(policy);
     } else if matches!(
         result_mode,
         BuildProbabilityResultMode::CompleteReplayPaths | BuildProbabilityResultMode::FailedQueues
@@ -4331,6 +4275,7 @@ fn parse_build_probability_command(
     Ok(request)
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_verify_command(tokens: &[String]) -> Result<WebCommandRequest, WebCommandError> {
     match tokens {
         [] => Ok(WebCommandRequest::verify(None)),
@@ -4689,12 +4634,14 @@ fn invalid_web(message: impl Into<String>) -> WebCommandError {
     WebCommandError::new(WebCommandErrorCode::InvalidValue, message)
 }
 
+#[cfg(any(feature = "native-tools", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PcAllSpinCommandKind {
     ExactQueue,
     PatternChance,
 }
 
+#[cfg(any(feature = "native-tools", test))]
 impl PcAllSpinCommandKind {
     const fn name(self) -> &'static str {
         match self {
@@ -4713,6 +4660,7 @@ impl PcAllSpinCommandKind {
     }
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_pc_allspin_command(
     tokens: &[String],
     worker_hardware_limit: usize,
@@ -4969,6 +4917,7 @@ fn parse_pc_allspin_command(
     })
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn parse_canonical_pc_allspin_profile(value: &str) -> Option<SpinProfileSelection> {
     match value {
         "t-spins" => Some(SpinProfileSelection::TSpins),
@@ -4981,6 +4930,7 @@ fn parse_canonical_pc_allspin_profile(value: &str) -> Option<SpinProfileSelectio
     }
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn next_unique_pc_allspin_value<'a>(
     tokens: &'a [String],
     cursor: &mut usize,
@@ -4992,6 +4942,7 @@ fn next_unique_pc_allspin_value<'a>(
     next_value(tokens, cursor, option)
 }
 
+#[cfg(any(feature = "native-tools", test))]
 fn record_pc_allspin_option(
     seen: &mut Vec<&'static str>,
     canonical: &'static str,
@@ -5020,11 +4971,12 @@ fn pc_hold_has_value(tokens: &[String], cursor: usize) -> bool {
 #[derive(Clone, Copy)]
 enum PcMode {
     Generic,
-    FailedQueue,
+    FailedQueue(Option<PcFailedQueueIngressOrigin>),
     All,
     Minimals,
     Score(PcScoreIngressOrigin),
     ScoreMinimals,
+    #[cfg(any(feature = "native-tools", test))]
     AllSpin(u8),
 }
 
@@ -5033,11 +4985,11 @@ fn parse_pc_command(
     worker_hardware_limit: usize,
     mode: PcMode,
 ) -> Result<WebCommandRequest, WebCommandError> {
-    let failed_queue_requested = matches!(mode, PcMode::FailedQueue);
-    let mut lines = if let PcMode::AllSpin(height) = mode {
-        height
-    } else {
-        4
+    let failed_queue_requested = matches!(mode, PcMode::FailedQueue(_));
+    let mut lines = match mode {
+        #[cfg(any(feature = "native-tools", test))]
+        PcMode::AllSpin(height) => height,
+        _ => 4,
     };
     let mut backend = RequestedSearchBackend::Cpu;
     let mut gpu_device = GpuDeviceSelection::Auto;
@@ -5053,13 +5005,12 @@ fn parse_pc_command(
     let mut source_piece_count: Option<usize> = None;
     let mut count_policy = PcCountPolicy::CountUnique;
     let mut objective: Option<ObjectivePolicy> = None;
-    let mut tiling_only_flag = false;
+
     let mut score_requested = false;
     let mut score_profile = None;
     let mut spin_profile = None;
     let mut preserve_back_to_back = false;
     let mut rule = srs_plus();
-    let mut rule_requested = false;
     let mut initial_b2b: Option<u32> = None;
     let mut retained_trace_limit = 1usize;
     let mut max_patterns: Option<usize> = None;
@@ -5076,8 +5027,6 @@ fn parse_pc_command(
     let mut precompute_build_dependencies = false;
     let mut exact_legal_board_enabled = true;
     let mut conditioned_reachability_enabled = true;
-    let mut exact_legal_board_option_requested = false;
-    let mut conditioned_reachability_option_requested = false;
     let mut exact_accelerator_selections = ExactAcceleratorSelections::default();
     let mut solution_probabilities = false;
     let mut queue_observation_policy = QueueObservationPolicy::default();
@@ -5167,17 +5116,11 @@ fn parse_pc_command(
             }
             "--objective" => {
                 let value = next_value(tokens, &mut cursor, "--objective")?;
-                objective = Some(parse_objective(value)?);
+                if objective.replace(parse_objective(value)?).is_some() {
+                    return Err(invalid_web("duplicate --objective"));
+                }
             }
-            "--tiling-only" => {
-                tiling_only_flag = true;
-                cursor += 1;
-            }
-            "--score" => {
-                score_requested = true;
-                cursor += 1;
-            }
-            "--score-profile" => {
+            "--score-profile" if matches!(mode, PcMode::Score(_) | PcMode::ScoreMinimals) => {
                 let value = next_value(tokens, &mut cursor, "--score-profile")?;
                 score_profile = Some(ScoreProfileSelection::parse(value).ok_or_else(|| {
                     WebCommandError::new(
@@ -5202,7 +5145,6 @@ fn parse_pc_command(
             }
             "--rule" => {
                 rule = parse_rule_profile(next_value(tokens, &mut cursor, "--rule")?)?;
-                rule_requested = true;
             }
             "--initial-b2b" => {
                 let value = next_value(tokens, &mut cursor, "--initial-b2b")?;
@@ -5267,24 +5209,20 @@ fn parse_pc_command(
             }
             "--legal-board" => {
                 exact_legal_board_enabled = exact_accelerator_selections.legal_board(true)?;
-                exact_legal_board_option_requested = true;
                 cursor += 1;
             }
             "--no-legal-board" => {
                 exact_legal_board_enabled = exact_accelerator_selections.legal_board(false)?;
-                exact_legal_board_option_requested = true;
                 cursor += 1;
             }
             "--conditioned-reachability" => {
                 conditioned_reachability_enabled =
                     exact_accelerator_selections.conditioned_reachability(true)?;
-                conditioned_reachability_option_requested = true;
                 cursor += 1;
             }
             "--no-conditioned-reachability" => {
                 conditioned_reachability_enabled =
                     exact_accelerator_selections.conditioned_reachability(false)?;
-                conditioned_reachability_option_requested = true;
                 cursor += 1;
             }
             "--build-dependency-dag" => {
@@ -5386,6 +5324,7 @@ fn parse_pc_command(
     match mode {
         PcMode::All => objective = Some(ObjectivePolicy::all()),
         PcMode::Minimals => objective = Some(ObjectivePolicy::minimum_cover()),
+        #[cfg(any(feature = "native-tools", test))]
         PcMode::AllSpin(_) => preserve_back_to_back = true,
         PcMode::Score(_) | PcMode::ScoreMinimals => {
             // The score preflight rejects user overrides of these settings.
@@ -5395,36 +5334,33 @@ fn parse_pc_command(
             score_requested = true;
             if let PcMode::Score(origin) = mode {
                 objective = Some(ObjectivePolicy::all());
-                if matches!(
-                    origin,
-                    PcScoreIngressOrigin::CompatibilityScore
-                        | PcScoreIngressOrigin::CanonicalPcScoreFinder
-                ) {
-                    score_profile = Some(ScoreProfileSelection::JstrisUltra);
-                }
                 if origin.is_score_finder() {
+                    score_profile = Some(ScoreProfileSelection::JstrisUltra);
                     spin_profile = Some(SpinProfileSelection::TSpins);
                 }
             } else {
                 objective = Some(ObjectivePolicy::minimum_cover());
             }
         }
-        PcMode::Generic | PcMode::FailedQueue => {}
+        PcMode::Generic | PcMode::FailedQueue(_) => {}
     }
 
-    if tiling_only_flag
-        && objective.is_some_and(|policy| {
-            policy.kind() != clearra_core_domain::objective::objective_kind::ObjectiveKind::Tiling
-        })
-    {
-        return Err(WebCommandError::new(
-            WebCommandErrorCode::InvalidValue,
-            "--tiling-only conflicts with a non-tiling --objective",
-        ));
-    }
     if failed_queue_requested {
+        // Typed complements require a complete union of per-candidate rows.
+        // Neither engine can return those rows for visible-7. The extended
+        // producer (height > 6) does support B2B-filtered rows.
+        let exact_complement = matches!(mode, PcMode::FailedQueue(Some(_)));
         let incompatible = [
-            (tiling_only_flag, "--tiling-only"),
+            (
+                exact_complement
+                    && visible_height.unwrap_or(u16::from(lines)) <= 6
+                    && preserve_back_to_back,
+                "--preserve-b2b",
+            ),
+            (
+                exact_complement && queue_observation_policy.requires_observation_policy(),
+                "--queue-knowledge visible-7",
+            ),
             (objective.is_some(), "--objective"),
             (score_requested, "--score"),
             (score_profile.is_some(), "--score-profile"),
@@ -5450,13 +5386,13 @@ fn parse_pc_command(
     {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
-            "--spin-profile requires --score or --preserve-b2b",
+            "--spin-profile requires a PC score mode or --preserve-b2b",
         ));
     }
     if !failed_queue_requested && initial_b2b.is_some() && !score_requested {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
-            "--initial-b2b requires --score",
+            "--initial-b2b requires a PC score mode",
         ));
     }
     let mut objective = if failed_queue_requested {
@@ -5467,43 +5403,7 @@ fn parse_pc_command(
             PcCountPolicy::FirstSolution | PcCountPolicy::CountUnique => ObjectivePolicy::unique(),
         })
     };
-    if tiling_only_flag {
-        objective = ObjectivePolicy::tiling();
-    }
-    let tiling_only =
-        objective.kind() == clearra_core_domain::objective::objective_kind::ObjectiveKind::Tiling;
-    if tiling_only {
-        let incompatible = [
-            (rule_requested, "--rule"),
-            (score_requested, "--score"),
-            (score_profile.is_some(), "--score-profile"),
-            (spin_profile.is_some(), "--spin-profile"),
-            (preserve_back_to_back, "--preserve-b2b"),
-            (initial_b2b.is_some(), "--initial-b2b"),
-            (tablebase_requested, "--tablebase"),
-            (precompute_build_dependencies, "--build-dependency-dag"),
-            (
-                exact_legal_board_option_requested && exact_legal_board_enabled,
-                "--legal-board",
-            ),
-            (
-                conditioned_reachability_option_requested && conditioned_reachability_enabled,
-                "--conditioned-reachability",
-            ),
-            (solution_probabilities, "--solution-probabilities"),
-            (
-                queue_observation_policy.requires_observation_policy(),
-                "--queue-knowledge visible-7",
-            ),
-        ];
-        if let Some((_, option)) = incompatible.into_iter().find(|(enabled, _)| *enabled) {
-            return Err(WebCommandError::new(
-                WebCommandErrorCode::InvalidValue,
-                format!("{option} is not available with tiling-only search"),
-            ));
-        }
-        count_policy = PcCountPolicy::CountUnique;
-    }
+
     if !hold_enabled && hold_piece.is_some_and(|piece| piece.is_some()) {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
@@ -5618,8 +5518,11 @@ fn parse_pc_command(
     for file in virtual_files {
         request = request.with_virtual_file(file);
     }
-    if failed_queue_requested {
+    if let PcMode::FailedQueue(origin) = mode {
         request = request.with_failed_queue_mode(failed_pattern_limit);
+        if let Some(origin) = origin {
+            request = request.with_pc_failed_queue_product_capability(origin);
+        }
     }
     Ok(request)
 }
@@ -5679,8 +5582,7 @@ fn parse_objective(value: &str) -> Result<ObjectivePolicy, WebCommandError> {
     match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
         "all" => Ok(ObjectivePolicy::all()),
         "unique" => Ok(ObjectivePolicy::unique()),
-        "minimum-cover" | "min-cover" => Ok(ObjectivePolicy::minimum_cover()),
-        "tiling" => Ok(ObjectivePolicy::tiling()),
+
         _ => Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
             format!("invalid --objective value '{value}'"),

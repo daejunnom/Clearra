@@ -198,12 +198,11 @@ try {
 }
 ```
 
-The Docker build compiles `clearra-cli` in release mode with the current feature
-contract and executes tiny `finesse search` and `finesse score` JSON probes. The
-service repeats those probes before opening its listen port. Its final stage
-contains the CLI, job-service and command-policy sources, production Node
-dependencies, and built CTK3 package. Secrets are runtime bindings, never build
-arguments or image contents.
+Package the CLI with `--no-default-features --features gui-only`. The Docker
+build verifies its SHA-256 and probes PC scoring and the Build finesse search.
+The job service checks Build finesse before listening. The final image contains
+the CLI, job-service and command-policy sources, production Node dependencies,
+and built CTK3 package. Bind secrets only at runtime.
 
 The local `.tar.gz` itself is the Cloud Build source boundary. Do not submit a
 Windows-extracted directory, because that would discard the verified Unix mode
@@ -556,7 +555,7 @@ if ($LASTEXITCODE -ne 0) { throw "managed zero-traffic candidate smoke failed" }
 # Confirm Ready/startup/error logs, resource/spec parity, and an unchanged IAM
 # policy. This is an authenticated remote boundary, not a local `sudo`: the
 # approved wrapper connects to Oracle without printing credentials, atomically
-# activates the immutable candidate release/settings, waits for a real `/path`,
+# activates the immutable candidate release/settings, waits for a real `/pc path`,
 # and invokes the tracked candidate producer and one-shot consumer as root. The
 # producer independently observes the active symlink/tree digest, settings
 # digest and all five expected settings, current PID/cwd, READY record, and a
@@ -654,7 +653,7 @@ if ($activeRolledBack.Count -ne 1 -or $activeRolledBack[0].revisionName -ne $pri
 
 # Through the same authenticated remote boundary, restore the captured release
 # and settings with the tracked helper. The wrapper then waits for a real
-# bounded `/path`, runs the trusted rollback producer, and consumes its root-only
+# bounded `/pc path`, runs the trusted rollback producer, and consumes its root-only
 # proof. Failure leaves the Oracle service stopped instead of running mixed or
 # unverified state.
 & $oracleRemoteWrapper `
@@ -917,10 +916,10 @@ spec, adapter output, observation report, journal, and manifest.
 - Oracle uses the approved SSH read-only ops wrapper, not an invented public
   health endpoint. It returns active release/tree/settings SHA-256, pinned PID,
   boot ID, unchanged monotonic process-start value, READY state, the fixed
-  `VerifiedAfter` authority, the latest qualifying successful `/path`, and a
+  `VerifiedAfter` authority, the latest qualifying successful `/pc path`, and a
   strictly increasing read-only observation timestamp. The first sample accepts
-  the action-time-confirmed candidate `/path` as its baseline. Every later
-  sample requires a successful `/path` newer than the preceding remote
+  the action-time-confirmed candidate `/pc path` as its baseline. Every later
+  sample requires a successful `/pc path` newer than the preceding remote
   observation, and the observer fails that sample immediately if the operation
   or observation clock regresses.
 - Cloud reads both stable and tagged `/health` identities and independently
@@ -948,7 +947,7 @@ settings, URL, revision, nonce, and verified-after values. It never contains
 inputs only. The production authority requires `interval_seconds` to be exactly
 `1200`, and the report requires the same exact 1,200-second duration, exactly
 two samples, sample 0 at `started_at`, and sample 1 at `ended_at`. After the
-start sample succeeds, perform one freshly confirmed real `/path` during the
+start sample succeeds, perform one freshly confirmed real `/pc path` during the
 window; the end sample must observe that operation. The tracked materializer
 verifies every local regular non-link file and emits the only accepted
 hash-bound spec:

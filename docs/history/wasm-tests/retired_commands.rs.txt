@@ -1,0 +1,470 @@
+#[test]
+fn browser_worker_pc_save_products_keep_distinct_full_typed_families() {
+    for (subcommand, payload_kind, result_kind) in [
+        ("saves", "pc-save-groups", "pc-save-groups.v2"),
+        ("best-save", "pc-best-save", "pc-best-save.v2"),
+    ] {
+        let mut runtime = WasmWorkerJobRuntime::default();
+        let command = format!(
+            "clearra pc {subcommand} --lines 2 --board-mask 0xf3fcf \
+             --height 2 --pieces 1 --patterns P7 --no-hold --backend cpu"
+        );
+        let job_id = runtime.start_job(&command).expect("browser PC save job");
+        let mut terminal = false;
+        for _ in 0..256 {
+            terminal = runtime
+                .advance_job(job_id, 4096)
+                .expect("advance browser PC save job")
+                .is_terminal();
+            if terminal {
+                break;
+            }
+        }
+        assert!(terminal, "tiny browser PC save command must finish");
+
+        let json = runtime
+            .drain_events_json(job_id)
+            .expect("browser PC save event JSON");
+        let events: Value = serde_json::from_str(&json).expect("valid browser PC save events");
+        let final_event = events
+            .as_array()
+            .and_then(|events| {
+                events
+                    .iter()
+                    .find(|event| event["event"] == "final_response")
+            })
+            .expect("final browser PC save response");
+        let response = &final_event["response"];
+        assert_eq!(response["status"], "success", "{command}: {json}");
+        assert_eq!(response["result"]["kind"], result_kind);
+        assert_eq!(
+            response["product_result_payload"]["content"]["payload_kind"],
+            payload_kind
+        );
+        let payload = &response["product_result_payload"]["content"]["payload"];
+        assert_eq!(payload["metadata"]["completeness"]["complete"], true);
+        assert!(payload["metadata"]["pc_probability"].is_string());
+
+        if subcommand == "saves" {
+            let groups = payload["groups"].as_array().expect("full save groups");
+            assert_eq!(payload["group_count"], groups.len().to_string());
+            assert_eq!(groups.len(), 1);
+            assert!(groups[0]["canonical_candidate_id"].is_string());
+            assert!(groups[0]["unconditional_probability"].is_string());
+            assert!(groups[0]["conditional_probability_given_pc"].is_string());
+        } else {
+            let winners = payload["winners"]
+                .as_array()
+                .expect("ordinary full best-save winner list");
+            assert_eq!(payload["winner_count"], winners.len().to_string());
+            assert_eq!(winners.len(), 1);
+            assert_eq!(payload["schema_id"], "clearra-save-v1");
+            assert_eq!(payload["probability_basis"], "whole-universe-unconditional");
+            assert_eq!(
+                payload["canonical_selection"],
+                "smallest-canonical-candidate-id"
+            );
+            assert_eq!(payload["canonical_winner"], winners[0]);
+            let canonical_candidate_id = payload["canonical_winner"]["group"]
+                ["canonical_candidate_id"]
+                .as_str()
+                .expect("canonical best-save candidate ID")
+                .parse::<u64>()
+                .expect("numeric canonical best-save candidate ID");
+            assert!(winners
+                .iter()
+                .all(|winner| winner["group"]["canonical_candidate_id"]
+                    .as_str()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|candidate_id| candidate_id >= canonical_candidate_id)));
+            assert!(winners[0]["group"]["canonical_candidate_id"].is_string());
+            assert!(!json.contains("portfolio"));
+            assert!(!json.contains("tie_cursor"));
+            assert!(!json.contains("tie_metadata"));
+        }
+    }
+}
+
+#[test]
+fn finesse_fixed_queue_score_reaches_the_typed_wasm_report_contract() {
+    const COMMAND: &str = "clearra finesse score --initial-mask 0 --height 4 \
+         --placements O:spawn:4:0 --queue O --no-hold --pattern-knowledge both \
+         --rule srs-plus --workers 2";
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    let result = runtime
+        .run_command_text(COMMAND)
+        .expect("fixed-queue finesse score");
+    let report = result.search_report().expect("finesse score report");
+    let finesse = report
+        .finesse_report
+        .as_ref()
+        .expect("typed finesse score report");
+    let witness = finesse
+        .representative_witness
+        .as_ref()
+        .expect("fixed score witness");
+
+    assert_eq!(report.workers_used, 1, "score remains globally serial");
+    assert!(!report.cpu_parallel_execution);
+    assert_eq!(finesse.mode, "score");
+    assert_eq!(finesse.exact_total_inputs.as_deref(), Some("1"));
+    assert_eq!(witness.total_inputs, 1);
+    assert_eq!(witness.input_sequence, ["hard-drop"]);
+    assert_eq!(witness.placements.len(), 1);
+
+    let request = runtime
+        .compile_command_text(COMMAND)
+        .expect("finesse score AppRequest");
+    let app_response = AppContext::new(
+        AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
+    )
+    .run(request);
+    let core_result = app_response
+        .render_model()
+        .and_then(|model| model.core_result())
+        .expect("score core result");
+    assert_eq!(core_result.field("backend_selected"), None);
+    assert_eq!(core_result.field("workers_used"), None);
+    let json = serialize_search_report_from_app_response(&app_response)
+        .expect("serialized finesse score report");
+    let value: Value = serde_json::from_str(&json).expect("valid score report JSON");
+    assert_eq!(value["workers_used"], 1);
+    assert_eq!(value["finesse_report"]["mode"], "score");
+    assert_eq!(value["finesse_report"]["exact_total_inputs"], "1");
+    assert_eq!(
+        value["finesse_report"]["representative_witness"]["input_sequence"],
+        serde_json::json!(["hard-drop"])
+    );
+}
+
+#[test]
+fn browser_worker_final_event_keeps_the_fixed_score_typed_report() {
+    let mut runtime = WasmWorkerJobRuntime::default();
+    let job_id = runtime
+        .start_job(
+            "clearra finesse score --initial-mask 0 --height 4 \
+             --placements O:spawn:4:0 --queue O --no-hold \
+             --pattern-knowledge both --rule srs-plus --workers 2",
+        )
+        .expect("browser score job");
+    while !runtime
+        .advance_job(job_id, 4096)
+        .expect("advance browser score job")
+        .is_terminal()
+    {}
+    let json = runtime
+        .drain_events_json(job_id)
+        .expect("browser event JSON");
+    let events: Value = serde_json::from_str(&json).expect("valid browser events");
+    let final_event = events
+        .as_array()
+        .and_then(|events| {
+            events
+                .iter()
+                .find(|event| event["event"] == "final_response")
+        })
+        .expect("final browser response");
+
+    assert_eq!(final_event["response"]["status"], "success");
+    assert_eq!(
+        final_event["response"]["resource_report"]["execution_availability"]["state"],
+        "available"
+    );
+    assert_eq!(
+        final_event["response"]["resource_report"]["result_completeness"],
+        "complete"
+    );
+    assert_eq!(
+        final_event["response"]["result"],
+        serde_json::json!({"kind": "build-probability"})
+    );
+    assert_eq!(final_event["search_report"]["workers_used"], 1);
+    assert_eq!(
+        final_event["search_report"]["finesse_report"]["mode"],
+        "score"
+    );
+    assert_eq!(
+        final_event["search_report"]["finesse_report"]["exact_total_inputs"],
+        "1"
+    );
+    assert_eq!(
+        final_event["search_report"]["finesse_report"]["representative_witness"]["total_inputs"],
+        1
+    );
+}
+
+#[cfg(feature = "stage-profiling")]
+#[test]
+fn fixed_queue_finesse_score_records_all_seven_profile_stages_serially() {
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    let profile = ExecutorSearchProfileSession::start().expect("profile session");
+    let result = runtime
+        .run_command_text(
+            "clearra finesse score --initial-mask 0 --height 4 \
+             --placements O:spawn:4:0 --queue O --no-hold --workers 2 \
+             --pattern-knowledge both",
+        )
+        .expect("serial fixed-queue finesse score");
+    let stages = profile.finish();
+    assert_eq!(result.app_response().status(), AppStatus::Success);
+    for required in [
+        "finesse.geometry",
+        "finesse.target_grouping",
+        "finesse.movement_bfs",
+        "finesse.annotation_prune",
+        "finesse.product_dp",
+        "finesse.aggregation",
+        "finesse.witness",
+    ] {
+        let stage = stages
+            .iter()
+            .find(|stage| stage.name == required)
+            .unwrap_or_else(|| panic!("missing score profile stage {required}"));
+        assert!(
+            stage.invocation_count > 0,
+            "score profile stage {required} was not invoked"
+        );
+    }
+}
+
+#[test]
+fn typed_pc_chance_distributed_completion_preserves_probability_evidence() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    const COMMAND: &str = "clearra pc chance --lines 4 --board-mask 0xfc3f --height 4 \
+        --pieces 7 --patterns IOOOOOO;OOOOOOO --no-hold --backend cpu";
+
+    let serial = runtime
+        .run_command_text(&format!("{COMMAND} --workers 1"))
+        .expect("serial typed pc chance result");
+    let distributed = run_distributed_cpu(&runtime, &format!("{COMMAND} --workers 2"));
+    assert_eq!(
+        distributed.app_response().status(),
+        AppStatus::Success,
+        "{:?}",
+        distributed.app_response()
+    );
+    let serial_report = serial.search_report().expect("serial chance report");
+    let distributed_report = distributed
+        .search_report()
+        .expect("distributed chance report");
+
+    assert_build_probability_semantics_match(serial_report, distributed_report);
+
+    assert_eq!(
+        distributed
+            .app_response()
+            .result()
+            .map(clearra_host_contract::AppResult::kind),
+        Some("pc-probability.v2")
+    );
+    assert_eq!(distributed_report.workers_used, 2);
+    assert!(distributed_report.cpu_parallel_execution);
+    assert_eq!(
+        distributed_report.coverage_probability,
+        serial_report.coverage_probability
+    );
+    assert_eq!(
+        distributed_report.covered_pattern_count,
+        serial_report.covered_pattern_count
+    );
+    assert_eq!(
+        distributed_report.total_possible_pattern_count,
+        serial_report.total_possible_pattern_count
+    );
+    assert!(distributed_report.probability_complete);
+}
+
+#[test]
+fn typed_pc_chance_b2b_options_preserve_filtered_probability_through_workers() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    for rule in ["srs", "srs-plus", "srs-x", "jstris-180", "no-kick"] {
+        for profile in [
+            "t-spins",
+            "t-spins-plus",
+            "all-spin",
+            "all-spin-plus",
+            "all-mini",
+            "all-mini-plus",
+        ] {
+            for hold in ["--no-hold", "--hold empty"] {
+                // Only two locks and two queues. The I family breaks B2B on
+                // its first single; the O family finishes with a PC.
+                let command = format!(
+                    "clearra pc chance --lines 2 --board-mask 0xfc3f0 --height 2 \
+                     --pieces 2 --patterns II;OO --source-pieces 2 {hold} --rule {rule} \
+                     --queue-knowledge oracle --preserve-b2b --spin-profile {profile} --backend cpu"
+                );
+                let serial = runtime
+                    .run_command_text(&format!("{command} --workers 1"))
+                    .expect("serial typed Chance B2B execution");
+                let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
+                for result in [&serial, &distributed] {
+                    assert_eq!(
+                        result.app_response().status(),
+                        AppStatus::Success,
+                        "{command}: {:?}",
+                        result.app_response()
+                    );
+                    assert_eq!(
+                        result
+                            .app_response()
+                            .result()
+                            .map(clearra_host_contract::AppResult::kind),
+                        Some("pc-probability.v2")
+                    );
+                    let report = result
+                        .search_report()
+                        .expect("validated typed Chance report");
+                    assert_eq!(report.covered_pattern_count, 1, "{command}");
+                    assert_eq!(report.coverage_probability, "0.5", "{command}");
+                    for (name, expected) in [
+                        ("execution_constraint_materialized", "true"),
+                        ("execution_constraint_spin_profile", profile),
+                        (
+                            "b2b_preservation_evaluation_basis",
+                            "filtered-pc-chance-order-language",
+                        ),
+                    ] {
+                        assert!(
+                            report
+                                .summary_fields
+                                .iter()
+                                .any(|(key, value)| key == name && value == expected),
+                            "{command}: missing {name}={expected}"
+                        );
+                    }
+                    assert!(
+                        report.probability_complete && report.count_complete,
+                        "{command}"
+                    );
+                }
+                assert_build_probability_semantics_match(
+                    serial.search_report().unwrap(),
+                    distributed.search_report().unwrap(),
+                );
+                assert_eq!(distributed.search_report().unwrap().workers_used, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_pc_chance_full_height_b2b_uses_the_same_filtered_authority() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    // Eight rows with two forced vertical I slots. There are only two locks;
+    // each can clear four rows, so this is a bounded positive B2B PC fixture.
+    for profile in [
+        "t-spins",
+        "t-spins-plus",
+        "all-spin",
+        "all-spin-plus",
+        "all-mini",
+        "all-mini-plus",
+    ] {
+        let command = format!(
+            "clearra pc chance --lines 8 --board-mask 0xff7fdff7fdffbfeffbfe --height 8 \
+             --pieces 2 --queue II --source-pieces 2 --no-hold --rule srs-plus \
+             --preserve-b2b --spin-profile {profile} --backend cpu"
+        );
+        let serial = runtime
+            .run_command_text(&format!("{command} --workers 1"))
+            .expect("serial full-height typed Chance");
+        let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
+        for result in [&serial, &distributed] {
+            assert_eq!(
+                result.app_response().status(),
+                AppStatus::Success,
+                "{command}: {:?}",
+                result.app_response()
+            );
+            let report = result.search_report().expect("full-height Chance report");
+            assert_eq!(report.covered_pattern_count, 1, "{command}");
+            assert_eq!(report.coverage_probability, "1", "{command}");
+            for (name, expected) in [
+                ("board_storage", "board256-canonical"),
+                ("execution_constraint_materialized", "true"),
+                (
+                    "b2b_preservation_evaluation_basis",
+                    "filtered-pc-chance-order-language",
+                ),
+            ] {
+                assert!(
+                    report
+                        .summary_fields
+                        .iter()
+                        .any(|(key, value)| key == name && value == expected),
+                    "{command}: missing {name}={expected}"
+                );
+            }
+            assert!(
+                report.probability_complete && report.count_complete,
+                "{command}"
+            );
+        }
+        assert_build_probability_semantics_match(
+            serial.search_report().unwrap(),
+            distributed.search_report().unwrap(),
+        );
+    }
+}
+
+#[test]
+fn typed_pc_chance_full_height_b2b_zero_coverage_is_complete() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    // Two vertical I slots overlap one row. Either first lock clears a
+    // non-PC triple, so the T-spin-only B2B policy rejects the whole family.
+    let command = "clearra pc chance --lines 7 --board-mask 0x3fdff7fdff3feffbfe --height 7 \
+                   --pieces 2 --queue II --no-hold --rule srs-plus --preserve-b2b \
+                   --spin-profile t-spins --backend cpu";
+    let serial = runtime
+        .run_command_text(&format!("{command} --workers 1"))
+        .unwrap();
+    let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
+    for result in [&serial, &distributed] {
+        assert_eq!(
+            result.app_response().status(),
+            AppStatus::Success,
+            "{:?}",
+            result.app_response()
+        );
+        assert_eq!(
+            result
+                .app_response()
+                .result()
+                .map(clearra_host_contract::AppResult::kind),
+            Some("pc-probability.v2")
+        );
+        let report = result.search_report().unwrap();
+        assert_eq!(report.covered_pattern_count, 0);
+        assert_eq!(report.coverage_probability, "0");
+        assert!(report.count_complete && report.probability_complete);
+        assert!(report
+            .summary_fields
+            .iter()
+            .any(|(name, value)| name == "execution_constraint_materialized" && value == "true"));
+    }
+}
+
+#[test]
+fn finesse_score_remains_serial_when_multiple_workers_are_requested() {
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    let preparation = WasmDistributedCoordinator::prepare(
+        &runtime,
+        "clearra finesse score --initial-mask 0 --height 4 \
+         --placements I:spawn:3:0 --queue I --no-hold --workers 2",
+    )
+    .expect("finesse score preparation");
+
+    assert!(matches!(preparation, WasmDistributedPreparation::Serial));
+}

@@ -109,7 +109,7 @@ test("published CLI tiny fixtures match the exact Discord runner at eight declar
   assert.match(expectedDigest ?? "", /^[0-9a-f]{64}$/u);
   assert.equal(createHash("sha256").update(await readFile(executable)).digest("hex"), expectedDigest);
   const config = configuration(executable);
-  for (const mode of ["path", "chance", "tiling"]) {
+  for (const mode of ["path", "solutions", "tiling"]) {
     const input = buildSlashCommandArgumentPlan(publicPc.subcommands[mode], [
       { name: "field", value: "grid:____XXXXXX" }, { name: "next", value: "I" },
       { name: "lines", value: 1 }, { name: "hold", value: "disabled" },
@@ -120,6 +120,7 @@ test("published CLI tiny fixtures match the exact Discord runner at eight declar
       spawn(file, argv, options) {
         spawnedArguments = [...argv];
         assert.equal(options.env.CLEARRA_EXPECTED_VCPUS, "8");
+        assert.equal(options.env.CLEARRA_SKIP_CANDIDATE_DIGEST, "1");
         return spawn(file, argv, options);
       },
     });
@@ -129,7 +130,7 @@ test("published CLI tiny fixtures match the exact Discord runner at eight declar
     assert.deepEqual(spawnedArguments, prepareClearraArguments(input, workerPolicy));
     const direct = await promisify(execFile)(executable, spawnedArguments, {
       encoding: "utf8", timeout: 10000, maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, CLEARRA_EXPECTED_VCPUS: "8" },
+      env: { ...process.env, CLEARRA_EXPECTED_VCPUS: "8", CLEARRA_SKIP_CANDIDATE_DIGEST: "1" },
     });
     const expected = assertDiscordCanonicalOnlyResult({ exitCode: 0, signal: null,
       stdout: direct.stdout, stderr: direct.stderr });

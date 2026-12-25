@@ -40,8 +40,9 @@ fn cli_gui_wasm_share_app_request_schema() {
 
 #[test]
 fn wasm_worker_event_maps_to_host_contract_job_event() {
+    const COMMAND: &str = "clearra pc tiling --lines 1 --board-mask 0x3f0 --height 1 --pieces 1 --queue I --no-hold --backend cpu --workers 1";
     let mut runtime = WasmWorkerJobRuntime::default();
-    let job_id = runtime.start_job("clearra verify kicks").expect("job");
+    let job_id = runtime.start_job(COMMAND).expect("job");
     while !runtime
         .advance_job(job_id, 64)
         .expect("job runs")
@@ -62,12 +63,12 @@ fn wasm_worker_event_maps_to_host_contract_job_event() {
         WasmWorkerJobEvent::FinalResponse {
             response,
             ..
-        } if response.command() == Some(AppCommandKind::VerifyKicks)
+        } if response.command() == Some(AppCommandKind::Pc)
             && response.status() == AppStatus::Success
-            && response.result().is_some_and(|result| result.kind() == "verify-kicks")
+            && response.result().is_some_and(|result| result.kind() == "pc-tiling-family.v1")
     )));
 
-    let cancelled_job = runtime.start_job("clearra verify kicks").expect("job");
+    let cancelled_job = runtime.start_job(COMMAND).expect("job");
     assert_eq!(
         runtime
             .advance_job(cancelled_job, 64)

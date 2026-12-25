@@ -8,6 +8,8 @@
   import {
     BUILD_SOURCE_PIECES_MAX,
     BUILD_SOURCE_PIECES_MIN,
+    isBuildScoreMode,
+    normalizeBuildProbabilityRequest,
     updateBuildProbabilityDraft,
     type BuildProbabilityRequest,
     type BuildProbabilityValidationCode
@@ -26,6 +28,11 @@
 
   const dispatch = createEventDispatcher<{ change: BuildProbabilityRequest }>();
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
+
+  $: active = normalizeBuildProbabilityRequest(request);
+  $: scoring = isBuildScoreMode(request.resultMode);
+  $: allBuilds = request.resultMode === 'all-solutions' && active.aggregation !== 'tiling';
+  $: spinAvailable = scoring || active.aggregation === 'spin' || active.preserveB2B;
 
   function patch(change: Partial<BuildProbabilityRequest>) {
     dispatch('change', updateBuildProbabilityDraft(request, change));
@@ -78,6 +85,7 @@
       <label class="workspace-field">
         <span>{label('scoreMode')}</span>
         <select
+          data-build-control="result-mode"
           value={request.resultMode}
           on:change={(event) => setResultMode((event.currentTarget as HTMLSelectElement).value as BuildProbabilityRequest['resultMode'])}
         >
@@ -93,7 +101,8 @@
       <label class="workspace-field">
         <span>{label('buildEngineAggregation')}</span>
         <select
-          value={request.resultMode === 'all-solutions' ? request.aggregation : 'buildability'}
+          data-build-control="aggregation"
+          value={active.aggregation}
           disabled={request.resultMode !== 'all-solutions'}
           on:change={(event) => setAggregation((event.currentTarget as HTMLSelectElement).value as BuildProbabilityRequest['aggregation'])}
         >
@@ -105,11 +114,11 @@
           <small class="workspace-field-help">{label('buildResultModeCompatibility')}</small>
         {/if}
       </label>
-      <RuleProfileSelect value={request.rule} {language} disabled={request.resultMode === 'all-solutions' && request.aggregation === 'tiling'}
+      <RuleProfileSelect value={active.rule} {language} disabled={active.aggregation === 'tiling'}
         on:change={(event) => patch({ rule: event.detail })} />
-      <SpinProfileSelect value={request.spinProfile} {language} disabled={request.resultMode !== 'all-solutions' || request.aggregation === 'tiling' || (request.aggregation === 'buildability' && !request.preserveB2B)}
+      <SpinProfileSelect value={active.spinProfile} {language} disabled={!spinAvailable}
         on:change={(event) => patch({ spinProfile: event.detail })} />
-      {#if ['field-average-score', 'fixed-queue-maximum-score', 'highest-score-minimum-set'].includes(request.resultMode)}
+      {#if scoring}
         <label class="workspace-field">
           <span>{label('scoreProfile')}</span>
           <select
@@ -149,8 +158,8 @@
       <label class="workspace-field">
         <span>{label('finesseCalculation')}</span>
         <select
-          value={request.finesse}
-          disabled={request.resultMode !== 'all-solutions' || request.aggregation === 'tiling'}
+          value={active.finesse}
+          disabled={!allBuilds}
           on:change={(event) => patch({ finesse: (event.currentTarget as HTMLSelectElement).value as BuildProbabilityRequest['finesse'] })}
         >
           <option value="off">{label('finesseOff')}</option>
@@ -160,8 +169,8 @@
       <label class="workspace-field">
         <span>{label('finessePatternKnowledge')}</span>
         <select
-          value={request.patternKnowledge}
-          disabled={request.resultMode !== 'all-solutions' || request.aggregation === 'tiling' || request.finesse === 'off'}
+          value={active.patternKnowledge}
+          disabled={active.finesse === 'off'}
           on:change={(event) => patch({ patternKnowledge: (event.currentTarget as HTMLSelectElement).value as BuildProbabilityRequest['patternKnowledge'] })}
         >
           <option value="both">{label('finessePatternBoth')}</option>
@@ -175,8 +184,8 @@
         <label class="workspace-switch-label">
         <input
           type="checkbox"
-          checked={request.preserveB2B}
-          disabled={request.resultMode !== 'all-solutions' || request.aggregation === 'tiling'}
+          checked={active.preserveB2B}
+          disabled={!allBuilds}
           on:change={(event) => patch({ preserveB2B: (event.currentTarget as HTMLInputElement).checked })}
         />
         <span class="workspace-switch" aria-hidden="true"></span>

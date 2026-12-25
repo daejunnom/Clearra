@@ -1,8 +1,9 @@
+#[cfg(feature = "native-tools")]
+use clearra_app::PcChanceIngressOrigin;
 use clearra_app::{
     encode_ctk3_compact, AppCommand, BuildV2AppRequest, Ctk3Color, Ctk3Document, Ctk3Page,
-    Ctk3Piece, PcChanceIngressOrigin, PcFailedQueueIngressOrigin, PcMinimalsIngressOrigin,
-    PcResultProjection, PcScoreIngressOrigin, PcScoreMinimalsIngressOrigin,
-    ProductCapabilityContract,
+    Ctk3Piece, PcFailedQueueIngressOrigin, PcMinimalsIngressOrigin, PcResultProjection,
+    PcScoreIngressOrigin, PcScoreMinimalsIngressOrigin, ProductCapabilityContract,
 };
 use clearra_core_domain::objective::objective_kind::ObjectiveKind;
 use clearra_objectives::policy::{
@@ -445,19 +446,11 @@ fn cli_pc_minimals_rejects_semantic_overrides_and_keeps_public_aliases_generic()
         "clearra sfinder minimals --field-mask-v1 000000000000003f ",
         "--queue I --lines 1"
     );
-    let invocation = crate::args::CliParser::parse(source.split_whitespace())
-        .expect("legacy sfinder minimals parser route");
-    let assembly = CliAppRequestAssembler::assemble(invocation.into_command(), RenderFormat::Json)
-        .expect("generic legacy minimals AppRequest");
-    let request = assembly.request();
-    assert_eq!(request.product_capability_contract(), None);
-    let AppCommand::Scenario(command) = request.command() else {
-        panic!("legacy minimals must remain a generic Scenario AppCommand");
-    };
-    assert_eq!(command.result_projection(), PcResultProjection::Standard);
+    assert!(crate::args::CliParser::parse(source.split_whitespace()).is_err());
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn cli_pc_chance_product_assembles_the_closed_v2_request() {
     let assembly = CliAppRequestAssembler::assemble(
         ParsedCliCommand::Product(vec![
@@ -487,6 +480,7 @@ fn cli_pc_chance_product_assembles_the_closed_v2_request() {
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn cli_pc_chance_product_rejects_an_unaccounted_memory_override() {
     let result = CliAppRequestAssembler::assemble(
         ParsedCliCommand::Product(vec![
@@ -642,37 +636,18 @@ fn cli_pc_score_product_rejects_authority_memory_and_execution_limit_overrides()
 }
 
 #[test]
-fn cli_public_legacy_chance_and_score_products_assemble_without_typed_product_claims() {
-    for (source, expects_jstris_score) in [
-        ("clearra chance v115@vhAAgH P7P3 4", false),
-        ("clearra sfinder chance v115@vhAAgH P7P3 4", false),
-        ("clearra sfinder percent v115@vhAAgH P7P3 4", false),
-        ("clearra score v115@vhAAgH P7P3 4", true),
-        ("clearra sfinder score v115@vhAAgH P7P3 4", true),
+fn compatibility_routes_cannot_be_assembled_as_products() {
+    for source in [
+        "clearra chance v115@vhAAgH P7P3 4",
+        "clearra score v115@vhAAgH P7P3 4",
+        "clearra sfinder score v115@vhAAgH P7P3 4",
     ] {
         let tokens = source.split_whitespace().map(str::to_owned).collect();
-        let assembly =
-            CliAppRequestAssembler::assemble(ParsedCliCommand::Product(tokens), RenderFormat::Json)
-                .unwrap_or_else(|_| panic!("{source}: product assembly failed"));
-        let request = assembly.request();
-        assert_eq!(request.product_capability_contract(), None, "{source}");
-        let AppCommand::Scenario(command) = request.command() else {
-            panic!("expected scenario-backed PC command for {source}");
-        };
-        assert_eq!(
-            command.result_projection(),
-            PcResultProjection::Standard,
-            "{source}"
-        );
-        if expects_jstris_score {
-            assert_eq!(
-                command.query().objective().score().profile(),
-                ScoreProfileSelection::JstrisUltra,
-                "{source}"
-            );
-        } else {
-            assert!(!command.query().objective().score().requested(), "{source}");
-        }
+        assert!(CliAppRequestAssembler::assemble(
+            ParsedCliCommand::Product(tokens),
+            RenderFormat::Json
+        )
+        .is_err());
     }
 }
 
@@ -700,6 +675,7 @@ fn cli_top_level_percent_remains_an_untyped_generic_request() {
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn cli_pc_allspin_product_assembles_typed_existential_projection() {
     let assembly = CliAppRequestAssembler::assemble(
         ParsedCliCommand::Product(vec![
@@ -805,7 +781,7 @@ fn cli_product_profiles_are_request_local_and_fail_closed() {
 }
 
 #[test]
-fn direct_pc_spellings_compile_to_the_same_native_and_web_requests() {
+fn only_named_pc_modes_compile_on_native_and_web() {
     for (canonical, alias) in [
         ("pc score", "pc --score"),
         ("pc score --lines 2 --queue IIOOO --hold", "pc -q IIOOO --fixed -l 2 --score --hold"),
@@ -826,13 +802,33 @@ fn direct_pc_spellings_compile_to_the_same_native_and_web_requests() {
             CliAppRequestAssembler::assemble(command, RenderFormat::Json).unwrap().request()
         };
         let native = assemble(canonical);
-        assert_eq!(native, assemble(alias), "{alias}");
-        for source in [canonical, alias] {
+        assert!(CliParser::parse(std::iter::once("clearra").chain(alias.split_whitespace())).is_err(), "{alias}");
+        assert!(clearra_cli_command::CliCommandParser::parse(alias).is_err(),"{alias}");
+        { let source = canonical;
             let mut parsed = clearra_cli_command::CliCommandParser::parse(source).expect(source);
-            if crate::assemble::execution_policy_assembler::skip_candidate_digest() {
+            if crate::skip_candidate_digest() {
                 parsed = parsed.without_candidate_digest();
             }
             assert_eq!(parsed.to_app_request().unwrap(), native, "{source}");
         }
+    }
+}
+
+#[test]
+#[cfg(not(feature = "native-tools"))]
+fn disabled_product_tokens_cannot_bypass_the_cli_dispatcher() {
+    for command in [
+        "pc chance --lines 2 --patterns [TI]!",
+        "pc allspin-sol --lines 2 --queue IOTSZ --spin-profile all-spin-plus",
+    ] {
+        let tokens = format!("clearra {command}")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            CliAppRequestAssembler::assemble(ParsedCliCommand::Product(tokens), RenderFormat::Json)
+                .is_err(),
+            "{command}"
+        );
     }
 }

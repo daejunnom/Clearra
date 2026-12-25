@@ -170,6 +170,23 @@ test("Build replay accepts only its declared terminal, including a full-clear ze
   assert.equal(projected.summary.payload_kind, "canonical-build-path-witness");
   assert.equal(projected.summary.target_terminal_board_mask, "0x000000000000000f");
 
+  const mirrored = structuredClone(result);
+  const second = pathWitness("2", "0", "trace-mirror");
+  second.steps.at(-1).board_after_line_clear_mask = "0x00000000000003c0";
+  mirrored.summary.witnesses.push(second);
+  mirrored.summary.witness_count = "2";
+  assert.equal(validDiscordTypedProductResult(mirrored), false);
+  mirrored.summary.mirrored_terminal_board_mask = "0x00000000000003c0";
+  assert.deepEqual(projectDiscordTypedProductResult(mirrored), projected);
+  mirrored.summary.canonical_witness = structuredClone(second);
+  mirrored.summary.witnesses.shift();
+  mirrored.summary.witness_count = "1";
+  const reflected = projectDiscordTypedProductResult(mirrored);
+  assert.equal(reflected.summary.target_terminal_board_mask, "0x00000000000003c0");
+  assert.deepEqual(projectDiscordTypedProductResult(reflected), reflected);
+  mirrored.summary.mirrored_terminal_board_mask = "0x0000000000000033";
+  assert.equal(validDiscordTypedProductResult(mirrored), false);
+
   const forged = structuredClone(result);
   forged.summary.target_terminal_board_mask = "0x0000000000000033";
   assert.equal(validDiscordTypedProductResult(forged), false);

@@ -118,7 +118,7 @@ test("direct execution rejects alternative metadata but permits normal families"
     },
   });
 
-  await executor.execute(["pc", "best-save"]);
+  await executor.execute(["pc", "score"]);
   await assert.rejects(
     executor.execute(["pc", "minimals"]),
     /alternative-result metadata/,
@@ -156,7 +156,7 @@ test("direct CLI deserializes a canonical result only at its owning runner", asy
     },
   });
 
-  assert.equal((await executor.execute(["pc", "best-save"])).stdout, accepted);
+  assert.equal((await executor.execute(["pc", "score"])).stdout, accepted);
   assert.equal(acceptedParses, 1, "the runner owns the canonical JSON boundary");
   await assert.rejects(executor.execute(["pc", "minimals"]), /alternative-result metadata/);
 });
@@ -206,14 +206,13 @@ test("direct execution preserves every canonical family class and limit", async 
   );
 
   await executor.execute(["pc"], { deadlineUnixMs: 99_000 });
-  await executor.execute(["pc", "chance"], { deadlineUnixMs: 99_000 });
+  await executor.execute(["pc", "path"], { deadlineUnixMs: 99_000 });
   await executor.execute(["pc", "score"], { deadlineUnixMs: 99_000 });
   await executor.execute(["pc", "failed-queue"], { deadlineUnixMs: 99_000 });
   await executor.execute(["build-probability"], { deadlineUnixMs: 99_000 });
-  await executor.execute(["setup-finder"], { deadlineUnixMs: 99_000 });
+  await executor.execute(["setup", "joint"], { deadlineUnixMs: 99_000 });
   await executor.execute(["damage"], { deadlineUnixMs: 99_000 });
-  await executor.execute(["spin-structure"], { deadlineUnixMs: 99_000 });
-  await executor.execute(["sfinder", "verify", "pc"], { deadlineUnixMs: 99_000 });
+  await executor.execute(["spin-structure", "search"], { deadlineUnixMs: 99_000 });
 
   assert.deepEqual(
     jobs.map(({ timeoutClass, deadlineUnixMs }) => [timeoutClass, deadlineUnixMs]),
@@ -226,10 +225,9 @@ test("direct execution preserves every canonical family class and limit", async 
       ["setup_long", 17_000],
       ["forward_long", 18_000],
       ["structure_long", 19_000],
-      ["diagnostic", 13_000],
     ],
   );
-  assert.deepEqual(jobs[1].arguments, ["pc", "chance"]);
+  assert.deepEqual(jobs[1].arguments, ["pc", "path"]);
   assert.deepEqual(jobs[2].arguments, ["pc", "score"]);
   assert.deepEqual(jobs[3].arguments, ["pc", "failed-queue"]);
   assert.throws(

@@ -17,6 +17,7 @@
     CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
     HOST_CAPABILITY_SNAPSHOT_CONTEXT,
     automaticWorkerAuthority,
+    editedWorkerAuthority,
     clearWasmTerminalResult,
     sharedBrowserHostCapabilitySnapshot,
     updateWasmCommandText,
@@ -90,17 +91,11 @@
 
   function updateRequest(change: Partial<SetupScoreRequest>) {
     const next = { ...request, ...change };
-    const useAllChanged = next.useAllLogicalProcessors !== request.useAllLogicalProcessors;
-    request = useAllChanged
-      ? {
-          ...next,
-          workers: automaticWorkerAuthority(
-            hostCapabilitySnapshot,
-            next.useAllLogicalProcessors
-          ).workersEffective
-        }
-      : next;
-    if (runtime === 'web' && useAllChanged) prewarm();
+    const authority = editedWorkerAuthority(hostCapabilitySnapshot, request, next);
+    request = authority ? { ...next, workers: authority.workersRequested } : next;
+    if (runtime === 'web' && authority) {
+      workerController.prewarm(request.workers, false, CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY, authority);
+    }
   }
 
   function prewarm() {

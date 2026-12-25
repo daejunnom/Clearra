@@ -1,3 +1,4 @@
+import { workerCommandArguments } from './searchExecutionModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
 import { defaultWorkerCount } from './solverWorkspaceModel.ts';
@@ -187,11 +188,7 @@ export function buildSpinStructureCommandArguments(request: SpinStructureRequest
       request.dependencyReport ? '--dependency-report' : '--no-dependency-report'
     );
   }
-  if (request.useAllLogicalProcessors) {
-    tokens.push('--use-all-logical-processors');
-  } else {
-    tokens.push('--workers', String(request.workers));
-  }
+  tokens.push(...workerCommandArguments(request));
   return tokens;
 }
 

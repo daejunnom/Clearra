@@ -54,6 +54,19 @@ impl NativeTypedUtilityPlan {
     }
 }
 
+/// Accept tokens from the command root, excluding the executable name.
+pub(crate) fn typed_document_subcommand(tokens: &[String]) -> Option<&str> {
+    let [root, subcommand, ..] = tokens else {
+        return None;
+    };
+    (root == "utility"
+        && matches!(
+            subcommand.as_str(),
+            "parity" | "fumen" | "render" | "to-gray" | "mirror"
+        ))
+    .then_some(subcommand.as_str())
+}
+
 /// Converts the native-only document/file grammar into the explicit typed
 /// envelope consumed by the shared Web/App parser. No file path crosses that
 /// boundary and no format is inferred anywhere else.
@@ -63,18 +76,9 @@ pub(crate) fn prepare_native_typed_utility(
     let ParsedCliCommand::Product(tokens) = command else {
         return Ok((command, None));
     };
-    if tokens.get(1).map(String::as_str) != Some("utility") {
-        return Ok((ParsedCliCommand::Product(tokens), None));
-    }
-    let Some(subcommand) = tokens.get(2).map(String::as_str) else {
+    let Some(subcommand) = tokens.get(1..).and_then(typed_document_subcommand) else {
         return Ok((ParsedCliCommand::Product(tokens), None));
     };
-    if !matches!(
-        subcommand,
-        "parity" | "fumen" | "render" | "to-gray" | "mirror"
-    ) {
-        return Ok((ParsedCliCommand::Product(tokens), None));
-    }
 
     let transform = (subcommand == "fumen")
         .then(|| tokens.get(3).cloned())
@@ -86,6 +90,7 @@ pub(crate) fn prepare_native_typed_utility(
     let mut forwarded = tokens[..option_start].to_vec();
     let mut documents = Vec::new();
     let mut source_mode = None;
+    let mut declared_format = None;
     let mut output = None;
     let mut cursor = option_start;
     while cursor < tokens.len() {
@@ -127,12 +132,18 @@ pub(crate) fn prepare_native_typed_utility(
                 output = Some(PathBuf::from(value));
                 cursor += 2;
             }
-            // The CLI's global --format is an output selector. Input format
-            // is never accepted as an independent native authority.
             "--format" => {
-                return Err(invalid(
-                    "native typed-document utilities infer input format from one canonical prefix",
-                ))
+                if declared_format.is_some() {
+                    return Err(invalid("utility command repeats --format"));
+                }
+                let value = tokens
+                    .get(cursor + 1)
+                    .ok_or_else(|| invalid("--format requires a document format"))?;
+                declared_format = Some(
+                    FieldDocumentFormat::parse(value)
+                        .map_err(|error| invalid(error.to_string()))?,
+                );
+                cursor += 2;
             }
             _ => {
                 forwarded.push(tokens[cursor].clone());
@@ -186,6 +197,11 @@ pub(crate) fn prepare_native_typed_utility(
     } else {
         infer_one_format(&documents)?
     };
+    if declared_format.is_some_and(|declared| declared != format) {
+        return Err(invalid(
+            "utility --format conflicts with the canonical document format",
+        ));
+    }
     if subcommand == "fumen" && format != FieldDocumentFormat::Fumen {
         return Err(invalid(
             "utility fumen accepts only canonical v115 Fumen documents",

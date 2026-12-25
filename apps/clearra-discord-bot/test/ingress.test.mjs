@@ -86,7 +86,7 @@ test("slash ingress rejects ordinary Gateway messages and handles Gateway intera
   assert.deepEqual(
     await ingress.acceptDispatch("INTERACTION_CREATE", {
       type: 2,
-      data: { type: 1, name: "path" },
+      data: { type: 1, name: "pc", options: [{ type: 1, name: "path", options: [] }] },
     }),
     { accepted: true },
   );
@@ -106,12 +106,12 @@ test("slash ingress rejects ordinary Gateway messages and handles Gateway intera
   assert.equal(responses.length, 2);
   assert.equal(responses[1].type, 4);
   assert.match(responses[1].data.content, /Clearra slash commands/u);
-  assert.match(responses[1].data.content, /score-finder\|allspin-sol\|allspin-pres-chance/u);
+  assert.match(responses[1].data.content, /failed-queue\|score-finder/u);
   assert.match(responses[1].data.content, /forward spin\|damage\|ren/u);
   assert.match(responses[1].data.content, /render\|to-gray\|mirror/u);
 });
 
-test("Gateway grouped /pc path reaches the canonical CLI authority while legacy /path stays separate", async () => {
+test("Gateway grouped /pc path reaches the canonical CLI authority", async () => {
   const executions = [];
   const edits = [];
   const rest = {
@@ -187,7 +187,7 @@ test("Gateway Modal submissions are deferred exactly once before execution", asy
   const interaction = {
     type: 5,
     data: {
-      custom_id: "clearra:search:v2:path",
+      custom_id: "clearra:search:v4:pc~path",
       components: [],
     },
   };
@@ -237,7 +237,7 @@ test("Gateway interaction IDs are remembered before the first callback awaits", 
   const interaction = {
     id: "duplicate-interaction",
     type: 2,
-    data: { type: 1, name: "path", options: [] },
+    data: { type: 1, name: "pc", options: [{ type: 1, name: "path", options: [] }] },
   };
 
   const first = ingress.acceptDispatch("INTERACTION_CREATE", interaction);
@@ -298,12 +298,12 @@ test("slash ingress accepts exactly the registered command catalog", () => {
     type: 5,
     data: { custom_id: "clearra:board:v1:path", components: [] },
   };
-  assert.equal(ingress.accepts(legacyPathModalSubmit), true);
-  assert.equal(isEnabledSlashCommand(legacyPathModalSubmit), true);
+  assert.equal(ingress.accepts(legacyPathModalSubmit), false);
+  assert.equal(isEnabledSlashCommand(legacyPathModalSubmit), false);
 
   const commandModalSubmit = {
     type: 5,
-    data: { custom_id: "clearra:search:v2:percent", components: [] },
+    data: { custom_id: "clearra:search:v4:pc~score", components: [] },
   };
   assert.equal(ingress.accepts(commandModalSubmit), true);
   assert.equal(isEnabledSlashCommand(commandModalSubmit), true);
@@ -328,13 +328,13 @@ test("slash ingress accepts exactly the registered command catalog", () => {
 test("slash ingress opens bounded command Modals and answers direct help immediately", () => {
   const ingress = new SlashCommandIngress({});
   const expectations = [
-    ["path", "clearra:search:v4:path", 5],
-    ["percent", "clearra:search:v4:percent", 5],
-    ["cover", "clearra:search:v4:cover", 5],
+    ["pc", "clearra:search:v4:pc~path", 5, [{ type: 1, name: "path", options: [] }]],
+    ["pc", "clearra:search:v4:pc~score", 5, [{ type: 1, name: "score", options: [] }]],
+    ["build", "clearra:search:v4:build~probability", 5, [{ type: 1, name: "probability", options: [] }]],
     ["spin-structure", "clearra:search:v4:spin-structure~search", 5, [
       { type: 1, name: "search", options: [] },
     ]],
-    ["pc-setup", "clearra:search:v4:pc-setup", 5],
+    ["setup", "clearra:search:v4:setup~joint", 5, [{ type: 1, name: "joint", options: [] }]],
   ];
 
   for (const [name, customId, rowCount, options = []] of expectations) {
@@ -408,8 +408,8 @@ test("slash ingress localizes setup advanced-option Modal loss prevention", () =
     type: 2,
     data: {
       type: 1,
-      name: "pc-setup",
-      options: [{ name: "setup-length", value: "longer" }],
+      name: "setup",
+      options: [{ type: 1, name: "joint", options: [{ name: "setup-length", value: "longer" }] }],
     },
   };
   const english = new SlashCommandIngress({}).initialResponse(interaction);
@@ -441,7 +441,7 @@ test("Gateway help resolves access and locale before its type 4 response without
     data: {
       type: 1,
       name: "help",
-      options: [{ name: "arguments", type: 3, value: "path" }],
+      options: [{ name: "arguments", type: 3, value: "pc path" }],
     },
   };
   const ingress = new SlashCommandIngress(
@@ -494,7 +494,7 @@ test("Gateway autocomplete keeps compacted choices localized and never invokes s
       name: "pc",
       options: [{
         type: 1,
-        name: "minimals",
+        name: "solutions",
         options: [{
           type: 3,
           name: "queue-knowledge",
@@ -645,23 +645,23 @@ test("slash ingress localizes Modals from interaction locale behind stored overr
     guild_id: "123456789012345678",
     channel_id: "223456789012345678",
     locale: "ko",
-    data: { type: 1, name: "path", options: [] },
+    data: { type: 1, name: "pc", options: [{ type: 1, name: "path", options: [] }] },
   };
 
   const korean = ingress.initialResponse(interaction);
-  assert.equal(korean.data.title, "경로 탐색 입력");
+  assert.equal(korean.data.title, "pc-탐색 경로 입력");
   assert.equal(
     korean.data.components.find(({ component }) => component.custom_id === "lines")
       .component.options[0].label,
-    "자동 — 1–6줄 전체 판정",
+    "자동 — 1–24줄 전체 판정",
   );
 
   await localePreferences.setGuild(interaction.guild_id, "ko");
   await localePreferences.setChannel(interaction.channel_id, "en");
-  assert.equal(ingress.initialResponse(interaction).data.title, "path search form");
+  assert.equal(ingress.initialResponse(interaction).data.title, "pc path form");
 
   await localePreferences.resetChannel(interaction.channel_id);
-  assert.equal(ingress.initialResponse(interaction).data.title, "경로 탐색 입력");
+  assert.equal(ingress.initialResponse(interaction).data.title, "pc-탐색 경로 입력");
 });
 
 test("slash ingress terminates a deferred interaction when its handler throws", async () => {
@@ -681,7 +681,7 @@ test("slash ingress terminates a deferred interaction when its handler throws", 
   );
 
   assert.deepEqual(
-    await ingress.accept({ type: 2, data: { type: 1, name: "path" } }),
+    await ingress.accept({ type: 2, data: { type: 1, name: "pc", options: [{ type: 1, name: "path", options: [] }] } }),
     { accepted: true },
   );
   assert.deepEqual(events, ["deferred", "terminal:handler failed"]);
@@ -708,3 +708,18 @@ class FakeGatewaySocket {
 
   send() {}
 }
+
+test("removed grouped routes cannot enter slash or autocomplete handling", () => {
+  const ingress = new SlashCommandIngress({});
+  for (const [name, subcommand] of [
+    ["pc", "chance"], ["pc", "saves"], ["pc", "best-save"],
+    ["pc", "allspin-sol"], ["pc", "allspin-pres-chance"],
+    ["build", "finesse-score"], ["recovery", "boundary"],
+  ]) {
+    for (const type of [2, 4]) {
+      const interaction = { type, data: { type: 1, name, options: [{ type: 1, name: subcommand }] } };
+      assert.equal(ingress.accepts(interaction), false);
+      assert.equal(isEnabledSlashCommand(interaction), false);
+    }
+  }
+});

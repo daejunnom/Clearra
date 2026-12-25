@@ -36,21 +36,6 @@ if (commandArguments.length > 0) {
       if (projection === null) {
         throw new Error(`Discord ${publicKind} canonical projection is unavailable`);
       }
-    } else if (["pc-saves", "pc-best-save"].includes(publicKind)) {
-      const {
-        selectDiscordBestSaveWinner,
-        validDiscordPcSaveResult,
-      } = await import(new URL(
-        "../../apps/clearra-discord-bot/src/discord/pc-save-result.mjs",
-        import.meta.url,
-      ));
-      const saveKind = publicKind === "pc-saves" ? "saves" : "best-save";
-      if (!validDiscordPcSaveResult(structured, saveKind)) {
-        throw new Error(`release CLI ${publicKind} JSON is not a valid Discord result`);
-      }
-      if (saveKind === "best-save" && selectDiscordBestSaveWinner(structured.summary) === null) {
-        throw new Error("Discord best-save core-owned canonical winner is unavailable");
-      }
     } else if (publicKind === "forward-ren") {
       const { buildCtk3Result } = await import(new URL(
         "../../apps/clearra-discord-bot/src/clearra/ctk3-result.mjs",
@@ -164,10 +149,12 @@ function validateTerminalSupplyJson(raw, expectedSourceCommit) {
     "pc-scenario",
     "contract.command.kind",
   );
+  // The GUI-only command envelope has one field. File-based input is not a
+  // selectable mode on this product surface.
   requireEqual(
-    response?.contract?.command?.input_mode,
-    "inline",
-    "contract.command.input_mode",
+    Object.keys(response.contract.command).join(","),
+    "kind",
+    "contract.command fields",
   );
   requireEqual(
     response?.contract?.pc?.search?.backend_selected,

@@ -836,7 +836,7 @@ function isArtifactManifest(manifest: unknown): manifest is ClearraWasmArtifactM
 }
 
 const REQUIRED_WASM_CAPABILITIES_SHA256 =
-  '30a6cc08ce00320997ccf86982a1b6770d67ff7e1f7aeabb8bb22dea77dbaa0d';
+  'e1f3d232d340a4f68e4799e6bb15eb7e6f144236ed60108f1faf39e3da93e35d';
 
 const PRODUCT_BUILD_IDENTITY = {
   contract_schema_version: 'clearra.search.contract.v2',

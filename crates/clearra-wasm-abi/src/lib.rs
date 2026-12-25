@@ -27,7 +27,7 @@ use clearra_wasm::{
     WasmWorkerAdvanceStatus, WasmWorkerJobId, WasmWorkerJobRuntime,
 };
 #[cfg(test)]
-use clearra_wasm::{WasmWorkerJobStatus, PORTFOLIO_RETAINED_OUTER_PAGE_LIMIT};
+use clearra_wasm::{WasmCommandRuntime, WasmWorkerJobStatus, PORTFOLIO_RETAINED_OUTER_PAGE_LIMIT};
 
 const ABI_VERSION: u32 = 1;
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
@@ -3679,6 +3679,13 @@ pub extern "C" fn clearra_wasm_profile_finish() -> i32 {
 }
 
 #[cfg(test)]
+use clearra_wasm::decode_candidate_batch;
+
+#[cfg(test)]
+#[path = "../../clearra-wasm/src/isolated_cpu_test.rs"]
+mod isolated_cpu_test;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn reset_rejects_a_borrowed_runtime_without_a_second_panic() {
@@ -3697,7 +3704,7 @@ mod tests {
         --workers 1 --max-memory-mib 64";
     const FINITE_GENERIC_TILING_COMMAND: &str = "clearra build-probability --base-mask 0x0 \
         --target-mask 0xf --height 4 --queue I --no-hold --no-mirror \
-        --tiling-only --workers 1 --max-memory-mib 64";
+        --aggregate tiling --workers 1 --max-memory-mib 64";
     const TYPED_PC_TILING_COMMAND: &str = "clearra pc tiling --board-mask 0xf83e0f83e0 \
         --height 4 --pieces 5 --lines 4 --patterns P5 --no-hold --backend cpu --workers 1";
     const TYPED_PC_MINIMALS_COMMAND: &str = "clearra pc minimals --lines 1 \
@@ -3707,6 +3714,35 @@ mod tests {
         --queue IIOOO --backend cpu --workers 1";
     const TYPED_PARITY_COMMAND: &str = "clearra utility parity --format ctk3 \
         --document ctk3_w0kCERPPgGduYXRpdmWycg";
+
+    #[test]
+    fn retired_commands_do_not_acquire_distributed_owners_and_allow_gui_retry() {
+        reset_abi_state_for_test();
+        for command in [
+            "clearra verify kicks",
+            "clearra sfinder path v115@vhAAgH P7 4",
+            "clearra finesse score --initial-mask 0 --height 4 --queue I",
+            "clearra setup-finder --remaining IOT",
+            "clearra recovery boundary --initial-board-mask 0 --queue IO",
+        ] {
+            ABI_STATE.with(|state| state.borrow_mut().input = command.as_bytes().to_vec());
+            assert_eq!(clearra_wasm_distributed_prepare(), ABI_ERROR, "{command}");
+            assert!(replacement_test_output().contains("E_WASM_COMMAND_UNSUPPORTED"));
+            ABI_STATE.with(|state| {
+                let state = state.borrow();
+                assert!(state.distributed_coordinator.is_none());
+                assert!(state.distributed_ready_result.is_none());
+                assert!(state.distributed_completion.is_none());
+            });
+            assert_eq!(clearra_wasm_output_release(), ABI_OK);
+        }
+        ABI_STATE.with(|state| state.borrow_mut().input = TYPED_PARITY_COMMAND.as_bytes().to_vec());
+        assert_eq!(
+            clearra_wasm_distributed_prepare(),
+            WasmDistributedMode::Serial as i32
+        );
+        assert_eq!(clearra_wasm_distributed_reset(), ABI_OK);
+    }
 
     fn typed_pc_tiling_page_store_fixture() -> Arc<TilingSolutionPageStore> {
         static STORE: OnceLock<Arc<TilingSolutionPageStore>> = OnceLock::new();
@@ -3876,10 +3912,20 @@ mod tests {
     fn product_retention_configuration_is_bounded_and_cannot_mutate_leased_output() {
         reset_abi_state_for_test();
         assert_eq!(clearra_wasm_configure_product_retention(0), ABI_ERROR);
+        // A wasm32 addressable size is capped at i32::MAX. On 64-bit
+        // native hosts the entire u32 ABI range is addressable.
+        let addressable = u32::try_from(isize::MAX).unwrap_or(u32::MAX);
         assert_eq!(
-            clearra_wasm_configure_product_retention(u32::MAX),
-            ABI_ERROR
+            clearra_wasm_configure_product_retention(addressable),
+            ABI_OK
         );
+        if let Some(too_large) = addressable.checked_add(1) {
+            assert_eq!(
+                clearra_wasm_configure_product_retention(too_large),
+                ABI_ERROR
+            );
+        }
+        assert!(clearra_wasm::ProductRetentionBudget::new(isize::MAX as u64 + 1).is_none());
         assert_eq!(
             clearra_wasm_configure_product_retention(64 * 1024 * 1024),
             ABI_OK
@@ -3964,42 +4010,7 @@ mod tests {
     fn completed_source_for_test(command: &str) -> WasmDistributedCoordinator {
         let runtime = clearra_wasm::WasmCommandRuntime::default()
             .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-        let mut coordinator = match WasmDistributedCoordinator::prepare(&runtime, command).unwrap()
-        {
-            WasmDistributedPreparation::Coordinator(coordinator) => coordinator,
-            _ => panic!("fixture must create a distributed coordinator"),
-        };
-        let mut verifier = coordinator
-            .prepare_in_process_verifier(&runtime, command)
-            .unwrap();
-        loop {
-            match coordinator.advance_producer(16_384, 16).unwrap() {
-                WasmDistributedProducerAdvance::Pending
-                | WasmDistributedProducerAdvance::Initialization(_) => {}
-                WasmDistributedProducerAdvance::Batch(batch) => {
-                    let mut consumed = verifier.consume(&batch).unwrap();
-                    loop {
-                        if let Some(partial) = consumed.partial.take() {
-                            coordinator.absorb_partial(&partial).unwrap();
-                        }
-                        if !consumed.has_pending_work {
-                            break;
-                        }
-                        consumed = verifier.continue_work().unwrap();
-                    }
-                }
-                WasmDistributedProducerAdvance::Completed => break,
-                WasmDistributedProducerAdvance::Cancelled => {
-                    panic!("unexpected source cancellation")
-                }
-            }
-        }
-        let partial = verifier.finish().unwrap();
-        if !partial.is_empty() {
-            coordinator.absorb_partial(&partial).unwrap();
-        }
-        drop(verifier);
-        coordinator
+        crate::isolated_cpu_test::isolated_cpu_source(&runtime, command, 16_384)
     }
 
     fn completed_replay_source_for_test() -> ProductPageSourceOwner {
@@ -4515,8 +4526,8 @@ mod tests {
     }
 
     #[test]
-    fn guarded_minimum_topology_is_source_bound_and_full_cpu_keeps_shared_shape() {
-        for (host_compute, dedicated) in [(3, true), (2, false)] {
+    fn guarded_minimum_topology_keeps_control_separate_at_full_compute() {
+        for host_compute in [3, 2] {
             reset_abi_state_for_test();
             let coordinator = completed_minimum_source_for_test();
             ABI_STATE.with(|state| state.borrow_mut().distributed_coordinator = Some(coordinator));
@@ -4547,29 +4558,24 @@ mod tests {
                 query_ready,
                 "initial deferred frontier remains protected and reachable"
             );
-            if !dedicated {
+            // The noncomputing coordinator occupies no compute slot. Both
+            // shapes must retain two remote workers and reject local work.
+            for (remote, control_only) in [(1, 0), (0, 1), (3, 1)] {
                 assert_eq!(
                     clearra_wasm_distributed_finish_parallel_admit(
                         31,
-                        2,
-                        1,
+                        remote,
+                        control_only,
                         host_compute,
                         1 << 30,
                         0
                     ),
                     0,
-                    "full compute cannot add a control-only instance"
+                    "inadmissible wave: remote={remote}, control_only={control_only}"
                 );
             }
             assert_eq!(
-                clearra_wasm_distributed_finish_parallel_admit(
-                    31,
-                    if dedicated { 2 } else { 1 },
-                    u32::from(dedicated),
-                    host_compute,
-                    1 << 30,
-                    0
-                ),
+                clearra_wasm_distributed_finish_parallel_admit(31, 2, 1, host_compute, 1 << 30, 0),
                 1
             );
             assert_eq!(
@@ -4587,10 +4593,7 @@ mod tests {
                 WasmMinimumParallelWorker::initialize(&guarded_query).is_err(),
                 "native process shares a real authority: manager lease remains held without a local cursor"
             );
-            assert_eq!(
-                clearra_wasm_distributed_finish_parallel_local_start(31),
-                i32::from(!dedicated)
-            );
+            assert_eq!(clearra_wasm_distributed_finish_parallel_local_start(31), 0);
             assert_eq!(
                 clearra_wasm_distributed_finish_parallel_admit(31, 1, 0, host_compute, 1 << 30, 0),
                 ABI_ERROR,

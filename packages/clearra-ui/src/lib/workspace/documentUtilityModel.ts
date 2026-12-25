@@ -129,6 +129,21 @@ export function fumenDocumentInputs(source: string, combine: boolean): string[] 
     : [];
 }
 
+export function isValidFumenInput(
+  transform: DocumentUtilityFumenTransform,
+  documents: readonly string[],
+  comments: readonly string[],
+  pageNumber: number,
+  pageShift: number
+): boolean {
+  if (transform === 'text-to-fumen') return comments.length > 0;
+  if (transform === 'combine') return documents.length > 0;
+  if (documents.length !== 1) return false;
+  if (transform === 'get-page') return Number.isInteger(pageNumber) && pageNumber >= 1;
+  if (transform === 'page-shift') return Number.isSafeInteger(pageShift);
+  return true;
+}
+
 export function validateFieldDocumentPayload(payload: ClearraFieldDocumentPayload): string | null {
   if (
     !isBoundedCanonicalFieldDocument(payload.document, payload.format) ||

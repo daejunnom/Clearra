@@ -63,5 +63,8 @@ pub use webgpu::{
 };
 
 #[cfg(test)]
+mod isolated_cpu_test;
+
+#[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

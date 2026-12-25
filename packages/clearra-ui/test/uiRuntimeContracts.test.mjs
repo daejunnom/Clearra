@@ -18,6 +18,7 @@ const bundle = await build({
         CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
         DEFAULT_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority,
+        editedWorkerAuthority,
         createHostCapabilitySnapshot,
         wasmProductRetentionByteCap,
         isHostCapabilitySnapshot,
@@ -460,6 +461,29 @@ test('draft mode roundtrips preserve inactive PC and build selections', () => {
   assert.equal(buildRestored.rule, 'jstris-180');
   assert.equal(buildRestored.spinProfile, 'all-spin-plus');
   assert.equal(buildRestored.patternKnowledge, 'visible-7');
+});
+
+test('manual worker edits and all-thread switches reach the browser run message', () => {
+  const snapshot = production.createHostCapabilitySnapshot({ reportedLogicalProcessors: 8 });
+  const request = { workers: 7, useAllLogicalProcessors: false };
+  for (const workers of [7, 0, 2.5, 9]) {
+    assert.equal(production.editedWorkerAuthority(snapshot, request, { ...request, workers }), null);
+  }
+  const worker = new FakeWorker(4);
+  const controller = new production.WasmTerminalWorkerController(() => worker, snapshot);
+  const initial = production.automaticWorkerAuthority(snapshot);
+  controller.prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, initial);
+  const manual = production.editedWorkerAuthority(snapshot, request, { ...request, workers: 2 });
+  assert.equal(manual.reason, 'explicit-request');
+  controller.prewarm(2, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, manual);
+  production.clearWasmTerminalResult();
+  production.updateWasmCommandText('clearra setup score --workers 2');
+  assert.equal(controller.run(), true);
+  assert.equal(worker.messages.find(m => m.type === 'run_command_text').workerAuthority, manual);
+  controller.dispose();
+  const all = { workers: 2, useAllLogicalProcessors: true };
+  assert.equal(production.editedWorkerAuthority(snapshot, request, all).workersRequested, 8);
+  assert.equal(production.editedWorkerAuthority(snapshot, all, request).workersRequested, 7);
 });
 
 test('one main-thread capability snapshot survives a lower worker hardware report', () => {

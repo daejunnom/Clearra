@@ -15,7 +15,7 @@ use crate::{
 use clearra_app::{io::AppFilePolicy, AppContext, AppRequest, AppResponse, AppStatus};
 use clearra_i18n::LanguageId;
 
-const TILING_ONLY_WARNING: &str = "WARNING: Tiling-only search skips BuildUp and probability calculation. Results may include solutions that cannot be built.";
+const TILING_ONLY_WARNING: &str = "WARNING: Tiling-only search skips reachability and probability calculation. Results may include solutions that cannot be built.";
 
 pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
     let format = invocation
@@ -164,27 +164,9 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
             );
         }
         let tiling_only = matches!(
-            &command,
-            ParsedCliCommand::Pc(args)
-                if matches!(
-                    args.objective()
-                        .trim()
-                        .to_ascii_lowercase()
-                        .replace('_', "-")
-                        .as_str(),
-                    "tiling" | "tiling-only"
-                )
-        ) || matches!(
-            &command,
-            ParsedCliCommand::Product(tokens)
-                if tokens.iter().any(|token| token == "--tiling-only")
-                    || tokens.windows(2).any(|pair| {
-                        pair[0] == "--objective"
-                            && matches!(pair[1].as_str(), "tiling" | "tiling-only")
-                    })
-                    || tokens
-                        .windows(2)
-                        .any(|pair| pair[0] == "pc" && pair[1] == "tiling")
+            &command, ParsedCliCommand::Product(tokens)
+                if tokens.get(1).is_some_and(|root| root == "pc")
+                    && tokens.get(2).is_some_and(|mode| mode == "tiling")
         );
         #[cfg(feature = "online-pc4-tablebase")]
         let online_tablebase = command_requests_tablebase(&command);
@@ -408,7 +390,7 @@ mod tests {
     use clearra_app::decode_ctk3_exact;
 
     #[test]
-    fn actual_pc_score_cli_pipeline_emits_v2_while_top_level_score_stays_generic() {
+    fn actual_pc_score_cli_pipeline_emits_v2_for_every_named_product() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();
         for (source, expected_kind) in [
@@ -427,10 +409,6 @@ mod tests {
             (
                 "clearra --format json pc score-minimals --board-mask 0x3f0 --height 1 --pieces 1 --lines 1 --queue I",
                 "pc-score-portfolio.v2",
-            ),
-            (
-                "clearra --format json score v115@vhAAgH IOTJL 2",
-                "pc-scenario",
             ),
         ] {
             let invocation = CliParser::parse(source.split_whitespace())
@@ -594,8 +572,6 @@ mod tests {
                 assert_eq!(value["resource_report"]["renormalized"], false);
                 assert!(value.get("portfolio_alternative_page").is_none());
                 assert!(!output.stdout().contains("tie_cursor"));
-            } else {
-                assert_ne!(value["kind"], "pc-score-summary.v2", "{source}");
             }
         }
     }
@@ -810,6 +786,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "gui-only"))]
     fn actual_cli_pc_minimals_returns_first_canonical_then_lazily_continues_every_tie() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();
@@ -908,6 +885,7 @@ mod tests {
         fs::remove_dir(&directory).expect("remove lazy minimum directory");
     }
 
+    #[cfg(not(feature = "gui-only"))]
     fn candidate_ids(page: &serde_json::Value) -> Vec<String> {
         page["members"]
             .as_array()
@@ -923,6 +901,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "native-tools", not(feature = "gui-only")))]
     fn actual_pc_save_cli_pipeline_separates_probabilities_and_uses_plain_winner_lists() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();

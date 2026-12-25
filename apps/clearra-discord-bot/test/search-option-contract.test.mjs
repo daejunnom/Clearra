@@ -90,7 +90,7 @@ test("every named or preset v2 ledger row reaches a production lowering token", 
   }
 });
 
-test("native PC routes preserve objective ownership while chance owns typed unique semantics", () => {
+test("native PC routes preserve objective ownership with retired chance disabled", () => {
   const path = slashArguments("/pc path", pcBase());
   assert.deepEqual(path.slice(0, 2), ["pc", "path"]);
   assert.equal(path.includes("--objective"), false);
@@ -98,24 +98,13 @@ test("native PC routes preserve objective ownership while chance owns typed uniq
   assert.equal(row("pc", "objective").nativeDefault, "all");
   assert.equal(row("pc", "objective").discordDefault, "all");
 
-  const chanceCommand = commandAt("/pc chance");
-  const chance = slashArguments("/pc chance", pcBase());
-  assert.deepEqual(chance.slice(0, 2), ["pc", "chance"]);
-  assert.equal(chance.includes("--objective"), false);
-  assertValue(chance, "--queue", "IOTSZJL");
-  assertValue(chance, "--rule", "srs-plus");
-  assert.deepEqual(
-    chanceCommand.registration.options.map(({ name }) => name),
-    ["next", "field", "lines", "hold", "kicktable", "spin-profile", "preserve-b2b"],
-  );
-  for (const name of [
-    "queue-knowledge",
-    "solution-probabilities",
-    "objective",
-  ]) {
+  assert.ok(!commandAt("/pc chance"));
+  assertValue(path, "--queue", "IOTSZJL");
+  assertValue(path, "--rule", "srs-plus");
+  for (const name of ["queue-knowledge", "solution-probabilities", "objective"]) {
     assert.throws(
-      () => slashArguments("/pc chance", pcBase([{ name, value: "on" }])),
-      new RegExp(`unsupported option '${name}'`, "i"),
+      () => slashArguments("/pc path", pcBase([{ name, value: "on" }])),
+      /unsupported option/i,
     );
   }
   const minimals = slashArguments("/pc minimals", pcBase());
@@ -131,14 +120,16 @@ test("native PC routes preserve objective ownership while chance owns typed uniq
   assert.equal(tiling.includes("--rule"), false);
 
   const failed = slashArguments("/pc failed-queue", pcBase([
-    { name: "queue-knowledge", value: "visible-7" },
-    { name: "spin-profile", value: "all-spin-plus" },
-    { name: "preserve-b2b", value: "on" },
     { name: "failed-count", value: 17 },
   ]));
   assert.deepEqual(failed.slice(0, 2), ["pc", "failed-queue"]);
   assertValue(failed, "--failed-count", "17");
-  assertValue(failed, "--queue-knowledge", "visible-7");
+  for (const [name, value] of [
+    ["queue-knowledge", "visible-7"], ["spin-profile", "all-spin-plus"], ["preserve-b2b", "on"],
+  ]) {
+    assert.equal(failed.includes("--" + name), false);
+    assert.throws(() => slashArguments("/pc failed-queue", pcBase([{ name, value }])), /unsupported option|requires 7–24 lines|requires preserve-b2b/u);
+  }
   assert.equal(failed.includes("--objective"), false);
   assert.equal(failed.includes("--solution-probabilities"), false);
 
@@ -222,22 +213,15 @@ test("canonical score and Build surfaces retain every fieldwise semantic distinc
     "--ties",
   ]) assert.equal(buildV2.includes(forbidden), false, forbidden);
 
-  const legacyCover = slashArguments("/cover", [
+  const probability = slashArguments("/build probability", [
     { name: "base", value: EMPTY_FIELD },
     { name: "target", value: FOUR_CELL_TARGET },
     { name: "next", value: "I" },
-    { name: "options", value: "hold=use" },
+    { name: "finesse", value: "inputs" },
   ]);
-  assert.equal(legacyCover[0], "build-probability");
-  assert.equal(legacyCover.slice(0, 2).includes("sfinder"), false);
-  assert.equal(legacyCover.includes("--no-mirror"), true);
-
-  const finesse = slashArguments("/build finesse-score", finesseScoreOptions());
-  assert.deepEqual(finesse.slice(0, 2), ["finesse", "score"]);
-  assert.equal(finesse.includes("--initial-mask"), true);
-  assert.equal(finesse.includes("--placements"), true);
-  assert.equal(finesse.includes("--base-mask"), false);
-  assertValue(finesse, "--source-pieces", "7");
+  assert.equal(probability[0], "build-probability");
+  assertValue(probability, "--finesse", "inputs");
+  assert.ok(!commandAt("/build finesse-score"));
 });
 
 test("forward and structural families lower independent named controls", () => {
@@ -322,12 +306,6 @@ function loweringSamples() {
     { name: "failed-count", value: 17 },
   ]));
 
-  const legacyCover = slashArguments("/cover", [
-    { name: "base", value: EMPTY_FIELD },
-    { name: "target", value: FOUR_CELL_TARGET },
-    { name: "next", value: "I" },
-  ]);
-
   const setup = slashArguments("/setup joint", setupOptions());
   const setupBuild = slashArguments("/setup build", [
     { name: "remaining", value: "IOT" },
@@ -342,7 +320,6 @@ function loweringSamples() {
     ["forward-damage", [slashArguments("/forward damage", forwardDamageOptions())]],
     ["forward-spin", [slashArguments("/forward spin", forwardSpinOptions())]],
     ["spin-structure", [slashArguments("/spin-structure search", spinStructureOptions())]],
-    ["finesse-score", [slashArguments("/build finesse-score", finesseScoreOptions())]],
     ["sequence-dependencies", [
       slashArguments("/utility sequence-dependencies", sequenceDependenciesOptions()),
     ]],
@@ -357,25 +334,6 @@ function pcBase(additional = []) {
     { name: "field", value: EMPTY_FIELD },
     { name: "next", value: "IOTSZJL" },
     { name: "lines", value: 4 },
-  ], additional);
-}
-
-function buildCoverOptions(additional = []) {
-  return mergeOptions([
-    { name: "base", value: EMPTY_FIELD },
-    { name: "target", value: FOUR_CELL_TARGET },
-    { name: "next", value: "IOTSZJL" },
-    { name: "height", value: 12 },
-    { name: "hold", value: "I" },
-    { name: "source-pieces", value: 17 },
-    { name: "kicktable", value: "no-kick" },
-    { name: "aggregation", value: "spin" },
-    { name: "spin-profile", value: "all-spin-plus" },
-    { name: "preserve-b2b", value: "on" },
-    { name: "solution-probabilities", value: "on" },
-    { name: "finesse", value: "inputs" },
-    { name: "finesse-knowledge", value: "visible-7" },
-    { name: "mirror", value: "exclude" },
   ], additional);
 }
 
@@ -438,24 +396,6 @@ function spinStructureOptions(additional = []) {
     { name: "max-placements", value: 4 },
     { name: "minimality", value: "minimum-piece-count" },
   ], additional);
-}
-
-function finesseScoreOptions() {
-  return [
-    { name: "document", value: encodeCtk3({
-      width: 10,
-      pages: [{
-        height: 1,
-        cells: ["G", ...Array(9).fill(null)],
-        operation: { piece: "T", rotation: "spawn", x: 4, y: 1 },
-      }],
-    }) },
-    { name: "next", value: "[T]!" },
-    { name: "hold", value: "I" },
-    { name: "knowledge", value: "visible-7" },
-    { name: "source-pieces", value: 7 },
-    { name: "kicktable", value: "no-kick" },
-  ];
 }
 
 function sequenceDependenciesOptions() {
@@ -549,7 +489,7 @@ function liveContractRows() {
     "solution-probabilities",
   ]);
   return contractRows().filter(({ family, option }) =>
-    family !== "build" && !(family === "pc" && retiredPcPathOptions.has(option))
+    family !== "build" && family !== "finesse-score" && !(family === "pc" && retiredPcPathOptions.has(option))
   );
 }
 

@@ -1,19 +1,22 @@
+use clearra_app::AppRequest;
+#[cfg(not(feature = "gui-only"))]
 use clearra_app::{
-    AppCommand, AppRequest, ContinueAppCommand, ConvertAppCommand, CoverAppCommand,
+    AppCommand, ContinueAppCommand, ConvertAppCommand, CoverAppCommand,
     InspectUnsupportedAppCommand, PathAppCommand, PcAppCommand, PercentAppCommand,
     ScenarioAppCommand, SetupAppCommand, VerifyAppCommand,
 };
 
+#[cfg(not(feature = "gui-only"))]
+use crate::assemble::{
+    app_request_error_render::{pc_assembly_error, percent_assembly_error},
+    app_request_format::{default_format_name, target_render_format},
+    app_request_rules::{rules_command, scoring_command},
+    app_request_scenario_contract::scenario_render_contract,
+    setup_resource_budget, CoverQueryAssembler, PcQueryAssembler, PcScenarioQueryAssembler,
+    PercentQueryAssembler, SetupQueryAssembler,
+};
 use crate::{
     args::ParsedCliCommand,
-    assemble::{
-        app_request_error_render::{pc_assembly_error, percent_assembly_error},
-        app_request_format::{default_format_name, target_render_format},
-        app_request_rules::{rules_command, scoring_command},
-        app_request_scenario_contract::scenario_render_contract,
-        setup_resource_budget, CoverQueryAssembler, PcQueryAssembler, PcScenarioQueryAssembler,
-        PercentQueryAssembler, SetupQueryAssembler,
-    },
     error::CliErrorCode,
     output::{CliOutput, RenderFormat},
 };
@@ -58,6 +61,37 @@ impl CliAppRequestAssembler {
         command: ParsedCliCommand,
         default_format: RenderFormat,
     ) -> Result<CliAppRequestAssembly, CliOutput> {
+        if let ParsedCliCommand::Product(tokens) = command {
+            #[cfg(feature = "gui-only")]
+            let parsed = clearra_cli_command::CliCommandParser::parse_gui_tokens(&tokens);
+            #[cfg(not(feature = "gui-only"))]
+            let parsed = clearra_cli_command::CliCommandParser::parse_tokens(&tokens);
+            let request = parsed
+                .and_then(|request| {
+                    if crate::skip_candidate_digest() {
+                        request.without_candidate_digest().to_app_request()
+                    } else {
+                        request.to_app_request()
+                    }
+                })
+                .map_err(|error| {
+                    CliOutput::error(
+                        CliErrorCode::CliInvalidValue,
+                        format!("{}: {}", error.code().as_diagnostic_code(), error.message()),
+                    )
+                })?;
+            return Ok(CliAppRequestAssembly::new(
+                request,
+                default_format,
+                CliErrorCode::ProductRuntimeUnsupported,
+            ));
+        }
+        #[cfg(feature = "gui-only")]
+        return Err(CliOutput::error(
+            CliErrorCode::CliCommandUnsupported,
+            "expected a GUI command",
+        ));
+        #[cfg(not(feature = "gui-only"))]
         match command {
             ParsedCliCommand::Pc(args) => {
                 let query = PcQueryAssembler::assemble(&args).map_err(pc_assembly_error)?;
@@ -199,27 +233,7 @@ impl CliAppRequestAssembler {
                     CliErrorCode::VerifyKicksFailed,
                 ))
             }
-            ParsedCliCommand::Product(tokens) => {
-                let request = clearra_cli_command::CliCommandParser::parse_tokens(&tokens)
-                    .and_then(|request| {
-                        if super::execution_policy_assembler::skip_candidate_digest() {
-                            request.without_candidate_digest().to_app_request()
-                        } else {
-                            request.to_app_request()
-                        }
-                    })
-                    .map_err(|error| {
-                        CliOutput::error(
-                            CliErrorCode::CliInvalidValue,
-                            format!("{}: {}", error.code().as_diagnostic_code(), error.message()),
-                        )
-                    })?;
-                Ok(CliAppRequestAssembly::new(
-                    request,
-                    default_format,
-                    CliErrorCode::ProductRuntimeUnsupported,
-                ))
-            }
+            ParsedCliCommand::Product(_) => unreachable!("shared command handled above"),
             ParsedCliCommand::Unsupported(command) => Ok(CliAppRequestAssembly::new(
                 AppRequest::new(AppCommand::InspectUnsupported(
                     InspectUnsupportedAppCommand::new(command),
@@ -237,6 +251,6 @@ impl CliAppRequestAssembler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "gui-only")))]
 #[path = "app_request_assembler_tests.rs"]
 mod tests;

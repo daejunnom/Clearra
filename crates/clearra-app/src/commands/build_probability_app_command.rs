@@ -37,6 +37,24 @@ pub enum BuildProbabilityResultMode {
 }
 
 impl BuildProbabilityResultMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::AllSolutions,
+            Self::CompleteReplayPaths,
+            Self::FieldAverageScore,
+            Self::FixedQueueMaximumScore,
+            Self::HighestScoreMinimumSet,
+            Self::FailedQueues,
+        ]
+        .into_iter()
+        .find(|mode| mode.as_str() == value)
+    }
+    pub const fn requires_score(self) -> bool {
+        matches!(
+            self,
+            Self::FieldAverageScore | Self::FixedQueueMaximumScore | Self::HighestScoreMinimumSet
+        )
+    }
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AllSolutions => "all-solutions",
@@ -114,12 +132,7 @@ impl BuildProbabilityAppCommand {
     }
 
     pub(crate) const fn requires_score_derivation(&self) -> bool {
-        matches!(
-            self.result_mode,
-            BuildProbabilityResultMode::FieldAverageScore
-                | BuildProbabilityResultMode::FixedQueueMaximumScore
-                | BuildProbabilityResultMode::HighestScoreMinimumSet
-        )
+        self.result_mode.requires_score()
     }
 
     pub(crate) fn into_query(self) -> BuildProbabilityQuery {

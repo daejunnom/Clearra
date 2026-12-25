@@ -10,6 +10,7 @@ import {
   fumenCommentInputs,
   fumenDocumentInputs,
   isBoundedCanonicalFieldDocument,
+  isValidFumenInput,
   validateFieldDocumentPayload
 } from '../src/lib/workspace/documentUtilityModel';
 import {
@@ -22,6 +23,10 @@ assert.equal(detectFieldDocumentFormat('ctk3_w0kCERPPgGduYXRpdmWycg'), 'ctk3');
 assert.equal(detectFieldDocumentFormat('v115@vhAAgH'), 'fumen');
 assert.equal(detectFieldDocumentFormat('..........'), null);
 assert.equal(isBoundedCanonicalFieldDocument('plain grid'), false);
+assert.equal(isValidFumenInput('text-to-fumen', [], [], 1, 0), false);
+assert.equal(isValidFumenInput('text-to-fumen', [], ['A'], 1, 0), true);
+assert.equal(isValidFumenInput('page-shift', ['v115@vhAAgH'], [], 1, 0.5), false);
+assert.equal(isValidFumenInput('page-shift', ['v115@vhAAgH'], [], 1, -1), true);
 assert.deepEqual(
   fumenDocumentInputs('v115@vhAAgH\nv115@vhAAQH', true),
   ['v115@vhAAgH', 'v115@vhAAQH']

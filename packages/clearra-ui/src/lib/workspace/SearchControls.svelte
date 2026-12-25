@@ -7,6 +7,8 @@
 
   import {
     isWorkspaceScoreProduct,
+    normalizeWorkspaceRequest,
+    supportsExtendedFailedQueueB2B,
     updateWorkspaceDraft,
     type SolverWorkspaceRequest,
     type WorkspaceValidationCode
@@ -25,20 +27,15 @@
 
   const dispatch = createEventDispatcher<{ change: SolverWorkspaceRequest }>();
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
+  $: active = normalizeWorkspaceRequest(request);
   $: tilingOnly = request.scoreMode === 'tiling';
-  $: pathOnly = request.scoreMode === 'path';
-  $: failedQueueOnly = request.scoreMode === 'failed-queue';
   $: scoreFinderOnly = request.scoreMode === 'score-finder';
   $: fixedScoreProduct = isWorkspaceScoreProduct(request.scoreMode);
-  $: scoreMinimalsOnly = request.scoreMode === 'score-minimals';
+  // The extended failure complement also has B2B-filtered rows.
+  $: coverageOptionsAvailable = request.scoreMode === 'off' || request.scoreMode === 'minimum-cover';
   // Minimum products reject visible-seven rather than silently substituting
   // oracle semantics, so their visibility control must remain editable.
-  $: queueKnowledgeAvailable =
-    !tilingOnly && !pathOnly && (!fixedScoreProduct || scoreMinimalsOnly);
-  // Score products own their own result contracts and reject this option.
-  // Preserve the draft for supported modes without displaying it as active.
-  $: solutionProbabilitiesAvailable =
-    !tilingOnly && !pathOnly && !failedQueueOnly && !fixedScoreProduct;
+  $: queueKnowledgeAvailable = coverageOptionsAvailable || request.scoreMode === 'score-minimals';
 
   function patch(change: Partial<SolverWorkspaceRequest>) {
     const next = updateWorkspaceDraft(request, change);
@@ -93,7 +90,7 @@
           <option value="failed-queue">{label('failedQueues')}</option>
         </select>
       </label>
-      <RuleProfileSelect value={request.rule} {language} disabled={tilingOnly}
+      <RuleProfileSelect value={active.rule} {language} disabled={tilingOnly}
         on:change={(event) => patch({ rule: event.detail })} />
       <label class="workspace-field">
         <span>{label('initialB2B')}</span>
@@ -102,16 +99,16 @@
           min="0"
           max={scoreFinderOnly ? 1 : 65535}
           step="1"
-          value={scoreFinderOnly ? Math.min(1, Math.max(0, request.initialB2B)) : request.initialB2B}
-          disabled={tilingOnly || failedQueueOnly || !fixedScoreProduct}
+          value={active.initialB2B}
+          disabled={!fixedScoreProduct}
           on:input={(event) => patch({ initialB2B: Number((event.currentTarget as HTMLInputElement).value) })}
         />
       </label>
       <label class="workspace-field">
         <span>{label('scoreProfile')}</span>
         <select
-          value={scoreFinderOnly ? 'jstris-ultra' : request.scoreProfile}
-          disabled={tilingOnly || failedQueueOnly || scoreFinderOnly || !fixedScoreProduct}
+          value={active.scoreProfile}
+          disabled={scoreFinderOnly || !fixedScoreProduct}
           on:change={(event) => patch({ scoreProfile: (event.currentTarget as HTMLSelectElement).value as SolverWorkspaceRequest['scoreProfile'] })}
         >
           <option value="tetrio">{label('scoreProfileTetrio')}</option>
@@ -119,8 +116,8 @@
           <option value="jstris-ultra">{label('scoreProfileJstrisUltra')}</option>
         </select>
       </label>
-      <SpinProfileSelect value={scoreFinderOnly ? 't-spins' : request.spinProfile} {language}
-        disabled={tilingOnly || pathOnly || scoreFinderOnly || (!fixedScoreProduct && !request.preserveB2B)}
+      <SpinProfileSelect value={active.spinProfile} {language}
+        disabled={scoreFinderOnly || (!fixedScoreProduct && !active.preserveB2B)}
         on:change={(event) => patch({ spinProfile: event.detail })} />
     </div>
     <div class="workspace-toggle-grid policy-toggle">
@@ -128,8 +125,8 @@
         <label class="workspace-switch-label">
           <input
             type="checkbox"
-            checked={request.preserveB2B}
-            disabled={tilingOnly || pathOnly || fixedScoreProduct}
+            checked={active.preserveB2B}
+            disabled={!coverageOptionsAvailable && !supportsExtendedFailedQueueB2B(request)}
             on:change={(event) => patch({ preserveB2B: (event.currentTarget as HTMLInputElement).checked })}
           />
           <span class="workspace-switch" aria-hidden="true"></span>
@@ -140,8 +137,8 @@
         <input
           type="checkbox"
           data-pc-control="solution-probabilities"
-          checked={solutionProbabilitiesAvailable && request.solutionProbabilities}
-          disabled={!solutionProbabilitiesAvailable}
+          checked={active.solutionProbabilities}
+          disabled={!coverageOptionsAvailable}
           on:change={(event) => patch({ solutionProbabilities: (event.currentTarget as HTMLInputElement).checked })}
         />
         <span class="workspace-switch" aria-hidden="true"></span>

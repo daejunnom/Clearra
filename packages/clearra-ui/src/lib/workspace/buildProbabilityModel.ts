@@ -5,6 +5,7 @@ import {
   normalizeQueueInput,
   occupiedCellCount,
   parseBrowserQueueInput,
+  trimBoardMask as trimBuildProbabilityMask,
   type RuleProfile,
   type ScoreProfile,
   type SpinProfile
@@ -18,10 +19,8 @@ import {
   type BuildProbabilityFinesseMetric,
   type BuildProbabilityPatternKnowledge
 } from './buildProbabilityFinesse.ts';
-import {
-  searchExecutionCommandArguments,
-  type SearchExecutionRequest
-} from './searchExecutionModel.ts';
+import { acceleratorOptOuts, cpuCommandArguments } from './searchExecutionModel.ts';
+import { buildMaskCoverCommandArguments } from './buildV2Model.ts';
 import {
   cliCommandRequestForDesktop,
   serializeCliCommandArguments
@@ -129,6 +128,11 @@ export function updateBuildProbabilityDraft(
   return { ...request, ...change };
 }
 
+export function isBuildScoreMode(mode: BuildProbabilityRequest['resultMode']): boolean {
+  return mode === 'field-average-score' || mode === 'fixed-queue-maximum-score' ||
+    mode === 'highest-score-minimum-set';
+}
+
 export function normalizeBuildProbabilityRequest(
   request: BuildProbabilityRequest
 ): BuildProbabilityRequest {
@@ -136,7 +140,7 @@ export function normalizeBuildProbabilityRequest(
     return {
       ...request,
       aggregation: 'buildability',
-      spinProfile: 't-spins',
+      spinProfile: isBuildScoreMode(request.resultMode) ? request.spinProfile : 't-spins',
       preserveB2B: false,
       solutionProbabilities: false,
       precomputeBuildDependencies: false,
@@ -183,11 +187,7 @@ export function buildProbabilityValidationCodes(
        !/^cts1:[0-9a-f]{16}$/u.test(request.pinnedSourceSetHash ?? ''))) {
     errors.push('pinned_solution_document_invalid');
   }
-  const scoreResultMode = [
-    'field-average-score',
-    'fixed-queue-maximum-score',
-    'highest-score-minimum-set'
-  ].includes(request.resultMode);
+  const scoreResultMode = isBuildScoreMode(request.resultMode);
   const parsedQueue = request.queue.trim() === '' ? null : parseBrowserQueueInput(request.queue);
   if (!Number.isInteger(request.height) || request.height < 1 || request.height > 24) {
     errors.push('target_lines_invalid');
@@ -267,124 +267,57 @@ export function buildProbabilityValidationCodes(
 
 export function buildProbabilityCommandArguments(request: BuildProbabilityRequest): string[] {
   request = normalizeBuildProbabilityRequest(request);
+  if (request.resultMode === 'minimum-solutions') {
+    // Build cover needs an explicit source. Limit an implicit 7-bag to
+    // the target pieces plus, when enabled, the single hold lookahead.
+    const explicitQueue = request.queue.trim();
+    const pinned = Boolean(request.pinnedSolutionKeys?.length);
+    const automaticWindow = (buildTargetPieceCount(request) ?? 1) + Number(request.holdEnabled);
+    const tokens = buildMaskCoverCommandArguments({
+      ...request,
+      baseMask: request.existingMask,
+      sourcePieceCount: explicitQueue ? request.sourcePieces : null,
+      queue: explicitQueue || finiteStandardBagPattern(Math.min(request.sourcePieces ?? automaticWindow, automaticWindow)),
+      holdPiece: 'empty', queueKnowledge: 'oracle', objective: 'min-cover',
+      pinSolutionFormat: 'ctk3', pinSolutionDocument: request.pinnedSolutionDocument ?? ''
+    }, pinned);
+    if (pinned) tokens.push('--expected-source-set-hash', request.pinnedSourceSetHash ?? '');
+    tokens.push(...acceleratorOptOuts(request));
+    return tokens;
+  }
+
   const existing = trimBuildProbabilityMask(request.existingMask, request.height);
   const target = trimBuildProbabilityMask(request.targetMask, request.height);
   const parsedQueue = parseBrowserQueueInput(request.queue);
-  const targetPieceCount = buildTargetPieceCount(request);
-  const tokens = request.resultMode === 'minimum-solutions'
-    ? [
-        'clearra',
-        'build',
-        request.pinnedSolutionKeys?.length ? 'pinned-minimals' : 'cover',
-        '--base-mask',
-        boardMaskHex(existing),
-        '--target-mask',
-        boardMaskHex(target),
-        '--height',
-        String(request.height)
-      ]
-    : [
-    'clearra',
-    'build-probability',
-    '--base-mask',
-    boardMaskHex(existing),
-    '--target-mask',
-    boardMaskHex(target),
-    '--height',
-    String(request.height)
+  const tokens = [
+    'clearra', 'build-probability',
+    '--base-mask', boardMaskHex(existing),
+    '--target-mask', boardMaskHex(target),
+    '--height', String(request.height)
   ];
   if (request.holdEnabled) tokens.push('--hold', 'empty');
   else tokens.push('--no-hold');
-  const minimumUsesImplicitStandardBag =
-    request.resultMode === 'minimum-solutions' && parsedQueue === null;
-  if (request.sourcePieces != null && !minimumUsesImplicitStandardBag) {
-    tokens.push('--source-pieces', String(request.sourcePieces));
-  }
-  if (parsedQueue) {
-    tokens.push(
-      parsedQueue.kind === 'pattern' ? '--patterns' : '--queue',
-      parsedQueue.source
-    );
-  } else if (request.resultMode === 'minimum-solutions') {
-    // Build probability deliberately treats an empty source as the standard
-    // 7-bag. `build cover` keeps its stricter explicit-source CLI contract, so
-    // the GUI adapter must spell out the finite draw window needed by this
-    // target instead of silently emitting an unparseable command.
-    const automaticSourcePieces = Math.max(
-      1,
-      (targetPieceCount ?? 1) + Number(request.holdEnabled)
-    );
-    tokens.push(
-      '--patterns',
-      finiteStandardBagPattern(
-        Math.min(request.sourcePieces ?? automaticSourcePieces, automaticSourcePieces)
-      )
-    );
-  }
-  if (request.resultMode === 'minimum-solutions') {
-    tokens.push('--queue-knowledge', 'oracle', '--objective', 'min-cover', '--rule', request.rule);
-    if (request.pinnedSolutionKeys?.length) {
-      tokens.push('--required-format', 'ctk3', '--required-document', request.pinnedSolutionDocument ?? '',
-        '--expected-source-set-hash', request.pinnedSourceSetHash ?? '');
-    }
-  } else if (request.aggregation === 'tiling') {
-    tokens.push('--tiling-only');
-  } else {
-    tokens.push('--aggregate', request.aggregation);
+  if (request.sourcePieces != null) tokens.push('--source-pieces', String(request.sourcePieces));
+  if (parsedQueue) tokens.push(parsedQueue.kind === 'pattern' ? '--patterns' : '--queue', parsedQueue.source);
+  tokens.push('--aggregate', request.aggregation);
+  const scoreMode = isBuildScoreMode(request.resultMode);
+  if (request.aggregation !== 'tiling') {
     tokens.push('--rule', request.rule);
-    if (request.aggregation === 'spin' || request.preserveB2B) {
+    if (scoreMode || request.aggregation === 'spin' || request.preserveB2B) {
       tokens.push('--spin-profile', request.spinProfile);
     }
     if (request.preserveB2B) tokens.push('--preserve-b2b');
     if (request.solutionProbabilities) tokens.push('--solution-probabilities');
-    tokens.push('--no-build-dependency-dag');
+    tokens.push(...acceleratorOptOuts(request));
   }
-  if (request.resultMode !== 'minimum-solutions') {
-    // Transmit the selected product explicitly, including All Solutions. This
-    // keeps the GUI -> CLI boundary independent from the parser's default.
-    tokens.push('--result-mode', request.resultMode);
-  }
-  if (request.aggregation !== 'tiling') {
-    if (!request.legalBoardEnabled) {
-      tokens.push('--no-legal-board');
-    }
-    if (!request.conditionedReachabilityEnabled) {
-      tokens.push('--no-conditioned-reachability');
-    }
-  }
-  if (request.resultMode === 'field-average-score') {
-    tokens.push(
-      '--score-profile',
-      request.scoreProfile,
-      '--initial-b2b',
-      String(request.initialB2B)
-    );
-  } else if (request.resultMode === 'fixed-queue-maximum-score') {
-    tokens.push(
-      '--score-profile',
-      request.scoreProfile,
-      '--initial-b2b',
-      String(request.initialB2B)
-    );
-  } else if (request.resultMode === 'highest-score-minimum-set') {
-    tokens.push(
-      '--score-profile',
-      request.scoreProfile,
-      '--initial-b2b',
-      String(request.initialB2B)
-    );
+  tokens.push('--result-mode', request.resultMode);
+  if (scoreMode) {
+    tokens.push('--score-profile', request.scoreProfile, '--initial-b2b', String(request.initialB2B));
   } else if (request.resultMode === 'failed-queues') {
-    tokens.push(
-      '--failed-count',
-      String(request.failedPatternLimit)
-    );
+    tokens.push('--failed-count', String(request.failedPatternLimit));
   }
-  if (request.resultMode !== 'minimum-solutions') {
-    tokens.push(
-      mirrorBoardMask(existing, request.height) === existing ? '--include-mirror' : '--no-mirror'
-    );
-  }
-  tokens.push(...searchExecutionCommandArguments(buildProbabilitySearchExecution(request)));
+  tokens.push(mirrorBoardMask(existing, request.height) === existing ? '--include-mirror' : '--no-mirror');
+  tokens.push(...cpuCommandArguments(request));
   tokens.push(...buildProbabilityFinesseCommandArguments(request.finesse, request.patternKnowledge));
   return tokens;
 }
@@ -407,23 +340,6 @@ export function buildProbabilityRequestForDesktop(
   return cliCommandRequestForDesktop(buildProbabilityCommandArguments(request), language);
 }
 
-function buildProbabilitySearchExecution(
-  request: BuildProbabilityRequest
-): SearchExecutionRequest {
-  return {
-    backend: 'cpu',
-    gpuDevice: 'auto',
-    workers: request.workers,
-    useAllLogicalProcessors: request.useAllLogicalProcessors,
-    allowBackendFallback: false,
-    // Workspace prewarm owns asynchronous worker preparation. A hidden command
-    // warmup would make the search wait for every worker instead of dispatching
-    // to the first ready worker.
-    cpuWarmup: false,
-    gpuWarmup: false
-  };
-}
-
 export function trimBuildProbabilityRequest(
   request: BuildProbabilityRequest,
   height: number
@@ -438,11 +354,7 @@ export function trimBuildProbabilityRequest(
   };
 }
 
-export function trimBuildProbabilityMask(mask: bigint, height: number): bigint {
-  const cells = Math.max(0, Math.min(240, Math.trunc(height) * 10));
-  if (cells === 0) return 0n;
-  return mask & ((1n << BigInt(cells)) - 1n);
-}
+export { trimBuildProbabilityMask };
 
 export function normalizeBuildQueue(value: string): string {
   return normalizeQueueInput(value);

@@ -25,7 +25,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "gui-only")))]
 mod japanese_i18n_tests {
     use super::*;
 
@@ -51,6 +51,6 @@ mod sequence_dependencies_tests;
 #[path = "cli_entry_document_utility_tests.rs"]
 mod document_utility_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "gui-only")))]
 #[path = "cli_entry_tests.rs"]
 mod tests;

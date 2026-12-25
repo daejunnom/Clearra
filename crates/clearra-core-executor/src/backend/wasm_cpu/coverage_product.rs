@@ -14,9 +14,113 @@ use super::{
 };
 
 pub(super) const HOLD_STATE_COUNT: usize = 8;
-pub(super) const EXTRA_DRAW_STATE_COUNT: usize = 2;
+
+/// Current and Swap preserve the occupancy of Hold. Only the first Store
+/// moves from empty to occupied and consumes one extra draw. Terminal release
+/// does not have a successor decision. Thus the cursor offset follows from
+/// initial/current Hold occupancy alone. A disabled Hold never changes.
+pub(super) const fn supply_slots(hold_enabled: bool) -> usize {
+    if hold_enabled {
+        HOLD_STATE_COUNT
+    } else {
+        1
+    }
+}
+
+pub(super) const fn counter_stride(patterns: usize, count_paths: bool) -> usize {
+    if !count_paths {
+        0
+    } else if patterns < PATTERNS_PER_WORD {
+        patterns
+    } else {
+        PATTERNS_PER_WORD
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SupplyLayout {
+    hold_enabled: bool,
+    initial_hold: u8,
+}
+
+impl SupplyLayout {
+    pub(super) fn new(hold_enabled: bool, initial_hold: u8) -> Self {
+        Self {
+            hold_enabled,
+            initial_hold,
+        }
+    }
+    pub(super) fn slots(self) -> usize {
+        supply_slots(self.hold_enabled)
+    }
+    pub(super) fn index(self, node: usize, held: u8) -> usize {
+        if self.hold_enabled {
+            node * HOLD_STATE_COUNT + usize::from(held)
+        } else {
+            debug_assert_eq!(held, self.initial_hold);
+            node
+        }
+    }
+    pub(super) fn decode(self, index: usize) -> (usize, usize, u8) {
+        if !self.hold_enabled {
+            return (index, 0, self.initial_hold);
+        }
+        let held = (index % HOLD_STATE_COUNT) as u8;
+        let extra = usize::from(self.initial_hold == 0 && held != 0);
+        (index / HOLD_STATE_COUNT, extra, held)
+    }
+}
 const PATTERNS_PER_WORD: usize = u64::BITS as usize;
 const CANCELLATION_POLL_MASK: u32 = 0xff;
+
+/// A ranked frontier sees two adjacent source positions. Each word has its
+/// own owner, so a slot hit requires only the absolute position and kind.
+/// Code zero is reserved for the exact finite terminal-release predicate.
+#[derive(Clone, Copy, Default)]
+struct DrawSlot {
+    position: usize,
+    known: u8,
+    masks: [u64; 8],
+}
+
+struct DrawWords<'a> {
+    index: &'a PatternPiecePositionIndex,
+    word: usize,
+    project: bool,
+    slots: [DrawSlot; 2],
+}
+
+impl DrawWords<'_> {
+    #[inline]
+    fn mask(&mut self, position: usize, code: u8) -> u64 {
+        let slot = &mut self.slots[position & 1];
+        if slot.position != position {
+            slot.position = position;
+            slot.known = 0;
+        }
+        let mask = &mut slot.masks[usize::from(code)];
+        if slot.known & (1 << code) == 0 {
+            *mask = if code == 0 {
+                terminal_release_pattern_word(
+                    self.index,
+                    position,
+                    self.word,
+                    self.index.active_word(self.word),
+                    self.project,
+                )
+            } else {
+                self.index.piece_word_with_projected_standard_bag_lookahead(
+                    position,
+                    code,
+                    self.word,
+                    self.project,
+                )
+            };
+            slot.known |= 1 << code;
+        }
+        *mask
+    }
+}
 
 #[derive(Clone, Copy)]
 struct CoverageNode {
@@ -347,6 +451,7 @@ pub(super) struct CoverageProductEvaluator {
     coverage_words: Vec<u64>,
     path_counts: Vec<u128>,
     count_stride: usize,
+    supply: SupplyLayout,
     cancellation_poll_counter: u32,
     language_slots: LanguageNodeSlots,
 }
@@ -532,16 +637,13 @@ impl CoverageProductEvaluator {
                 ));
             }
         };
-        let state_capacity = graph
-            .node_count()
-            .checked_mul(EXTRA_DRAW_STATE_COUNT)
-            .and_then(|count| count.checked_mul(HOLD_STATE_COUNT))
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_coverage_product_state_overflow",
-            ))?;
+        self.supply = SupplyLayout::new(hold_enabled, initial_hold_code);
+        let state_capacity = graph.node_count().checked_mul(self.supply.slots()).ok_or(
+            WasmExactSearchError::InvalidProblem("wasm_coverage_product_state_overflow"),
+        )?;
         // Local ordinals are packed densely. Across words the largest
         // possible active bit is min(local count, 64) - 1.
-        self.count_stride = pattern_index.local_pattern_count().min(PATTERNS_PER_WORD);
+        self.count_stride = counter_stride(pattern_index.local_pattern_count(), count_paths);
         self.ensure_capacity(state_capacity, graph.max_depth(), count_paths)?;
         self.coverage_words.clear();
         self.coverage_words
@@ -560,7 +662,7 @@ impl CoverageProductEvaluator {
             for queue in &mut self.depth_queues {
                 queue.clear();
             }
-            self.begin_generation(count_paths);
+            self.begin_generation();
             let root_bits = pattern_index.active_word(word_index);
             if root_bits == 0 {
                 self.coverage_words.push(0);
@@ -574,6 +676,12 @@ impl CoverageProductEvaluator {
                 count_paths,
             )?;
 
+            let mut draws = DrawWords {
+                index: pattern_index,
+                word: word_index,
+                project: projects_standard_bag_lookahead,
+                slots: [DrawSlot::default(); 2],
+            };
             let mut covered_word = 0_u64;
             for depth in 0..self.depth_queues.len() {
                 let mut cursor = 0;
@@ -583,7 +691,7 @@ impl CoverageProductEvaluator {
                     cursor += 1;
                     let active = self.product_masks[state_index];
                     active_states = active_states.saturating_add(1);
-                    let (node_index, extra_draw, hold_code) = decode_state_index(state_index);
+                    let (node_index, extra_draw, hold_code) = self.supply.decode(state_index);
                     let node =
                         graph
                             .node(node_index)
@@ -620,6 +728,7 @@ impl CoverageProductEvaluator {
                             "wasm_coverage_product_node_out_of_range",
                         ),
                     )?;
+                    let mut spawnable = None;
                     for edge_index in 0..edge_count {
                         let edge = graph.edge(node_index, edge_index, count_paths)?;
                         let child =
@@ -644,16 +753,10 @@ impl CoverageProductEvaluator {
                             // piece at this position, so it must take the
                             // normal Hold swap path (and its spawn guard)
                             // instead of bypassing that current piece.
-                            let terminal_patterns = terminal_release_pattern_word(
-                                pattern_index,
-                                queue_position,
-                                word_index,
-                                active,
-                                projects_standard_bag_lookahead,
-                            );
+                            let terminal_patterns = active & draws.mask(queue_position, 0);
                             self.activate_transition(
                                 edge.to,
-                                extra_draw,
+                                child.depth,
                                 hold_code,
                                 terminal_patterns,
                                 state_index,
@@ -663,16 +766,10 @@ impl CoverageProductEvaluator {
                                 &mut count_complete,
                             )?;
                         }
-                        let use_current = active
-                            & pattern_index.piece_word_with_projected_standard_bag_lookahead(
-                                queue_position,
-                                desired_piece,
-                                word_index,
-                                projects_standard_bag_lookahead,
-                            );
+                        let use_current = active & draws.mask(queue_position, desired_piece);
                         self.activate_transition(
                             edge.to,
-                            extra_draw,
+                            child.depth,
                             hold_code,
                             use_current,
                             state_index,
@@ -685,67 +782,51 @@ impl CoverageProductEvaluator {
                             continue;
                         }
 
-                        if hold_code != 0 && hold_code == desired_piece {
-                            for current_piece in 1..=7 {
-                                if finesse_guard.is_some_and(|guard| {
-                                    !guard.current_piece_can_spawn(node_index, current_piece)
-                                }) {
-                                    continue;
+                        // Swap and Store consume the same possible current pieces.
+                        // Store additionally requires the desired piece one draw later.
+                        let held = if hold_code == desired_piece {
+                            active
+                        } else if hold_code == 0 {
+                            active & draws.mask(queue_position + 1, desired_piece)
+                        } else {
+                            0
+                        };
+                        if held == 0 {
+                            continue;
+                        }
+                        let mut eligible = *spawnable.get_or_insert_with(|| {
+                            let mut choices = 0_u8;
+                            for code in 1..=7 {
+                                if active & draws.mask(queue_position, code) != 0
+                                    && finesse_guard.is_none_or(|guard| {
+                                        guard.current_piece_can_spawn(node_index, code)
+                                    })
+                                {
+                                    choices |= 1 << code;
                                 }
-                                let swap_bits = active
-                                    & pattern_index
-                                        .piece_word_with_projected_standard_bag_lookahead(
-                                            queue_position,
-                                            current_piece,
-                                            word_index,
-                                            projects_standard_bag_lookahead,
-                                        );
-                                self.activate_transition(
-                                    edge.to,
-                                    extra_draw,
-                                    current_piece,
-                                    swap_bits,
-                                    state_index,
-                                    graph,
-                                    count_paths,
-                                    edge.multiplicity,
-                                    &mut count_complete,
-                                )?;
                             }
-                        } else if hold_code == 0 && extra_draw == 0 {
-                            for current_piece in 1..=7 {
-                                if finesse_guard.is_some_and(|guard| {
-                                    !guard.current_piece_can_spawn(node_index, current_piece)
-                                }) {
-                                    continue;
-                                }
-                                let store_bits = active
-                                    & pattern_index
-                                        .piece_word_with_projected_standard_bag_lookahead(
-                                            queue_position.saturating_add(1),
-                                            desired_piece,
-                                            word_index,
-                                            projects_standard_bag_lookahead,
-                                        )
-                                    & pattern_index
-                                        .piece_word_with_projected_standard_bag_lookahead(
-                                            queue_position,
-                                            current_piece,
-                                            word_index,
-                                            projects_standard_bag_lookahead,
-                                        );
-                                self.activate_transition(
-                                    edge.to,
-                                    1,
-                                    current_piece,
-                                    store_bits,
-                                    state_index,
-                                    graph,
-                                    count_paths,
-                                    edge.multiplicity,
-                                    &mut count_complete,
-                                )?;
-                            }
+                            choices
+                        });
+                        // At equal Current and Held, Store is impossible and Swap
+                        // has exactly the Current destination. Preserve both
+                        // contributions for counts; Boolean union is idempotent.
+                        if !count_paths {
+                            eligible &= !(1 << hold_code);
+                        }
+                        while eligible != 0 {
+                            let code = eligible.trailing_zeros() as u8;
+                            eligible &= eligible - 1;
+                            self.activate_transition(
+                                edge.to,
+                                child.depth,
+                                code,
+                                held & draws.mask(queue_position, code),
+                                state_index,
+                                graph,
+                                count_paths,
+                                edge.multiplicity,
+                                &mut count_complete,
+                            )?;
                         }
                     }
                 }
@@ -785,20 +866,18 @@ impl CoverageProductEvaluator {
     }
 
     /// Allocation-time upper bound for extended request admission. In
-    /// particular CountAll owns 64 path counters per graph/hold state; counting
+    /// particular CountAll owns up to 64 counters per graph/hold state. Counting
     /// only the final coverage words would miss this private worker surface.
     pub(super) fn checked_evaluation_future_bytes(
         &self,
         graph: &BuildOrderGraph,
-        local_words: usize,
+        local_patterns: usize,
         global_patterns: usize,
+        hold_enabled: bool,
         count_paths: bool,
     ) -> Option<u128> {
-        let states = graph
-            .nodes
-            .len()
-            .checked_mul(EXTRA_DRAW_STATE_COUNT)?
-            .checked_mul(HOLD_STATE_COUNT)?;
+        let local_words = local_patterns.div_ceil(PATTERNS_PER_WORD);
+        let states = graph.nodes.len().checked_mul(supply_slots(hold_enabled))?;
         let depths = graph.max_depth().checked_add(1)?;
         let mut bytes = 0_u128;
         // A grow may coexist with the old allocation during relocation. The
@@ -837,7 +916,7 @@ impl CoverageProductEvaluator {
                 .checked_mul(2 * core::mem::size_of::<usize>() as u128)?,
         )?;
         if count_paths {
-            let counters = states.checked_mul(PATTERNS_PER_WORD)?;
+            let counters = states.checked_mul(counter_stride(local_patterns, count_paths))?;
             if counters > self.path_counts.capacity() {
                 bytes = bytes.checked_add(
                     (counters as u128).checked_mul(core::mem::size_of::<u128>() as u128)?,
@@ -848,9 +927,7 @@ impl CoverageProductEvaluator {
         // bitset while those IDs can still be alive.
         bytes
             .checked_add(
-                (local_words as u128)
-                    .checked_mul(PATTERNS_PER_WORD as u128)?
-                    .checked_mul(2 * core::mem::size_of::<u32>() as u128)?,
+                (local_patterns as u128).checked_mul(2 * core::mem::size_of::<u32>() as u128)?,
             )?
             .checked_add(
                 (global_patterns.div_ceil(PATTERNS_PER_WORD) as u128)
@@ -907,15 +984,12 @@ impl CoverageProductEvaluator {
         Ok(())
     }
 
-    fn begin_generation(&mut self, count_paths: bool) {
+    fn begin_generation(&mut self) {
         if self.product_generation == u32::MAX {
             self.product_stamps.fill(0);
             self.product_generation = 1;
         } else {
             self.product_generation += 1;
-        }
-        if count_paths {
-            // Counts are reset lazily when a state is activated for this word.
         }
     }
 
@@ -927,7 +1001,12 @@ impl CoverageProductEvaluator {
         graph: &G,
         count_paths: bool,
     ) -> Result<(), WasmExactSearchError> {
-        let state_index = self.activate_state(node_index, 0, hold_code, bits, graph)?;
+        let root = graph
+            .node(node_index)
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_coverage_product_node_out_of_range",
+            ))?;
+        let (state_index, _) = self.activate_state(node_index, root.depth, hold_code, bits)?;
         if count_paths {
             let base = state_index * self.count_stride;
             self.path_counts[base..base + self.count_stride].fill(0);
@@ -942,7 +1021,7 @@ impl CoverageProductEvaluator {
     fn activate_transition<G: CoverageLanguage>(
         &mut self,
         node_index: usize,
-        extra_draw: usize,
+        depth: u8,
         hold_code: u8,
         bits: u64,
         source_state_index: usize,
@@ -957,9 +1036,7 @@ impl CoverageProductEvaluator {
         if G::DYNAMIC_SLOTS {
             self.ensure_node_capacity(node_index, graph.max_depth(), count_paths)?;
         }
-        let state_index = state_index(node_index, extra_draw, hold_code);
-        let new_state = self.product_stamps[state_index] != self.product_generation;
-        let state_index = self.activate_state(node_index, extra_draw, hold_code, bits, graph)?;
+        let (state_index, new_state) = self.activate_state(node_index, depth, hold_code, bits)?;
         if !count_paths {
             return Ok(());
         }
@@ -983,35 +1060,28 @@ impl CoverageProductEvaluator {
         Ok(())
     }
 
-    fn activate_state<G: CoverageLanguage>(
+    fn activate_state(
         &mut self,
         node_index: usize,
-        extra_draw: usize,
+        depth: u8,
         hold_code: u8,
         bits: u64,
-        graph: &G,
-    ) -> Result<usize, WasmExactSearchError> {
-        if bits == 0 {
-            return Ok(state_index(node_index, extra_draw, hold_code));
-        }
-        let node = graph
-            .node(node_index)
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_coverage_product_node_out_of_range",
-            ))?;
-        if extra_draw >= EXTRA_DRAW_STATE_COUNT || usize::from(hold_code) >= HOLD_STATE_COUNT {
+    ) -> Result<(usize, bool), WasmExactSearchError> {
+        debug_assert_ne!(bits, 0);
+        if usize::from(hold_code) >= HOLD_STATE_COUNT {
             return Err(WasmExactSearchError::InvalidProblem(
                 "wasm_coverage_product_state_invalid",
             ));
         }
-        let state_index = state_index(node_index, extra_draw, hold_code);
-        if self.product_stamps[state_index] != self.product_generation {
+        let state_index = self.supply.index(node_index, hold_code);
+        let first = self.product_stamps[state_index] != self.product_generation;
+        if first {
             self.product_stamps[state_index] = self.product_generation;
             self.product_masks[state_index] = 0;
-            self.depth_queues[usize::from(node.depth)].push(state_index);
+            self.depth_queues[usize::from(depth)].push(state_index);
         }
         self.product_masks[state_index] |= bits;
-        Ok(state_index)
+        Ok((state_index, first))
     }
 
     /// Rooted language slots appear lazily as the product visits edges. Grow
@@ -1025,8 +1095,7 @@ impl CoverageProductEvaluator {
     ) -> Result<(), WasmExactSearchError> {
         let required = node
             .checked_add(1)
-            .and_then(|nodes| nodes.checked_mul(EXTRA_DRAW_STATE_COUNT))
-            .and_then(|states| states.checked_mul(HOLD_STATE_COUNT))
+            .and_then(|nodes| nodes.checked_mul(self.supply.slots()))
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "wasm_coverage_product_state_overflow",
             ))?;
@@ -1058,18 +1127,6 @@ fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
         bits &= bits - 1;
         Some(bit)
     })
-}
-
-const fn state_index(node_index: usize, extra_draw: usize, hold_code: u8) -> usize {
-    ((node_index * EXTRA_DRAW_STATE_COUNT + extra_draw) * HOLD_STATE_COUNT) + hold_code as usize
-}
-
-const fn decode_state_index(state_index: usize) -> (usize, usize, u8) {
-    let hold_code = (state_index % HOLD_STATE_COUNT) as u8;
-    let remainder = state_index / HOLD_STATE_COUNT;
-    let extra_draw = remainder % EXTRA_DRAW_STATE_COUNT;
-    let node_index = remainder / EXTRA_DRAW_STATE_COUNT;
-    (node_index, extra_draw, hold_code)
 }
 
 const fn piece_code(piece: PieceKind) -> u8 {
@@ -1148,20 +1205,23 @@ mod resource_tests {
     fn extended_coverage_preflight_includes_all_countall_counters_before_growth() {
         let evaluator = CoverageProductEvaluator::default();
         let graph = graph();
-        let boolean = evaluator
-            .checked_evaluation_future_bytes(&graph, 1, 1, false)
-            .unwrap();
-        let countall = evaluator
-            .checked_evaluation_future_bytes(&graph, 1, 1, true)
-            .unwrap();
-        assert_eq!(
-            countall - boolean,
-            (graph.nodes.len()
-                * HOLD_STATE_COUNT
-                * EXTRA_DRAW_STATE_COUNT
-                * PATTERNS_PER_WORD
-                * core::mem::size_of::<u128>()) as u128
-        );
+        for hold in [false, true] {
+            for local in [1, 2, 63, 64, 65, 129] {
+                let boolean = evaluator
+                    .checked_evaluation_future_bytes(&graph, local, 129, hold, false)
+                    .unwrap();
+                let countall = evaluator
+                    .checked_evaluation_future_bytes(&graph, local, 129, hold, true)
+                    .unwrap();
+                assert_eq!(
+                    countall - boolean,
+                    (graph.nodes.len()
+                        * if hold { 8 } else { 1 }
+                        * local.min(64)
+                        * core::mem::size_of::<u128>()) as u128
+                );
+            }
+        }
         assert_eq!(evaluator.retained_bytes(), 0);
     }
 
@@ -1169,7 +1229,7 @@ mod resource_tests {
     fn extended_coverage_preflight_refuses_before_private_storage_is_created() {
         let evaluator = CoverageProductEvaluator::default();
         let future = evaluator
-            .checked_evaluation_future_bytes(&graph(), 1, 1, true)
+            .checked_evaluation_future_bytes(&graph(), 1, 1, true, true)
             .unwrap();
         assert!(ExecutionMemoryBound::for_test_cap(1)
             .ensure(0, future)

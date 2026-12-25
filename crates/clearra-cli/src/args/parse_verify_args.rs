@@ -55,10 +55,7 @@ mod tests {
 
     #[test]
     fn published_help_topics_do_not_name_the_hidden_diagnostic() {
-        for topic in [
-            super::super::CliHelpTopic::TopLevel,
-            super::super::CliHelpTopic::Sfinder,
-        ] {
+        for topic in [super::super::CliHelpTopic::TopLevel] {
             let output = topic.into_output(LanguageId::En);
             assert!(!output.stdout().contains("verify"), "{}", output.stdout());
             assert!(

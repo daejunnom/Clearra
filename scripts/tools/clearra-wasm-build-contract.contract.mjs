@@ -39,8 +39,9 @@ test('WASM build contract follows compile inputs and ignores unrelated documents
 
     const initial = await createClearraWasmBuildContract(root, {});
     assert.equal(isClearraWasmBuildContract(initial), true);
-    assert.ok(CLEARRA_WASM_REQUIRED_CAPABILITIES.includes('finesse/search/v1'));
-    assert.ok(CLEARRA_WASM_REQUIRED_CAPABILITIES.includes('finesse/score/v1'));
+    assert.ok(CLEARRA_WASM_REQUIRED_CAPABILITIES.includes('gui-command-scope/v1'));
+    assert.ok(CLEARRA_WASM_REQUIRED_CAPABILITIES.includes('build-probability/score-spin-profile/v1'));
+    assert.ok(CLEARRA_WASM_REQUIRED_CAPABILITIES.every(name => !name.startsWith('finesse/')));
     assert.ok(
       CLEARRA_WASM_REQUIRED_CAPABILITIES.includes(
         'wasm-abi/availability-exactness/v1'

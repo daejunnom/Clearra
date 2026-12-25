@@ -28,7 +28,7 @@
     RELEASED_WORKSPACE_LANGUAGES,
     UI_LANGUAGE_MANIFEST
   } from '../i18n/languageManifest.ts';
-  import { pcMandatorySource } from './mandatorySolutionSelection';
+  import { emptyMandatorySelection, pcMandatorySource, toggleMandatorySolution } from './mandatorySolutionSelection';
   import BoardEditor from './BoardEditor.svelte';
   import { writeClipboardText } from './clipboardText';
   import {
@@ -178,23 +178,10 @@
     const requestedUseAll = next.useAllLogicalProcessors;
     const useAllChanged = requestedUseAll !== request.useAllLogicalProcessors;
     const scoreModeChanged = next.scoreMode !== request.scoreMode;
-    const sourceChanged =
-      next.lines !== request.lines ||
-      next.boardMask !== request.boardMask ||
-      next.queue !== request.queue ||
-      next.queueKnowledge !== request.queueKnowledge ||
-      next.holdEnabled !== request.holdEnabled ||
-      next.holdPiece !== request.holdPiece ||
-      next.rule !== request.rule ||
-      next.preserveB2B !== request.preserveB2B ||
-      next.spinProfile !== request.spinProfile ||
-      next.initialB2B !== request.initialB2B ||
-      next.maxPatterns !== request.maxPatterns;
+    const sourceChanged = pcMandatorySource(next) !== pcMandatorySource(request);
     request = withAutomaticTarget({
       ...next,
-      pinnedSolutionKeys: sourceChanged ? [] : next.pinnedSolutionKeys,
-      pinnedSolutionDocument: sourceChanged ? undefined : next.pinnedSolutionDocument,
-      pinnedSourceSetHash: sourceChanged ? undefined : next.pinnedSourceSetHash,
+      ...(sourceChanged ? emptyMandatorySelection() : {}),
       workers: useAllChanged
         ? automaticWorkerAuthority(
             hostCapabilitySnapshot,
@@ -276,15 +263,7 @@
       ...request,
       lines: targetLines,
       boardMask: normalized.boardMask,
-      pinnedSolutionKeys: normalized.boardMask === request.boardMask
-        ? request.pinnedSolutionKeys
-        : [],
-      pinnedSolutionDocument: normalized.boardMask === request.boardMask
-        ? request.pinnedSolutionDocument
-        : undefined,
-      pinnedSourceSetHash: normalized.boardMask === request.boardMask
-        ? request.pinnedSourceSetHash
-        : undefined
+      ...(normalized.boardMask !== request.boardMask ? emptyMandatorySelection() : {})
     };
     completedRowsWarning = normalized.clearedRows;
     if (executionRequest !== request) updateRequest(executionRequest);
@@ -302,22 +281,15 @@
         runtimeView.searchReport?.count_complete !== true ||
         runtimeView.searchReport?.result_completeness === 'incomplete') return;
     const sourceHash = runtimeView.searchReport?.normalized_solution_set_hash;
-    if (!sourceHash || !/^cts1:[0-9a-f]{16}$/u.test(sourceHash)) return;
-    const pins = new Set(request.pinnedSolutionKeys);
-    if (pins.has(key)) pins.delete(key);
-    else pins.add(key);
-    let document: string | undefined;
+    if (!sourceHash || runtimeView.resourceReport?.truncated) return;
     try {
-      document = pins.size ? encodeCtkSolutionKeySegment([...pins]) : undefined;
+      updateRequest({
+        ...request,
+        ...toggleMandatorySolution(request, key, sourceHash, encodeCtkSolutionKeySegment)
+      });
     } catch {
       return;
     }
-    updateRequest({
-      ...request,
-      pinnedSolutionKeys: [...pins],
-      pinnedSolutionDocument: document,
-      pinnedSourceSetHash: pins.size ? sourceHash : undefined
-    });
   }
 
   function cancel() {
@@ -587,7 +559,7 @@
     <svelte:fragment slot="solution-actions">
       <MandatorySelectionSummary count={request.pinnedSolutionKeys.length} {language} disabled={active}
         on:run={() => { updateRequest({ ...request, scoreMode: 'minimum-cover' }); run(); }}
-        on:clear={() => updateRequest({ ...request, pinnedSolutionKeys: [], pinnedSolutionDocument: undefined, pinnedSourceSetHash: undefined })} />
+        on:clear={() => updateRequest({ ...request, ...emptyMandatorySelection() })} />
     </svelte:fragment>
   </PcSolverResult>
 </main>

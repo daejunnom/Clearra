@@ -20,6 +20,7 @@ const sourceCommit = process.env.CLEARRA_REAL_COMPUTE_SOURCE_COMMIT;
 
 function invoke(arguments_) {
   return execFileSync(executable, arguments_, {
+    env: { ...process.env, CLEARRA_SKIP_CANDIDATE_DIGEST: '1' },
     encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 * 1024,
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();

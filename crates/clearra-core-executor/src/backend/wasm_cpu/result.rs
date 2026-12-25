@@ -65,9 +65,9 @@ use crate::{
 use super::parallel_search::{self, ParallelSearchDecision, ParallelSearchOutcome};
 use super::{
     buildup::{
-        checked_candidate_verification_peak_upper_bound, exact_scoring_execution_graph,
-        exact_scoring_execution_graph_memory_projection, verify_candidate, BuildUpWorkspace,
-        CandidateBuildResult, CandidateIlcWork, CandidateWitnessMode,
+        checked_candidate_verification_peak_upper_bound,
+        exact_scoring_execution_graph_memory_projection, verify_candidate, BuildCompletion,
+        BuildUpWorkspace, CandidateBuildResult, CandidateIlcWork, CandidateWitnessMode,
     },
     catalog::GeometryCatalog,
     coverage_product::CoverageProductEvaluator,
@@ -4932,12 +4932,12 @@ impl WasmExactSearchSession {
                     .and_then(|bytes| bytes.checked_add(projection.peak_additional_bytes))
                     .ok_or_else(|| self.scoring_memory_projection_overflow())?;
                 self.ensure_score_session_memory_bound(candidate_future_bytes)?;
-                match exact_scoring_execution_graph(
+                match projection.rows.execute(
                     &self.problem,
                     &self.catalog,
-                    identity,
                     candidate_id,
                     &mut self.buildup_workspace,
+                    BuildCompletion::ClearToEmpty,
                     &self.execution_control,
                 )? {
                     Some(graph) => {

@@ -16,18 +16,17 @@
   import SolutionGallery from './SolutionGallery.svelte';
   import type { ScoreMode } from './solverWorkspaceModel';
   import type { SolutionCopyFormat } from './solutionExport';
-  import type { SolutionExportKeySource } from './solutionExportAsync';
   import {
     workspaceSolutionCount,
     workspaceSolutionKeysComplete,
     workspaceSolutionPageAvailable
   } from './solutionSetAvailability';
   import {
-    bindSolutionPageLoader,
-    createPagedSolutionExportKeySource,
+    workspaceSolutionSource,
     solutionPageResultIdentity,
     type SolutionPageLoader
   } from './solutionPageSource';
+  import { buildSolutionComments } from './solutionComments';
   import type { WorkspaceRuntimeView } from './workspaceRuntime';
   import {
     workspaceMessage,
@@ -85,14 +84,11 @@
     solutionProbabilityByKey,
     solutionAverageScoreByKey
   );
-  $: solutionCommentsAvailable =
-    (report?.solution_probabilities.length ?? 0) > 0 ||
-    (pcScoreFieldSummary?.fields.length ?? report?.solution_average_scores.length ?? 0) > 0;
   $: solutionKeys = canonicalSolutionKeys
     .map((key, canonicalIndex) => ({
       canonicalIndex,
       key,
-      probability: solutionProbabilityValue(key)
+      probability: solutionProbabilityValue(solutionProbabilityByKey[key]?.probability)
     }))
     .sort(compareSolutionProbability)
     .map((entry) => entry.key);
@@ -124,22 +120,15 @@
     solutionCount,
     canonicalSolutionKeys
   );
-  $: boundSolutionPageLoader =
-    solutionCount !== null &&
-    solutionCount > 0 &&
-    solutionPageAvailable &&
-    loadSolutionPage
-      ? bindSolutionPageLoader({
-          keyCount: solutionCount,
-          loadPage: loadSolutionPage,
-          resultIdentity: solutionResultIdentity,
-          currentResultIdentity: () => solutionPageResultIdentity(
-            report?.normalized_solution_set_hash,
-            workspaceSolutionCount(report),
-            report?.normalized_solution_keys ?? []
-          )
-        })
-      : null;
+  $: ({ exportableSolutionKeys, boundSolutionPageLoader, solutionExportKeySource } = workspaceSolutionSource({
+    keyCount: solutionCount,
+    keys: solutionKeys,
+    complete: solutionKeysComplete,
+    loadPage: solutionPageAvailable ? loadSolutionPage : null,
+    comments: solutionCommentByKey,
+    resultIdentity: solutionResultIdentity,
+    currentResultIdentity: () => solutionResultIdentity
+  }));
   $: tilingProgress = tilingOnly || (!report && tilingOnlyRequested);
   $: scoringRequested = summaryFields.score_requested === 'true';
   $: progressMode = failedQueueResult
@@ -151,9 +140,6 @@
       : scoringRequested || scoreMode === 'summary' || scoreMode === 'score-finder'
         ? 'pc-score' as const
         : 'pc-all' as const;
-  $: solutionExportKeySource = createSolutionExportKeySource();
-  $: exportableSolutionKeys =
-    solutionKeysComplete && solutionCount === solutionKeys.length ? solutionKeys : [];
   $: hasResult = Boolean(view.response || report);
   $: label = (
     key: Parameters<typeof workspaceMessage>[1],
@@ -164,8 +150,7 @@
     return value === undefined ? '—' : new Intl.NumberFormat(language).format(value);
   }
 
-  function solutionProbabilityValue(key: string): number | null {
-    const raw = solutionProbabilityByKey[key]?.probability;
+  function solutionProbabilityValue(raw: string | undefined): number | null {
     if (raw === undefined) return null;
     const value = Number(raw);
     return Number.isFinite(value) ? value : null;
@@ -185,99 +170,6 @@
   function exactBuildVariantCount(): string {
     if (report?.build_variant_count_exact !== 'true') return '—';
     return number(report.build_variant_count);
-  }
-
-  function probabilityLabel(value: string): string {
-    const probability = Number(value);
-    if (!Number.isFinite(probability)) return value;
-    return new Intl.NumberFormat(language, {
-      style: 'percent',
-      maximumFractionDigits: 4
-    }).format(probability);
-  }
-
-  function scoreLabel(value: string): string {
-    const score = Number(value);
-    if (!Number.isFinite(score)) return value;
-    return new Intl.NumberFormat(language, {
-      maximumFractionDigits: 4
-    }).format(score);
-  }
-
-  function createSolutionExportKeySource(): SolutionExportKeySource | null {
-    if (solutionCount === null) return null;
-    const loader = boundSolutionPageLoader;
-    if (loader) {
-      return createPagedSolutionExportKeySource({
-        keyCount: solutionCount,
-        loadPage: loader,
-        ...(solutionCommentsAvailable
-          ? { commentForKey: (key: string) => solutionCommentByKey[key] }
-          : {})
-      });
-    }
-    if (
-      !solutionKeysComplete ||
-      solutionCount !== solutionKeys.length ||
-      !solutionCommentsAvailable
-    ) return null;
-    const localKeys = solutionKeys;
-    const keyCount = localKeys.length;
-    if (keyCount < 1) return null;
-    return {
-      keyCount,
-      ...(solutionCommentsAvailable
-        ? { commentForKey: (key: string) => solutionCommentByKey[key] }
-        : {}),
-      async readKeys(start, count, signal) {
-        if (
-          !Number.isSafeInteger(start) ||
-          !Number.isSafeInteger(count) ||
-          start < 0 ||
-          count < 0 ||
-          count > keyCount ||
-          start > keyCount - count
-        ) {
-          throw new RangeError('tiling solution export range is invalid');
-        }
-        throwIfAborted(signal);
-        return localKeys.slice(start, start + count);
-      }
-    };
-  }
-
-  function buildSolutionComments(
-    keys: string[],
-    selectedLanguage: WorkspaceLanguage,
-    probabilities: typeof solutionProbabilityByKey,
-    scores: typeof solutionAverageScoreByKey
-  ): Record<string, string> {
-    return Object.fromEntries(
-      keys.flatMap((key) => {
-        const parts: string[] = [];
-        const probability = probabilities[key];
-        if (probability) {
-          parts.push(
-            `${workspaceMessage(selectedLanguage, 'solutionProbability')}: ${probabilityLabel(probability.probability)}`
-          );
-        }
-        const score = scores[key];
-        if (score) {
-          parts.push(
-            `${workspaceMessage(selectedLanguage, 'solutionAverageScore')}: ${scoreLabel(score.average_score)}`
-          );
-        }
-        return parts.length ? [[key, parts.join(' | ')]] : [];
-      })
-    );
-  }
-
-  function throwIfAborted(signal: AbortSignal | undefined) {
-    if (!signal?.aborted) return;
-    if (signal.reason instanceof Error) throw signal.reason;
-    const error = new Error('Solution copy was aborted.');
-    error.name = 'AbortError';
-    throw error;
   }
 
   function failedQueueIndex(key: string): number {

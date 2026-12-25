@@ -48,8 +48,6 @@ const svelteSources = [
   'packages/clearra-ui/src/lib/workspace/BuildProbabilityControls.svelte',
   'packages/clearra-ui/src/lib/workspace/BuildProbabilityResult.svelte',
   'packages/clearra-ui/src/lib/workspace/BoundaryRecoveryWorkspace.svelte',
-  'packages/clearra-ui/src/lib/workspace/BoundaryRecoveryFields.svelte',
-  'packages/clearra-ui/src/lib/workspace/BoundaryRecoveryControls.svelte',
   'packages/clearra-ui/src/lib/workspace/WorkspaceBoardEditor.svelte',
   'packages/clearra-ui/src/lib/workspace/ForwardSearchWorkspace.svelte',
   'packages/clearra-ui/src/lib/workspace/ForwardSearchControls.svelte',
@@ -120,6 +118,7 @@ const desktopToolRoutes = {
   'build-probability': 'build-probability',
   damage: 'forward-search',
   'spin-finder': 'forward-search',
+  recovery: 'recovery',
   ctk: 'ctk',
   player: 'player'
 };

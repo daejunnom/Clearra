@@ -15,12 +15,11 @@
     workspaceSolutionPageAvailable
   } from './solutionSetAvailability';
   import {
-    bindSolutionPageLoader,
-    createMaterializedSolutionExportKeySource,
-    createPagedSolutionExportKeySource,
+    workspaceSolutionSource,
     solutionPageResultIdentity,
     type SolutionPageLoader
   } from './solutionPageSource';
+  import { buildSolutionComments } from './solutionComments';
   import { boardCellOccupied } from './solverWorkspaceModel';
   import { BUILD_PROBABILITY_PRIMARY_METRIC } from './buildProbabilityModel';
   import {
@@ -138,45 +137,18 @@
     solutionCount,
     solutionKeys
   );
-  $: boundSolutionPageLoader =
-    solutionCount !== null &&
-    solutionCount > 0 &&
-    solutionPageAvailable &&
-    loadSolutionPage
-      ? bindSolutionPageLoader({
-          keyCount: solutionCount,
-          loadPage: loadSolutionPage,
-          resultIdentity: solutionResultIdentity,
-          currentResultIdentity: () => solutionPageResultIdentity(
-            report?.normalized_solution_set_hash,
-            workspaceSolutionCount(report),
-            report?.normalized_solution_keys ?? []
-          )
-        })
-      : null;
   $: solutionCommentByKey = buildSolutionComments(
-    solutionKeys, solutionProbabilityByKey, finesseView, label, language
+    solutionKeys, language, solutionProbabilityByKey, solutionAverageScoreByKey, finesseView
   );
-  $: exportableSolutionKeys =
-    solutionKeysComplete && solutionCount === solutionKeys.length ? solutionKeys : [];
-  $: solutionExportKeySource = boundSolutionPageLoader && solutionCount !== null
-    ? createPagedSolutionExportKeySource({
-        keyCount: solutionCount,
-        loadPage: boundSolutionPageLoader,
-        commentForKey: (key) => solutionCommentByKey[key]
-      })
-    : exportableSolutionKeys.length > 0 && Object.keys(solutionCommentByKey).length > 0
-      ? createMaterializedSolutionExportKeySource({
-          keys: exportableSolutionKeys,
-          commentForKey: (key) => solutionCommentByKey[key],
-          resultIdentity: solutionResultIdentity,
-          currentResultIdentity: () => solutionPageResultIdentity(
-            report?.normalized_solution_set_hash,
-            solutionCount,
-            solutionKeys
-          )
-        })
-      : null;
+  $: ({ exportableSolutionKeys, boundSolutionPageLoader, solutionExportKeySource } = workspaceSolutionSource({
+    keyCount: solutionCount,
+    keys: solutionKeys,
+    complete: solutionKeysComplete,
+    loadPage: solutionPageAvailable ? loadSolutionPage : null,
+    comments: solutionCommentByKey,
+    resultIdentity: solutionResultIdentity,
+    currentResultIdentity: () => solutionResultIdentity
+  }));
   $: showFinesseDetails = Boolean(
     finesseView && (
       finesseView.exactTotalInputs !== null ||
@@ -211,36 +183,6 @@
       policy.oracle_on_covered_average_inputs != null ||
       policy.information_penalty_inputs != null ||
       policy.success_probability_gap != null;
-  }
-
-  function buildSolutionComments(
-    keys: typeof solutionKeys,
-    probabilityByKey: typeof solutionProbabilityByKey,
-    finesse: typeof finesseView,
-    translate: typeof label,
-    locale: WorkspaceLanguage
-  ): Record<string, string> {
-    return Object.fromEntries(
-      keys.flatMap((key) => {
-        const parts: string[] = [];
-        const probability = probabilityByKey[key];
-        if (probability) {
-          parts.push(
-            `${translate('solutionProbability')}: ${workspaceProbability(locale, probability.probability)}`
-          );
-        }
-        for (const solutionFinesse of finesse?.solutionByKey[key] ?? []) {
-          const policy = translate(
-            solutionFinesse.policy === 'oracle' ? 'finesseOraclePolicy' : 'finesseVisibleSevenPolicy'
-          );
-          const materialized = solutionFinesse.complete ? '' : ` (${translate('finesseMaterialized')})`;
-          parts.push(
-            `${translate('finesseSolutionAverageInputs')} (${policy}): ${formatFinesseInputCount(solutionFinesse.average_inputs, locale)}${materialized}`
-          );
-        }
-        return parts.length ? [[key, parts.join(' | ')]] : [];
-      })
-    );
   }
 
   function parseBoardMask(value: string | undefined): bigint | null {

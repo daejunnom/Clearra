@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   canonicalClearraOperationalCommand,
   ClearraJobExecutor,
-  isSetupSearchArguments,
   parseClearraMessage,
   prepareClearraArguments,
   searchTimeoutClass,
@@ -17,7 +16,6 @@ import {
   loadDiscordBotConfig,
 } from "../src/config.mjs";
 import {
-  findDiscordGenericCompatibilityRoute,
   findProductCapability,
 } from "../src/discord/capability-registry.mjs";
 import { DISCORD_PUBLIC_SEARCH_CONTRACT } from "../src/discord/public-search-contract.mjs";
@@ -67,106 +65,12 @@ test("Clearrabot applies direction-specific search and interaction limits", () =
   assert.equal(config.accessStorePath, null);
 });
 
-test("search timeout policy classifies native and sfinder argv consistently", () => {
-  const examples = [
-    [["pc", "--lines", "4"], "pc_reverse"],
-    [["pc-scenario", "--fixture", "opening"], "pc_reverse"],
-    [["failed-queue"], "pc_reverse"],
-    [["sfinder", "score-finder"], "pc_reverse"],
-    [["sfinder", "best_save"], "pc_reverse"],
-    [["damage"], "forward_long"],
-    [["spin-structure"], "structure_long"],
-    [["build-probability"], "build_long"],
-    [["sfinder", "spin-cover"], "structure_long"],
-    [["sfinder", "setup"], "build_long"],
-    [["finesse", "search"], "build_long"],
-    [["finesse", "score"], "build_long"],
-    [["setup-finder", "--remaining", "TI"], "setup_long"],
-    [["setup-finder"], "setup_long"],
-    [["sfinder", "verify", "pc"], "diagnostic"],
-    [["verify", "pc"], "default"],
-  ];
-  for (const [arguments_, expected] of examples) {
-    assert.equal(
-      searchTimeoutClass(arguments_),
-      expected,
-      arguments_.join(" "),
-    );
-  }
-  assert.equal(isSetupSearchArguments(["setup-finder"]), true);
-  assert.equal(isSetupSearchArguments(["setup-finder"]), true);
-  assert.equal(isSetupSearchArguments(["sfinder", "setup"]), false);
-});
-
-test("every represented sfinder search keeps its direction-specific deadline", () => {
-  const reverse = [
-    "path",
-    "chance",
-    "percent",
-    "minimals",
-    "score",
-    "score-minimals",
-    "saves",
-    "best-save",
-    "score-finder",
-  ];
-  const build = [
-    "cover",
-    "setup",
-    "congruent",
-    "congruent-cover",
-    "setup-cover",
-    "cover-percent",
-    "special-cover",
-  ];
-  const structure = [
-    "spin-cover",
-    "spin",
-  ];
-
-  for (const command of reverse) {
-    assert.equal(searchTimeoutClass(["sfinder", command]), "pc_reverse", command);
-    assert.equal(
-      searchTimeoutMsForArguments(["sfinder", command]),
-      840_000,
-      command,
-    );
-  }
-  for (const command of build) {
-    assert.equal(searchTimeoutClass(["sfinder", command]), "build_long", command);
-    assert.equal(
-      searchTimeoutMsForArguments(["sfinder", command]),
-      900_000,
-      command,
-    );
-  }
-  for (const command of structure) {
-    assert.equal(searchTimeoutClass(["sfinder", command]), "structure_long", command);
-    assert.equal(
-      searchTimeoutMsForArguments(["sfinder", command]),
-      900_000,
-      command,
-    );
-  }
-  for (const command of ["pc-setup", "best-setup", "dpc-finder"]) {
-    assert.equal(searchTimeoutClass(["setup-finder"]), "setup_long", command);
-    assert.equal(
-      searchTimeoutMsForArguments(["setup-finder"]),
-      900_000,
-      command,
-    );
-  }
-});
-
 test("search timeout policy preserves independent canonical family defaults", () => {
   assert.equal(searchTimeoutMsForArguments(["pc"]), 840_000);
   assert.equal(searchTimeoutMsForArguments(["build-probability"]), 900_000);
   assert.equal(searchTimeoutMsForArguments(["damage"]), 900_000);
-  assert.equal(searchTimeoutMsForArguments(["setup-finder"]), 900_000);
-  assert.equal(searchTimeoutMsForArguments(["spin-structure"]), 900_000);
-  assert.equal(searchTimeoutMsForArguments(["finesse", "search"]), 900_000);
-  assert.equal(searchTimeoutMsForArguments(["finesse", "score"]), 900_000);
-  assert.equal(searchTimeoutMsForArguments(["sfinder", "verify"]), 840_000);
+  assert.equal(searchTimeoutMsForArguments(["setup", "joint"]), 900_000);
+  assert.equal(searchTimeoutMsForArguments(["spin-structure", "search"]), 900_000);
 
   const policy = {
     searchTimeoutMs: 11,
@@ -177,12 +81,11 @@ test("search timeout policy preserves independent canonical family defaults", ()
     structureSearchTimeoutMs: 66,
     diagnosticTimeoutMs: 77,
   };
-  assert.equal(searchTimeoutMsForArguments(["sfinder", "verify"], policy), 77);
-  assert.equal(searchTimeoutMsForArguments(["sfinder", "path"], policy), 22);
+  assert.equal(searchTimeoutMsForArguments(["pc", "path"], policy), 22);
   assert.equal(searchTimeoutMsForArguments(["build-probability"], policy), 33);
-  assert.equal(searchTimeoutMsForArguments(["setup-finder"], policy), 44);
+  assert.equal(searchTimeoutMsForArguments(["setup", "joint"], policy), 44);
   assert.equal(searchTimeoutMsForArguments(["spin-finder"], policy), 55);
-  assert.equal(searchTimeoutMsForArguments(["spin-structure"], policy), 66);
+  assert.equal(searchTimeoutMsForArguments(["spin-structure", "search"], policy), 66);
   assert.throws(
     () => searchTimeoutClass(["damage"], "pc_reverse"),
     /does not match/,
@@ -192,8 +95,7 @@ test("search timeout policy preserves independent canonical family defaults", ()
 test("the frozen public Discord contract matches every runtime timeout class", () => {
   assert.ok(DISCORD_PUBLIC_SEARCH_CONTRACT.length > 0);
   for (const { id, capabilityId, timeoutClass } of DISCORD_PUBLIC_SEARCH_CONTRACT) {
-    const capability = findProductCapability(capabilityId) ??
-      findDiscordGenericCompatibilityRoute(capabilityId);
+    const capability = findProductCapability(capabilityId);
     const arguments_ = capability.engine?.argvPrefix ?? capability.argvPrefix;
     assert.equal(searchTimeoutClass(arguments_), timeoutClass, id);
     assert.equal(
@@ -728,7 +630,6 @@ test("Discord commands always use the Clearra exact product path", () => {
       "--lines",
       "4",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--format",
       "text",
     ],
@@ -748,7 +649,6 @@ test("Discord commands always use the Clearra exact product path", () => {
       "--lines",
       "2",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--format",
       "json",
       "--include-solution-data",
@@ -766,7 +666,6 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
     "--lines",
     "2",
     "--no-tablebase",
-    "--no-build-dependency-dag",
     "--use-all-cpu-threads",
     "--format",
     "text",
@@ -788,7 +687,6 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
       "--lines",
       "4",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--auto-workers",
       "3",
       "--format",
@@ -798,8 +696,7 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
   assert.deepEqual(
     prepareClearraArguments(
       [
-        "setup",
-        "--remaining",
+        "setup", "joint", "--remaining",
         "SZ",
         "--workers",
         "99",
@@ -808,8 +705,7 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
       { workers: 3 },
     ),
     [
-      "setup",
-      "--remaining",
+      "setup", "joint", "--remaining",
       "SZ",
       "--no-tablebase",
       "--auto-workers",
@@ -818,9 +714,9 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
       "text",
     ],
   );
-  assert.deepEqual(
-    prepareClearraArguments(["percent", "--queue", "P7"], { workers: 3 }),
-    ["percent", "--queue", "P7", "--format", "text"],
+  assert.throws(
+    () => prepareClearraArguments(["percent", "--queue", "P7"], { workers: 3 }),
+    /registered Clearra GUI/,
   );
   assert.deepEqual(
     prepareClearraArguments(["pc", "--workers=99", "--lines", "2"], {
@@ -831,7 +727,6 @@ test("Discord owns an adaptive worker ceiling instead of accepting a user overri
       "--lines",
       "2",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--auto-workers",
       "3",
       "--format",
@@ -902,51 +797,11 @@ test("Discord applies its Cloud worker authority to every typed PC score product
   }
 });
 
-test("Discord exposes curated sfinder commands through native worker policy", () => {
-  const prepared = prepareClearraArguments(
-    [
-      "sfinder",
-      "path",
-      "v115@vhAAgH",
-      "P7P3",
-      "4",
-      "--workers",
-      "99",
-      "--format",
-      "json",
-    ],
-    { workers: 3 },
-  );
-  assert.deepEqual(prepared, [
-    "sfinder",
-    "path",
-    "v115@vhAAgH",
-    "P7P3",
-    "4",
-    "--auto-workers",
-    "3",
-    "--format",
-    "text",
-  ]);
-  assert.deepEqual(prepareClearraArguments(prepared, { workers: 3 }), prepared);
-  assert.deepEqual(
-    prepareClearraArguments(["sfinder", "verify", "kicks"], { workers: 3 }),
-    ["sfinder", "verify", "kicks", "--format", "text"],
-  );
-  assert.equal(
-    parseClearraMessage("!sfinder pc_setup IOTS", "!", { workers: 2 }),
-    null,
-  );
-  assert.throws(
-    () => prepareClearraArguments(["sfinder", "pc_setup", "IOTS"]),
-    /does not expose/,
-  );
-});
-
 test("spin-structure uses the native parallel policy and a canonical operational label", () => {
   const prepared = prepareClearraArguments(
     [
       "spin-structure",
+      "search",
       "--board-mask-v1",
       "0",
       "--pieces",
@@ -962,6 +817,7 @@ test("spin-structure uses the native parallel policy and a canonical operational
   );
   assert.deepEqual(prepared, [
     "spin-structure",
+    "search",
     "--board-mask-v1",
     "0",
     "--pieces",
@@ -975,29 +831,10 @@ test("spin-structure uses the native parallel policy and a canonical operational
     "--format",
     "text",
   ]);
-  assert.equal(canonicalClearraOperationalCommand(prepared), "spin-structure");
+  assert.equal(canonicalClearraOperationalCommand(prepared), "spin-structure.search");
   assert.equal(
     canonicalClearraOperationalCommand("spin-structure"),
-    "spin-structure",
-  );
-});
-
-test("Discord rejects unrepresented sfinder contracts", () => {
-  for (const command of [
-    "ren",
-    "util",
-    "parity",
-    "render",
-    "special-minimals",
-  ]) {
-    assert.throws(
-      () => prepareClearraArguments(["sfinder", command]),
-      /does not expose the sfinder/,
-    );
-  }
-  assert.throws(
-    () => prepareClearraArguments(["sfinder"]),
-    /require a subcommand/,
+    null,
   );
 });
 
@@ -1008,17 +845,13 @@ test("tiling-only commands are recognized after Discord argument normalization",
     ),
     true,
   );
-  assert.equal(
-    tilingOnlyRequested(
-      prepareClearraArguments(["pc", "--lines", "4", "--tiling-only"]),
-    ),
-    true,
+  assert.throws(
+    () => prepareClearraArguments(["pc", "--lines", "4", "--tiling-only"]),
+    /registered PC command/,
   );
-  assert.equal(
-    tilingOnlyRequested(
-      prepareClearraArguments(["pc", "--lines", "4", "--objective", "tiling"]),
-    ),
-    true,
+  assert.throws(
+    () => prepareClearraArguments(["pc", "--lines", "4", "--objective", "tiling"]),
+    /registered PC command/,
   );
   assert.equal(
     tilingOnlyRequested(prepareClearraArguments(["pc", "--lines", "4"])),
@@ -1029,18 +862,18 @@ test("tiling-only commands are recognized after Discord argument normalization",
 test("file-backed and unrelated commands are rejected", () => {
   assert.throws(
     () => prepareClearraArguments(["pc-scenario", "--fixture", "field.json"]),
-    /curated Clearra PC, build, setup/,
+    /registered Clearra GUI/,
   );
   assert.throws(
     () => prepareClearraArguments(["pc", "--fixture", "field.json"]),
     /File and custom-code inputs/,
   );
   assert.throws(
-    () => prepareClearraArguments(["cover", "--template-file", "field.json"]),
+    () => prepareClearraArguments(["build-probability", "--template-file", "field.json"]),
     /File and custom-code inputs/,
   );
   assert.throws(
-    () => prepareClearraArguments(["cover", "--template-file=field.json"]),
+    () => prepareClearraArguments(["build-probability", "--template-file=field.json"]),
     /File and custom-code inputs/,
   );
 });
@@ -1071,7 +904,7 @@ test("Clearra executor submits an idempotent POST job without shell interpretati
   });
   const result = await executor.execute([
     "pc",
-    "queue with spaces",
+    "--queue", "queue with spaces",
     "literal;&|$()",
   ]);
 
@@ -1089,7 +922,7 @@ test("Clearra executor submits an idempotent POST job without shell interpretati
   assert.equal(job.protocol, "clearra.job.v1");
   assert.equal(job.id, "job-literal-1");
   assert.equal(job.kind, "clearra.command");
-  assert.deepEqual(job.arguments, ["pc", "queue with spaces", "literal;&|$()"]);
+  assert.deepEqual(job.arguments, ["pc", "--queue", "queue with spaces", "literal;&|$()"]);
   assert.equal(job.timeoutClass, "pc_reverse");
   assert.equal(job.deadlineUnixMs > Date.now(), true);
 });
@@ -1164,10 +997,9 @@ test("Clearra executor submits canonical family classes and independently bounde
 
   await executor.execute(["pc"]);
   await executor.execute(["build-probability"]);
-  await executor.execute(["setup-finder", "--remaining", "TI"]);
+  await executor.execute(["setup", "joint", "--remaining", "TI"]);
   await executor.execute(["damage"]);
-  await executor.execute(["spin-structure"]);
-  await executor.execute(["sfinder", "verify", "pc"]);
+  await executor.execute(["spin-structure", "search"]);
 
   assert.deepEqual(
     submitted.map(({ timeoutClass, deadlineUnixMs }) => [timeoutClass, deadlineUnixMs]),
@@ -1177,7 +1009,6 @@ test("Clearra executor submits canonical family classes and independently bounde
       ["setup_long", 17_000],
       ["forward_long", 18_000],
       ["structure_long", 19_000],
-      ["diagnostic", 13_000],
     ],
   );
   await assert.rejects(
@@ -1380,7 +1211,7 @@ test("Clearra executor forwards caller cancellation to the remote job", async ()
     },
   });
 
-  const execution = executor.execute(["setup", "--remaining", "SZ"], {
+  const execution = executor.execute(["setup", "joint", "--remaining", "SZ"], {
     signal: controller.signal,
   });
   controller.abort();

@@ -21,7 +21,7 @@ const sources = [
 ];
 const execution = { workers: 8, logicalProcessors: 8, useAllLogicalProcessors: true,
   outputFormat: "json", includeSolutionData: true };
-const chance = () => findSlashCommand("pc").subcommands.chance;
+const path = () => findSlashCommand("pc").subcommands.path;
 
 function optionValue(argv, flag) {
   const index = argv.indexOf(flag);
@@ -37,14 +37,14 @@ function inputOptions({ field = "grid:__________", source, hold, rule, spin, lin
 }
 
 function textInput({ field = "grid:__________", source, hold, rule, spin, lines }) {
-  return ["$pc chance", "--field", field, "--next", source.value, "--hold", hold,
+  return ["$pc path", "--field", field, "--next", source.value, "--hold", hold,
     "--kicktable", rule, spin === null ? "--no-preserve-b2b" : "--preserve-b2b",
     ...(spin === null ? [] : ["--spin-profile", spin]),
     ...(lines === undefined ? [] : ["--lines", String(lines)])].join(" ");
 }
 
-function assertPhysicalChance(argv, { source, hold, rule, spin, lines, boardMask = 0n, pieces }) {
-  assert.deepEqual(argv.slice(0, 2), ["pc", "chance"]);
+function assertPhysicalPath(argv, { source, hold, rule, spin, lines, boardMask = 0n, pieces }) {
+  assert.deepEqual(argv.slice(0, 2), ["pc", "path"]);
   assert.equal(optionValue(argv, source.flag), source.value, "the complete original source is retained");
   assert.equal(argv.includes(source.flag === "--queue" ? "--patterns" : "--queue"), false);
   assert.equal(optionValue(argv, "--lines"), String(lines));
@@ -58,12 +58,12 @@ function assertPhysicalChance(argv, { source, hold, rule, spin, lines, boardMask
   assert.equal(optionValue(argv, "--spin-profile"), spin ?? undefined);
   for (const forbidden of ["--objective", "--count", "--score", "--solution-probabilities",
     "--queue-knowledge", "--source-pieces", "--retained-traces"]) {
-    assert.equal(argv.includes(forbidden), false, `typed Chance must not acquire ${forbidden}`);
+    assert.equal(argv.includes(forbidden), false, `typed Path must not acquire ${forbidden}`);
   }
 }
 
-test("typed Chance exposes all built-in rules, Hold states and meaningful B2B spin profiles", () => {
-  const fields = new Map(chance().registration.options.map((option) => [option.name, option]));
+test("typed Path exposes all built-in rules, Hold states and meaningful B2B spin profiles", () => {
+  const fields = new Map(path().registration.options.map((option) => [option.name, option]));
   assert.deepEqual(fields.get("kicktable").choices.map((choice) => choice.value), rules);
   assert.deepEqual(new Set(fields.get("hold").choices.map((choice) => choice.value)), new Set(holds));
   assert.deepEqual(new Set(fields.get("spin-profile").choices.map((choice) => choice.value)),
@@ -74,19 +74,19 @@ test("typed Chance exposes all built-in rules, Hold states and meaningful B2B sp
   }
 });
 
-test("945 typed Chance option combinations keep slash/text source and eight-worker parity without solving", () => {
+test("945 typed Path option combinations keep slash/text source and eight-worker parity without solving", () => {
   let checked = 0;
   for (const source of sources) for (const hold of holds) for (const rule of rules) for (const spin of spins) {
     const input = { source, hold, rule, spin, lines: 4 };
-    const plan = buildSlashCommandArgumentPlan(chance(), inputOptions(input));
+    const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
     assert.equal(plan.automaticPcTargets, false);
     assert.equal(plan.argumentSets.length, 1);
-    assertPhysicalChance(plan.argumentSets[0], input);
+    assertPhysicalPath(plan.argumentSets[0], input);
     const prepared = prepareClearraArguments(plan.argumentSets[0], execution);
     assert.equal(optionValue(prepared, "--auto-workers"), "8");
     assert.equal(prepared.includes("--use-all-cpu-threads"), true);
     const text = parseClearraTextRequest(textInput(input), "$", execution);
-    assert.equal(text.command.capabilityId, "pc.chance");
+    assert.equal(text.command.capabilityId, "pc.path");
     assert.equal(text.command.timeoutClass, "pc_reverse");
     assert.equal(text.automaticPcTargets, false);
     assert.deepEqual(text.arguments_, prepared);
@@ -95,17 +95,17 @@ test("945 typed Chance option combinations keep slash/text source and eight-work
   assert.equal(checked, 945);
 });
 
-test("automatic Chance target planning retains long queues and the independent initial Hold piece", () => {
+test("automatic Path target planning retains long queues and the independent initial Hold piece", () => {
   let checked = 0;
   for (const source of sources) for (const hold of holds) for (const spin of spins) {
     const input = { source, hold, spin, rule: "srs-plus" };
-    const plan = buildSlashCommandArgumentPlan(chance(), inputOptions(input));
+    const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
     const supplied = source.length + Number(!["disabled", "empty"].includes(hold));
     const expectedLines = Array.from({ length: Math.floor(supplied / 5) }, (_, index) => 2 * (index + 1));
     assert.equal(plan.automaticPcTargets, true);
     assert.deepEqual(plan.argumentSets.map((argv) => Number(optionValue(argv, "--lines"))), expectedLines);
     for (const [index, argv] of plan.argumentSets.entries()) {
-      assertPhysicalChance(argv, { ...input, lines: expectedLines[index] });
+      assertPhysicalPath(argv, { ...input, lines: expectedLines[index] });
     }
     const text = parseClearraTextRequest(textInput(input), "$", execution);
     assert.equal(text.automaticPcTargets, true);
@@ -116,7 +116,7 @@ test("automatic Chance target planning retains long queues and the independent i
   assert.equal(checked, 189);
 });
 
-test("extended Chance option combinations retain every board word and exact placement count", () => {
+test("extended Path option combinations retain every board word and exact placement count", () => {
   const rows = readFileSync(new URL("../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv", import.meta.url), "utf8")
     .split(/\r?\n/u).filter((line) => line && !line.startsWith("#"));
   let checked = 0;
@@ -134,30 +134,30 @@ test("extended Chance option combinations retain every board word and exact plac
     for (const hold of holds) for (const rule of rules) for (const spin of spins) {
       const input = { field, source: { value: queue, flag: "--queue", length: queue.length },
         hold, rule, spin, lines };
-      const plan = buildSlashCommandArgumentPlan(chance(), inputOptions(input));
+      const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
       assert.equal(plan.argumentSets.length, 1);
-      assertPhysicalChance(plan.argumentSets[0], { ...input, boardMask, pieces: Number(pieces) });
+      assertPhysicalPath(plan.argumentSets[0], { ...input, boardMask, pieces: Number(pieces) });
       checked += 1;
     }
   }
   assert.equal(checked, rows.length * 315);
 });
 
-test("Chance never silently ignores an inactive spin profile or changes the requested probability product", () => {
+test("Path never silently ignores an inactive spin profile or changes the requested probability product", () => {
   const input = { source: sources[0], hold: "empty", rule: "srs-plus", spin: null, lines: 4 };
   for (const spin of spins.filter((value) => value !== null)) {
-    assert.throws(() => buildSlashCommandArgumentPlan(chance(), [
+    assert.throws(() => buildSlashCommandArgumentPlan(path(), [
       ...inputOptions(input), { name: "spin-profile", value: spin },
     ]), /spin-profile requires preserve-b2b=on/u);
   }
   for (const [name, value] of [["queue-knowledge", "visible-7"], ["solution-probabilities", "on"],
     ["objective", "all"], ["initial-b2b", 1]]) {
-    assert.throws(() => buildSlashCommandArgumentPlan(chance(), [...inputOptions(input), { name, value }]),
+    assert.throws(() => buildSlashCommandArgumentPlan(path(), [...inputOptions(input), { name, value }]),
       /unsupported option/u);
   }
 });
 
-test("tiny real native Chance retains exact serial probability with public parallel workers", {
+test("tiny real native PC Solutions retains exact serial probability with public parallel workers", {
   skip: !process.env.CLEARRA_PARITY_EXECUTABLE, timeout: 25_000,
 }, async (t) => {
   const executable = process.env.CLEARRA_PARITY_EXECUTABLE;
@@ -187,11 +187,14 @@ test("tiny real native Chance retains exact serial probability with public paral
   ];
   for (const fixture of fixtures) await t.test(fixture.name, (caseTest) => {
     const input = { ...fixture, hold: "disabled", rule: "srs-plus", spin: null };
-    const plan = buildSlashCommandArgumentPlan(chance(), inputOptions(input));
+    const plan = buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands.solutions, [
+      ...inputOptions(input), { name: "solution-probabilities", value: "on" },
+    ]);
     assert.equal(plan.automaticPcTargets, false);
     assert.equal(plan.argumentSets.length, 1);
-    assertPhysicalChance(plan.argumentSets[0], input);
-    const runChance = (workers, logicalProcessors = workers) => {
+    assert.equal(optionValue(plan.argumentSets[0], "--objective"), "unique");
+    assert.equal(optionValue(plan.argumentSets[0], fixture.source.flag), fixture.source.value);
+    const runSolutions = (workers, logicalProcessors = workers) => {
       const argv = prepareClearraArguments(plan.argumentSets[0], {
         ...execution, workers, logicalProcessors,
       });
@@ -207,17 +210,21 @@ test("tiny real native Chance retains exact serial probability with public paral
       assert.equal(run.status, 0, context);
       let native;
       assert.doesNotThrow(() => { native = JSON.parse(run.stdout); }, context);
-      assert.equal(native.kind, "pc-probability.v2");
+      assert.equal(native.kind, "pc-scenario");
       assert.equal(native.contract?.command?.kind, native.kind);
       assert.equal(native.runtime_identity?.source_commit, sourceCommit);
       assert.equal(native.runtime_identity?.engine_build_id, sourceCommit);
       const summary = native.summary;
       assert.equal(summary.workers_requested, "auto");
-      assert.equal(summary.workers_used, workers);
+      // The immutable-family scheduler admits at most one worker per
+      // independent family, even when the host has spare CPU capacity.
+      const admittedWorkers = summary.cpu_parallel_task_granularity === "immutable-family-traversal"
+        ? Math.min(workers, Number(summary.geometry_candidate_family_count)) : workers;
+      assert.equal(summary.workers_used, admittedWorkers);
       assert.equal(String(summary.all_cpu_threads_requested), "true");
-      assert.equal(String(summary.cpu_parallel_execution), String(workers > 1));
+      assert.equal(String(summary.cpu_parallel_execution), String(admittedWorkers > 1));
       assert.equal(summary.objective, "unique");
-      assert.equal(summary.search_output_policy, "coverage-summary");
+      assert.equal(summary.search_output_policy, "trace");
       assert.equal(summary.queue_knowledge, "oracle");
       assert.equal(summary.source_sequence_length, fixture.source.length);
       assert.equal(summary.total_possible_pattern_count, String(fixture.patternCount));
@@ -234,13 +241,13 @@ test("tiny real native Chance retains exact serial probability with public paral
       caseTest.diagnostic(`workers=${workers} covered=1/${fixture.patternCount} probability=${summary.coverage_probability}`);
       return native;
     };
-    const serial = runChance(1);
+    const serial = runSolutions(1);
     const hardwareLimit = Number(serial.summary.logical_processor_count);
     assert.ok(Number.isSafeInteger(hardwareLimit) && hardwareLimit >= 2,
       `the native parallel regression requires at least two admitted processors; got ${serial.summary.logical_processor_count}`);
     const parallelWorkers = Math.min(8, hardwareLimit);
     caseTest.diagnostic(`native_hard_limit=${hardwareLimit} requested_parallel_workers=${parallelWorkers}`);
-    const parallel = runChance(parallelWorkers, hardwareLimit);
+    const parallel = runSolutions(parallelWorkers, hardwareLimit);
     assert.equal(Number(parallel.summary.logical_processor_count), hardwareLimit);
     assert.deepEqual(parallel.runtime_identity, serial.runtime_identity);
     assert.equal(parallel.summary.coverage_probability, serial.summary.coverage_probability);

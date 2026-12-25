@@ -258,6 +258,9 @@ pub struct BuildV2ProductPayload {
     b2b_preservation_required: Option<bool>,
     candidates: Vec<BuildV2CandidateCoveragePayload>,
     canonical_candidate_keys: Vec<String>,
+    // The WASM writer omits an empty selection. Keep explicit native output
+    // stable while accepting both encodings on input.
+    #[cfg_attr(feature = "serde", serde(default))]
     pinned_candidate_keys: Vec<String>,
     winners: Vec<BuildV2ScoreWinnerPayload>,
     completeness: BuildV2CompletenessPayload,

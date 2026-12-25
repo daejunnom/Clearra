@@ -44,7 +44,7 @@ test("runtime identity preserves distinct source and engine commits", () => {
   assert.equal(identity.engineBuildId, "b".repeat(40));
 });
 
-test("job runner requires working finesse search and score capabilities", async () => {
+test("job runner requires the GUI Build input-cost search", async () => {
   const invocations = [];
   const runner = new ClearraCommandRunner(
     {
@@ -58,7 +58,7 @@ test("job runner requires working finesse search and score capabilities", async 
         callback(null, JSON.stringify({
           runtime_identity: productBuildIdentityFromRuntime(TEST_RUNTIME_IDENTITY),
           finesse_report: {
-            mode: arguments_[1],
+            mode: "search",
             metric: "inputs",
           },
         }), "");
@@ -69,8 +69,8 @@ test("job runner requires working finesse search and score capabilities", async 
   await runner.verifyCapabilities();
 
   assert.deepEqual(
-    invocations.map(({ arguments_ }) => arguments_.slice(0, 2)),
-    [["finesse", "search"], ["finesse", "score"]],
+    invocations.map(({ arguments_ }) => arguments_.slice(0, 3)),
+    [["build-probability", "--finesse", "inputs"]],
   );
   for (const invocation of invocations) {
     assert.equal(invocation.options.shell, false);
@@ -94,7 +94,7 @@ test("job runner rejects a stale CLI build identity before listening", async () 
             ...productBuildIdentityFromRuntime(TEST_RUNTIME_IDENTITY),
             supply_semantics_id: "clearra.supply.stale",
           },
-          finesse_report: { mode: arguments_[1], metric: "inputs" },
+          finesse_report: { mode: "search", metric: "inputs" },
         }), "");
       },
     },
@@ -145,10 +145,9 @@ test("both job-service Docker paths smoke-test finesse before runtime", () => {
       new URL(`../${dockerName}`, import.meta.url),
       "utf8",
     );
-    assert.match(dockerfile, /finesse search --base-mask/);
-    assert.match(dockerfile, /finesse score --initial-mask/);
+    assert.match(dockerfile, /build-probability --finesse inputs --base-mask/);
+    assert.doesNotMatch(dockerfile, /finesse (score|search) /);
     assert.match(dockerfile, /grep -q '\"mode\":\"search\"'/);
-    assert.match(dockerfile, /grep -q '\"mode\":\"score\"'/);
     const cloudBuild = readFileSync(
       new URL(`../${cloudBuildName}`, import.meta.url),
       "utf8",
@@ -245,7 +244,6 @@ test("remote job execution is not capped by the Oracle gateway CPU count", () =>
       "--lines",
       "4",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--format",
       "text",
     ],
@@ -357,7 +355,6 @@ test("job service uses every Cloud Run logical processor by default", () => {
       "--lines",
       "1",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--auto-workers",
       "5",
       "--format",
@@ -419,7 +416,6 @@ test("explicit 8-worker Cloud Run policy survives startup CPU boost visibility",
       "--queue",
       "IJLOO",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--auto-workers",
       "8",
       "--use-all-cpu-threads",
@@ -539,7 +535,6 @@ test("job service partitions its CPU limit across concurrent jobs", () => {
       "--lines",
       "1",
       "--no-tablebase",
-      "--no-build-dependency-dag",
       "--auto-workers",
       "3",
       "--use-all-cpu-threads",
@@ -560,7 +555,7 @@ test("job service partitions its CPU limit across concurrent jobs", () => {
   );
 });
 
-test("job runner sends curated sfinder argv without shell interpretation", async () => {
+test("job runner sends typed PC argv without shell interpretation", async () => {
   let invocation;
   const runner = new ClearraCommandRunner(
     {
@@ -593,11 +588,7 @@ test("job runner sends curated sfinder argv without shell interpretation", async
 
   const result = await runner.execute({
     arguments: [
-      "sfinder",
-      "chance",
-      "v115@vhAAgH",
-      "P7P3",
-      "4",
+      "pc", "path", "--patterns", "P7P3", "--lines", "4",
       "--workers",
       "99",
       "--format",
@@ -612,11 +603,7 @@ test("job runner sends curated sfinder argv without shell interpretation", async
   assert.equal(invocation.options.shell, false);
   assert.equal(invocation.options.env.CLEARRA_EXPECTED_VCPUS, "6");
   assert.deepEqual(invocation.arguments_, [
-    "sfinder",
-    "chance",
-    "v115@vhAAgH",
-    "P7P3",
-    "4",
+    "pc", "path", "--patterns", "P7P3", "--lines", "4",
     "--auto-workers",
     "6",
     "--use-all-cpu-threads",
@@ -661,7 +648,7 @@ test("SIGKILL is classified as OOM only when the container counter advances", as
       },
     );
     const result = await runner.execute({
-      arguments: ["sfinder", "chance", "v115@vhAAgH", "P7P3", "4"],
+      arguments: ["pc", "path", "--patterns", "P7P3", "--lines", "4"],
       deadlineUnixMs: Date.now() + 5_000,
       maxOutputBytes: 1024 * 1024,
     });
@@ -710,7 +697,7 @@ test("job cancellation wins while post-close OOM classification is pending", asy
   );
 
   const outcome = runner.execute({
-    arguments: ["sfinder", "chance", "v115@vhAAgH", "P7P3", "4"],
+    arguments: ["pc", "path", "--patterns", "P7P3", "--lines", "4"],
     deadlineUnixMs: Date.now() + 5_000,
     maxOutputBytes: 4096,
   }, { signal: abort.signal });
@@ -948,13 +935,12 @@ test("job runner clamps every canonical timeout family and preserves legacy infe
   // Omitted timeoutClass is the compatibility path for older job requests.
   await execute(["pc"]);
   await execute(["build-probability"], 99_000, "build_long");
-  await execute(["setup-finder", "--remaining", "TI"], 99_000, "setup_long");
+  await execute(["setup", "joint", "--remaining", "TI"], 99_000, "setup_long");
   await execute(["damage"], 99_000, "forward_long");
-  await execute(["spin-structure"], 99_000, "structure_long");
-  await execute(["sfinder", "verify", "pc"], 99_000, "diagnostic");
+  await execute(["spin-structure", "search"], 99_000, "structure_long");
   await execute(["damage"], 10_750, "forward_long");
 
-  assert.deepEqual(observedTimeouts, [5_000, 6_000, 7_000, 8_000, 9_000, 3_000, 750]);
+  assert.deepEqual(observedTimeouts, [5_000, 6_000, 7_000, 8_000, 9_000, 750]);
   await assert.rejects(
     execute(["damage"], 99_000, "pc_reverse"),
     /does not match/,

@@ -80,11 +80,11 @@ const SPIN_TWO_WORKERS: &str = concat!(
     "--spin-profile t-spins-plus --lines any --workers 2"
 );
 const STRUCTURE_TWO_WORKERS: &str = concat!(
-    "clearra spin-structure --board-mask 0x5000010 --height 4 --pieces T ",
+    "clearra spin-structure search --board-mask 0x5000010 --height 4 --pieces T ",
     "--spin-profile t-spins --lines any --fill-top 4 --max-placements 1 --workers 2"
 );
 const STRUCTURE_WITH_COMPLETED_INPUT_ROW: &str = concat!(
-    "clearra spin-structure --board-mask 0x14000043ff --height 4 --pieces T ",
+    "clearra spin-structure search --board-mask 0x14000043ff --height 4 --pieces T ",
     "--spin-profile t-spins --lines any --fill-top 4 --max-placements 1 --workers 2"
 );
 
@@ -1102,6 +1102,7 @@ fn canonical_pc_failed_queue_cli_json_uses_v2_while_legacy_stays_percent() {
             "clearra pc failed-queue --lines 2 --patterns P5 --backend cpu --failed-count 4",
             "pc-failed-queue.v2",
         ),
+        #[cfg(feature = "native-tools")]
         (
             "clearra failed-queue --lines 2 --patterns P5 --backend cpu --failed-count 4",
             "percent",
@@ -1130,16 +1131,13 @@ fn canonical_pc_failed_queue_cli_json_uses_v2_while_legacy_stays_percent() {
 }
 
 #[test]
-fn canonical_pc_chance_cli_json_uses_v2_while_legacy_routes_stay_generic() {
+#[cfg(feature = "native-tools")]
+fn canonical_pc_chance_cli_json_uses_v2_while_percent_stays_generic() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     for (source, expected_kind) in [
         (
             "clearra --format json pc chance --lines 2 --queue IOTJL --backend cpu",
             "pc-probability.v2",
-        ),
-        (
-            "clearra --format json chance v115@vhAAgH --queue IOTJL --lines 2",
-            "pc-scenario",
         ),
         (
             "clearra --format json percent --queue IOTJL --fixed --min-len 5",
@@ -1499,6 +1497,7 @@ fn finesse_renderer_preserves_the_typed_representative_witness() {
     );
 }
 
+#[cfg(feature = "native-tools")]
 fn fixed_queue_finesse_response(workers: u16) -> AppResponse {
     let request = CliCommandParser::parse_with_worker_limit(
         &format!(
@@ -1518,6 +1517,7 @@ fn fixed_queue_finesse_response(workers: u16) -> AppResponse {
 
 #[cfg(feature = "wasm-cpu-runtime")]
 #[test]
+#[cfg(feature = "native-tools")]
 fn native_finesse_score_rejects_an_explicit_parallel_request_without_downgrading() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     crate::execution_resource_test_support::register_build_test_host();
@@ -1540,6 +1540,7 @@ fn native_finesse_score_rejects_an_explicit_parallel_request_without_downgrading
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn fixed_queue_finesse_score_cli_json_preserves_the_typed_public_contract() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     let response = fixed_queue_finesse_response(1);

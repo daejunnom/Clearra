@@ -7,7 +7,6 @@ import { crc32 } from "node:zlib";
 
 const CONTRACT = "clearra.discord-solution-artifact.v1";
 const PREFIX = "clearra-discord-solutions-";
-const SUPPORTED = new Set(["pc-scenario", "build-probability"]);
 const MAX_SEGMENT_PAGES = 4096;
 const MAX_DOCUMENT_PAGES = 1_048_576;
 const MAX_SEGMENT_CHARACTERS = Math.ceil((16 * 1024 * 1024 * 8) / 6);
@@ -85,12 +84,16 @@ function inspectNativeSolutionEnvelope(input, expectedPages) {
 
 export function usesNativeSolutionArtifact(arguments_) {
   const command = arguments_?.[0];
-  // Typed PC products already expose a bounded, source-owned result. Ordinary
+  // Typed PC and Build products already expose a bounded, source-owned result. Ordinary
   // materialized solution sets use the existing native file encoder instead
   // of copying every key into stdout and encoding it again in the Node host.
-  // Percent owns a coverage summary and legacy Cover owns no solution keys;
-  // requesting an artifact there would change a valid response into an error.
-  return SUPPORTED.has(command) || command === "pc" &&
+  if (command === "build-probability") {
+    const mode = arguments_.findIndex(value => /^--result-mode(?:=|$)/u.test(value));
+    if (mode < 0) return true;
+    const token = arguments_[mode];
+    return (token.includes("=") ? token.slice(token.indexOf("=") + 1) : arguments_[mode + 1]) === "all-solutions";
+  }
+  return command === "pc" &&
     (arguments_.length === 1 || arguments_[1]?.startsWith("--"));
 }
 

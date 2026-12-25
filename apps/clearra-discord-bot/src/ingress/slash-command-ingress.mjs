@@ -32,15 +32,7 @@ export class SlashCommandIngress {
   }
 
   accepts(interaction) {
-    return Boolean(
-      findCommandModalCommand(interaction) ||
-      ((interaction?.type === APPLICATION_COMMAND_INTERACTION ||
-        interaction?.type === APPLICATION_COMMAND_AUTOCOMPLETE_INTERACTION) &&
-        findApplicationCommand(
-          interaction.data?.type,
-          interaction.data?.name,
-        ) !== null)
-    );
+    return isEnabledSlashCommand(interaction);
   }
 
   initialResponse(interaction) {
@@ -265,16 +257,18 @@ function numericClock(clock) {
 }
 
 export function isEnabledSlashCommand(interaction) {
-  return (
-    ((interaction?.type === APPLICATION_COMMAND_INTERACTION ||
-      interaction?.type === APPLICATION_COMMAND_AUTOCOMPLETE_INTERACTION) &&
-      findApplicationCommand(
-        interaction.data?.type,
-        interaction.data?.name,
-      ) !== null) ||
-    (interaction?.type === MODAL_SUBMIT_INTERACTION &&
-      findCommandModalCommand(interaction) !== null)
-  );
+  if (interaction?.type === MODAL_SUBMIT_INTERACTION) {
+    return findCommandModalCommand(interaction) !== null;
+  }
+  if (interaction?.type !== APPLICATION_COMMAND_INTERACTION &&
+      interaction?.type !== APPLICATION_COMMAND_AUTOCOMPLETE_INTERACTION) return false;
+  const data = interaction.data;
+  const command = findApplicationCommand(data?.type, data?.name);
+  if (!command) return false;
+  if (!command.subcommands || data.options === undefined) return true;
+  const [selected] = Array.isArray(data.options) ? data.options : [];
+  return selected?.type === 1 && data.options.length === 1 &&
+    Object.hasOwn(command.subcommands, selected.name);
 }
 
 function gatewayInteractionErrorResponse(message) {

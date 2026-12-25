@@ -7,7 +7,7 @@ import {
 } from "./clearra/command.mjs";
 import { ClearraDirectExecutor } from "./clearra/direct-executor.mjs";
 import { buildDiscordDocumentUtilityResult } from "./clearra/document-utility-result.mjs";
-import { parseClearraTextRequest } from "./clearra/text-command.mjs";
+import { classifyClearraTextCommand, parseClearraTextRequest } from "./clearra/text-command.mjs";
 import { buildCtk3Result } from "./clearra/ctk3-result.mjs";
 import { validateSolutionTransportArtifact } from "./clearra/solution-artifact.mjs";
 import { assertRequestActive, isRequestInterruption, withRequestPhase } from "./clearra/request-deadline.mjs";
@@ -37,10 +37,6 @@ import {
   globalCommands,
   resolveSlashCommandInvocation,
 } from "./discord/slash-command-catalog.mjs";
-import {
-  selectDiscordBestSaveWinner,
-  validDiscordPcSaveResult,
-} from "./discord/pc-save-result.mjs";
 import {
   discordPcScoreMinimalsSummaryLines,
   validDiscordPcScoreMinimalsResult,
@@ -108,8 +104,8 @@ const DISCORD_CONTENT_LIMIT = 2000;
 const RENDER_FILE_HISTORY_PAGE_SIZE = 100;
 const RENDER_FILE_HISTORY_MAX_PAGES = 5;
 const VIEWER_CANDIDATE_PATTERN = /(?:v11(?:0|5)|[Ddm]115)@|ctk3(?:b_|_|@)/i;
-const INTEGRATED_PC_SERIES_RESULT_PATTERN = /^(?:Automatic PC target|자동 PC 목표): [1-6]L(?:\s|$)/;
-const INTEGRATED_PC_SERIES_FILE_PATTERN = /^pc-[1-6]l-result\.ctk3$/i;
+const INTEGRATED_PC_SERIES_RESULT_PATTERN = /^(?:Automatic PC target|자동 PC 목표): (?:[1-9]|1\d|2[0-4])L(?:\s|$)/;
+const INTEGRATED_PC_SERIES_FILE_PATTERN = /^pc-(?:[1-9]|1\d|2[0-4])l-result\.ctk3$/i;
 const GENERATED_RESULT_FILE_PATTERN = /^[a-z0-9_-]{1,64}-result\.ctk3$/i;
 const DISCORD_SNOWFLAKE_PATTERN = /^\d{17,20}$/;
 const DISCORD_EPOCH_MS = 1_420_070_400_000n;
@@ -786,7 +782,6 @@ export class Clearrabot {
               locale,
               resultKind: requestedResultKind ??
                 interactionPublicResultKind(interaction, arguments_),
-              allspinExpectation: allspinResultExpectation(arguments_),
             }),
             t(locale, "search.auto_target", {
               lines: pcLineLabel(arguments_),
@@ -848,7 +843,6 @@ export class Clearrabot {
           locale,
           resultKind: requestedResultKind ??
             interactionPublicResultKind(interaction, arguments_),
-          allspinExpectation: allspinResultExpectation(arguments_),
         }),
         (error) => textMessage(this.operationFailureText(error, locale, diagnostics)),
       ).catch((error) => textMessage(this.operationFailureText(error, locale, diagnostics)));
@@ -1113,24 +1107,14 @@ export class Clearrabot {
       );
     }
     const content = String(message.content ?? "");
-    let commandCandidate = false;
-    if (this.config.oracleTextEnabled) {
-      const prefixes = this.config.oracleCommandPrefixes ?? ["$", ">"];
-      for (const prefix of prefixes) {
-        if (!content.trimStart().startsWith(prefix)) continue;
-        try {
-          commandCandidate =
-            readTextManagementRequest(content, prefix) !== null ||
-            parseClearraTextRequest(
-              content,
-              prefix,
-              this.searchExecutionOptions(),
-            ) !== null;
-        } catch {
-          commandCandidate = true;
-        }
-        break;
-      }
+    const prefixes = this.config.oracleCommandPrefixes ?? ["$", ">"];
+    const prefix = prefixes.find(value => content.trimStart().startsWith(value));
+    if (prefix) {
+      // Unknown prefixed messages are never standalone rendering inputs.
+      return this.config.oracleTextEnabled === true && (
+        isTextManagementCandidate(content, prefix) ||
+        classifyClearraTextCommand(content, prefix) !== null
+      );
     }
     const renderCandidate = Boolean(
       this.config.oracleRenderEnabled &&
@@ -1148,7 +1132,7 @@ export class Clearrabot {
         )
       ),
     );
-    return commandCandidate || renderCandidate;
+    return renderCandidate;
   }
 
   async handleOracleMessage(message) {
@@ -1280,6 +1264,11 @@ export class Clearrabot {
         response,
       );
       return { handled: true, locale };
+    }
+
+    if (!selfMessage && !textRequest && (this.config.oracleCommandPrefixes ?? ["$", ">"])
+      .some(prefix => content.trimStart().startsWith(prefix))) {
+      return { handled: false, locale };
     }
 
     let documents = [];
@@ -1545,7 +1534,6 @@ export class Clearrabot {
             maxArtifactBytes: this.config.maxGifBytes,
             locale,
             resultKind: requestedResultKind ?? publicResultKind(arguments_),
-            allspinExpectation: allspinResultExpectation(arguments_),
           }),
           error: null,
         }),
@@ -1629,7 +1617,6 @@ export class Clearrabot {
               maxArtifactBytes: this.config.maxGifBytes,
               locale,
               resultKind: requestedResultKind ?? publicResultKind(arguments_),
-              allspinExpectation: allspinResultExpectation(arguments_),
             }),
             t(locale, "search.auto_target", {
               lines: pcLineLabel(arguments_),
@@ -2015,18 +2002,12 @@ function delayedValue(delayMs, value) {
 
 function resultMessage(result, tilingOnly = false, options = {}) {
   const locale = options.locale ?? "en";
-  const allspinIntent = options.allspinExpectation !== undefined ||
-    ALLSPIN_RESULT_CONTRACTS.has(options.resultKind);
   if (result.exitCode === 0 && result.stdout) {
     const parsed = parseStructuredResult(result.stdout);
-    if (allspinIntent && !parsed) {
-      return textMessage(t(locale, "error.result_consistency"));
-    }
     const resultKind = parsed
       ? requestedStructuredResultKind(
           parsed,
           options.resultKind,
-          options.allspinExpectation,
         )
       : null;
     if (parsed && resultKind === null) {
@@ -2064,11 +2045,6 @@ function resultMessage(result, tilingOnly = false, options = {}) {
         : null;
       if (ctk3) return ctk3ResultMessage(structured, ctk3, tilingOnly, options);
       const empty = structuredCompleteness(structured.summary, structured.finesse_report);
-      if (structured.kind === "boundary-recovery" &&
-          structured.summary.status === "incomplete") {
-        empty.complete = false;
-        empty.warnings.push("incomplete");
-      }
       return textMessage(
         structuredResultSummary(
           structured,
@@ -2080,9 +2056,6 @@ function resultMessage(result, tilingOnly = false, options = {}) {
         ),
       );
     }
-  }
-  if (result.exitCode === 0 && allspinIntent) {
-    return textMessage(t(locale, "error.result_consistency"));
   }
   if (result.exitCode !== 0) {
     if (!isCliUserInputError(result)) {
@@ -2116,12 +2089,7 @@ function resultMessage(result, tilingOnly = false, options = {}) {
   );
 }
 
-function requestedStructuredResultKind(structured, fallback, allspinExpectation) {
-  if (
-    isPlainObject(structured?.finesse_report) &&
-    (fallback === "finesse-search" || fallback === "finesse-score") &&
-    publicStructuredResultKind(structured?.kind, fallback) === fallback
-  ) return fallback;
+function requestedStructuredResultKind(structured, fallback) {
   const publicKind = publicStructuredResultKind(structured?.kind, fallback);
   if (publicKind === null) return null;
   if (publicKind === "pc-solutions" && !validDiscordPcSolutionsResult(structured)) {
@@ -2134,24 +2102,6 @@ function requestedStructuredResultKind(structured, fallback, allspinExpectation)
     publicKind === "score-minimals" &&
     !validDiscordPcScoreMinimalsResult(structured)
   ) return null;
-  if (publicKind === "boundary-recovery" &&
-      !validBoundaryRecoverySummary(structured)) return null;
-  if (
-    (publicKind === "saves" || publicKind === "best-save") &&
-    !validDiscordPcSaveResult(structured, publicKind)
-  ) return null;
-  const expectedContract = ALLSPIN_RESULT_CONTRACTS.get(publicKind);
-  if (
-    expectedContract &&
-    (!allspinExpectation ||
-      !allspinExpectation.publicKinds.includes(publicKind) ||
-      structured?.kind !== allspinExpectation.engineKind ||
-      !validAllspinSummary(
-        structured?.summary,
-        expectedContract,
-        allspinExpectation,
-      ))
-  ) return null;
   return publicKind;
 }
 
@@ -2159,258 +2109,15 @@ function validPcScoreSummary(structured) {
   return validDiscordTypedProductResult(structured);
 }
 
-function validBoundaryRecoverySummary(structured) {
-  const summary = structured?.summary;
-  if (structured?.kind !== "boundary-recovery" || !isPlainObject(summary) ||
-      summary.contract !== "boundary-recovery.v1") return false;
-  const fixed = summary.knowledge_basis === "full-fixed-queue";
-  const pattern = summary.knowledge_basis === "full-pattern-universe";
-  if (!fixed && !pattern) return false;
-  if (fixed) {
-    return ["normal", "pc-preserving-recovery", "non-pc-recovery",
-      "no-path-within-declared-scope", "incomplete"].includes(summary.status) &&
-      ["occupancy-only", "exact-lock-time"].includes(summary.placement_role_scope) &&
-      Number.isSafeInteger(summary.normal_states) && summary.normal_states >= 0 &&
-      Number.isSafeInteger(summary.recovery_states) && summary.recovery_states >= 0 &&
-      Number.isSafeInteger(summary.borrowed_stage_two_count) &&
-      summary.borrowed_stage_two_count >= 0 &&
-      (summary.stage_one_checkpoint_step === null ||
-        Number.isSafeInteger(summary.stage_one_checkpoint_step)) &&
-      (summary.checkpoint_is_pc === null ||
-        typeof summary.checkpoint_is_pc === "boolean") &&
-      Array.isArray(summary.steps) && summary.steps.length <= 65535 &&
-      summary.steps.every((step) => isPlainObject(step) &&
-        Number.isSafeInteger(step.source_queue_index) && step.source_queue_index < 65535 &&
-        step.source_queue_index >= 0 && Number.isSafeInteger(step.placement_role_index) &&
-        step.placement_role_index < 65535 && step.placement_role_index >= 0);
-  }
-  return ["population-complete", "population-incomplete"].includes(summary.status) &&
-    summary.placement_role_scope === "bag-piece-exact-lock-time" &&
-    summary.complete === (summary.status === "population-complete") &&
-    Number.isSafeInteger(summary.evaluated_pattern_count) &&
-    summary.evaluated_pattern_count >= 0 &&
-    typeof summary.total_possible_pattern_count === "string" &&
-    /^\d+$/.test(summary.total_possible_pattern_count) &&
-    ["normal_probability", "pc_preserving_recovery_probability",
-      "non_pc_recovery_probability", "additional_recovery_probability",
-      "total_response_probability", "no_path_probability", "unknown_probability"]
-      .every((field) => typeof summary[field] === "string" &&
-        /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(summary[field]));
-}
-
-function validAllspinSummary(summary, expectedContract, expectation) {
-  if (!isPlainObject(summary)) return false;
-  const witnessContract = expectedContract === "pc-b2b-preserving-witness.v1";
-  const probabilityContract =
-    expectedContract === "pc-b2b-preservation-probability.v1";
-  if (!witnessContract && !probabilityContract) return false;
-
-  const allowedKeys = witnessContract
-    ? ALLSPIN_WITNESS_SUMMARY_KEYS
-    : ALLSPIN_PROBABILITY_SUMMARY_KEYS;
-  if (Object.keys(summary).some((key) =>
-    key.startsWith("pc_allspin_") && !allowedKeys.has(key)
-  )) return false;
-  if ([...ALLSPIN_COMMON_SUMMARY_KEYS].some((key) => !Object.hasOwn(summary, key))) {
-    return false;
-  }
-  if (
-    summary.pc_allspin_result_contract !== expectedContract ||
-    summary.pc_allspin_spin_profile !== expectation.spinProfile ||
-    summary.pc_allspin_problem_preset !== expectation.problemPreset ||
-    summary.pc_allspin_mode !== (
-      witnessContract ? "exact-queue-witness" : "pattern-preservation-chance"
-    ) ||
-    !ALLSPIN_SPIN_PROFILES.has(summary.pc_allspin_spin_profile) ||
-    !["opening-pc", "scenario-pc"].includes(summary.pc_allspin_problem_preset) ||
-    summary.pc_allspin_initial_field_supplied !==
-      (summary.pc_allspin_problem_preset === "scenario-pc") ||
-    summary.pc_allspin_target_field_supplied !== false ||
-    summary.pc_allspin_clear_contract !== "inverse-lock-clear-to-empty" ||
-    summary.pc_allspin_semantics !== "clearra-explicit-spin-profile" ||
-    summary.pc_allspin_compatibility !== "sfinderbot-command-intent-only" ||
-    typeof summary.pc_allspin_complete !== "boolean" ||
-    typeof summary.pc_allspin_incomplete_reason !== "string" ||
-    summary.pc_allspin_incomplete_reason.length < 1 ||
-    summary.pc_allspin_incomplete_reason.length > 512 ||
-    !/^[a-z0-9,-]+$/.test(summary.pc_allspin_incomplete_reason) ||
-    summary.pc_allspin_denominator_semantics !== "original-materialized-queue" ||
-    summary.pc_allspin_evaluation_basis !== "candidate-pattern-existence" ||
-    summary.pc_allspin_path_multiplicity_counted !== false ||
-    typeof summary.pc_allspin_count_complete !== "boolean" ||
-    typeof summary.pc_allspin_probability_complete !== "boolean"
-  ) return false;
-
-  const preserving = allspinCount(summary.pc_allspin_preserving_queue_count);
-  const original = allspinCount(summary.pc_allspin_original_queue_count);
-  const probability = allspinProbability(
-    summary.pc_allspin_preservation_probability,
-  );
-  if (preserving === undefined || original === undefined || probability === undefined) {
-    return false;
-  }
-  if (
-    (preserving !== null && original !== null && preserving > original) ||
-    (summary.pc_allspin_count_complete && (preserving === null || original === null)) ||
-    (summary.pc_allspin_probability_complete && probability === null)
-  ) return false;
-
-  const complete = summary.pc_allspin_complete;
-  if (
-    (complete && (
-      summary.pc_allspin_incomplete_reason !== "none" ||
-      !summary.pc_allspin_count_complete ||
-      !summary.pc_allspin_probability_complete ||
-      preserving === null ||
-      original === null ||
-      original < 1 ||
-      probability === null
-    )) ||
-    (!complete && summary.pc_allspin_incomplete_reason === "none")
-  ) return false;
-
-  if (!witnessContract) {
-    if (
-      summary.pc_allspin_count_complete &&
-      summary.pc_allspin_probability_complete &&
-      preserving !== null &&
-      original !== null &&
-      probability !== null
-    ) {
-      if (original < 1) return false;
-      if (preserving === 0 && probability !== 0) return false;
-      if (preserving === original && probability !== 1) return false;
-      if (
-        preserving > 0 &&
-        preserving < original &&
-        !(probability > 0 && probability < 1)
-      ) return false;
-    }
-    return true;
-  }
-  if ([...ALLSPIN_WITNESS_ONLY_SUMMARY_KEYS].some(
-    (key) => !Object.hasOwn(summary, key),
-  )) return false;
-  if (
-    (original !== null && original !== 1) ||
-    (preserving !== null && preserving > 1) ||
-    (preserving !== null && probability !== null && probability !== preserving) ||
-    typeof summary.pc_allspin_witness_required !== "boolean" ||
-    typeof summary.pc_allspin_witness_available !== "boolean" ||
-    typeof summary.pc_allspin_witness_deterministic !== "boolean"
-  ) return false;
-
-  const preservingWitness = preserving === 1;
-  if (summary.pc_allspin_witness_required !== preservingWitness) return false;
-  if (complete) {
-    if (summary.pc_allspin_preserves_b2b !== preservingWitness) return false;
-  } else if (summary.pc_allspin_preserves_b2b !== "not-calculated") {
-    return false;
-  }
-
-  const witnessMustBePublic = complete && preservingWitness;
-  if (
-    summary.pc_allspin_witness_available !== witnessMustBePublic ||
-    summary.pc_allspin_witness_deterministic !== witnessMustBePublic
-  ) return false;
-  if (witnessMustBePublic) {
-    return summary.pc_allspin_witness_kind === "candidate-pattern" &&
-      typeof summary.pc_allspin_witness_candidate_key === "string" &&
-      summary.pc_allspin_witness_candidate_key.length > 0 &&
-      summary.pc_allspin_witness_candidate_key.length <= 4096 &&
-      summary.pc_allspin_witness_candidate_key !== "not-materialized" &&
-      summary.pc_allspin_witness_pattern_index === 0;
-  }
-  return summary.pc_allspin_witness_kind === "none" &&
-    summary.pc_allspin_witness_candidate_key === "not-materialized" &&
-    summary.pc_allspin_witness_pattern_index === "not-materialized";
-}
-
-function allspinResultExpectation(arguments_) {
-  if (!Array.isArray(arguments_) || arguments_.length < 2) return undefined;
-  const namespace = String(arguments_[0]).toLowerCase().replaceAll("_", "-");
-  const command = String(arguments_[1]).toLowerCase().replaceAll("_", "-");
-  if (
-    namespace !== "pc" ||
-    !["allspin-sol", "allspin-pres-chance"].includes(command)
-  ) return undefined;
-
-  const values = new Map([
-    ["--spin-profile", []],
-    ["--board-mask", []],
-    ["--height", []],
-    ["--pieces", []],
-  ]);
-  for (let index = 2; index < arguments_.length; index += 1) {
-    const optionValues = values.get(arguments_[index]);
-    if (!optionValues) continue;
-    const value = arguments_[index + 1];
-    if (typeof value !== "string" || value.length === 0 || value.startsWith("--")) {
-      return null;
-    }
-    optionValues.push(value);
-    index += 1;
-  }
-  const spinProfiles = values.get("--spin-profile");
-  const scenarioCounts = ["--board-mask", "--height", "--pieces"]
-    .map((option) => values.get(option).length);
-  if (
-    spinProfiles.length !== 1 ||
-    !ALLSPIN_SPIN_PROFILES.has(spinProfiles[0]) ||
-    !(
-      scenarioCounts.every((count) => count === 0) ||
-      scenarioCounts.every((count) => count === 1)
-    )
-  ) return null;
-  const scenario = scenarioCounts[0] === 1;
-  return Object.freeze({
-    publicKinds: Object.freeze(
-      command === "allspin-sol"
-        ? ["allspin-sol", "allspin-sol-finder"]
-        : ["allspin-pres-chance"],
-    ),
-    spinProfile: spinProfiles[0],
-    problemPreset: scenario ? "scenario-pc" : "opening-pc",
-    engineKind: scenario ? "pc-scenario" : "pc",
-  });
-}
-
-function allspinCount(value) {
-  if (value === "not-calculated") return null;
-  return typeof value === "number" && nonNegativeInteger(value) !== null
-    ? value
-    : undefined;
-}
-
-function allspinProbability(value) {
-  if (value === "not-calculated") return null;
-  return typeof value === "number" && unitProbability(value) !== null
-    ? value
-    : undefined;
-}
-
 function publicResultKind(arguments_) {
   const namespace = String(arguments_?.[0] ?? "").toLowerCase();
   const command = String(arguments_?.[1] ?? "")
     .toLowerCase()
     .replaceAll("_", "-");
-  if (namespace === "sfinder" && PUBLIC_RESULT_KINDS.has(command)) {
-    return command;
-  }
-  if (namespace === "finesse" && ["search", "score"].includes(command)) {
-    return `finesse-${command}`;
-  }
-  if (
-    namespace === "pc" &&
-    ["allspin-sol", "allspin-pres-chance"].includes(command)
-  ) return command;
   if (namespace === "pc") {
     const typedPcResult = ({
-      chance: "pc-chance",
       score: "pc-score",
       "score-minimals": "score-minimals",
-      saves: "saves",
-      "best-save": "best-save",
       tiling: "tiling",
       "failed-queue": "failed-queue",
     })[command];
@@ -2504,15 +2211,12 @@ function structuredResultSummary(
       partial: complete ? "" : t(locale, "result.partial_suffix"),
     }),
   );
-  if (!["sequence", "sequence-dependencies", "score-minimals", "boundary-recovery"].includes(structured.kind)) {
+  if (!["sequence", "sequence-dependencies", "score-minimals"].includes(structured.kind)) {
     lines.push(t(locale, "result.ctk3_pages", { count: pageCount }));
   }
   const summary = structured.summary;
   if (structured.kind === "score-minimals") {
     lines.push(...(discordPcScoreMinimalsSummaryLines(structured, locale) ?? []));
-  }
-  if (structured.kind === "boundary-recovery") {
-    lines.push(...boundaryRecoverySummaryLines(structured.summary, locale));
   }
   if (
     structured.kind !== "score-minimals" &&
@@ -2564,23 +2268,6 @@ function structuredResultSummary(
         lines.push(`${t(locale, `summary.${key}`)}: ${summaryValue(key, value, locale)}`);
       }
     }
-    if (structured.kind === "saves") {
-      lines.push(
-        `${t(locale, "summary.save_group_count")}: ${summary.save_groups.length}`,
-        `${t(locale, "summary.save_pc_probability")}: ${summaryValue("save_pc_probability", summary.save_pc_probability, locale)}`,
-      );
-    }
-    if (structured.kind === "best-save") {
-      const winner = selectDiscordBestSaveWinner(summary);
-      if (winner) {
-        lines.push(
-          `${t(locale, "summary.selected_result")}: 1`,
-          `${t(locale, "summary.best_save_weighted_total")}: ${winner.weighted_total}`,
-          `${t(locale, "summary.best_save_balanced_jl_count")}: ${winner.balanced_jl_count}`,
-          `${t(locale, "summary.best_save_exact_group_probability")}: ${summaryValue("best_save_exact_group_probability", winner.exact_group_probability, locale)}`,
-        );
-      }
-    }
   }
   lines.push(...finesseReportLines(structured.finesse_report, locale));
   const warningKinds = [...new Set(warnings.map(publicWarningKind))];
@@ -2608,40 +2295,6 @@ function summaryValue(key, value, locale) {
     return String(value);
   }
   return `${Number((probability * 100).toFixed(4))}%`;
-}
-
-function boundaryRecoverySummaryLines(summary, locale) {
-  const lines = [
-    `${t(locale, "recovery.result.status")}: ${t(locale, `recovery.result.status.${summary.status}`)}`,
-    t(locale, "recovery.result.full_queue_knowledge"),
-  ];
-  if (summary.knowledge_basis === "full-fixed-queue") {
-    lines.push(
-      `${t(locale, "recovery.result.states")}: ${summary.normal_states} + ${summary.recovery_states}`,
-      `${t(locale, "recovery.result.borrowed")}: ${summary.borrowed_stage_two_count ?? 0}`,
-    );
-    if (summary.stage_one_checkpoint_step !== null &&
-        summary.stage_one_checkpoint_step !== undefined) {
-      lines.push(`${t(locale, "recovery.result.checkpoint")}: ${summary.stage_one_checkpoint_step}`);
-    }
-    return lines;
-  }
-  lines.push(`${t(locale, "recovery.result.evaluated")}: ${summary.evaluated_pattern_count} / ${summary.total_possible_pattern_count}`);
-  for (const [field, key] of [
-    ["normal_probability", "normal_probability"],
-    ["pc_preserving_recovery_probability", "pc_recovery_probability"],
-    ["non_pc_recovery_probability", "non_pc_recovery_probability"],
-    ["additional_recovery_probability", "additional_probability"],
-    ["total_response_probability", "response_probability"],
-    ["no_path_probability", "no_path_probability"],
-    ["unknown_probability", "unknown_probability"],
-  ]) {
-    const value = Number(summary[field]);
-    if (Number.isFinite(value) && value >= 0 && value <= 1) {
-      lines.push(`${t(locale, `recovery.result.${key}`)}: ${Number((value * 100).toFixed(4))}%`);
-    }
-  }
-  return lines;
 }
 
 function safeResultKind(value) {
@@ -2801,7 +2454,6 @@ function formatInputCount(value, locale) {
   });
 }
 
-
 const RESULT_SUMMARY_FIELDS = Object.freeze([
   "coverage_probability",
   "failed_coverage_probability",
@@ -2828,14 +2480,6 @@ const RESULT_SUMMARY_FIELDS = Object.freeze([
   "score_overall_score",
   "score_covered_pattern_conditional_average_score",
   "score_summary_complete",
-  "pc_allspin_spin_profile",
-  "pc_allspin_preserving_queue_count",
-  "pc_allspin_original_queue_count",
-  "pc_allspin_preservation_probability",
-  "pc_allspin_preserves_b2b",
-  "pc_allspin_witness_available",
-  "pc_allspin_count_complete",
-  "pc_allspin_probability_complete",
 ]);
 
 const SEQUENCE_DEPENDENCY_SUMMARY_FIELDS = Object.freeze([
@@ -2857,16 +2501,12 @@ const PUBLIC_RESULT_KIND_CONTRACT = new Map([
   ["search", new Set([
     "pc",
     "pc-scenario",
-    "percent",
     "build-probability",
-    "build-coverage",
     "setup",
     "damage",
     "spin-finder",
     "ren",
     "spin-structure",
-    "verify",
-    "verify-kicks",
   ])],
   ...DISCORD_PUBLIC_SEARCH_CONTRACT.map(({ id, engineKinds }) => [
     id,
@@ -2885,60 +2525,6 @@ const PUBLIC_RESULT_KEYS = new Map(
 );
 const PUBLIC_RESULT_KINDS = new Set(PUBLIC_RESULT_KIND_CONTRACT.keys());
 
-const ALLSPIN_RESULT_CONTRACTS = new Map(
-  DISCORD_PUBLIC_SEARCH_CONTRACT
-    .filter(({ resultContractId }) => [
-      "pc-b2b-preserving-witness.v1",
-      "pc-b2b-preservation-probability.v1",
-    ].includes(resultContractId))
-    .map(({ id, resultContractId }) => [id, resultContractId]),
-);
-
-const ALLSPIN_SPIN_PROFILES = new Set([
-  "t-spins",
-  "t-spins-plus",
-  "all-spin",
-  "all-spin-plus",
-  "all-mini",
-  "all-mini-plus",
-]);
-
-const ALLSPIN_COMMON_SUMMARY_KEYS = new Set([
-  "pc_allspin_result_contract",
-  "pc_allspin_mode",
-  "pc_allspin_spin_profile",
-  "pc_allspin_problem_preset",
-  "pc_allspin_initial_field_supplied",
-  "pc_allspin_target_field_supplied",
-  "pc_allspin_clear_contract",
-  "pc_allspin_semantics",
-  "pc_allspin_compatibility",
-  "pc_allspin_complete",
-  "pc_allspin_incomplete_reason",
-  "pc_allspin_denominator_semantics",
-  "pc_allspin_evaluation_basis",
-  "pc_allspin_path_multiplicity_counted",
-  "pc_allspin_preserving_queue_count",
-  "pc_allspin_original_queue_count",
-  "pc_allspin_preservation_probability",
-  "pc_allspin_count_complete",
-  "pc_allspin_probability_complete",
-]);
-const ALLSPIN_WITNESS_ONLY_SUMMARY_KEYS = new Set([
-  "pc_allspin_preserves_b2b",
-  "pc_allspin_witness_required",
-  "pc_allspin_witness_available",
-  "pc_allspin_witness_deterministic",
-  "pc_allspin_witness_kind",
-  "pc_allspin_witness_candidate_key",
-  "pc_allspin_witness_pattern_index",
-]);
-const ALLSPIN_PROBABILITY_SUMMARY_KEYS = new Set(ALLSPIN_COMMON_SUMMARY_KEYS);
-const ALLSPIN_WITNESS_SUMMARY_KEYS = new Set([
-  ...ALLSPIN_COMMON_SUMMARY_KEYS,
-  ...ALLSPIN_WITNESS_ONLY_SUMMARY_KEYS,
-]);
-
 const PROBABILITY_SUMMARY_FIELDS = new Set([
   "coverage_probability",
   "failed_coverage_probability",
@@ -2946,7 +2532,6 @@ const PROBABILITY_SUMMARY_FIELDS = new Set([
   "probability",
   "weighted_probability",
   "score_covered_probability",
-  "pc_allspin_preservation_probability",
   "save_pc_probability",
   "best_save_exact_group_probability",
 ]);

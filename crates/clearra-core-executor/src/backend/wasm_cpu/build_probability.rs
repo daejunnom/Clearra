@@ -16,6 +16,7 @@ use clearra_core_domain::{
         normalized_tiling_solution_key_set_hash_from_sorted_strings,
         normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities,
         NormalizedTilingSolutionKey, StandardBoard64TilingIdentity,
+        NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM, NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
     },
 };
 use clearra_coverage::{
@@ -1743,6 +1744,18 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
             field("solution_keys_materialized_count", materialized_key_count),
             field("solution_keys_complete", keys_complete),
             field("solution_page_available", page_available),
+            // Describe the final union, never an individual symmetry pass.
+            // CTK1 and CTK2 are both canonical tiling keys. Preserve the
+            // producer's hash envelope for existing pinned Build selections.
+            field("actual_solution_set_contract", "normalized-tiling-set"),
+            field(
+                "normalized_solution_key_algorithm",
+                NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM,
+            ),
+            field(
+                "normalized_solution_set_hash_algorithm",
+                NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
+            ),
             field("normalized_solution_set_hash", &merged_solution_hash),
             field("actual_normalized_solution_set_hash", merged_solution_hash),
         ]);

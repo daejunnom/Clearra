@@ -74,10 +74,10 @@ pub(super) fn scoring_edge(
         edge.y,
     );
     let (corners, front) = if edge.piece == PieceKind::T {
-        t_corner_evidence(
+        super::super::candidate_relation::t_corner_evidence(
             catalog.width(),
             catalog.height(),
-            board,
+            ExtendedBoard::from_words([board, 0, 0, 0]),
             edge.rotation,
             edge.x,
             edge.y,
@@ -314,7 +314,31 @@ pub(super) fn verify(
         } else {
             None
         };
-        let mut result = if let Some(index) = target.pattern_index.as_deref() {
+        // A preview already needs a canonical root for the observation policy.
+        // Its exact local ordinal row can be reused for equivalent physical
+        // languages. Rotation multiplicities and spawn guards cannot.
+        let reusable = root.filter(|_| {
+            target.pattern_index.is_some()
+                && problem.count_policy() == PcCountPolicy::CountUnique
+                && finesse.is_none()
+                && problem.backend_policy().max_memory_mib().is_none()
+        });
+        let mut result = if let Some(root) = reusable {
+            indexed_product_result(BuildUpWorkspace::cover_indexed_language(
+                &mut workspace.piece_order_languages,
+                problem,
+                target,
+                root,
+                IndexedCoverageSource::Poses {
+                    poses: &poses,
+                    pieces,
+                    subsets: frame.queue,
+                    ids: frame.ids,
+                },
+                evaluator,
+                control,
+            )?)
+        } else if let Some(index) = target.pattern_index.as_deref() {
             indexed_product_result(evaluator.evaluate_poses(
                 &poses,
                 pieces,

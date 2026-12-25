@@ -5647,7 +5647,7 @@ mod build_probability_partial_ingress_tests {
             ("", 8), // Auto + all uses every advertised logical processor.
         ] {
             let command = format!(
-                "clearra setup-finder --remaining IOT {worker_argument} --use-all-cpu-threads"
+                "clearra setup joint --remaining IOT {worker_argument} --use-all-cpu-threads"
             );
             let prepared = WasmDistributedCoordinator::prepare(&runtime, &command).unwrap();
             if expected == 1 {
@@ -5675,7 +5675,7 @@ mod build_probability_partial_ingress_tests {
         }
         let observed = WasmDistributedCoordinator::prepare(
             &runtime,
-            "clearra setup-finder --remaining IOT --workers 8 --use-all-cpu-threads \
+            "clearra setup joint --remaining IOT --workers 8 --use-all-cpu-threads \
              --queue-knowledge visible-7",
         )
         .unwrap();
@@ -6404,7 +6404,7 @@ mod build_probability_partial_ingress_tests {
             let command = format!(
                 "clearra build-probability --base-mask 0x3c0f03c0f \
                 --target-mask 0xfc3f0fc3f0 --height 4 --hold empty --patterns P7 \
-                --aggregate buildability --rule srs-plus --no-build-dependency-dag \
+                --aggregate buildability --rule srs-plus \
                 --result-mode {mode} {score_options} --no-mirror --backend cpu --no-backend-fallback --workers 11"
             );
             let request = runtime.compile_command_text(&command).unwrap();
@@ -6519,7 +6519,7 @@ mod build_probability_partial_ingress_tests {
         // default disabled DAG/finesse, and host product-retention authority.
         let command = "clearra build-probability --base-mask 0x00000003c0f03c0f \
             --target-mask 0x000000fc3f0fc3f0 --height 4 --hold empty --patterns P7 \
-            --aggregate buildability --rule srs-plus --no-build-dependency-dag \
+            --aggregate buildability --rule srs-plus \
             --result-mode all-solutions --no-mirror --backend cpu --no-backend-fallback --workers 11";
         let preparation = WasmDistributedCoordinator::prepare(&runtime, command).unwrap();
         let expected_workers = admitted_workers_for_host(11, 12);
@@ -6550,7 +6550,7 @@ mod build_probability_partial_ingress_tests {
             .with_host_capabilities(crate::WasmHostCapabilities::new(4, false, false));
         let command = "clearra build-probability --base-mask 0x0 \
             --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-            --no-hold --no-mirror --tiling-only --workers 2";
+            --no-hold --no-mirror --aggregate tiling --workers 2";
         let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
             .expect("distributed Build tiling preparation");
         let coordinator = match preparation {
@@ -6650,10 +6650,8 @@ mod build_probability_partial_ingress_tests {
             // no rule, tablebase, or BuildUp dependency options.
             let execution_options = match product {
                 "tiling" => "",
-                "failed-queue" => {
-                    "--rule srs-plus --no-tablebase --no-build-dependency-dag --failed-count 1"
-                }
-                _ => "--rule srs-plus --no-tablebase --no-build-dependency-dag",
+                "failed-queue" => "--rule srs-plus --no-tablebase --failed-count 1",
+                _ => "--rule srs-plus --no-tablebase",
             };
             let command = format!(
                 "clearra pc {product} --lines {} --height {} --board-mask 0x{} \
@@ -6839,7 +6837,7 @@ mod build_probability_partial_ingress_tests {
         let command = format!(
             "clearra pc --lines 4 --height 4 --board-mask 0x30080f67 \
              --pieces 7 --hold empty --patterns P7 --count unique --rule srs-plus \
-             --no-tablebase --no-build-dependency-dag --workers {workers}"
+             --no-tablebase --workers {workers}"
         );
         let reference = runtime
             .run_command_text(&command.replace(&format!("--workers {workers}"), "--workers 1"))
@@ -6848,7 +6846,7 @@ mod build_probability_partial_ingress_tests {
             reference.app_response().status(),
             clearra_host_contract::AppStatus::Success
         );
-        let WasmDistributedPreparation::Coordinator(mut coordinator) =
+        let WasmDistributedPreparation::Coordinator(coordinator) =
             WasmDistributedCoordinator::prepare(&runtime, &command).expect("CPU preparation")
         else {
             panic!("one P7 multiset still has many independently verifiable candidates");
@@ -6859,39 +6857,8 @@ mod build_probability_partial_ingress_tests {
             Some(DistributedCandidateProducer::Cpu(_))
         ));
         assert!(!coordinator.root_task_parallel());
-        let mut verifier = WasmDistributedVerifierRuntime::prepare(&runtime, &command).unwrap();
-        let mut complete = false;
-        for _ in 0..100_000 {
-            match coordinator.advance_producer(64, 16).unwrap() {
-                WasmDistributedProducerAdvance::Pending
-                | WasmDistributedProducerAdvance::Initialization(_) => {}
-                WasmDistributedProducerAdvance::Batch(batch) => {
-                    let mut consumed = verifier.consume(&batch).unwrap();
-                    loop {
-                        if let Some(partial) = consumed.partial.take() {
-                            coordinator.absorb_partial(&partial).unwrap();
-                        }
-                        if !consumed.has_pending_work {
-                            break;
-                        }
-                        consumed = verifier.continue_work().unwrap();
-                    }
-                }
-                WasmDistributedProducerAdvance::Completed => {
-                    complete = true;
-                    break;
-                }
-                WasmDistributedProducerAdvance::Cancelled => panic!("unexpected cancellation"),
-            }
-        }
-        assert!(
-            complete,
-            "bounded P7 regression must finish producing candidates"
-        );
-        coordinator
-            .absorb_partial(&verifier.finish().unwrap())
-            .unwrap();
-        drop(verifier);
+        drop(coordinator);
+        let coordinator = crate::isolated_cpu_test::isolated_cpu_source(&runtime, &command, 64);
         let result = coordinator.finish(workers).unwrap();
         assert_eq!(
             result.app_response().status(),

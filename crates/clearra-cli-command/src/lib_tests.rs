@@ -188,7 +188,7 @@ fn wasm_command_compiles_to_app_request() {
 }
 
 #[test]
-fn pc_minimals_canonical_and_internal_alias_bind_one_typed_v2_contract() {
+fn pc_minimals_exposes_only_the_canonical_typed_contract() {
     let canonical = CliCommandParser::parse(
         "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus",
     )
@@ -221,24 +221,10 @@ fn pc_minimals_canonical_and_internal_alias_bind_one_typed_v2_contract() {
         "pc.minimals owns normalized field/coverage identity, not build-path multiplicity"
     );
 
-    let alias_tokens =
-        "clearra sfinder minimals --field-mask-v1 000000000000003f --queue I --lines 1"
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-    let alias = CliCommandParser::parse_tokens_internal_typed_candidate(&alias_tokens)
-        .expect("internal minimals alias")
-        .to_app_request()
-        .expect("typed alias AppRequest");
-    assert_eq!(alias, canonical);
-
-    let generic = CliCommandParser::parse(
-        "clearra pc --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --objective minimum-cover",
-    )
-    .expect("generic advanced minimum-cover")
-    .to_app_request()
-    .expect("generic PC AppRequest");
-    assert_eq!(generic, canonical);
+    for source in ["clearra sfinder minimals --field-mask-v1 000000000000003f --queue I --lines 1",
+"clearra pc --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --objective minimum-cover"] {
+        assert!(CliCommandParser::parse_internal_typed_candidate(source).is_err(), "{source}");
+    }
 }
 
 #[test]
@@ -781,17 +767,22 @@ fn failed_queue_rejects_scoring_options() {
         "--solution-probabilities",
         "--spin-profile all-mini-plus",
     ] {
-        let command = format!("clearra failed-queue --lines 2 --patterns P5 {option}");
+        let command = format!("clearra pc failed-queue --lines 2 --patterns P5 {option}");
         let error = CliCommandParser::parse(&command).expect_err(option);
-        assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
+        let expected = if option.starts_with("--score") {
+            CliCommandErrorCode::UnsupportedCommand
+        } else {
+            CliCommandErrorCode::InvalidValue
+        };
+        assert_eq!(error.code(), expected, "{command}");
     }
 }
 
 #[test]
 fn tiling_only_preserves_hold_supply_projection() {
     let request = CliCommandParser::parse(
-        "clearra pc --lines 2 --board-mask 0 --height 2 --pieces 5 \
-         --queue IOTZ --hold S --tiling-only --backend cpu",
+        "clearra pc tiling --lines 2 --board-mask 0 --height 2 --pieces 5 \
+         --queue IOTZ --hold S --backend cpu",
     )
     .expect("tiling-only command")
     .to_app_request()
@@ -821,7 +812,7 @@ fn tiling_only_rejects_buildup_and_probability_options() {
         "--legal-board",
         "--conditioned-reachability",
     ] {
-        let command = format!("clearra pc --lines 2 --queue IIOOO --tiling-only {option}");
+        let command = format!("clearra pc tiling --lines 2 --queue IIOOO {option}");
         let error = CliCommandParser::parse(&command).expect_err(option);
         assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
     }
@@ -1064,8 +1055,8 @@ fn scenario_pc_command_accepts_visible_seven_queue_knowledge() {
 #[test]
 fn pc_and_scenario_commands_reject_visible_seven_minimum_cover() {
     for command in [
-        "clearra pc --lines 4 --patterns P7P4 --queue-knowledge visible-7 --objective minimum-cover",
-        "clearra pc --lines 4 --patterns P7P4 --board-mask 0 --height 4 --pieces 10 --queue-knowledge visible-7 --objective minimum-cover",
+        "clearra pc minimals --lines 4 --patterns P7P4 --queue-knowledge visible-7",
+        "clearra pc minimals --lines 4 --patterns P7P4 --board-mask 0 --height 4 --pieces 10 --queue-knowledge visible-7",
     ] {
         let error = CliCommandParser::parse(command)
             .expect_err("visible-7 minimum-cover must fail before AppRequest construction");
@@ -1822,7 +1813,7 @@ fn pc_back_to_back_preservation_is_an_execution_constraint_not_a_score_request()
 #[test]
 fn pc_score_table_selection_is_independent_from_rotation_rule() {
     let request = CliCommandParser::parse(
-        "clearra pc --lines 2 --queue IOTSL --score --score-profile jstris-ultra --rule srs-plus",
+        "clearra pc score --lines 2 --queue IOTSL --score-profile jstris-ultra --rule srs-plus",
     )
     .expect("CLI command")
     .to_app_request()
@@ -1902,8 +1893,8 @@ fn build_probability_result_aggregation_is_cli_owned_and_independent_from_engine
     }
 
     for suffix in [
-        "--tiling-only --result-mode complete-replay-paths",
-        "--tiling-only --result-mode field-average-score",
+        "--aggregate tiling --result-mode complete-replay-paths",
+        "--aggregate tiling --result-mode field-average-score",
         "--result-mode complete-replay-paths --score-profile tetrio",
     ] {
         assert!(
@@ -1990,8 +1981,8 @@ fn build_queue_knowledge_is_closed_and_reaches_the_actual_build_query() {
 fn build_visible_seven_rejects_tiling_before_app_execution() {
     let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
     for command in [
-        format!("{base} --tiling-only --queue-knowledge visible-7"),
-        format!("{base} --queue-knowledge visible-7 --tiling-only"),
+        format!("{base} --aggregate tiling --queue-knowledge visible-7"),
+        format!("{base} --queue-knowledge visible-7 --aggregate tiling"),
     ] {
         let error = CliCommandParser::parse(&command).expect_err(&command);
         assert_eq!(error.code(), CliCommandErrorCode::InvalidValue, "{command}");
@@ -2141,8 +2132,8 @@ fn build_probability_solution_probabilities_reject_duplicates_and_tiling() {
     assert_eq!(duplicate.code(), CliCommandErrorCode::InvalidValue);
 
     for command in [
-        format!("{base} --tiling-only --solution-probabilities"),
-        format!("{base} --solution-probabilities --tiling-only"),
+        format!("{base} --aggregate tiling --solution-probabilities"),
+        format!("{base} --solution-probabilities --aggregate tiling"),
         format!("{base} --aggregate tiling --solution-probabilities"),
         format!("{base} --solution-probabilities --aggregate tiling"),
     ] {
@@ -2566,7 +2557,7 @@ fn canonical_setup_finder_matches_legacy_compatibility_alias() {
 #[test]
 fn build_probability_tiling_only_preserves_hold_supply_and_sets_tiling_objective() {
     let request = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue IO --hold T --no-mirror --tiling-only",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue IO --hold T --no-mirror --aggregate tiling",
     )
     .expect("CLI command")
     .to_app_request()
@@ -2597,7 +2588,7 @@ fn build_probability_tiling_only_rejects_buildup_only_options() {
         "--solution-probabilities",
     ] {
         let command = format!(
-            "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --tiling-only {option}"
+            "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --aggregate tiling {option}"
         );
         assert!(CliCommandParser::parse(&command).is_err(), "{option}");
     }
@@ -2616,8 +2607,8 @@ fn build_probability_tiling_rejects_explicit_inactive_options_in_either_order() 
         "--pattern-knowledge both",
     ] {
         for command in [
-            format!("{base} --tiling-only {option}"),
-            format!("{base} {option} --tiling-only"),
+            format!("{base} --aggregate tiling {option}"),
+            format!("{base} {option} --aggregate tiling"),
         ] {
             let error = CliCommandParser::parse(&command).expect_err(&command);
             assert_eq!(error.code(), CliCommandErrorCode::InvalidValue, "{command}");
@@ -2629,8 +2620,8 @@ fn build_probability_tiling_rejects_explicit_inactive_options_in_either_order() 
 fn build_probability_rejects_conflicting_aggregation_selectors_in_either_order() {
     let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
     for (left, right) in [
-        ("--tiling-only", "--aggregate buildability"),
-        ("--tiling-only", "--aggregate spin"),
+        ("--aggregate tiling", "--aggregate buildability"),
+        ("--aggregate tiling", "--aggregate spin"),
         ("--aggregate buildability", "--aggregate spin"),
     ] {
         for command in [
@@ -2643,8 +2634,8 @@ fn build_probability_rejects_conflicting_aggregation_selectors_in_either_order()
     }
 
     for command in [
-        format!("{base} --aggregate tiling --tiling-only"),
-        format!("{base} --tiling-only --tiling-only"),
+        format!("{base} --aggregate tiling --aggregate tiling"),
+        format!("{base} --aggregate tiling --aggregate tiling"),
         format!("{base} --aggregate spin --aggregate spin"),
     ] {
         let error = CliCommandParser::parse(&command).expect_err(&command);
@@ -2732,70 +2723,7 @@ fn cli_command_preserves_cpu_pool_options_in_the_typed_request() {
 }
 
 #[test]
-fn public_sfinder_percent_preserves_adaptive_workers_without_a_product_claim() {
-    let request = CliCommandParser::parse_with_worker_limit(
-        "clearra sfinder percent v115@vhAAgH P7P3 4 --auto-workers 3",
-        8,
-    )
-    .expect("Sfinder percent command")
-    .to_app_request()
-    .expect("AppRequest");
-
-    let AppCommand::Scenario(command) = request.command() else {
-        panic!("expected AppCommand::Scenario");
-    };
-    let policy = command.query().execution_policy();
-    assert_eq!(policy.workers(), 3);
-    assert_eq!(policy.workers_requested(), None);
-    assert_eq!(request.product_capability_contract(), None);
-    assert_eq!(command.result_projection(), PcResultProjection::Standard);
-}
-
-#[test]
-fn public_chance_compatibility_spellings_remain_generic() {
-    for source in [
-        "clearra chance v115@vhAAgH P7P3 4",
-        "clearra sfinder chance v115@vhAAgH P7P3 4",
-        "clearra sfinder percent v115@vhAAgH P7P3 4",
-    ] {
-        let parsed = CliCommandParser::parse(source).expect(source);
-        assert_eq!(
-            parsed.pc_result_projection(),
-            PcResultProjection::Standard,
-            "{source}"
-        );
-        assert_eq!(parsed.product_capability_contract(), None, "{source}");
-
-        let request = parsed.to_app_request().expect(source);
-        assert_eq!(request.product_capability_contract(), None, "{source}");
-        let objective = match request.command() {
-            AppCommand::Pc(command) => {
-                assert_eq!(command.result_projection(), PcResultProjection::Standard);
-                command.query().objective()
-            }
-            AppCommand::Scenario(command) => {
-                assert_eq!(command.result_projection(), PcResultProjection::Standard);
-                command.query().objective()
-            }
-            command => panic!("expected PC command for {source}, got {command:?}"),
-        };
-        assert_eq!(objective.kind(), ObjectiveKind::Unique, "{source}");
-    }
-
-    let canonical = CliCommandParser::parse("clearra pc chance --lines 2 --patterns [TI]!")
-        .expect("canonical pc chance");
-    assert_eq!(
-        canonical.pc_result_projection(),
-        PcResultProjection::ChanceProbabilityV2(PcChanceIngressOrigin::CanonicalPcChance)
-    );
-    assert_eq!(
-        canonical.product_capability_contract(),
-        Some(ProductCapabilityContract::PcChance)
-    );
-}
-
-#[test]
-fn pc_saves_and_best_save_bind_distinct_typed_contracts_across_native_and_compatibility_ingress() {
+fn native_pc_saves_and_best_save_bind_distinct_typed_contracts() {
     for (source, expected_projection, expected_contract) in [
         (
             "clearra pc saves --lines 2 --patterns P7 --no-hold",
@@ -2805,16 +2733,6 @@ fn pc_saves_and_best_save_bind_distinct_typed_contracts_across_native_and_compat
         (
             "clearra pc best-save --lines 2 --patterns P7 --no-hold",
             PcResultProjection::BestSaveV2(PcSaveIngressOrigin::CanonicalPcBestSave),
-            ProductCapabilityContract::PcBestSave,
-        ),
-        (
-            "clearra sfinder saves v115@vhAAgH P7P3 4",
-            PcResultProjection::SaveGroupsV2(PcSaveIngressOrigin::CompatibilitySaves),
-            ProductCapabilityContract::PcSaves,
-        ),
-        (
-            "clearra sfinder best-save v115@vhAAgH P7P3 4",
-            PcResultProjection::BestSaveV2(PcSaveIngressOrigin::CompatibilityBestSave),
             ProductCapabilityContract::PcBestSave,
         ),
     ] {
@@ -2868,8 +2786,6 @@ fn pc_save_ingress_fails_closed_without_fixed_bag_boundary_authority() {
     for source in [
         "clearra pc saves --lines 2 --queue IOTSZ --no-hold",
         "clearra pc best-save --lines 2 --queue IOTSZ --no-hold",
-        "clearra sfinder saves --fumen v115@vhAAgH --queue IOTSZJLIOTS --lines 4",
-        "clearra sfinder best-save --fumen v115@vhAAgH --queue IOTSZJLIOTS --lines 4",
     ] {
         let error = CliCommandParser::parse(source).expect_err(source);
         assert_eq!(error.code(), CliCommandErrorCode::InvalidValue, "{source}");
@@ -2899,7 +2815,7 @@ fn pc_save_ingress_fails_closed_without_fixed_bag_boundary_authority() {
 }
 
 #[test]
-fn pc_tiling_spellings_share_the_closed_projection() {
+fn pc_tiling_accepts_only_the_named_projection() {
     let canonical = CliCommandParser::parse(
         "clearra pc tiling --lines 2 --queue IIOOO --no-hold --backend cpu --workers 2 --max-patterns 23 --max-memory-mib 64",
     )
@@ -2928,21 +2844,7 @@ fn pc_tiling_spellings_share_the_closed_projection() {
         "clearra pc --lines 2 --queue IIOOO --no-hold --objective tiling",
         "clearra pc --lines 2 --queue IIOOO --no-hold --tiling-only",
     ] {
-        let generic = CliCommandParser::parse(source)
-            .expect(source)
-            .to_app_request()
-            .expect(source);
-        assert_eq!(
-            generic.product_capability_contract(),
-            Some(ProductCapabilityContract::PcTiling),
-            "{source}"
-        );
-        let expected =
-            CliCommandParser::parse("clearra pc tiling --lines 2 --queue IIOOO --no-hold")
-                .unwrap()
-                .to_app_request()
-                .unwrap();
-        assert_eq!(generic, expected);
+        assert!(CliCommandParser::parse(source).is_err(), "{source}");
     }
 }
 
@@ -2971,24 +2873,10 @@ fn canonical_scenario_pc_tiling_preserves_unique_family_counting() {
 
 #[test]
 fn internal_pc_chance_candidates_preserve_all_closed_origins_and_typed_contract() {
-    for (source, expected_origin) in [
-        (
-            "clearra pc chance --lines 2 --patterns [TI]!",
-            PcChanceIngressOrigin::CanonicalPcChance,
-        ),
-        (
-            "clearra chance v115@vhAAgH P7P3 4",
-            PcChanceIngressOrigin::CompatibilityChance,
-        ),
-        (
-            "clearra sfinder chance v115@vhAAgH P7P3 4",
-            PcChanceIngressOrigin::CompatibilityChance,
-        ),
-        (
-            "clearra sfinder percent v115@vhAAgH P7P3 4",
-            PcChanceIngressOrigin::CompatibilityPercent,
-        ),
-    ] {
+    for (source, expected_origin) in [(
+        "clearra pc chance --lines 2 --patterns [TI]!",
+        PcChanceIngressOrigin::CanonicalPcChance,
+    )] {
         let parsed = CliCommandParser::parse_internal_typed_candidate(source).expect(source);
         assert_eq!(
             parsed.pc_result_projection(),
@@ -3127,77 +3015,12 @@ fn pc_chance_accepts_b2b_profiles_without_changing_source_or_result_semantics() 
 }
 
 #[test]
-fn public_score_compatibility_spellings_keep_fixed_jstris_semantics_without_a_product_claim() {
-    for source in [
-        "clearra score v115@vhAAgH P7P3 4",
-        "clearra sfinder score v115@vhAAgH P7P3 4",
-    ] {
-        let parsed = CliCommandParser::parse(source).expect(source);
-        assert_eq!(
-            parsed.pc_result_projection(),
-            PcResultProjection::Standard,
-            "{source}"
-        );
-        assert_eq!(parsed.product_capability_contract(), None, "{source}");
-
-        let request = parsed.to_app_request().expect(source);
-        assert_eq!(request.product_capability_contract(), None, "{source}");
-        let objective = match request.command() {
-            AppCommand::Pc(command) => {
-                assert_eq!(command.result_projection(), PcResultProjection::Standard);
-                command.query().objective()
-            }
-            AppCommand::Scenario(command) => {
-                assert_eq!(command.result_projection(), PcResultProjection::Standard);
-                command.query().objective()
-            }
-            command => panic!("expected PC command for {source}, got {command:?}"),
-        };
-        assert_eq!(objective.kind(), ObjectiveKind::All, "{source}");
-        assert_eq!(
-            objective.score().mode(),
-            ScoreObjectiveMode::Summary,
-            "{source}"
-        );
-        assert_eq!(
-            objective.score().profile(),
-            ScoreProfileSelection::JstrisUltra,
-            "{source}"
-        );
-        assert!(!objective.execution_constraints().requested(), "{source}");
-    }
-
-    let canonical = CliCommandParser::parse("clearra pc score --lines 2 --patterns [TIOSZ]!")
-        .expect("canonical pc score");
-    assert_eq!(
-        canonical.pc_result_projection(),
-        PcResultProjection::ScoreSummaryV2(PcScoreIngressOrigin::CanonicalPcScore)
-    );
-    assert_eq!(
-        canonical.product_capability_contract(),
-        Some(ProductCapabilityContract::PcScore)
-    );
-}
-
-#[test]
 fn internal_pc_score_candidates_preserve_closed_origin_profile_and_typed_contract() {
-    for (source, expected_origin, expected_profile) in [
-        (
-            "clearra pc score --lines 2 --patterns [TIOSZ]!",
-            PcScoreIngressOrigin::CanonicalPcScore,
-            ScoreProfileSelection::Tetrio,
-        ),
-        (
-            "clearra score v115@vhAAgH P7P3 4",
-            PcScoreIngressOrigin::CompatibilityScore,
-            ScoreProfileSelection::JstrisUltra,
-        ),
-        (
-            "clearra sfinder score v115@vhAAgH P7P3 4",
-            PcScoreIngressOrigin::CompatibilityScore,
-            ScoreProfileSelection::JstrisUltra,
-        ),
-    ] {
+    for (source, expected_origin, expected_profile) in [(
+        "clearra pc score --lines 2 --patterns [TIOSZ]!",
+        PcScoreIngressOrigin::CanonicalPcScore,
+        ScoreProfileSelection::Tetrio,
+    )] {
         let parsed = CliCommandParser::parse_internal_typed_candidate(source).expect(source);
         assert_eq!(
             parsed.pc_result_projection(),
@@ -3312,24 +3135,6 @@ fn canonical_pc_score_minimals_binds_the_score_only_exact_portfolio_contract() {
 }
 
 #[test]
-fn explicit_objective_score_matrices_and_compatibility_commands_remain_distinct() {
-    for source in [
-        "clearra pc --lines 2 --patterns [TIOSZ]! --objective all --score",
-        "clearra sfinder score-minimals v115@vhAAgH P7P3 4",
-    ] {
-        let parsed = CliCommandParser::parse(source).expect(source);
-        assert_eq!(
-            parsed.pc_result_projection(),
-            PcResultProjection::Standard,
-            "{source}"
-        );
-        assert_eq!(parsed.product_capability_contract(), None, "{source}");
-        let request = parsed.to_app_request().expect(source);
-        assert_eq!(request.product_capability_contract(), None, "{source}");
-    }
-}
-
-#[test]
 fn pc_score_rejects_authority_overrides_and_unaccounted_resource_limits() {
     for source in [
         "clearra pc score --lines 2 --patterns [TIOSZ]! --objective all",
@@ -3439,69 +3244,6 @@ fn pc_score_bounds_canonical_tokens_before_compatibility_translation() {
         .expect_err("oversized raw score text must fail before tokenization");
     assert_eq!(raw_error.code(), CliCommandErrorCode::InvalidValue);
     assert!(raw_error.message().contains("command text"));
-}
-
-#[test]
-fn pc_score_bounds_internal_compatibility_before_translation_clones() {
-    let mut exact_token_limit = vec!["score".to_owned()];
-    exact_token_limit.extend((0..PC_SCORE_MAX_ARGUMENT_TOKENS).map(|_| "x".to_owned()));
-    crate::web_command_parser::validate_pretranslation_pc_score_tokens(
-        &exact_token_limit,
-        WebCompatibilityAuthority::InternalTypedCandidate,
-    )
-    .expect("exactly 64 internal score arguments remain inside the clone boundary");
-
-    let exact_byte_limit = vec![
-        "sfinder".to_owned(),
-        "score".to_owned(),
-        "x".repeat(PC_SCORE_MAX_ARGUMENT_BYTES),
-    ];
-    crate::web_command_parser::validate_pretranslation_pc_score_tokens(
-        &exact_byte_limit,
-        WebCompatibilityAuthority::InternalTypedCandidate,
-    )
-    .expect("the exact owned-input byte envelope remains inside the clone boundary");
-
-    for prefix in [["score"].as_slice(), ["sfinder", "score"].as_slice()] {
-        let mut too_many = prefix
-            .iter()
-            .map(|token| (*token).to_owned())
-            .collect::<Vec<_>>();
-        too_many
-            .extend((0..=PC_SCORE_MAX_ARGUMENT_TOKENS).map(|index| format!("argument-{index}")));
-        let error = CliCommandParser::parse_tokens_internal_typed_candidate(&too_many)
-            .expect_err("compatibility score token count must fail before translation clones");
-        assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
-        assert!(error.message().contains("argument tokens"));
-
-        let mut too_large = prefix
-            .iter()
-            .map(|token| (*token).to_owned())
-            .collect::<Vec<_>>();
-        too_large.push("x".repeat(PC_SCORE_MAX_ARGUMENT_BYTES + 1));
-        let error = CliCommandParser::parse_tokens_internal_typed_candidate(&too_large)
-            .expect_err("compatibility score bytes must fail before translation clones");
-        assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
-        assert!(error.message().contains("argument bytes"));
-    }
-
-    let oversized_raw = format!(
-        "clearra sfinder score {}",
-        "x".repeat(PC_SCORE_MAX_ARGUMENT_BYTES + PC_SCORE_MAX_ARGUMENT_TOKENS + 1)
-    );
-    let error = CliCommandParser::parse_internal_typed_candidate(&oversized_raw)
-        .expect_err("compatibility score raw text must fail before tokenization");
-    assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
-    assert!(error.message().contains("command text"));
-
-    let oversized_direct_raw = format!(
-        "clearra score {}",
-        "x".repeat(PC_SCORE_MAX_ARGUMENT_BYTES + PC_SCORE_MAX_ARGUMENT_TOKENS + 1)
-    );
-    let error = CliCommandParser::parse_internal_typed_candidate(&oversized_direct_raw)
-        .expect_err("direct compatibility score raw text must fail before tokenization");
-    assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
-    assert!(error.message().contains("command text"));
 }
 
 #[test]
@@ -3658,29 +3400,6 @@ fn pc_chance_cli_boundary_rejects_supplied_solution_count_memory_and_observation
         CliCommandErrorCode::InvalidValue
     );
     assert!(opening_observation.message().contains("full-queue oracle"));
-}
-
-#[test]
-fn sfinder_structural_spin_fails_closed_while_setup_reaches_the_worker_budget() {
-    for command in ["spin", "spin-cover", "spincover"] {
-        let error = CliCommandParser::parse_with_worker_limit(
-            &format!("clearra sfinder {command} v115@vhAAgH TI TSS --auto-workers 2"),
-            8,
-        )
-        .expect_err("structural Sfinder spin must not become ordered forward spin");
-        assert_eq!(error.code(), CliCommandErrorCode::UnsupportedCommand);
-        assert!(error.message().contains("distinct result contract"));
-    }
-
-    let setup = CliCommandParser::parse_with_worker_limit(
-        "clearra sfinder pc-setup IOTS --auto-workers 2",
-        8,
-    )
-    .expect("Sfinder setup command")
-    .to_app_request()
-    .expect("setup AppRequest");
-    assert!(matches!(setup.command(), AppCommand::Setup(_)));
-    assert_eq!(setup.resource_budget().workers(), 2);
 }
 
 #[test]
@@ -5353,10 +5072,10 @@ fn pc_build_and_spin_structure_invalid_fixture_values_reach_the_authoritative_pa
                     format!("clearra pc --lines 4 --queue-knowledge {value}")
                 }
                 ("spin-profile", value) => {
-                    format!("clearra pc --lines 4 --score --spin-profile {value}")
+                    format!("clearra pc score --lines 4 --spin-profile {value}")
                 }
                 ("initial-b2b", value) => {
-                    format!("clearra pc --lines 4 --score --initial-b2b {value}")
+                    format!("clearra pc score --lines 4 --initial-b2b {value}")
                 }
                 ("fallback", "allow+deny") => concat!(
                     "clearra pc --lines 4 --allow-backend-fallback ",
@@ -6192,154 +5911,62 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
     }
 }
 #[test]
-fn legacy_alias_fixture_parses_30_surface_pairs_to_identical_public_app_requests() {
-    const FIXTURE: &str =
-        include_str!("../../../tests/fixtures/contracts/legacy_alias_equivalence.v1.json");
-
-    let fixture = FIXTURE.replace("\r\n", "\n");
-    let mut checked = 0usize;
-    for remainder in fixture.split("\n    {\n      \"id\": \"").skip(1) {
-        let block = remainder
-            .split("\n    },\n    {")
-            .next()
-            .expect("fixture case block");
-        if !block.contains("\"canonical_web_command\"") {
-            continue;
-        }
-        let id = block.split('"').next().expect("fixture case id");
-        let capability_id = fixture_string(block, "capability_id");
-        let problem_contract_id = fixture_string(block, "problem_contract_id");
-        let result_contract_id = fixture_string(block, "result_contract_id");
-        let (expected_problem, expected_result) = expected_alias_families(capability_id);
-        assert_eq!(
-            problem_contract_id, expected_problem,
-            "{id}: input family drift"
-        );
-        assert_eq!(
-            result_contract_id, expected_result,
-            "{id}: result family drift"
-        );
-
-        for (surface, canonical_field, alias_field) in [
-            (
-                "discord-slash",
-                "canonical_web_command",
-                "alias_web_command",
-            ),
-            (
-                "discord-text",
-                "canonical_text_web_command",
-                "alias_text_web_command",
-            ),
-        ] {
-            let canonical_source = fixture_string(block, canonical_field);
-            let alias_source = fixture_string(block, alias_field);
-            let canonical = parse_fixture_app_request(id, surface, "canonical", canonical_source);
-            let alias = parse_fixture_app_request(id, surface, "alias", alias_source);
-
-            assert_eq!(
-                canonical.command_kind(),
-                alias.command_kind(),
-                "{id}/{surface}: typed AppCommand family drift"
+fn sfinder_namespaces_are_unreachable_in_every_parser() {
+    for command in [
+        "path",
+        "score",
+        "score-finder",
+        "score-minimals",
+        "chance",
+        "percent",
+        "minimals",
+        "saves",
+        "best-save",
+        "verify",
+        "spin",
+        "setup",
+        "cover",
+        "pc-setup",
+    ] {
+        for root in ["sfinder", "SFiNDER"] {
+            let text = format!("clearra {root} {command} v115@vhAAgH P7P3 4");
+            assert!(CliCommandParser::parse(&text).is_err(), "{text}");
+            assert!(
+                CliCommandParser::parse_internal_typed_candidate(&text).is_err(),
+                "{text}"
             );
-            assert_eq!(
-                canonical.query(),
-                alias.query(),
-                "{id}/{surface}: typed query/problem envelope drift"
-            );
-            assert_eq!(
-                canonical.command(),
-                alias.command(),
-                "{id}/{surface}: normalized AppCommand fields drift"
-            );
-            assert_eq!(
-                canonical, alias,
-                "{id}/{surface}: normalized AppRequest policy fields drift"
-            );
-            checked += 1;
         }
     }
-    assert_eq!(
-        checked, 30,
-        "legacy alias fixture must cover 15 logical cases on both ingress surfaces"
-    );
 }
 
-fn parse_fixture_app_request(
-    id: &str,
-    surface: &str,
-    variant: &str,
-    source: &str,
-) -> clearra_app::app_request::AppRequest {
-    // Discord text owns the representation-only `--format text` suffix.  The
-    // CLI parser owns the semantic argv which precedes it, so remove exactly
-    // that frozen terminal transport option before constructing AppRequest.
-    let semantic_source = if surface == "discord-text" {
-        source.strip_suffix(" --format text").unwrap_or_else(|| {
-            panic!("{id}/{surface}/{variant}: text argv lacks frozen format suffix")
-        })
-    } else {
-        assert!(
-            !source.contains(" --format "),
-            "{id}/{surface}/{variant}: slash argv contains a text-only format option"
-        );
-        source
-    };
-    // The redesigned Discord text route no longer injects these execution
-    // flags into closed PC product subcommands. The frozen compatibility
-    // fixture still records them, so project the same retired transport-era
-    // flags away as the Discord fixture test before asking the CLI authority
-    // to validate semantic argv.
-    let semantic_source = semantic_source
-        .split_whitespace()
-        .filter(|token| !matches!(*token, "--no-tablebase" | "--no-build-dependency-dag"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    CliCommandParser::parse(&semantic_source)
-        .unwrap_or_else(|error| {
-            panic!("{id}/{surface}/{variant}: CliCommandParser rejected fixture: {error}")
-        })
-        .to_app_request()
-        .unwrap_or_else(|error| {
-            panic!("{id}/{surface}/{variant}: AppRequest construction failed: {error}")
-        })
-}
-
-fn fixture_string<'a>(block: &'a str, field: &str) -> &'a str {
-    let marker = format!("      \"{field}\": \"");
-    let value = block
-        .split_once(marker.as_str())
-        .unwrap_or_else(|| panic!("fixture case lacks string field '{field}'"))
-        .1
-        .split_once('"')
-        .expect("fixture string terminator")
-        .0;
-    assert!(
-        !value.contains('\\'),
-        "fixture command strings must not require ad-hoc JSON unescaping"
-    );
-    value
-}
-
-fn expected_alias_families(capability_id: &str) -> (&'static str, &'static str) {
-    match capability_id {
-        "pc.path" | "pc.score-finder" => ("pc-clear-to-empty", "pc-scenario"),
-        "pc.minimals" => ("pc-clear-to-empty.v2", "pc-minimum-cover.v2"),
-        "pc.score-minimals" => ("pc-clear-to-empty.v2", "pc-score-portfolio.v2"),
-        "pc.allspin-sol" => ("pc-b2b-preservation.v1", "pc-b2b-preserving-witness.v1"),
-        "pc.allspin-pres-chance" => (
-            "pc-b2b-preservation.v1",
-            "pc-b2b-preservation-probability.v1",
-        ),
-        "build.cover" => ("build-base-target", "build-probability"),
-        "build.finesse-score" => ("fixed-placement-finesse-score.v2", "finesse-input-score.v2"),
-        "setup.joint" => ("setup-ranking-joint", "setup-ranking"),
-        "setup.build" => ("setup-ranking-build", "setup-ranking"),
-        "setup.pc" => ("setup-ranking-pc", "setup-ranking"),
-        "forward.spin" => ("ordered-forward-spin-search", "forward-spin"),
-        "forward.damage" => ("ordered-forward-damage-search", "forward-damage"),
-        "forward.ren" => ("ordered-forward-ren-search", "forward-ren"),
-        _ => panic!("fixture contains an ungoverned capability family: {capability_id}"),
+#[test]
+fn build_score_modes_bind_spin_and_b2b_to_the_core_objective() {
+    for mode in [
+        "field-average-score",
+        "fixed-queue-maximum-score",
+        "highest-score-minimum-set",
+    ] {
+        for spin in [
+            "t-spins",
+            "t-spins-plus",
+            "all-spin",
+            "all-spin-plus",
+            "all-mini",
+            "all-mini-plus",
+        ] {
+            let command=format!("clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --result-mode {mode} --spin-profile {spin} --initial-b2b 2");
+            let request = CliCommandParser::parse_web_with_worker_limit(&command, 2)
+                .unwrap()
+                .to_app_request()
+                .unwrap();
+            let AppCommand::BuildProbability(build) = request.command() else {
+                panic!("{command}")
+            };
+            let score = build.query().core_query().objective().score();
+            assert_eq!(score.spin_profile().as_str(), spin);
+            assert_eq!(score.initial_b2b(), 2);
+            assert!(CliCommandParser::parse(&format!("{command} --spin-profile {spin}")).is_err());
+        }
     }
 }
 

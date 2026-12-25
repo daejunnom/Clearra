@@ -90,6 +90,86 @@ fn committed_outcome(format: SolutionArtifactOutputFormat) -> ArtifactPublicatio
 }
 
 #[test]
+fn build_probability_exports_the_same_compact_and_extended_keys_as_ctk3_pages() {
+    use clearra_app::{decode_ctk3_exact, Ctk3Color, Ctk3Piece};
+    use clearra_core_domain::solution::{
+        NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM, NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
+    };
+    let _guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    #[cfg(feature = "wasm-cpu-runtime")]
+    crate::execution_resource_test_support::register_build_test_host();
+    // The first 8-row view contracts to Board64. The second has a support in
+    // row 7 and the I in row 8, crossing the low word of the board.
+    for (base, target, mirror, key_prefix, source_prefix, offsets) in [
+        (
+            0,
+            15,
+            "--include-mirror",
+            "ctk1|",
+            "cts1:",
+            &[0_usize, 6][..],
+        ),
+        (
+            1_u128 << 60,
+            15_u128 << 70,
+            "--no-mirror",
+            "ctk2|",
+            "ctks1:",
+            &[70][..],
+        ),
+    ] {
+        let command = format!(
+            "clearra build-probability --base-mask {base:060x} --target-mask {target:060x} \
+             --height 8 --queue I --hold empty {mirror} --workers 1 --format json \
+             --include-solution-data --solution-output build.ctk3 --solution-artifact-format ctk3"
+        );
+        let output = crate::run_with_args(command.split_whitespace());
+        assert_eq!(output.exit_code(), ExitCode::Success, "{}", output.stderr());
+        let pending = output.pending_solution_artifact().expect("pending CTK3");
+        assert_eq!(pending.format(), SolutionArtifactOutputFormat::Ctk3);
+        let artifact = pending.artifact();
+        let response: serde_json::Value = serde_json::from_str(output.stdout()).unwrap();
+        let keys = response["contract"]["artifacts"]["solution_keys"]
+            .as_array()
+            .unwrap();
+        let summary = &response["summary"];
+        assert_eq!(
+            summary["normalized_solution_key_algorithm"],
+            NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM
+        );
+        assert_eq!(
+            summary["normalized_solution_set_hash_algorithm"],
+            NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM
+        );
+        let hash = summary["normalized_solution_set_hash"].as_str().unwrap();
+        assert_eq!(summary["actual_normalized_solution_set_hash"], hash);
+        assert_eq!(
+            hash.strip_prefix(source_prefix).unwrap(),
+            artifact
+                .normalized_set_hash()
+                .strip_prefix("cts1:")
+                .unwrap()
+        );
+        assert_eq!(keys.len(), offsets.len());
+        assert_eq!(artifact.solution_count(), offsets.len());
+        let encoded = Ctk3SolutionSetEncoder
+            .encode_checked(artifact, pending.maximum_bytes(), &NeverCancelled)
+            .unwrap();
+        let document = decode_ctk3_exact(std::str::from_utf8(encoded.bytes()).unwrap()).unwrap();
+        assert_eq!(document.pages.len(), offsets.len());
+        for (i, &offset) in offsets.iter().enumerate() {
+            let key = keys[i].as_str().unwrap();
+            assert!(key.starts_with(key_prefix));
+            assert_eq!(artifact.entries()[i].key(), key);
+            assert_eq!(
+                &document.pages[i].cells[offset..offset + 4],
+                &[Ctk3Color::Piece(Ctk3Piece::I); 4]
+            );
+        }
+    }
+}
+
+#[test]
 fn typed_render_is_published_atomic_new_and_json_reports_the_owned_file() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

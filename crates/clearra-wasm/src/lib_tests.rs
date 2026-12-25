@@ -24,6 +24,52 @@ use crate::wasm_command_runtime::solution_page_store_is_public;
 
 use super::*;
 
+const ONE_I_TILING: &str = "clearra pc tiling --lines 1 --board-mask 0x3f0 --height 1 \
+    --pieces 1 --queue I --no-hold --backend cpu --workers 1";
+
+#[test]
+fn web_runtime_rejects_retired_command_families_before_execution() {
+    let runtime = WasmCommandRuntime::default();
+    for command in [
+        "clearra verify kicks",
+        "clearra sfinder path v115@vhAAgH P7 4",
+        "clearra finesse search --base-mask 0 --target-mask 15 --height 4 --queue I",
+        "clearra finesse score --initial-mask 0 --height 4 --placements I:spawn:3:0 --queue I",
+        "clearra recovery boundary --initial-board-mask 0 --queue IO",
+        "clearra pc saves --lines 2 --patterns P7",
+        "clearra pc best-save --lines 2 --patterns P7",
+        "clearra pc chance --lines 2 --queue IIOOO",
+        "clearra pc allspin-sol --lines 2 --queue IIOOO",
+        "clearra pc allspin-pres-chance --lines 2 --patterns P5",
+        "clearra setup --remaining IOT",
+        "clearra setup-finder --remaining IOT",
+        "clearra percent --queue IIOOO",
+    ] {
+        let error = runtime.compile_command_text(command).expect_err(command);
+        assert_eq!(error.code(), "E_WASM_COMMAND_UNSUPPORTED", "{command}");
+    }
+}
+
+#[test]
+fn web_setup_detail_requires_and_preserves_the_selected_identity() {
+    let setup_id = "setup-000000c060-0000-00000000000000000000000000015d";
+    let command = format!(
+        "clearra setup-finder --remaining SZ --mode qb --qb IOTSZJLIO \
+         --max-setup-pieces 1 --paths-for {setup_id}"
+    );
+    let runtime = WasmCommandRuntime::default();
+    assert!(runtime.compile_command_text(&command).is_err());
+    let request = runtime
+        .compile_command_text(&format!("{command} --condition hold-empty"))
+        .expect("selected setup detail");
+    let AppCommand::Setup(setup) = request.command() else {
+        panic!("expected setup command");
+    };
+    let detail = setup.query().path_detail().expect("selected identity");
+    assert_eq!(detail.setup_id(), setup_id);
+    assert_eq!(detail.condition_id(), "hold-empty");
+}
+
 #[test]
 fn wasm_sequence_dependencies_exposes_exact_decimal_report() {
     let mut page = Ctk3Page::new(0, Vec::new());
@@ -221,13 +267,20 @@ fn wasm_command_compiles_to_app_request() {
         Some("webgpu_not_selected")
     );
 
+    // AppContext alone has no browser worker pool. Check the direct
+    // executor explicitly with one worker after the automatic host path.
     let request = WasmCommandRuntime::default()
-        .compile_command_text("clearra pc --lines 2 --backend auto --queue IIOOO")
+        .compile_command_text("clearra pc --lines 2 --backend auto --queue IIOOO --workers 1")
         .expect("AppRequest");
     let app_response = AppContext::new(
         AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
     )
     .run(request);
+    assert_eq!(
+        app_response.status(),
+        clearra_app::AppStatus::Success,
+        "{app_response:?}"
+    );
     let core_result = app_response
         .render_model()
         .and_then(|model| model.core_result())
@@ -245,7 +298,7 @@ fn wasm_command_profiles_are_request_local_and_fail_closed() {
     let runtime = WasmCommandRuntime::default();
     let request = runtime
         .compile_command_text(
-            "clearra pc --lines 2 --backend cpu \
+            "clearra pc score --lines 2 --workers 1 \
              --board-profile standard-10 \
              --piece-profile standard-tetrominoes \
              --bag-profile standard-7-bag \
@@ -266,7 +319,7 @@ fn wasm_command_profiles_are_request_local_and_fail_closed() {
         "clearra pc --lines 2 --bag-profile history-6-rolls",
         "clearra pc --lines 2 --rule custom",
         "clearra pc --lines 2 --spin-profile unverified-spin",
-        "clearra pc --lines 2 --score-profile classic-score",
+        "clearra pc score --lines 2 --score-profile classic-score",
     ] {
         assert!(
             runtime.compile_command_text(command).is_err(),
@@ -406,93 +459,6 @@ fn browser_worker_final_event_keeps_the_pc_tiling_product_result_kind() {
         .get("product_capability_result")
         .is_none());
     assert!(!json.contains("pc_tiling_memory_admission_evidence"));
-}
-
-#[test]
-fn browser_worker_pc_save_products_keep_distinct_full_typed_families() {
-    for (subcommand, payload_kind, result_kind) in [
-        ("saves", "pc-save-groups", "pc-save-groups.v2"),
-        ("best-save", "pc-best-save", "pc-best-save.v2"),
-    ] {
-        let mut runtime = WasmWorkerJobRuntime::default();
-        let command = format!(
-            "clearra pc {subcommand} --lines 2 --board-mask 0xf3fcf \
-             --height 2 --pieces 1 --patterns P7 --no-hold --backend cpu"
-        );
-        let job_id = runtime.start_job(&command).expect("browser PC save job");
-        let mut terminal = false;
-        for _ in 0..256 {
-            terminal = runtime
-                .advance_job(job_id, 4096)
-                .expect("advance browser PC save job")
-                .is_terminal();
-            if terminal {
-                break;
-            }
-        }
-        assert!(terminal, "tiny browser PC save command must finish");
-
-        let json = runtime
-            .drain_events_json(job_id)
-            .expect("browser PC save event JSON");
-        let events: Value = serde_json::from_str(&json).expect("valid browser PC save events");
-        let final_event = events
-            .as_array()
-            .and_then(|events| {
-                events
-                    .iter()
-                    .find(|event| event["event"] == "final_response")
-            })
-            .expect("final browser PC save response");
-        let response = &final_event["response"];
-        assert_eq!(response["status"], "success", "{command}: {json}");
-        assert_eq!(response["result"]["kind"], result_kind);
-        assert_eq!(
-            response["product_result_payload"]["content"]["payload_kind"],
-            payload_kind
-        );
-        let payload = &response["product_result_payload"]["content"]["payload"];
-        assert_eq!(payload["metadata"]["completeness"]["complete"], true);
-        assert!(payload["metadata"]["pc_probability"].is_string());
-
-        if subcommand == "saves" {
-            let groups = payload["groups"].as_array().expect("full save groups");
-            assert_eq!(payload["group_count"], groups.len().to_string());
-            assert_eq!(groups.len(), 1);
-            assert!(groups[0]["canonical_candidate_id"].is_string());
-            assert!(groups[0]["unconditional_probability"].is_string());
-            assert!(groups[0]["conditional_probability_given_pc"].is_string());
-        } else {
-            let winners = payload["winners"]
-                .as_array()
-                .expect("ordinary full best-save winner list");
-            assert_eq!(payload["winner_count"], winners.len().to_string());
-            assert_eq!(winners.len(), 1);
-            assert_eq!(payload["schema_id"], "clearra-save-v1");
-            assert_eq!(payload["probability_basis"], "whole-universe-unconditional");
-            assert_eq!(
-                payload["canonical_selection"],
-                "smallest-canonical-candidate-id"
-            );
-            assert_eq!(payload["canonical_winner"], winners[0]);
-            let canonical_candidate_id = payload["canonical_winner"]["group"]
-                ["canonical_candidate_id"]
-                .as_str()
-                .expect("canonical best-save candidate ID")
-                .parse::<u64>()
-                .expect("numeric canonical best-save candidate ID");
-            assert!(winners
-                .iter()
-                .all(|winner| winner["group"]["canonical_candidate_id"]
-                    .as_str()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|candidate_id| candidate_id >= canonical_candidate_id)));
-            assert!(winners[0]["group"]["canonical_candidate_id"].is_string());
-            assert!(!json.contains("portfolio"));
-            assert!(!json.contains("tie_cursor"));
-            assert!(!json.contains("tie_metadata"));
-        }
-    }
 }
 
 #[test]
@@ -711,19 +677,31 @@ fn canonical_minimals_preserves_the_legacy_count_all_coverage_identity_set() {
         .render_model()
         .and_then(|model| model.core_result())
         .expect("unreduced CountAll source result");
+    assert!(runtime
+        .compile_command_text("clearra pc --lines 2 --queue IIOOO --objective minimum-cover")
+        .is_err());
+    // Keep the historical reducer as a typed reference without making the
+    // retired spelling available to browser users.
+    const MINIMALS: &str = "clearra pc minimals --lines 2 --queue IIOOO --backend cpu --workers 1";
+    let request = runtime
+        .compile_command_text(MINIMALS)
+        .expect("typed minimum");
+    let AppCommand::Pc(minimum) = request.command() else {
+        panic!("expected opening PC minimum");
+    };
+    let reference = minimum
+        .query()
+        .clone()
+        .with_count_policy(clearra_pc_graph::request::PcCountPolicy::CountAll);
     let legacy = runtime
-        .run_command_text(
-            "clearra pc --lines 2 --queue IIOOO --count all \
-             --objective minimum-cover --backend cpu --workers 1",
-        )
-        .expect("legacy v0.7.4-style minimum-cover result");
+        .app_context()
+        .run(clearra_app::AppRequest::new(AppCommand::Pc(
+            clearra_app::PcAppCommand::new(reference),
+        )));
+    let legacy_report = WasmSearchReport::from_response(&legacy).expect("CountAll minimum");
     let canonical = runtime
-        .run_command_text(
-            "clearra pc minimals --lines 2 --queue IIOOO \
-             --backend cpu --workers 1",
-        )
+        .run_command_text(MINIMALS)
         .expect("canonical minimum-cover result");
-    let legacy_report = legacy.search_report().expect("legacy search report");
     let canonical_report = canonical.search_report().expect("canonical search report");
     let Some(clearra_app::ProductPageSourceOwner::CoveragePortfolio(portfolio)) =
         canonical.product_page_source_owner()
@@ -1070,7 +1048,10 @@ fn canonical_minimals_complete_empty_payload_is_not_a_validation_failure() {
     assert_eq!(page.member_page_number(), "1");
     assert_eq!(page.total_member_pages(), "1");
     assert!(page.members().is_empty());
-    assert_eq!(page.canonical_selection(), None);
+    assert_eq!(
+        page.canonical_selection(),
+        Some(clearra_app::PC_MINIMUM_COVER_CANONICAL_SELECTION)
+    );
     assert_eq!(page.canonical_witness(), None);
 }
 
@@ -1148,7 +1129,7 @@ fn full_height_replay_payload_keeps_four_words_and_uses_the_live_lazy_page_sourc
     {
         let input: Vec<_> = row.split('\t').collect();
         let command = format!(
-            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --no-tablebase --no-build-dependency-dag",
+            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --no-tablebase",
             input[1], input[2], input[1], input[3], input[4],
         );
         let result = WasmCommandRuntime::default()
@@ -1565,7 +1546,7 @@ fn invalid_contract_hides_finesse_search_but_keeps_score_exception() {
 #[test]
 fn wasm_setup_command_preserves_the_exact_residue_contract() {
     let request = WasmCommandRuntime::default()
-        .compile_command_text("clearra setup --remaining IOTS")
+        .compile_command_text("clearra setup joint --remaining IOTS")
         .expect("setup AppRequest");
 
     let AppCommand::Setup(command) = request.command() else {
@@ -1580,7 +1561,7 @@ fn wasm_setup_command_preserves_the_exact_residue_contract() {
     );
 
     let cycle_boundary = WasmCommandRuntime::default()
-        .compile_command_text("clearra setup --remaining IOT --allow-post-cycle-borrow")
+        .compile_command_text("clearra setup joint --remaining IOT --allow-post-cycle-borrow")
         .expect("cycle-seven setup AppRequest");
     let AppCommand::Setup(command) = cycle_boundary.command() else {
         panic!("expected setup command");
@@ -1596,7 +1577,7 @@ fn wasm_setup_command_preserves_the_exact_residue_contract() {
 fn wasm_setup_command_preserves_observed_qb_and_next_cycle_inventory() {
     let request = WasmCommandRuntime::default()
         .compile_command_text(
-            "clearra setup --remaining TI --mode qb --qb OS \
+            "clearra setup joint --remaining TI --mode qb --qb OS \
              --next-cycle-remaining OOSITZ",
         )
         .expect("QB setup AppRequest");
@@ -1648,7 +1629,7 @@ fn distributed_setup_finalize_preserves_the_cancellation_reason() {
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let preparation = WasmDistributedCoordinator::prepare(
         &runtime,
-        "clearra setup-finder --remaining IOT --workers 2",
+        "clearra setup joint --remaining IOT --workers 2",
     )
     .expect("distributed setup preparation");
     let coordinator = match preparation {
@@ -1717,9 +1698,9 @@ fn finite_pattern_releases_terminal_hold_for_complete_build_coverage() {
 }
 
 #[test]
-fn finesse_fixed_queue_witness_reaches_the_typed_wasm_json_contract() {
-    const COMMAND: &str = "clearra finesse search --base-mask 0x0 --target-mask 0xf --height 1 \
-         --queue I --no-hold --pattern-knowledge oracle --rule srs-plus";
+fn build_probability_finesse_fixed_queue_witness_reaches_the_typed_wasm_json_contract() {
+    const COMMAND: &str = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
+         --queue I --no-hold --no-mirror --finesse inputs --pattern-knowledge oracle --rule srs-plus --workers 1";
     let result = WasmCommandRuntime::default()
         .run_command_text(COMMAND)
         .expect("fixed-queue finesse search");
@@ -1771,115 +1752,6 @@ fn finesse_fixed_queue_witness_reaches_the_typed_wasm_json_contract() {
     assert_eq!(
         json_witness["placements"],
         serde_json::json!([{"piece":"I","rotation":0,"x":0,"y":0}])
-    );
-}
-
-#[test]
-fn finesse_fixed_queue_score_reaches_the_typed_wasm_report_contract() {
-    const COMMAND: &str = "clearra finesse score --initial-mask 0 --height 4 \
-         --placements O:spawn:4:0 --queue O --no-hold --pattern-knowledge both \
-         --rule srs-plus --workers 2";
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let result = runtime
-        .run_command_text(COMMAND)
-        .expect("fixed-queue finesse score");
-    let report = result.search_report().expect("finesse score report");
-    let finesse = report
-        .finesse_report
-        .as_ref()
-        .expect("typed finesse score report");
-    let witness = finesse
-        .representative_witness
-        .as_ref()
-        .expect("fixed score witness");
-
-    assert_eq!(report.workers_used, 1, "score remains globally serial");
-    assert!(!report.cpu_parallel_execution);
-    assert_eq!(finesse.mode, "score");
-    assert_eq!(finesse.exact_total_inputs.as_deref(), Some("1"));
-    assert_eq!(witness.total_inputs, 1);
-    assert_eq!(witness.input_sequence, ["hard-drop"]);
-    assert_eq!(witness.placements.len(), 1);
-
-    let request = runtime
-        .compile_command_text(COMMAND)
-        .expect("finesse score AppRequest");
-    let app_response = AppContext::new(
-        AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
-    )
-    .run(request);
-    let core_result = app_response
-        .render_model()
-        .and_then(|model| model.core_result())
-        .expect("score core result");
-    assert_eq!(core_result.field("backend_selected"), None);
-    assert_eq!(core_result.field("workers_used"), None);
-    let json = serialize_search_report_from_app_response(&app_response)
-        .expect("serialized finesse score report");
-    let value: Value = serde_json::from_str(&json).expect("valid score report JSON");
-    assert_eq!(value["workers_used"], 1);
-    assert_eq!(value["finesse_report"]["mode"], "score");
-    assert_eq!(value["finesse_report"]["exact_total_inputs"], "1");
-    assert_eq!(
-        value["finesse_report"]["representative_witness"]["input_sequence"],
-        serde_json::json!(["hard-drop"])
-    );
-}
-
-#[test]
-fn browser_worker_final_event_keeps_the_fixed_score_typed_report() {
-    let mut runtime = WasmWorkerJobRuntime::default();
-    let job_id = runtime
-        .start_job(
-            "clearra finesse score --initial-mask 0 --height 4 \
-             --placements O:spawn:4:0 --queue O --no-hold \
-             --pattern-knowledge both --rule srs-plus --workers 2",
-        )
-        .expect("browser score job");
-    while !runtime
-        .advance_job(job_id, 4096)
-        .expect("advance browser score job")
-        .is_terminal()
-    {}
-    let json = runtime
-        .drain_events_json(job_id)
-        .expect("browser event JSON");
-    let events: Value = serde_json::from_str(&json).expect("valid browser events");
-    let final_event = events
-        .as_array()
-        .and_then(|events| {
-            events
-                .iter()
-                .find(|event| event["event"] == "final_response")
-        })
-        .expect("final browser response");
-
-    assert_eq!(final_event["response"]["status"], "success");
-    assert_eq!(
-        final_event["response"]["resource_report"]["execution_availability"]["state"],
-        "available"
-    );
-    assert_eq!(
-        final_event["response"]["resource_report"]["result_completeness"],
-        "complete"
-    );
-    assert_eq!(
-        final_event["response"]["result"],
-        serde_json::json!({"kind": "build-probability"})
-    );
-    assert_eq!(final_event["search_report"]["workers_used"], 1);
-    assert_eq!(
-        final_event["search_report"]["finesse_report"]["mode"],
-        "score"
-    );
-    assert_eq!(
-        final_event["search_report"]["finesse_report"]["exact_total_inputs"],
-        "1"
-    );
-    assert_eq!(
-        final_event["search_report"]["finesse_report"]["representative_witness"]["total_inputs"],
-        1
     );
 }
 
@@ -1961,7 +1833,7 @@ fn build_probability_tiling_only_returns_geometry_without_buildup_or_coverage() 
     let result = WasmCommandRuntime::default()
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --tiling-only --workers 1",
+             --queue I --hold empty --no-mirror --aggregate tiling --workers 1",
         )
         .expect("build-probability tiling-only result");
     let report = result.search_report().expect("tiling-only report");
@@ -1983,7 +1855,7 @@ fn build_probability_explicit_gpu_fallback_is_reported_as_an_unsupported_kernel(
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --tiling-only --backend gpu \
+             --queue I --hold empty --no-mirror --aggregate tiling --backend gpu \
              --allow-backend-fallback --workers 1",
         )
         .expect("build-probability CPU fallback result");
@@ -2019,7 +1891,7 @@ fn build_probability_explicit_gpu_without_fallback_is_unsupported() {
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --tiling-only --backend gpu \
+             --queue I --hold empty --no-mirror --aggregate tiling --backend gpu \
              --no-backend-fallback --workers 1",
         )
         .expect("unsupported build-probability response");
@@ -2115,7 +1987,7 @@ fn build_probability_hybrid_unavailable_selects_cpu_without_fallback() {
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --tiling-only --backend hybrid \
+             --queue I --hold empty --no-mirror --aggregate tiling --backend hybrid \
              --no-backend-fallback --workers 1",
         )
         .expect("hybrid build-probability CPU result");
@@ -2291,6 +2163,7 @@ fn wasm_worker_replays_an_extended_visible_seven_token_without_distribution() {
                 .find_map(|(name, value)| (name == "scenario_replay_token").then_some(value))
         })
         .expect("scenario replay token from a completed PC search");
+    assert!(token.starts_with("sr3:"), "extended scenario replay");
     let PcContinuationToken::ScenarioReplay(scenario) =
         PcContinuationTokenCodec::parse(token).expect("decode the generated scenario replay token")
     else {
@@ -2365,7 +2238,7 @@ fn wasm_runtime_does_not_spawn_process() {
 #[test]
 fn cancel_long_6l_stops_before_natural_completion_and_releases_scope() {
     let mut runtime = WasmWorkerJobRuntime::default();
-    let job_id = runtime.start_job("clearra verify kicks").expect("job");
+    let job_id = runtime.start_job(ONE_I_TILING).expect("job");
     while !runtime
         .advance_job(job_id, 64)
         .expect("advance job")
@@ -2705,11 +2578,11 @@ fn distributed_build_aggregate_admission_remains_typed_below_the_raw_boundary() 
 #[test]
 fn wasm_output_keys_are_not_localized() {
     let result = WasmCommandRuntime::default()
-        .run_command_text("clearra verify kicks")
+        .run_command_text(ONE_I_TILING)
         .expect("runtime output");
     let value: Value = serde_json::to_value(result.app_response()).expect("AppResponse json");
 
-    assert_eq!(value["command"], "verify-kicks");
+    assert_eq!(value["command"], "pc");
     assert_eq!(value["status"], "success");
     assert!(value["diagnostics"].is_array());
     assert!(value["backend_report"].is_object());
@@ -2738,7 +2611,7 @@ fn distributed_b2b_constraint_matches_serial_exact_result() {
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial exact result");
-    let distributed = run_distributed_cpu(&runtime, distributed_command);
+    let distributed = run_isolated_cpu(&runtime, distributed_command);
 
     let serial_report = serial.search_report().expect("serial search report");
     let distributed_report = distributed
@@ -2984,7 +2857,7 @@ fn original_p7p7_extended_build_prepares_distributed_without_running_search() {
         --source-pieces 14 --hold empty --queue-knowledge oracle \
         --aggregate buildability --result-mode all-solutions --rule srs-plus \
         --no-mirror --backend cpu --workers 2 --no-backend-fallback \
-        --no-legal-board --no-conditioned-reachability --no-build-dependency-dag";
+        --no-legal-board --no-conditioned-reachability";
     let request = runtime
         .compile_command_text(command)
         .expect("original P7P7 Build request");
@@ -3510,47 +3383,12 @@ fn distributed_finesse_finalizer_records_every_coordinator_profile_stage() {
     }
 }
 
-#[cfg(feature = "stage-profiling")]
-#[test]
-fn fixed_queue_finesse_score_records_all_seven_profile_stages_serially() {
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let profile = ExecutorSearchProfileSession::start().expect("profile session");
-    let result = runtime
-        .run_command_text(
-            "clearra finesse score --initial-mask 0 --height 4 \
-             --placements O:spawn:4:0 --queue O --no-hold --workers 2 \
-             --pattern-knowledge both",
-        )
-        .expect("serial fixed-queue finesse score");
-    let stages = profile.finish();
-    assert_eq!(result.app_response().status(), AppStatus::Success);
-    for required in [
-        "finesse.geometry",
-        "finesse.target_grouping",
-        "finesse.movement_bfs",
-        "finesse.annotation_prune",
-        "finesse.product_dp",
-        "finesse.aggregation",
-        "finesse.witness",
-    ] {
-        let stage = stages
-            .iter()
-            .find(|stage| stage.name == required)
-            .unwrap_or_else(|| panic!("missing score profile stage {required}"));
-        assert!(
-            stage.invocation_count > 0,
-            "score profile stage {required} was not invoked"
-        );
-    }
-}
-
 #[test]
 fn distributed_build_probability_tiling_matches_serial_without_buildup() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --tiling-only --workers 1";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --tiling-only --workers 2";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --aggregate tiling --workers 1";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --aggregate tiling --workers 2";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial build-probability tiling result");
@@ -3587,8 +3425,8 @@ fn distributed_build_probability_tiling_matches_serial_without_buildup() {
 fn distributed_build_probability_tiling_unions_distinct_mirror_passes() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --tiling-only --workers 1";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --tiling-only --workers 2";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --aggregate tiling --workers 1";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --aggregate tiling --workers 2";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial mirrored build-probability tiling result");
@@ -3632,8 +3470,8 @@ fn distributed_build_probability_tiling_unions_distinct_mirror_passes() {
 fn distributed_tiling_root_tasks_match_serial_hold_supply_result() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra pc --lines 4 --board-mask 0x80787 --height 4 --pieces 8 --patterns P7 --hold S --tiling-only --backend cpu --workers 1";
-    let distributed_command = "clearra pc --lines 4 --board-mask 0x80787 --height 4 --pieces 8 --patterns P7 --hold S --tiling-only --backend cpu --workers 2";
+    let serial_command = "clearra pc tiling --lines 4 --board-mask 0x80787 --height 4 --pieces 8 --patterns P7 --hold S --backend cpu --workers 1";
+    let distributed_command = "clearra pc tiling --lines 4 --board-mask 0x80787 --height 4 --pieces 8 --patterns P7 --hold S --backend cpu --workers 2";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial tiling result");
@@ -3956,85 +3794,10 @@ fn completed_distributed_cpu_source(
     coordinator
 }
 
-/// Exercises the score transport as separate browser WASM instances without
-/// pretending that producer and verifier share one process-global compute
-/// lease. The first coordinator exports the canonical batches, the standalone
-/// verifier consumes them under its own child request, and a fresh coordinator
-/// reproduces the same geometry before merging the worker partials.
-fn run_distributed_score_cpu(runtime: &WasmCommandRuntime, command: &str) -> WasmExecutionResult {
-    fn coordinator(runtime: &WasmCommandRuntime, command: &str) -> WasmDistributedCoordinator {
-        match WasmDistributedCoordinator::prepare(runtime, command)
-            .expect("distributed score preparation")
-        {
-            WasmDistributedPreparation::Coordinator(coordinator) => coordinator,
-            WasmDistributedPreparation::Serial => {
-                panic!("multi-worker score request unexpectedly selected serial execution")
-            }
-            WasmDistributedPreparation::Ready(result) => panic!(
-                "multi-worker score request completed during preparation: {:?}",
-                result.app_response()
-            ),
-        }
-    }
-
-    fn produce_batches(coordinator: &mut WasmDistributedCoordinator) -> Vec<Vec<u8>> {
-        let mut batches = Vec::new();
-        loop {
-            match coordinator
-                .advance_producer(16_384, 16)
-                .expect("score geometry producer")
-            {
-                WasmDistributedProducerAdvance::Pending
-                | WasmDistributedProducerAdvance::Initialization(_) => {}
-                WasmDistributedProducerAdvance::Batch(batch) => batches.push(batch),
-                WasmDistributedProducerAdvance::Completed => return batches,
-                WasmDistributedProducerAdvance::Cancelled => {
-                    panic!("score geometry was unexpectedly cancelled")
-                }
-            }
-        }
-    }
-
-    let mut source = coordinator(runtime, command);
-    let expected_worker_count = source.worker_count();
-    let batches = produce_batches(&mut source);
-    drop(source);
-
-    let verifier_runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let mut verifier = WasmDistributedVerifierRuntime::prepare(&verifier_runtime, command)
-        .expect("standalone distributed score verifier");
-    let mut partials = Vec::new();
-    for batch in &batches {
-        let mut consumed = verifier.consume(batch).expect("score candidate batch");
-        if let Some(partial) = consumed.partial.take() {
-            partials.push(partial);
-        }
-        while consumed.has_pending_work {
-            consumed = verifier
-                .continue_work()
-                .expect("continue score worker task");
-            if let Some(partial) = consumed.partial.take() {
-                partials.push(partial);
-            }
-        }
-    }
-    let partial = verifier.finish().expect("final score worker partial");
-    if !partial.is_empty() {
-        partials.push(partial);
-    }
-    drop(verifier);
-
-    let mut coordinator = coordinator(runtime, command);
-    assert_eq!(coordinator.worker_count(), expected_worker_count);
-    let reproduced_batches = produce_batches(&mut coordinator);
-    assert_eq!(reproduced_batches, batches, "score geometry wire ordering");
-    for partial in partials {
-        coordinator
-            .absorb_partial(&partial)
-            .expect("merge score worker partial");
-    }
-    finish_distributed_cpu_source(coordinator, expected_worker_count)
+fn run_isolated_cpu(runtime: &WasmCommandRuntime, command: &str) -> WasmExecutionResult {
+    let source = crate::isolated_cpu_test::isolated_cpu_source(runtime, command, 16_384);
+    let workers = source.worker_count();
+    finish_distributed_cpu_source(source, workers)
 }
 
 #[test]
@@ -4164,7 +3927,7 @@ fn typed_pc_score_products_preserve_parent_workers_and_match_serial_payload_byte
         let serial_page_source_available = serial.product_page_source_owner().is_some();
         drop(serial);
 
-        let distributed = run_distributed_score_cpu(&runtime, &fixed);
+        let distributed = run_isolated_cpu(&runtime, &fixed);
         let distributed_payload = serde_json::to_vec(
             distributed
                 .app_response()
@@ -4180,7 +3943,7 @@ fn typed_pc_score_products_preserve_parent_workers_and_match_serial_payload_byte
         );
         drop(distributed);
 
-        let automatic = run_distributed_score_cpu(&runtime, &format!("{base} --auto-workers 2"));
+        let automatic = run_isolated_cpu(&runtime, &format!("{base} --auto-workers 2"));
         let automatic_payload = serde_json::to_vec(
             automatic
                 .app_response()
@@ -4242,7 +4005,7 @@ fn four_piece_high_work_score_minimals_uses_distributed_workers_with_serial_payl
     .expect("serialize four-piece serial score-minimals payload");
     drop(serial);
 
-    let distributed = run_distributed_score_cpu(&runtime, &format!("{base} --workers 2"));
+    let distributed = run_isolated_cpu(&runtime, &format!("{base} --workers 2"));
     let distributed_payload = serde_json::to_vec(
         distributed
             .app_response()
@@ -5170,7 +4933,10 @@ fn typed_pc_minimals_distributed_finish_preserves_a_complete_empty_portfolio() {
     assert_eq!(page.total_alternative_count(), Some("1"));
     assert!(page.enumeration_complete());
     assert!(page.members().is_empty());
-    assert_eq!(page.canonical_selection(), None);
+    assert_eq!(
+        page.canonical_selection(),
+        Some(clearra_app::PC_MINIMUM_COVER_CANONICAL_SELECTION)
+    );
     assert_eq!(page.canonical_witness(), None);
 }
 
@@ -5185,7 +4951,7 @@ fn typed_pc_path_distributed_geometry_preserves_the_complete_replay_family() {
     let serial = runtime
         .run_command_text(&format!("{COMMAND} --workers 1"))
         .expect("serial typed pc path result");
-    let distributed = run_distributed_cpu(&runtime, &format!("{COMMAND} --workers 2"));
+    let distributed = run_isolated_cpu(&runtime, &format!("{COMMAND} --workers 2"));
     assert_eq!(
         distributed.app_response().status(),
         AppStatus::Success,
@@ -5222,7 +4988,16 @@ fn typed_pc_path_distributed_geometry_preserves_the_complete_replay_family() {
         panic!("distributed pc.path must retain its complete replay-family payload")
     };
     assert!(family.complete());
-    assert_eq!(family.witness_count(), family.witnesses().len().to_string());
+    // The payload carries only the first 100 witnesses. Its complete count
+    // must match both the full source and the known seven-piece family.
+    let Some(clearra_app::ProductPageSourceOwner::PcReplay(source)) =
+        distributed.product_page_source_owner()
+    else {
+        panic!("distributed pc.path must keep the live replay source");
+    };
+    assert_eq!(family.witness_count(), "20643840");
+    assert_eq!(family.witness_count(), source.witness_count().to_string());
+    assert_eq!(family.witnesses().len(), 100);
     assert_eq!(family.canonical_witness(), family.witnesses().first());
 }
 
@@ -5236,7 +5011,11 @@ fn typed_pc_path_distributed_cooperative_pages_match_eager_family() {
     let eager = runtime
         .run_command_text(&format!("{COMMAND} --workers 1"))
         .expect("eager baseline");
-    let source = completed_distributed_cpu_source(&runtime, &format!("{COMMAND} --workers 2"));
+    let source = crate::isolated_cpu_test::isolated_cpu_source(
+        &runtime,
+        &format!("{COMMAND} --workers 2"),
+        16_384,
+    );
     assert!(
         source.requires_cooperative_completion(),
         "browser replay must not take eager finish"
@@ -5312,253 +5091,13 @@ fn typed_pc_path_distributed_cooperative_pages_match_eager_family() {
 }
 
 #[test]
-fn typed_pc_chance_distributed_completion_preserves_probability_evidence() {
-    let _resource_guard = typed_pc_distributed_test_guard();
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    const COMMAND: &str = "clearra pc chance --lines 4 --board-mask 0xfc3f --height 4 \
-        --pieces 7 --patterns IOOOOOO;OOOOOOO --no-hold --backend cpu";
-
-    let serial = runtime
-        .run_command_text(&format!("{COMMAND} --workers 1"))
-        .expect("serial typed pc chance result");
-    let distributed = run_distributed_cpu(&runtime, &format!("{COMMAND} --workers 2"));
-    assert_eq!(
-        distributed.app_response().status(),
-        AppStatus::Success,
-        "{:?}",
-        distributed.app_response()
-    );
-    let serial_report = serial.search_report().expect("serial chance report");
-    let distributed_report = distributed
-        .search_report()
-        .expect("distributed chance report");
-
-    assert_build_probability_semantics_match(serial_report, distributed_report);
-
-    assert_eq!(
-        distributed
-            .app_response()
-            .result()
-            .map(clearra_host_contract::AppResult::kind),
-        Some("pc-probability.v2")
-    );
-    assert_eq!(distributed_report.workers_used, 2);
-    assert!(distributed_report.cpu_parallel_execution);
-    assert_eq!(
-        distributed_report.coverage_probability,
-        serial_report.coverage_probability
-    );
-    assert_eq!(
-        distributed_report.covered_pattern_count,
-        serial_report.covered_pattern_count
-    );
-    assert_eq!(
-        distributed_report.total_possible_pattern_count,
-        serial_report.total_possible_pattern_count
-    );
-    assert!(distributed_report.probability_complete);
-}
-
-#[test]
-fn typed_pc_chance_b2b_options_preserve_filtered_probability_through_workers() {
-    let _resource_guard = typed_pc_distributed_test_guard();
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    for rule in ["srs", "srs-plus", "srs-x", "jstris-180", "no-kick"] {
-        for profile in [
-            "t-spins",
-            "t-spins-plus",
-            "all-spin",
-            "all-spin-plus",
-            "all-mini",
-            "all-mini-plus",
-        ] {
-            for hold in ["--no-hold", "--hold empty"] {
-                // Only two locks and two queues. The I family breaks B2B on
-                // its first single; the O family finishes with a PC.
-                let command = format!(
-                    "clearra pc chance --lines 2 --board-mask 0xfc3f0 --height 2 \
-                     --pieces 2 --patterns II;OO --source-pieces 2 {hold} --rule {rule} \
-                     --queue-knowledge oracle --preserve-b2b --spin-profile {profile} --backend cpu"
-                );
-                let serial = runtime
-                    .run_command_text(&format!("{command} --workers 1"))
-                    .expect("serial typed Chance B2B execution");
-                let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
-                for result in [&serial, &distributed] {
-                    assert_eq!(
-                        result.app_response().status(),
-                        AppStatus::Success,
-                        "{command}: {:?}",
-                        result.app_response()
-                    );
-                    assert_eq!(
-                        result
-                            .app_response()
-                            .result()
-                            .map(clearra_host_contract::AppResult::kind),
-                        Some("pc-probability.v2")
-                    );
-                    let report = result
-                        .search_report()
-                        .expect("validated typed Chance report");
-                    assert_eq!(report.covered_pattern_count, 1, "{command}");
-                    assert_eq!(report.coverage_probability, "0.5", "{command}");
-                    for (name, expected) in [
-                        ("execution_constraint_materialized", "true"),
-                        ("execution_constraint_spin_profile", profile),
-                        (
-                            "b2b_preservation_evaluation_basis",
-                            "filtered-pc-chance-order-language",
-                        ),
-                    ] {
-                        assert!(
-                            report
-                                .summary_fields
-                                .iter()
-                                .any(|(key, value)| key == name && value == expected),
-                            "{command}: missing {name}={expected}"
-                        );
-                    }
-                    assert!(
-                        report.probability_complete && report.count_complete,
-                        "{command}"
-                    );
-                }
-                assert_build_probability_semantics_match(
-                    serial.search_report().unwrap(),
-                    distributed.search_report().unwrap(),
-                );
-                assert_eq!(distributed.search_report().unwrap().workers_used, 2);
-            }
-        }
-    }
-}
-
-#[test]
-fn typed_pc_chance_full_height_b2b_uses_the_same_filtered_authority() {
-    let _resource_guard = typed_pc_distributed_test_guard();
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    // Eight rows with two forced vertical I slots. There are only two locks;
-    // each can clear four rows, so this is a bounded positive B2B PC fixture.
-    for profile in [
-        "t-spins",
-        "t-spins-plus",
-        "all-spin",
-        "all-spin-plus",
-        "all-mini",
-        "all-mini-plus",
-    ] {
-        let command = format!(
-            "clearra pc chance --lines 8 --board-mask 0xff7fdff7fdffbfeffbfe --height 8 \
-             --pieces 2 --queue II --source-pieces 2 --no-hold --rule srs-plus \
-             --preserve-b2b --spin-profile {profile} --backend cpu"
-        );
-        let serial = runtime
-            .run_command_text(&format!("{command} --workers 1"))
-            .expect("serial full-height typed Chance");
-        let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
-        for result in [&serial, &distributed] {
-            assert_eq!(
-                result.app_response().status(),
-                AppStatus::Success,
-                "{command}: {:?}",
-                result.app_response()
-            );
-            let report = result.search_report().expect("full-height Chance report");
-            assert_eq!(report.covered_pattern_count, 1, "{command}");
-            assert_eq!(report.coverage_probability, "1", "{command}");
-            for (name, expected) in [
-                ("board_storage", "board256-canonical"),
-                ("execution_constraint_materialized", "true"),
-                (
-                    "b2b_preservation_evaluation_basis",
-                    "filtered-pc-chance-order-language",
-                ),
-            ] {
-                assert!(
-                    report
-                        .summary_fields
-                        .iter()
-                        .any(|(key, value)| key == name && value == expected),
-                    "{command}: missing {name}={expected}"
-                );
-            }
-            assert!(
-                report.probability_complete && report.count_complete,
-                "{command}"
-            );
-        }
-        assert_build_probability_semantics_match(
-            serial.search_report().unwrap(),
-            distributed.search_report().unwrap(),
-        );
-    }
-}
-
-#[test]
-fn typed_pc_chance_full_height_b2b_zero_coverage_is_complete() {
-    let _resource_guard = typed_pc_distributed_test_guard();
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    // Two vertical I slots overlap one row. Either first lock clears a
-    // non-PC triple, so the T-spin-only B2B policy rejects the whole family.
-    let command = "clearra pc chance --lines 7 --board-mask 0x3fdff7fdff3feffbfe --height 7 \
-                   --pieces 2 --queue II --no-hold --rule srs-plus --preserve-b2b \
-                   --spin-profile t-spins --backend cpu";
-    let serial = runtime
-        .run_command_text(&format!("{command} --workers 1"))
-        .unwrap();
-    let distributed = run_distributed_cpu(&runtime, &format!("{command} --workers 2"));
-    for result in [&serial, &distributed] {
-        assert_eq!(
-            result.app_response().status(),
-            AppStatus::Success,
-            "{:?}",
-            result.app_response()
-        );
-        assert_eq!(
-            result
-                .app_response()
-                .result()
-                .map(clearra_host_contract::AppResult::kind),
-            Some("pc-probability.v2")
-        );
-        let report = result.search_report().unwrap();
-        assert_eq!(report.covered_pattern_count, 0);
-        assert_eq!(report.coverage_probability, "0");
-        assert!(report.count_complete && report.probability_complete);
-        assert!(report
-            .summary_fields
-            .iter()
-            .any(|(name, value)| name == "execution_constraint_materialized" && value == "true"));
-    }
-}
-
-#[test]
-fn finesse_score_remains_serial_when_multiple_workers_are_requested() {
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let preparation = WasmDistributedCoordinator::prepare(
-        &runtime,
-        "clearra finesse score --initial-mask 0 --height 4 \
-         --placements I:spawn:3:0 --queue I --no-hold --workers 2",
-    )
-    .expect("finesse score preparation");
-
-    assert!(matches!(preparation, WasmDistributedPreparation::Serial));
-}
-
-#[test]
 fn tiling_only_finesse_search_is_rejected_before_distribution() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let error = match WasmDistributedCoordinator::prepare(
         &runtime,
         "clearra build-probability --base-mask 0 --target-mask 0xfc3f3fcff \
-         --height 4 --queue OOOOOOO --no-hold --no-mirror --tiling-only \
+         --height 4 --queue OOOOOOO --no-hold --no-mirror --aggregate tiling \
          --finesse inputs --pattern-knowledge both --workers 2",
     ) {
         Err(error) => error,
@@ -5652,7 +5191,7 @@ fn build_probability_gpu_distributed_preparation_uses_kernel_fallback() {
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --tiling-only --backend gpu \
+                   --no-hold --no-mirror --aggregate tiling --backend gpu \
                    --allow-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("build-probability GPU fallback preparation");
@@ -5679,7 +5218,7 @@ fn build_probability_gpu_distributed_preparation_defers_denied_fallback_to_seria
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --tiling-only --backend gpu \
+                   --no-hold --no-mirror --aggregate tiling --backend gpu \
                    --no-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("serial unsupported contract preparation");
@@ -5693,7 +5232,7 @@ fn build_probability_hybrid_distributed_preparation_selects_cpu_without_fallback
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --tiling-only --backend hybrid \
+                   --no-hold --no-mirror --aggregate tiling --backend hybrid \
                    --no-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("hybrid build-probability preparation");

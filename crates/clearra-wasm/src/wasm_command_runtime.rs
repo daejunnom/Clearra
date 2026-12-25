@@ -765,7 +765,8 @@ impl WasmFinesseReport {
 
 impl WasmSetupCandidate {
     pub fn checked_retained_capacity_bytes(&self) -> Option<u128> {
-        let mut bytes = (self.setup_id.capacity() as u128)
+        let mut bytes = (self.candidate_id.capacity() as u128)
+            .checked_add(self.setup_id.capacity() as u128)?
             .checked_add(self.board_mask.capacity() as u128)?
             .checked_add(self.build_probability.capacity() as u128)?
             .checked_add(self.joint_probability.capacity() as u128)?
@@ -3945,7 +3946,7 @@ impl WasmCommandRuntime {
         &self,
         command_text: &str,
     ) -> Result<CliCommandRequest, WasmCommandRuntimeError> {
-        let request = CliCommandParser::parse_with_worker_limit(
+        let request = CliCommandParser::parse_web_with_worker_limit(
             command_text,
             self.host_capabilities.logical_processor_count(),
         )

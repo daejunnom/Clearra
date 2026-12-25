@@ -21,6 +21,30 @@ use crate::backend::wasm_cpu::{reachability::harddrop_path_mask, MAX_BOARD64_PIE
 const _: () = assert!(4 * MAX_BOARD64_PIECES <= u64::BITS as usize);
 const ROTATIONS: u64 = 0xf;
 
+/// One contact and vertical entry check covers every rotation occupying
+/// exactly these cells. A blocked drop still permits a proved kick or slide.
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    Impossible,
+    Direct,
+    Search,
+}
+
+pub(super) fn entry(width: u8, board: u64, cells: u64, mode: BuildReachabilityMode) -> Entry {
+    if board & cells != 0
+        || (mode != BuildReachabilityMode::GeometryOnly
+            && !placement_is_grounded(width, board, cells))
+    {
+        Entry::Impossible
+    } else if mode == BuildReachabilityMode::Existing
+        && board & harddrop_path_mask(cells, width) != 0
+    {
+        Entry::Search
+    } else {
+        Entry::Direct
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct PoseMasks {
     allowed: u64,
@@ -35,6 +59,10 @@ pub(in crate::backend::wasm_cpu) struct PoseDependencies {
 }
 
 impl PoseDependencies {
+    pub(super) const fn peak_bytes_per_subset() -> usize {
+        2 * core::mem::size_of::<PoseMasks>()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
         problem: &SearchProblem,
@@ -146,11 +174,11 @@ impl PoseDependencies {
                 let mut poses = catalog.instantiations(row, deleted);
                 let Some(first) = poses.next() else { continue };
                 let cells = first.lock_mask;
-                if board & cells != 0
-                    || (grounded && !placement_is_grounded(catalog.width(), board, cells))
-                {
-                    continue;
-                }
+                let prove_motion = match entry(catalog.width(), board, cells, mode) {
+                    Entry::Impossible => continue,
+                    Entry::Direct => false,
+                    Entry::Search => true,
+                };
                 if legal_board
                     && !workspace.legal_board_child_allows(
                         catalog,
@@ -174,8 +202,7 @@ impl PoseDependencies {
                     let expected = projection.state(child);
                     debug_assert_eq!((after, merged), (expected.0, Some(expected.1)));
                 }
-                let prove_motion = mode == BuildReachabilityMode::Existing
-                    && board & harddrop_path_mask(cells, catalog.width()) != 0;
+
                 let mut rotations = 0_u64;
                 for pose in std::iter::once(first).chain(poses) {
                     debug_assert_eq!(

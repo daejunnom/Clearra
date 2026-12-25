@@ -89,16 +89,6 @@ test("ordinary Build v2 output is an independently frozen, attack-free snapshot"
   assert.deepEqual(projectDiscordBuildV2Result(projected), projected);
 });
 
-test("Discord legacy registry projections keep independent frozen records and argv arrays", () => {
-  const first = discordLegacyRouteProjection();
-  const second = discordLegacyRouteProjection();
-  const index = first.findIndex((row) => Array.isArray(row.argv_prefix));
-  assert.ok(index >= 0);
-  assert.notEqual(first, second);
-  assert.deepEqual(first, second);
-  assert.notEqual(first[index], second[index]);
-  assert.notEqual(first[index].argv_prefix, second[index].argv_prefix);
-  assert.equal(Object.isFrozen(first), true);
-  assert.equal(Object.isFrozen(first[index]), true);
-  assert.equal(Object.isFrozen(first[index].argv_prefix), true);
+test("Discord exposes no legacy execution projection", () => {
+  assert.deepEqual(discordLegacyRouteProjection(), []);
 });

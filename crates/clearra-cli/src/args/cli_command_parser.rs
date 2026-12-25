@@ -1,3 +1,4 @@
+#[cfg(not(feature = "gui-only"))]
 use super::{
     parse_continue_args::parse_continue, parse_convert_args::parse_convert,
     parse_cover_args::parse_cover, parse_failed_queue_args::parse_failed_queue,
@@ -7,24 +8,58 @@ use super::{
     parse_setup_args::parse_setup, parse_verify_args::parse_verify, CliHelpTopic, CliParseError,
     ParsedCliCommand,
 };
+#[cfg(feature = "gui-only")]
+use super::{CliHelpTopic, CliParseError, ParsedCliCommand};
 
+#[cfg(feature = "gui-only")]
+pub(crate) fn parse_command(
+    command: &str,
+    args: &[String],
+) -> Result<ParsedCliCommand, CliParseError> {
+    // The same two signed stores are also managed by the desktop host. The
+    // service provisions them at startup, outside user command dispatch.
+    match command {
+        "--help" if args.is_empty() => Ok(ParsedCliCommand::Help(CliHelpTopic::TopLevel)),
+        "legal-board" => Ok(ParsedCliCommand::LegalBoard(args.to_vec())),
+        "reachability-pack" => Ok(ParsedCliCommand::ReachabilityPack(args.to_vec())),
+        _ => {
+            clearra_cli_command::web_command_parser::validate_gui_scope(command, args).map_err(
+                |_| CliParseError::UnknownCommand {
+                    command: command.to_owned(),
+                },
+            )?;
+            Ok(ParsedCliCommand::Product(product_tokens(command, args)))
+        }
+    }
+}
+
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn parse_command(
     command: &str,
     command_args: &[String],
 ) -> Result<ParsedCliCommand, CliParseError> {
     use super::ProductHelpTopic::*;
-    let alias = if command == "pc" {
-        clearra_cli_command::web_command_parser::canonical_pc_alias(command_args).map_err(
-            |error| CliParseError::InvalidValue {
-                option: "pc",
-                value: error.message().to_owned(),
-            },
-        )?
-    } else {
-        None
-    };
-    let command_args = alias.as_deref().map_or(command_args, |argv| &argv[2..]);
     let first = command_args.first().map(String::as_str);
+    if command == "pc"
+        && first.is_some_and(|s| s.starts_with('-'))
+        && (command_args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--score" | "--score-profile" | "--tiling-only"
+            )
+        }) || command_args.windows(2).any(|p| {
+            matches!(p[0].as_str(), "--objective" | "-o")
+                && matches!(
+                    p[1].to_ascii_lowercase().replace('_', "-").as_str(),
+                    "tiling" | "tiling-only" | "min-cover" | "minimum-cover"
+                )
+        }))
+    {
+        return Err(CliParseError::InvalidValue {
+            option: "pc",
+            value: "use pc score, pc tiling or pc minimals".into(),
+        });
+    }
     // A single inventory determines both execution and help. In particular,
     // help can never advertise an unregistered compatibility mapping.
     let topic = match (command, first) {
@@ -32,26 +67,25 @@ pub(crate) fn parse_command(
         ("setup", Some("score")) => Some(CliHelpTopic::Product(SetupScore)),
         ("setup", Some("joint" | "pc" | "build")) => Some(CliHelpTopic::Setup),
         ("recovery", Some("build")) => Some(CliHelpTopic::Product(RecoveryBuild)),
+        #[cfg(feature = "native-tools")]
         ("recovery", Some("boundary")) => Some(CliHelpTopic::Product(BoundaryRecovery)),
         ("spin-structure", _) => Some(CliHelpTopic::SpinStructure),
         ("build", _) => Some(CliHelpTopic::Product(BuildV2)),
         ("build-probability", _) => Some(CliHelpTopic::Product(BuildProbability)),
+        #[cfg(feature = "native-tools")]
         ("finesse", _) => Some(CliHelpTopic::Product(Finesse)),
         ("damage", _) => Some(CliHelpTopic::Product(Damage)),
         ("spin-finder", _) => Some(CliHelpTopic::Product(SpinFinder)),
         ("ren", _) => Some(CliHelpTopic::Product(Ren)),
         ("utility", _) => Some(CliHelpTopic::Product(Utility)),
-        ("score" | "chance", _) => Some(CliHelpTopic::Sfinder),
+
         _ => None,
     };
     if let Some(topic) = topic {
         return Ok(if super::has_help(command_args) {
             ParsedCliCommand::Help(topic)
         } else {
-            ParsedCliCommand::Product(match alias {
-                Some(argv) => argv,
-                None => product_tokens(command, command_args),
-            })
+            ParsedCliCommand::Product(product_tokens(command, command_args))
         });
     }
     match command {
@@ -79,17 +113,6 @@ pub(crate) fn parse_command(
         "convert" => parse_convert(command_args),
         "continue" => parse_continue(command_args),
         "verify" => parse_verify(command_args),
-        "sfinder"
-            if command_args
-                .first()
-                .is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h")) =>
-        {
-            Ok(ParsedCliCommand::Help(CliHelpTopic::Sfinder))
-        }
-        "sfinder" => Ok(ParsedCliCommand::Product(product_tokens(
-            command,
-            command_args,
-        ))),
         "help" | "--help" | "-h" => Ok(ParsedCliCommand::Help(CliHelpTopic::TopLevel)),
         "inspect" => Ok(ParsedCliCommand::Unsupported(command.to_owned())),
         _ => Err(CliParseError::UnknownCommand {
@@ -98,6 +121,7 @@ pub(crate) fn parse_command(
     }
 }
 
+#[cfg(not(feature = "gui-only"))]
 fn pc_product_help_topic(command_args: &[String]) -> Option<super::ProductHelpTopic> {
     use super::ProductHelpTopic;
 
@@ -106,14 +130,19 @@ fn pc_product_help_topic(command_args: &[String]) -> Option<super::ProductHelpTo
         Some("minimals") => Some(ProductHelpTopic::PcMinimals),
         Some("pinned-minimals") => Some(ProductHelpTopic::PcMinimals),
         Some("path") => Some(ProductHelpTopic::PcPath),
+        #[cfg(feature = "native-tools")]
         Some("chance") => Some(ProductHelpTopic::PcChance),
         Some("score") => Some(ProductHelpTopic::PcScore),
         Some("score-finder") => Some(ProductHelpTopic::PcScoreFinder),
         Some("score-minimals") => Some(ProductHelpTopic::PcScoreMinimals),
+        #[cfg(feature = "native-tools")]
         Some("saves") => Some(ProductHelpTopic::PcSaves),
+        #[cfg(feature = "native-tools")]
         Some("best-save") => Some(ProductHelpTopic::PcBestSave),
         Some("failed-queue") => Some(ProductHelpTopic::PcFailedQueue),
+        #[cfg(feature = "native-tools")]
         Some("allspin-sol") => Some(ProductHelpTopic::PcAllSpinSolution),
+        #[cfg(feature = "native-tools")]
         Some("allspin-pres-chance") => Some(ProductHelpTopic::PcAllSpinPreservationChance),
         _ => None,
     }
@@ -123,6 +152,7 @@ fn pc_product_help_topic(command_args: &[String]) -> Option<super::ProductHelpTo
 // part of the v0.7.4 native compatibility grammar. Preserve that legacy parser
 // for legacy-only invocations while sending complete GUI/native argv envelopes
 // through the same CLI compiler that owns Web lowering and validation.
+#[cfg(not(feature = "gui-only"))]
 fn uses_shared_pc_command_boundary(command_args: &[String]) -> bool {
     command_args.iter().any(|argument| {
         matches!(
@@ -153,11 +183,69 @@ mod recovery_build_dispatch_tests {
             parse_command("recovery", &args).unwrap(),
             ParsedCliCommand::Product(_)
         ));
+        #[cfg(not(feature = "gui-only"))]
         assert!(matches!(
             parse_command("recovery", &["build".into(), "--help".into()]).unwrap(),
             ParsedCliCommand::Help(CliHelpTopic::Product(
                 super::super::ProductHelpTopic::RecoveryBuild
             ))
         ));
+    }
+}
+
+#[cfg(all(test, feature = "gui-only"))]
+mod gui_product_tests {
+    use super::*;
+
+    #[test]
+    fn service_rejects_off_menu_actions_before_execution() {
+        for command in [
+            "sfinder path",
+            "sfinder setup",
+            "path",
+            "cover",
+            "percent",
+            "pc saves",
+            "pc best-save",
+            "pc chance",
+            "pc allspin-sol",
+            "pc allspin-pres-chance",
+            "finesse search",
+            "finesse score",
+            "setup-finder --remaining IOT",
+            "recovery boundary",
+            "rules export",
+            "verify",
+        ] {
+            let mut tokens = command.split_whitespace();
+            let root = tokens.next().unwrap();
+            let args = tokens.map(str::to_owned).collect::<Vec<_>>();
+            assert!(parse_command(root, &args).is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn gui_help_and_command_scope_match() {
+        let help = crate::run_with_args(["clearra", "--help"]);
+        for root in [
+            "pc",
+            "build",
+            "build-probability",
+            "damage",
+            "ren",
+            "spin-finder",
+            "utility",
+        ] {
+            assert!(help.stdout().split_whitespace().any(|name| name == root));
+            assert!(matches!(
+                parse_command(root, &[]).unwrap(),
+                ParsedCliCommand::Product(_)
+            ));
+        }
+        for retired in [
+            "sfinder", "finesse", "saves", "allspin", "chance", "boundary",
+        ] {
+            assert!(!help.stdout().contains(retired));
+        }
     }
 }

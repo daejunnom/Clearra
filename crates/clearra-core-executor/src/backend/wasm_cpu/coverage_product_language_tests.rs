@@ -245,10 +245,7 @@ fn language_product_uses_only_rooted_slots_and_resets_across_owners() {
         .unwrap();
     assert_eq!(result.coverage_bits.to_owned_words(), [1]);
     assert_eq!(evaluator.language_slots.ids.len(), 3);
-    assert!(
-        evaluator.product_masks.len()
-            <= 4 * super::HOLD_STATE_COUNT * super::EXTRA_DRAW_STATE_COUNT
-    );
+    assert!(evaluator.product_masks.len() <= 4);
     assert!(evaluator.retained_bytes() >= evaluator.language_slots.retained_bytes());
 
     let mut other_owner = PieceOrderLanguageCache::default();

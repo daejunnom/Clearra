@@ -22,6 +22,7 @@
     CPU_ONLY_RUNTIME_WARMUP_POLICY,
     HOST_CAPABILITY_SNAPSHOT_CONTEXT,
     automaticWorkerAuthority,
+    editedWorkerAuthority,
     clearWasmTerminalResult,
     sharedBrowserHostCapabilitySnapshot,
     updateWasmCommandText,
@@ -39,7 +40,6 @@
     buildV2SourceKind,
     buildV2ValidationCodes,
     createDefaultBuildV2Request,
-    normalizeBuildV2Request,
     trimBuildV2Mask,
     updateBuildV2Draft,
     type BuildV2Request
@@ -132,29 +132,16 @@
 
   function updateRequest(change: Partial<BuildV2Request>) {
     const next = updateBuildV2Draft(request, change);
-    const useAllChanged = next.useAllLogicalProcessors !== request.useAllLogicalProcessors;
-    request = useAllChanged
-      ? {
-          ...next,
-          workers: automaticWorkerAuthority(
-            hostCapabilitySnapshot,
-            next.useAllLogicalProcessors
-          ).workersEffective
-        }
-      : next;
-    if (runtime === 'web' && useAllChanged) {
-      workerController.prewarm(
-        request.workers,
-        false,
-        CPU_ONLY_RUNTIME_WARMUP_POLICY,
-        automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors)
-      );
+    const authority = editedWorkerAuthority(hostCapabilitySnapshot, request, next);
+    request = authority ? { ...next, workers: authority.workersRequested } : next;
+    if (runtime === 'web' && authority) {
+      workerController.prewarm(request.workers, false, CPU_ONLY_RUNTIME_WARMUP_POLICY, authority);
     }
   }
 
   async function run() {
     if (active || validationCodes.length) return;
-    const executionRequest = normalizeBuildV2Request(request);
+    const executionRequest = request;
     if (runtime === 'web') {
       updateWasmCommandText(buildV2Command(executionRequest));
       if (workerController.run()) elapsedTimer.start();

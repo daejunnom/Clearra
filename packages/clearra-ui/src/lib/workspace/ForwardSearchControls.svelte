@@ -11,6 +11,8 @@
     type ForwardSpinLines,
     type ForwardSearchValidationCode
   } from './forwardSearchModel';
+  import RuleProfileSelect from './RuleProfileSelect.svelte';
+  import SpinProfileSelect from './SpinProfileSelect.svelte';
   import QueueTextInput from '../components/QueueTextInput.svelte';
   import QueuePatternHelp from './QueuePatternHelp.svelte';
   import WorkspaceControlPanel from './WorkspaceControlPanel.svelte';
@@ -74,26 +76,12 @@
       {label(toolLabelKey)}
     </h2>
     <div class="workspace-field-grid">
-    {#if request.tool !== 'ren'}<label class="workspace-field">
-      <span>{label('rule')}</span>
-      <select value={request.rule} on:change={(event) => update({ rule: (event.currentTarget as HTMLSelectElement).value as ForwardSearchRequest['rule'] })}>
-        <option value="srs-plus">SRS+</option>
-        <option value="srs">SRS</option>
-        <option value="srs-x">SRS-X</option>
-        <option value="jstris-180">Jstris 180</option>
-      </select>
-    </label>{/if}
-    <label class="workspace-field">
-      <span>{label('spinProfile')}</span>
-      <select value={request.spinProfile} on:change={(event) => update({ spinProfile: (event.currentTarget as HTMLSelectElement).value as ForwardSearchRequest['spinProfile'] })}>
-        <option value="t-spins">T-Spins</option>
-        <option value="t-spins-plus">T-Spins+</option>
-        <option value="all-mini">All-Mini</option>
-        <option value="all-mini-plus">All-Mini+</option>
-        <option value="all-spin">All-Spin</option>
-        <option value="all-spin-plus">All-Spin+</option>
-      </select>
-    </label>
+      <RuleProfileSelect value={request.rule} {language}
+        on:change={(event) => update({ rule: event.detail })} />
+      {#if request.tool !== 'ren'}
+        <SpinProfileSelect value={request.spinProfile} {language}
+          on:change={(event) => update({ spinProfile: event.detail })} />
+      {/if}
     </div>
 
     {#if request.tool !== 'ren'}<div class="b2b-preservation-control">

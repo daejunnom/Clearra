@@ -1533,8 +1533,9 @@ impl ExtendedBuildProbabilitySession {
                     .coverage_evaluator
                     .checked_evaluation_future_bytes(
                         &graph,
-                        pattern_index.word_count(),
+                        pattern_index.local_pattern_count(),
                         pattern_index.global_pattern_count(),
+                        self.problem.supply().hold_enabled(),
                         count_pc_paths,
                     )
                     .ok_or(WasmExactSearchError::InvalidProblem(

@@ -166,7 +166,7 @@ test('Desktop production boundary accepts complete CLI argv envelopes only', () 
   }
   assert.match(bridge, /mod cli_request_parser/u);
   assert.match(bridge, /#\[cfg\(not\(test\)\)\]\s*mod active_request_parser/u);
-  assert.match(bridge, /CliCommandParser::parse_tokens/u);
+  assert.match(bridge, /CliCommandParser::parse_gui_tokens/u);
   assert.match(rustRequestModule, /#\[cfg\(test\)\]\s*mod gui_to_app_request;/u);
   assert.match(rustHostLibrary, /#\[cfg\(test\)\]\s*pub mod request;/u);
 });
@@ -305,9 +305,9 @@ function assertBuildTilingProjection(request, label) {
 
   const command = production.buildProbabilityCommand(request);
   const tokens = commandTokens(command);
-  assert.ok(hasOption(tokens, '--tiling-only'), label);
+  assert.equal(optionValue(tokens, '--aggregate'), 'tiling', label);
   for (const option of [
-    '--aggregate',
+    '--tiling-only',
     '--rule',
     '--spin-profile',
     '--preserve-b2b',

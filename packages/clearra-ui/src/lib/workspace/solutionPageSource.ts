@@ -34,6 +34,32 @@ export type MaterializedSolutionExportKeySourceOptions = {
 
 const DEFAULT_EXPORT_PAGE_SIZE = 1_000;
 
+/** Keep gallery pages and copy/export bound to the same completed result. */
+export function workspaceSolutionSource(options: {
+  keyCount: number | null;
+  keys: string[];
+  complete: boolean;
+  loadPage: SolutionPageLoader | null;
+  comments: Readonly<Record<string, string>>;
+  resultIdentity: string;
+  currentResultIdentity: () => string;
+}) {
+  const { keyCount, keys, complete, loadPage, comments, resultIdentity, currentResultIdentity } = options;
+  const exportableSolutionKeys = complete && keyCount === keys.length ? keys : [];
+  const boundSolutionPageLoader = loadPage && keyCount !== null && keyCount > 0
+    ? bindSolutionPageLoader({ keyCount, loadPage, resultIdentity, currentResultIdentity })
+    : null;
+  const commentForKey = (key: string) => comments[key];
+  const solutionExportKeySource = boundSolutionPageLoader && keyCount !== null
+    ? createPagedSolutionExportKeySource({ keyCount, loadPage: boundSolutionPageLoader, commentForKey })
+    : exportableSolutionKeys.length > 0 && Object.keys(comments).length > 0
+      ? createMaterializedSolutionExportKeySource({
+          keys: exportableSolutionKeys, commentForKey, resultIdentity, currentResultIdentity
+        })
+      : null;
+  return { exportableSolutionKeys, boundSolutionPageLoader, solutionExportKeySource };
+}
+
 /**
  * Binds the process-global WASM page store to one completed result. The store
  * is replaced by subsequent searches, so callers must never reuse a loader

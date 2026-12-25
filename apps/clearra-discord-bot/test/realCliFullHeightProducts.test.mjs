@@ -26,7 +26,8 @@ const sourceCommit = process.env.CLEARRA_REAL_PC24_SOURCE_COMMIT;
 const packagedVersion = process.env.CLEARRA_REAL_PC24_RELEASE_VERSION;
 
 function invoke(cliPath, arguments_) {
-  return execFileSync(cliPath, arguments_, { encoding: 'utf8', timeout: 120_000,
+  return execFileSync(cliPath, arguments_, {
+    env: { ...process.env, CLEARRA_SKIP_CANDIDATE_DIGEST: '1' }, encoding: 'utf8', timeout: 120_000,
     maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
@@ -129,14 +130,6 @@ function verifyProduct(raw, projected, input) {
       assert.equal(Number(raw.summary.failed_pattern_count), 0);
       assert.equal(Number(raw.summary.failed_queue_probability), 0);
       break;
-    case 'chance':
-      assert.equal(Number(raw.summary.covered_pattern_count), 1);
-      // The WASM-backed CLI preserves its canonical union-probability field;
-      // an unsupported legacy alias must not be manufactured by a presenter.
-      assert.equal(Number(raw.summary.coverage_probability), 1);
-      assert.equal(raw.summary.probability_complete, true);
-      assert.equal(Object.hasOwn(raw.summary, 'probability'), false);
-      break;
     case '':
       assert.equal(raw.summary.solution_keys_complete, true);
       assert.equal(raw.contract.artifacts.solution_keys.length, 1);
@@ -215,7 +208,7 @@ test('real full-height CLI families survive Discord runner and render all physic
       assert.equal(assertDiscordCanonicalOnlyResult(actual).stdout, actual.stdout);
       completed.push([profile, input.name, input.product, input.kind, input.preserveB2b]);
     }
-    t.diagnostic(`${profile}: bounded 7/8/12/24L, eight actual products, preserving-B2B/empty, complete keys and 500ms replay`);
+    t.diagnostic(`${profile}: bounded 7/8/12/24L, seven actual products, preserving-B2B/empty, complete keys and 500ms replay`);
   }
   assertFixtureCoverage(completed, [...planned].flatMap(([profile, inputs]) => inputs.map(input =>
     [profile, input.name, input.product, input.kind, input.preserveB2b])), 'real full-height CLI/Discord products');

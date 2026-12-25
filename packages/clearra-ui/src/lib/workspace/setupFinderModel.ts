@@ -1,3 +1,4 @@
+import { acceleratorOptOuts } from './searchExecutionModel.ts';
 import type { ClearraWasmSearchPathStep } from '../wasm/wasmCommandClient.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
@@ -225,12 +226,7 @@ function buildSetupFinderCommandArgumentsWithRoute(
   }
   tokens.push('--rule', request.rule);
   tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
-  if (!request.legalBoardEnabled) {
-    tokens.push('--no-legal-board');
-  }
-  if (!request.conditionedReachabilityEnabled) {
-    tokens.push('--no-conditioned-reachability');
-  }
+  tokens.push(...acceleratorOptOuts(request));
   if (!canonicalRankedRoute && request.candidatePriority !== 'all') {
     tokens.push('--priority', request.candidatePriority);
   }

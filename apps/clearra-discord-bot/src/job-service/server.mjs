@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 
 import {
   assertDiscordNoTieArguments,
+  requireDiscordCapability,
   canonicalClearraOperationalCommand,
   searchTimeoutClass,
   searchTimeoutMsForArguments,
@@ -367,6 +368,11 @@ function validateJobRequest(value, config, now) {
     assertDiscordNoTieArguments(value.arguments);
   } catch {
     throw new RequestError(400, "alternative-result paging is unavailable");
+  }
+  try {
+    requireDiscordCapability(value.arguments);
+  } catch {
+    throw new RequestError(400, "unregistered Discord command");
   }
   if (argumentBytes > 8192) {
     throw new RequestError(400, "Clearra arguments are too large");

@@ -39,6 +39,7 @@ use crate::{
 };
 
 use super::{
+    coverage_product::SupplyLayout,
     exact_collections::ExactHashMap,
     geometry::add_packed_piece,
     piece_index,
@@ -55,6 +56,7 @@ use super::{
     },
     setup_partial_build::{PartialBuildGraph, SetupShape},
     setup_representative::{SetupRepresentativeResolver, SetupWitness as RepresentativeWitness},
+    terminal_hold_projection::terminal_release_pattern_word,
     WasmExactSearchError,
 };
 
@@ -789,12 +791,13 @@ impl SetupSupplyTransitionSet {
 
 pub(super) struct SetupSupplyTransitionCatalog {
     sets: Vec<SetupSupplyTransitionSet>,
+    supply: SupplyLayout,
+    lanes: usize,
 }
 
 impl SetupSupplyTransitionCatalog {
     const DEPTH_COUNT: usize = 11;
     const PIECE_COUNT: usize = 7;
-    const TERMINAL_STATE_COUNT: usize = 2;
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
@@ -806,57 +809,44 @@ impl SetupSupplyTransitionCatalog {
         word_start: usize,
         root_bits: [u64; COVERAGE_WORD_LANES],
         lane_count: usize,
+        initial_hold: u8,
     ) -> Result<Self, WasmExactSearchError> {
-        let entry_count = Self::DEPTH_COUNT
-            * Self::PIECE_COUNT
-            * EXTRA_DRAW_STATE_COUNT
-            * HOLD_STATE_COUNT
-            * Self::TERMINAL_STATE_COUNT
-            * COVERAGE_WORD_LANES;
+        let supply = SupplyLayout::new(hold_enabled, initial_hold);
+        let states = Self::DEPTH_COUNT * Self::PIECE_COUNT * supply.slots();
         let mut sets = Vec::new();
-        sets.try_reserve_exact(entry_count).map_err(|_| {
+        sets.try_reserve_exact(states * lane_count).map_err(|_| {
             WasmExactSearchError::InvalidProblem(
                 "setup_supply_transition_catalog_storage_unavailable",
             )
         })?;
-        sets.resize_with(entry_count, SetupSupplyTransitionSet::new);
-        for depth in 0..Self::DEPTH_COUNT as u8 {
-            for desired_piece in 1..=Self::PIECE_COUNT as u8 {
-                for extra_draw in 0..EXTRA_DRAW_STATE_COUNT as u8 {
-                    for hold_code in 0..HOLD_STATE_COUNT as u8 {
-                        for terminal in [false, true] {
-                            for (lane, root_bit) in
-                                root_bits[..lane_count].iter().copied().enumerate()
-                            {
-                                let index = Self::index(
-                                    depth,
-                                    desired_piece,
-                                    extra_draw,
-                                    hold_code,
-                                    terminal,
-                                    lane,
-                                );
-                                sets[index] = setup_supply_transitions(
-                                    pattern_index,
-                                    initial_cursor,
-                                    hold_enabled,
-                                    projects_unplaced_lookahead,
-                                    projects_standard_bag_lookahead,
-                                    depth,
-                                    desired_piece,
-                                    extra_draw,
-                                    hold_code,
-                                    root_bit,
-                                    word_start + lane,
-                                    terminal,
-                                );
-                            }
-                        }
-                    }
-                }
+        // An accepting child adds at most one leading held-piece release.
+        // Store the common suffix once. Terminal-used states have no children.
+        for state in 0..states {
+            let (key, extra_draw, hold_code) = supply.decode(state);
+            let depth = (key / Self::PIECE_COUNT) as u8;
+            let desired_piece = (key % Self::PIECE_COUNT) as u8 + 1;
+            for (lane, root) in root_bits[..lane_count].iter().copied().enumerate() {
+                sets.push(setup_supply_transitions(
+                    pattern_index,
+                    initial_cursor,
+                    hold_enabled,
+                    projects_unplaced_lookahead,
+                    projects_standard_bag_lookahead,
+                    depth,
+                    desired_piece,
+                    extra_draw as u8,
+                    hold_code,
+                    root,
+                    word_start + lane,
+                    true,
+                ));
             }
         }
-        Ok(Self { sets })
+        Ok(Self {
+            sets,
+            supply,
+            lanes: lane_count,
+        })
     }
 
     pub(super) fn get(
@@ -867,28 +857,21 @@ impl SetupSupplyTransitionCatalog {
         hold_code: u8,
         terminal: bool,
         lane: usize,
-    ) -> &SetupSupplyTransitionSet {
-        &self.sets[Self::index(depth, desired_piece, extra_draw, hold_code, terminal, lane)]
-    }
-
-    fn index(
-        depth: u8,
-        desired_piece: u8,
-        extra_draw: u8,
-        hold_code: u8,
-        terminal: bool,
-        lane: usize,
-    ) -> usize {
-        (((((usize::from(depth) * Self::PIECE_COUNT
-            + usize::from(desired_piece.saturating_sub(1)))
-            * EXTRA_DRAW_STATE_COUNT
-            + usize::from(extra_draw))
-            * HOLD_STATE_COUNT
-            + usize::from(hold_code))
-            * Self::TERMINAL_STATE_COUNT
-            + usize::from(terminal))
-            * COVERAGE_WORD_LANES)
-            + lane
+    ) -> &[SetupSupplyTransition] {
+        if hold_code == TERMINAL_USED_HELD_CODE {
+            return &[];
+        }
+        let key = usize::from(depth) * Self::PIECE_COUNT + usize::from(desired_piece - 1);
+        let slot = self.supply.index(key, hold_code);
+        debug_assert_eq!(
+            self.supply.decode(slot),
+            (key, usize::from(extra_draw), hold_code)
+        );
+        let set = &self.sets[slot * self.lanes + lane];
+        let skip = !terminal
+            && set.len != 0
+            && set.entries[0].hold_action == SetupHoldAction::UseHeldTerminal;
+        &set.entries[usize::from(skip)..set.len as usize]
     }
 }
 
@@ -917,16 +900,17 @@ pub(super) fn setup_supply_transitions(
     else {
         return transitions;
     };
-    if terminal
-        && hold_enabled
-        && projects_unplaced_lookahead
-        && hold_code == desired_piece
-        && queue_position == pattern_index.sequence_len()
-    {
+    if terminal && hold_enabled && projects_unplaced_lookahead && hold_code == desired_piece {
         transitions.push(
             extra_draw,
             TERMINAL_USED_HELD_CODE,
-            active,
+            terminal_release_pattern_word(
+                pattern_index,
+                queue_position,
+                word_index,
+                active,
+                projects_standard_bag_lookahead,
+            ),
             SetupHoldAction::UseHeldTerminal,
         );
     }
@@ -938,26 +922,28 @@ pub(super) fn setup_supply_transitions(
             word_index,
             projects_standard_bag_lookahead,
         );
-    if let Some(step) = setup_supply_step(
-        pattern_index,
-        queue_position,
-        hold_enabled,
-        hold_code,
-        SupplyBranchKind::Current,
-        desired_piece,
-        None,
-    ) {
-        if let Some(next_extra_draw) =
-            projected_extra_draw(extra_draw, step.evidence.queue_advances)
-        {
-            transitions.push(
-                next_extra_draw,
-                step.next_state
-                    .hold_piece
-                    .map_or(0, |piece| piece_index(piece) as u8 + 1),
-                use_current,
-                SetupHoldAction::UseCurrent,
-            );
+    if use_current != 0 {
+        if let Some(step) = setup_supply_step(
+            pattern_index,
+            queue_position,
+            hold_enabled,
+            hold_code,
+            SupplyBranchKind::Current,
+            desired_piece,
+            None,
+        ) {
+            if let Some(next_extra_draw) =
+                projected_extra_draw(extra_draw, step.evidence.queue_advances)
+            {
+                transitions.push(
+                    next_extra_draw,
+                    step.next_state
+                        .hold_piece
+                        .map_or(0, |piece| piece_index(piece) as u8 + 1),
+                    use_current,
+                    SetupHoldAction::UseCurrent,
+                );
+            }
         }
     }
     if !hold_enabled {
@@ -972,6 +958,9 @@ pub(super) fn setup_supply_transitions(
                     word_index,
                     projects_standard_bag_lookahead,
                 );
+            if swap_bits == 0 {
+                continue;
+            }
             if let Some(step) = setup_supply_step(
                 pattern_index,
                 queue_position,
@@ -996,22 +985,27 @@ pub(super) fn setup_supply_transitions(
             }
         }
     } else if hold_code == 0 && extra_draw == 0 {
+        let next = active
+            & pattern_index.piece_word_with_projected_standard_bag_lookahead(
+                queue_position + 1,
+                desired_piece,
+                word_index,
+                projects_standard_bag_lookahead,
+            );
+        if next == 0 {
+            return transitions;
+        }
         for current_piece in 1..=7 {
-            let store_bits = active
+            let store_bits = next
                 & pattern_index.piece_word_with_projected_standard_bag_lookahead(
                     queue_position,
                     current_piece,
                     word_index,
                     projects_standard_bag_lookahead,
-                )
-                & queue_position.checked_add(1).map_or(0, |next_position| {
-                    pattern_index.piece_word_with_projected_standard_bag_lookahead(
-                        next_position,
-                        desired_piece,
-                        word_index,
-                        projects_standard_bag_lookahead,
-                    )
-                });
+                );
+            if store_bits == 0 {
+                continue;
+            }
             if let Some(step) = setup_supply_step(
                 pattern_index,
                 queue_position,
@@ -2394,6 +2388,7 @@ impl SetupCoverageSession {
             word_start,
             root_bits,
             lane_count,
+            hold_code,
         )?;
         self.activate_alpha(self.coverage_graph.root as usize, 0, hold_code, root_bits);
 
@@ -2425,7 +2420,7 @@ impl SetupCoverageSession {
                             terminal,
                             lane,
                         );
-                        for transition in transitions.iter() {
+                        for transition in transitions {
                             self.activate_alpha_lane(
                                 self.state_layout.encode(
                                     target_node,
@@ -2490,7 +2485,7 @@ impl SetupCoverageSession {
                             terminal,
                             lane,
                         );
-                        for transition in transitions.iter() {
+                        for transition in transitions {
                             let target = self.state_layout.encode(
                                 target_node,
                                 transition.extra_draw,

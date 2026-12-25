@@ -11,7 +11,7 @@ import {
 import { encoder as fumenEncoder, Field } from "tetris-fumen";
 
 import { Clearrabot } from "../src/bot.mjs";
-import { prepareClearraArguments } from "../src/clearra/command.mjs";
+
 import { OracleMessageIngress } from "../src/ingress/oracle-message-ingress.mjs";
 import {
   discordApplicationCommandSize,
@@ -23,237 +23,6 @@ import {
 import { DiscordLocalePreferences } from "../src/discord/locale-preferences.mjs";
 import { DISCORD_PUBLIC_SEARCH_CONTRACT } from "../src/discord/public-search-contract.mjs";
 import { decodeViewerDocument } from "../src/viewer/document.mjs";
-
-const LEGACY_PUBLIC_SEARCH_COMMANDS = [
-  "path",
-  "chance",
-  "percent",
-  "score",
-  "minimals",
-  "score-minimals",
-  "score-finder",
-  "allspin-sol-finder",
-  "allspin-pres-chance",
-  "cover",
-  "pc-setup",
-  "best-setup",
-  "dpc-finder",
-  "spin",
-  "spin-cover",
-  "damage",
-];
-
-const CANONICAL_SEARCH_ROOTS = ["pc", "recovery", "build", "setup", "forward", "spin-structure", "utility"];
-const COMPATIBILITY_SEARCH_ROOTS = ["finesse"];
-
-test("slash catalog registers only curated active commands", () => {
-  assert.equal(slashCommandCatalog.length, 28);
-  assert.equal(globalCommands.length, 29);
-  assert.equal(globalCommands.filter(({ type }) => type === 3).length, 1);
-  assert.deepEqual(
-    slashCommandCatalog.map((command) => command.name),
-    [
-      "help",
-      "render-file",
-      "channel-settings",
-      "server-settings",
-      ...CANONICAL_SEARCH_ROOTS,
-      ...COMPATIBILITY_SEARCH_ROOTS,
-      ...LEGACY_PUBLIC_SEARCH_COMMANDS,
-    ],
-  );
-  assert.deepEqual(
-    globalCommands.map((command) => command.name),
-    [
-      "help",
-      "render-file",
-      "channel-settings",
-      "server-settings",
-      ...CANONICAL_SEARCH_ROOTS,
-      ...COMPATIBILITY_SEARCH_ROOTS,
-      ...LEGACY_PUBLIC_SEARCH_COMMANDS,
-      "Get original GIF",
-    ],
-  );
-  assert.equal(globalCommands[0].options[0].type, 3);
-  assert.equal(globalCommands[0].options[0].required, false);
-  assert.equal(globalCommands[0].options[0].choices, undefined);
-  assert.equal(globalCommands[0].options[0].autocomplete, undefined);
-  assert.equal(
-    globalCommands.find(({ name }) => name === "channel-settings")
-      .default_member_permissions,
-    "16",
-  );
-  assert.equal(
-    globalCommands.find(({ name }) => name === "server-settings")
-      .default_member_permissions,
-    "32",
-  );
-  assert.deepEqual(
-    globalCommands.find(({ name }) => name === "channel-settings").contexts,
-    [0],
-  );
-  assert.deepEqual(
-    globalCommands.find(({ name }) => name === "channel-settings")
-      .integration_types,
-    [0],
-  );
-  assert.deepEqual(
-    globalCommands.find(({ name }) => name === "server-settings")
-      .integration_types,
-    [0],
-  );
-  assert.deepEqual(
-    globalCommands.find(({ name }) => name === "Get original GIF"),
-    {
-      type: 3,
-      name: "Get original GIF",
-      name_localizations: { ko: "원본 GIF 받기", ja: "元のGIFを取得" },
-      integration_types: [0],
-      contexts: [0],
-    },
-  );
-  for (const { command } of registeredSearchRoutes()) {
-    assert.ok(command.argvPrefix.length > 0);
-    assert.equal(
-      command.registration.options.some(({ name }) => name === "arguments"),
-      false,
-    );
-    assert.equal(
-      command.registration.options.some(({ name }) => name === "objective"),
-      command.input?.startsWith("build-v2-") === true,
-    );
-  }
-  assert.deepEqual(findVariant("pc", "path").argvPrefix, ["pc", "path"]);
-  assert.deepEqual(findVariant("pc", "chance").argvPrefix, ["pc", "chance"]);
-  assert.deepEqual(findVariant("pc", "chance").resultAllowlist, ["pc-probability.v2"]);
-  assert.equal(findVariant("pc", "chance").resultAuthorityId, "pc-chance");
-  assert.deepEqual(findVariant("pc", "score").argvPrefix, ["pc", "score"]);
-  assert.deepEqual(findVariant("pc", "score").resultAllowlist, ["pc-score-summary.v2"]);
-  assert.equal(findVariant("pc", "score").resultAuthorityId, "pc-score");
-  assert.deepEqual(findSlashCommand("score").argvPrefix, ["sfinder", "score"]);
-  assert.deepEqual(findSlashCommand("score").resultAllowlist, ["pc-scenario"]);
-  assert.equal(findSlashCommand("score").resultAuthorityId, "score");
-  for (const name of ["chance", "percent"]) {
-    const generic = findSlashCommand(name);
-    assert.equal(generic.input, "pc");
-    assert.deepEqual(generic.argvPrefix, ["sfinder", name]);
-    assert.deepEqual(generic.resultAllowlist, ["pc-scenario"]);
-    assert.equal(generic.resultAuthorityId, name);
-    assert.equal(generic.compatibilityClassification, "generic-compatibility");
-  }
-  assert.deepEqual(findVariant("pc", "failed-queue").argvPrefix, ["pc", "failed-queue"]);
-  assert.deepEqual(findVariant("build", "cover").argvPrefix, ["build", "cover"]);
-  assert.deepEqual(findSlashCommand("cover").argvPrefix, ["build-probability"]);
-  assert.deepEqual(findVariant("setup", "joint").argvPrefix, ["setup", "joint"]);
-  assert.deepEqual(findVariant("forward", "spin").argvPrefix, ["spin-finder"]);
-  assert.deepEqual(
-    findVariant("spin-structure", "search").argvPrefix,
-    ["spin-structure", "search"],
-  );
-  assert.deepEqual(
-    findVariant("spin-structure", "cover").argvPrefix,
-    ["spin-structure", "cover"],
-  );
-  assert.deepEqual(
-    findVariant("spin-structure", "guaranteed").argvPrefix,
-    ["spin-structure", "guaranteed"],
-  );
-  assert.deepEqual(findVariant("finesse", "search").argvPrefix, ["build-probability"]);
-  assert.deepEqual(findVariant("finesse", "score").argvPrefix, ["finesse", "score"]);
-  assert.deepEqual(
-    findSlashCommand("path").registration.options.map(({ name }) => name),
-    ["next", "field", "lines", "kicktable", "options"],
-  );
-  assert.deepEqual(
-    findSlashCommand("path").registration.options.find(({ name }) => name === "lines"),
-    {
-      type: 4,
-      name: "lines",
-      description: "PC target height 1–6; omit to evaluate every height through 6",
-      required: false,
-      min_value: 1,
-      max_value: 6,
-      choices: [1, 2, 3, 4, 5, 6].map((value) => ({
-        name: `${value} line`,
-        value,
-      })),
-    },
-  );
-  assert.deepEqual(
-    findSlashCommand("cover").registration.options.map(({ name }) => name),
-    ["next", "base", "target", "kicktable", "options"],
-  );
-  assert.deepEqual(
-    findSlashCommand("score-finder").registration.options.map(({ name }) => name),
-    ["next", "field", "lines", "kicktable", "options"],
-  );
-  assert.equal(findSlashCommand("cat-finder"), null);
-  assert.deepEqual(
-    findSlashCommand("damage").registration.options.map(({ name }) => name),
-    ["next", "field", "kicktable", "options"],
-  );
-  assert.deepEqual(
-    findVariant("spin-structure", "search").registration.options.map(({ name }) => name),
-    [
-      "pieces",
-      "field",
-      "height",
-      "lines",
-      "spin-profile",
-      "kicktable",
-      "fill-bottom",
-      "fill-top",
-      "max-placements",
-      "minimality",
-    ],
-  );
-  assert.deepEqual(
-    findVariant("spin-structure", "search").registration.options
-      .find(({ name }) => name === "spin-profile")
-      .choices.map(({ value }) => value),
-    [
-      "t-spins",
-      "t-spins-plus",
-      "all-spin",
-      "all-spin-plus",
-      "all-mini",
-      "all-mini-plus",
-    ],
-  );
-  assert.equal(globalCommands.some(({ name }) => name === "cat-finder"), false);
-  assert.equal(findSlashCommand("verify"), null);
-  assert.equal(findSlashCommand("objective"), null);
-  assert.equal(
-    findVariant("build", "cover").registration.options
-      .some(({ name }) => name === "objective"),
-    true,
-  );
-  assert.equal(
-    findSlashCommand("cover").registration.options
-      .some(({ name }) => name === "objective"),
-    false,
-  );
-  assert.equal(
-    prepareClearraArguments(["damage", "--board-mask-v1", "0", "--queue", "I"])[0],
-    "damage",
-  );
-  assert.deepEqual(
-    findSlashCommand("pc-setup").registration.options.map(({ name }) => name),
-    [
-      "remaining",
-      "priority",
-      "max-setup-pieces",
-      "queue-knowledge",
-      "next-cycle-remaining",
-      "setup-length",
-      "kicktable",
-      "options",
-    ],
-  );
-  assert.equal(globalCommands.some(({ name }) => name === "clearra"), false);
-  assert.equal(globalCommands.some(({ name }) => name === "view"), false);
-});
 
 test("registered command metadata and every help page stay inside Discord limits", () => {
   const validateOption = (option) => {
@@ -311,29 +80,15 @@ test("registered command metadata and every help page stay inside Discord limits
   }
   const englishBuildHelp = formatSlashCommandHelp("build cover", "en");
   const koreanBuildHelp = formatSlashCommandHelp("build cover", "ko");
-  assert.match(englishBuildHelp, /base-mask.*target-mask.*height.*1\.\.6/su);
-  assert.match(koreanBuildHelp, /base-mask.*target-mask.*height.*1\.\.6/su);
+  assert.match(englishBuildHelp, /base-mask.*target-mask.*height.*1\.\.24/su);
+  assert.match(koreanBuildHelp, /base-mask.*target-mask.*height.*1\.\.24/su);
 
   const englishCommandList = formatSlashCommandHelp("", "en");
   const koreanCommandList = formatSlashCommandHelp("", "ko");
 
-  const englishObjectiveHelp = formatSlashCommandHelp("objective", "en");
-  const koreanObjectiveHelp = formatSlashCommandHelp("objective", "ko");
-  assert.match(englishObjectiveHelp, /`all`, `unique`, `min-cover`, `tiling`/);
-  assert.match(koreanObjectiveHelp, /`all`, `unique`, `min-cover`, `tiling`/);
-  assert.match(englishObjectiveHelp, /\$path.*--objective <ID>/);
-  assert.match(koreanObjectiveHelp, /`minimum-cover`/u);
-  assert.match(koreanObjectiveHelp, /`min-cover`/u);
-  assert.match(formatSlashCommandHelp("objective minimum-cover", "en"), /objective min-cover/);
   for (const help of [
     englishCommandList,
     koreanCommandList,
-    englishObjectiveHelp,
-    koreanObjectiveHelp,
-    ...["all", "unique", "min-cover", "minimum-cover", "tiling"].flatMap((objective) => [
-      formatSlashCommandHelp(`objective ${objective}`, "en"),
-      formatSlashCommandHelp(`objective ${objective}`, "ko"),
-    ]),
     ...slashCommandCatalog
       .filter(({ kind, subcommands }) => kind === "search" && subcommands)
       .flatMap(({ name }) => [
@@ -359,8 +114,8 @@ test("registered command metadata and every help page stay inside Discord limits
     const koreanHelp = formatSlashCommandHelp(name, "ko");
     assert.ok(koreanHelp.length <= 2_000, `/${name} Korean help exceeds Discord's message limit`);
   }
-  const koreanScoreFinderHelp = formatSlashCommandHelp("score-finder", "ko");
-  assert.match(koreanScoreFinderHelp, /initial-b2b=true\|false/);
+  const koreanScoreFinderHelp = formatSlashCommandHelp("pc score-finder", "ko");
+  assert.match(koreanScoreFinderHelp, /initial-b2b:<on\|off>/);
 });
 
 test("bot locale resolution preserves Discord interaction locale behind stored overrides", async () => {
@@ -461,17 +216,17 @@ test("help explains one command without starting a search", async () => {
 
   assert.equal(
     await bot.handleInteraction(slashInteraction("help", [
-      { name: "arguments", value: "path" },
+      { name: "arguments", value: "pc path" },
     ])),
     true,
   );
   assert.equal(executions, 0);
   assert.equal(administratorChecks, 0);
   assert.equal(messages.length, 1);
-  assert.match(messages[0].payload.content, /Direct syntax: `\/path next:/);
-  assert.match(messages[0].payload.content, /\[options:hold=use\]/);
+  assert.match(messages[0].payload.content, /Direct syntax: `\/pc path next:/);
+  assert.match(messages[0].payload.content, /\[hold:<disabled\|empty\|IOTSZJL>\]/);
   assert.doesNotMatch(messages[0].payload.content, /options:\"/);
-  assert.match(messages[0].payload.content, /all 1–6-row targets/);
+  assert.match(messages[0].payload.content, /1–24-row/);
   assert.doesNotMatch(messages[0].payload.content, /2L\/4L\/6L/);
 });
 
@@ -689,7 +444,7 @@ test("field Modal submit reuses the slash parser, interaction locale, and serial
     {
       maxConcurrentSearches: 1,
       interactionDeadlineMs: 5_000,
-      searchTimeoutMs: 1_000,
+      searchTimeoutMs: 4_000,
     },
     {
       executor: {
@@ -710,7 +465,7 @@ test("field Modal submit reuses the slash parser, interaction locale, and serial
     locale: "ko",
     type: 5,
     data: {
-      custom_id: "clearra:board:v1:path",
+      custom_id: "clearra:board:v1:pc~path",
       components: [
         {
           type: 18,
@@ -743,7 +498,7 @@ test("field Modal submit reuses the slash parser, interaction locale, and serial
   );
   assert.deepEqual(
     calls.map(({ options }) => options.deadlineUnixMs),
-    Array(3).fill(interactionCreatedAt + 1_000),
+    Array(3).fill(interactionCreatedAt + 4_000),
   );
   assert.equal(edits.length, 1);
   assert.equal(followups.length, 2);
@@ -786,12 +541,12 @@ test("one feasible automatic slash PC target stays labeled while explicit 1L doe
   ];
 
   await bot.handleInteraction(
-    slashInteraction("path", input, undefined, "automatic-one-line"),
+    pcPathInteraction(input, undefined, "automatic-one-line"),
   );
   const automatic = edits.at(-1).message.payload.content;
 
   await bot.handleInteraction(
-    slashInteraction("path", [
+    pcPathInteraction([
       ...input,
       { name: "lines", value: 1 },
     ], undefined, "explicit-one-line"),
@@ -1048,7 +803,7 @@ test("Oracle starts remote work immediately, then edits a render-first preview w
   );
   const incoming = oracleMessage(
     "oracle-command",
-    "$path --field XXXXXX____ --patterns I --lines 1",
+    "$pc path --field XXXXXX____ --patterns I --lines 1",
   );
 
   assert.equal(
@@ -1066,10 +821,7 @@ test("Oracle starts remote work immediately, then edits a render-first preview w
   assert.equal(preview.payload.message_reference.message_id, "oracle-command");
   assert.equal(Object.hasOwn(events[0].options, "jobId"), false);
   assert.deepEqual(events[0].arguments_.slice(0, 4), [
-    "sfinder",
-    "path",
-    "--field-mask-v1",
-    "000000000000003f",
+    "pc", "path", "--lines", "1",
   ]);
   releaseExecution();
   assert.equal(await handling, true);
@@ -1090,6 +842,20 @@ test("Oracle starts remote work immediately, then edits a render-first preview w
   assert.deepEqual(settled.outgoing.files, []);
 });
 
+test("retired prefixed commands never fall through to ambient CTK3 or Fumen rendering", async () => {
+  const bot = new Clearrabot({
+    createChannelMessage() { assert.fail("unknown commands must be silent"); },
+    downloadAttachment() { assert.fail("unknown commands cannot request attachments"); },
+  }, { oracleRenderEnabled: true, oracleTextEnabled: true }, {
+    executor: { execute() { assert.fail("unknown commands cannot run searches"); } },
+  });
+  for (const content of ["$path v115@vhAAgH", ">sfinder path v115@vhAAgH", "$cover ctk3_FAKE"]) {
+    const message = oracleMessage("retired", content);
+    assert.equal(bot.acceptsOracleMessage(message), false);
+    assert.equal(await bot.handleOracleMessage(message), false);
+  }
+});
+
 test("Oracle text help returns the same help page without starting a search", async () => {
   const events = [];
   const bot = oracleBot(
@@ -1107,7 +873,7 @@ test("Oracle text help returns the same help page without starting a search", as
   );
 
   assert.equal(
-    await bot.handleOracleMessage(oracleMessage("text-help", ">help path")),
+    await bot.handleOracleMessage(oracleMessage("text-help", ">help pc path")),
     true,
   );
   assert.equal(events.length, 1);
@@ -1116,7 +882,7 @@ test("Oracle text help returns the same help page without starting a search", as
     events[0].outgoing.payload.message_reference.message_id,
     "text-help",
   );
-  assert.match(events[0].outgoing.payload.content, /\*\*\/path\*\*/);
+  assert.match(events[0].outgoing.payload.content, /\*\*\/pc path\*\*/);
   assert.match(events[0].outgoing.payload.content, /Direct syntax/);
 });
 
@@ -1159,7 +925,7 @@ test("Oracle text PC auto targets execute serially like slash commands", async (
     await bot.handleOracleMessage(
       oracleMessage(
         "text-auto-lines",
-        "$path --field __________ --patterns IOTSZJLIOTSZJLI",
+        "$pc path --field __________ --patterns IOTSZJLIOTSZJLI",
       ),
     ),
     true,
@@ -1206,11 +972,11 @@ test("one feasible automatic text PC target stays labeled while explicit 1L does
 
   await bot.handleOracleMessage(oracleMessage(
     "automatic-text-one-line",
-    "$path --field ######____ --patterns I",
+    "$pc path --field ######____ --patterns I",
   ));
   await bot.handleOracleMessage(oracleMessage(
     "explicit-text-one-line",
-    ">path --field ######____ --patterns I --lines 1",
+    ">pc path --field ######____ --patterns I --lines 1",
   ));
 
   assert.equal(messages.length, 2);
@@ -1419,7 +1185,7 @@ test("Oracle sends a search-first failure and later GIF together in one reply", 
   const handling = bot.handleOracleMessage(
       oracleMessage(
         "failed-command",
-        `$path --field ${fumen} --patterns I --lines 4`,
+        `$pc path --field ${fumen} --patterns I --lines 4`,
       ),
     );
   await new Promise((resolve) => setImmediate(resolve));
@@ -1619,78 +1385,8 @@ test("every registered slash command reaches its fixed engine argv prefix", asyn
       invocations[index].arguments_.slice(0, command.argvPrefix.length),
       command.argvPrefix,
     );
-    if (command.capabilityId?.startsWith("pc.allspin-")) {
-      assert.equal(invocations[index].options.timeoutClass, "pc_reverse");
-    }
+    assert.equal(invocations[index].options.timeoutClass, command.timeoutClass);
   }
-});
-
-test("bot execution keeps typed pc chance separate from generic chance and percent", async () => {
-  const invocations = [];
-  const edits = [];
-  const bot = new Clearrabot(
-    {
-      async deferInteraction() {},
-      async editOriginalInteraction(_applicationId, _token, message) {
-        edits.push(message.payload.content);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute(arguments_) {
-          invocations.push(arguments_);
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              kind: arguments_[0] === "pc"
-                ? "pc-probability.v2"
-                : "pc-scenario",
-              summary: {},
-            }),
-          };
-        },
-      },
-    },
-  );
-  const common = [
-    { name: "field", value: "grid:######____" },
-    { name: "next", value: "I" },
-    { name: "lines", value: 1 },
-    { name: "kicktable", value: "srs" },
-  ];
-
-  await bot.handleInteraction(slashInteraction("pc", [{
-    type: 1,
-    name: "chance",
-    options: [...common, { name: "hold", value: "empty" }],
-  }]));
-  for (const name of ["chance", "percent"]) {
-    await bot.handleInteraction(slashInteraction(name, common));
-  }
-
-  assert.deepEqual(invocations, [
-    [
-      "pc", "chance", "--lines", "1", "--board-mask", "0x3f",
-      "--height", "1", "--pieces", "1", "--queue", "I",
-      "--hold", "empty", "--rule", "srs", "--format", "json",
-      "--include-solution-data",
-    ],
-    [
-      "sfinder", "chance", "--field-mask-v1", "000000000000003f",
-      "--queue", "I", "--lines", "1", "--rule", "srs",
-      "--format", "json", "--include-solution-data",
-    ],
-    [
-      "sfinder", "percent", "--field-mask-v1", "000000000000003f",
-      "--queue", "I", "--lines", "1", "--rule", "srs",
-      "--format", "json", "--include-solution-data",
-    ],
-  ]);
-  assert.equal(invocations[0].includes("--objective"), false);
-  assert.equal(edits.length, 3);
-  assert.equal(edits.every((message) => !/inconsistent result/i.test(message)), true);
 });
 
 test("Discord sequence dependencies executes the exact argv and returns only the small canonical report", async () => {
@@ -1842,7 +1538,7 @@ test("Discord sequence executes the exact trace argv and returns only the bounde
   assert.ok(edits[0].length < 600, `bounded sequence report grew to ${edits[0].length} chars`);
 });
 
-test("bot execution keeps typed pc score separate from the generic score preset", async () => {
+test("bot execution uses the typed pc score preset", async () => {
   const invocations = [];
   const edits = [];
   const bot = new Clearrabot(
@@ -1888,7 +1584,6 @@ test("bot execution keeps typed pc score separate from the generic score preset"
       { name: "initial-b2b", value: 2 },
     ],
   }]));
-  await bot.handleInteraction(slashInteraction("score", common));
 
   assert.deepEqual(invocations[0], [
     "pc", "score", "--lines", "1", "--board-mask", "0x3f",
@@ -1897,7 +1592,7 @@ test("bot execution keeps typed pc score separate from the generic score preset"
     "--spin-profile", "all-mini-plus", "--initial-b2b", "2",
     "--rule", "srs", "--format", "json", "--include-solution-data",
   ]);
-  assert.deepEqual(invocations[1].slice(0, 2), ["sfinder", "score"]);
+  assert.equal(invocations.length, 1);
   assert.equal(invocations[0].includes("--objective"), false);
   assert.equal(invocations[0].includes("--score"), false);
   assert.match(edits[0], /Solution fields: 1/);
@@ -1929,7 +1624,6 @@ test("pc score rejects cross-contract and semantically incomplete typed results"
     },
   );
   const typed = findSearchRouteByPublicKind("pc-score");
-  const legacy = findSearchRouteByPublicKind("score");
   const run = async (route, publicKind) => {
     await bot.runInteractionCommand(
       searchRouteInteraction(route, []),
@@ -1945,7 +1639,6 @@ test("pc score rejects cross-contract and semantically incomplete typed results"
   structured = { kind: "pc-scenario", summary: {} };
   assert.match(await run(typed, "pc-score"), /inconsistent result/i);
   structured = validPcScoreStructured();
-  assert.match(await run(legacy, "score"), /inconsistent result/i);
 
   const malformed = [
     (value) => { delete value.contract.command.kind; },
@@ -2010,11 +1703,11 @@ test("compute slash output combines one input GIF without a separate followup", 
       },
     ],
   });
-  await bot.handleInteraction(slashInteraction("path", [
+  await bot.handleInteraction(pcPathInteraction([
     { name: "field", value: source },
-    { name: "next", value: "*p2" },
-    { name: "lines", value: 2 },
-    { name: "options", value: "hold=avoid" },
+    { name: "next", value: "II" },
+    { name: "lines", value: 1 },
+    { name: "hold", value: "disabled" },
   ]));
   assert.equal(edits.length, 1);
   assert.equal(followups.length, 0);
@@ -2064,7 +1757,7 @@ test("render-first slash edits the deferred original, then retains its GIF in th
     },
   );
 
-  const handling = bot.handleInteraction(slashInteraction("path", [
+  const handling = bot.handleInteraction(pcPathInteraction([
     { name: "field", value: "....XXXXXX" },
     { name: "next", value: "I" },
     { name: "lines", value: 1 },
@@ -2082,436 +1775,6 @@ test("render-first slash edits the deferred original, then retains its GIF in th
     filename: "clearra-input-preview.gif",
   }]);
   assert.deepEqual(edits[1].files, []);
-});
-
-test("search solutions are returned as one color-preserving CTK3 attachment", async () => {
-  const edits = [];
-  let executedArguments;
-  const rest = {
-    deferInteraction: async () => {},
-    editOriginalInteraction: async (_applicationId, _token, message) =>
-      edits.push(message),
-  };
-  const key =
-    "ctk1|initial=0000000000000003|placements=T:000000000000003c,I:0000000000003c00";
-  const bot = new Clearrabot(
-    rest,
-    {
-      searchTimeoutMs: 1000,
-      maxConcurrentSearches: 1,
-      maxCtk3FileBytes: 1024 * 1024,
-    },
-    {
-      executor: {
-        execute: async (arguments_) => {
-          executedArguments = arguments_;
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              schema_version: 2,
-              kind: "pc-scenario",
-              summary: {
-                count_complete: true,
-                coverage_probability: 0.625,
-                normalized_unique_solution_count: 1,
-              },
-              contract: {
-                artifacts: {
-                  schema_version: "clearra.solution-data.v1",
-                  solution_keys: [key],
-                },
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-  const source = encodeCtk3({
-    width: 10,
-    pages: [{ height: 1, cells: Array(10).fill(null) }],
-  });
-
-  await bot.handleInteraction(slashInteraction("path", [
-    { name: "field", value: source },
-    { name: "next", value: "II" },
-    { name: "lines", value: 2 },
-  ]));
-
-  assert.deepEqual(
-    executedArguments.slice(-3),
-    ["--format", "json", "--include-solution-data"],
-  );
-  assert.equal(edits.length, 1);
-  assert.equal(edits[0].files.length, 2);
-  const ctk3File = edits[0].files.find(
-    (file) => file.contentType === CTK3_FILE_MIME_TYPE,
-  );
-  assert.ok(ctk3File);
-  assert.equal(ctk3File.name, "path-result.ctk3");
-  assert.match(edits[0].payload.content, /Coverage probability: 62\.5%/);
-  const document = decodeCtk3(new TextDecoder().decode(ctk3File.bytes));
-  assert.deepEqual(document.pages[0].cells.slice(0, 6), [
-    "G", "G", "T", "T", "T", "T",
-  ]);
-  assert.deepEqual(document.pages[0].cells.slice(10, 14), ["I", "I", "I", "I"]);
-});
-
-test("score-finder projects the internal PC scenario kind onto its Discord artifact", async () => {
-  const messages = [];
-  const key =
-    "ctk1|initial=0000000000000003|placements=T:000000000000003c,I:0000000000003c00";
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1, maxCtk3FileBytes: 1024 * 1024 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              schema_version: 2,
-              kind: "pc-scenario",
-              summary: { normalized_unique_solution_count: 1 },
-              contract: {
-                artifacts: {
-                  schema_version: "clearra.solution-data.v1",
-                  solution_keys: [key],
-                },
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("score-finder", []),
-    ["sfinder", "score-finder"],
-  );
-
-  assert.equal(messages.length, 1);
-  assert.match(messages[0].payload.content, /Clearra Jstris-score perfect-clear search completed\./);
-  assert.doesNotMatch(messages[0].payload.content, /pc-scenario/);
-  assert.equal(messages[0].files[0].name, "score-finder-result.ctk3");
-});
-
-test("zero-solution search output omits a stale initial-only CTK3 attachment", async () => {
-  const messages = [];
-  const initialOnlyKey =
-    "ctk1|initial=000000000000003f|placements=";
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    {
-      searchTimeoutMs: 1_000,
-      maxConcurrentSearches: 1,
-      maxCtk3FileBytes: 1024 * 1024,
-    },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              schema_version: 2,
-              kind: "pc-scenario",
-              summary: {
-                count_complete: true,
-                total_solution_count: 0,
-                unique_solution_count: 0,
-                normalized_unique_solution_count: 0,
-              },
-              contract: {
-                artifacts: {
-                  schema_version: "clearra.solution-data.v1",
-                  solution_keys: [initialOnlyKey],
-                },
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("path", []),
-    ["sfinder", "path", "--lines", "2"],
-  );
-
-  assert.equal(messages.length, 1);
-  assert.deepEqual(messages[0].files, []);
-  assert.match(messages[0].payload.content, /Clearra path search completed\./);
-  assert.match(messages[0].payload.content, /Solutions: 0/);
-  assert.doesNotMatch(
-    messages[0].payload.content,
-    /(?:file|attachment).*(?:omit|skip|creat)|(?:omit|skip|creat).*(?:file|attachment)/i,
-  );
-});
-
-test("Korean canonical and compatibility Build routes use the proven cover result name", async () => {
-  const messages = [];
-  let executionCount = 0;
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          executionCount += 1;
-          if (executionCount === 1) {
-            const resultContract = "build-coverage-portfolio.v2";
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                kind: resultContract,
-                contract: { command: { kind: resultContract } },
-                summary: {
-                  capability_id: "build.cover",
-                  result_contract: resultContract,
-                  payload_kind: "portfolio",
-                  input_identity_sha256: "a".repeat(64),
-                  objective: "min-cover",
-                  coverage_probability: 0.5,
-                  source_candidate_count: "1",
-                  reachable_candidate_count: "1",
-                  pattern_count: "1",
-                  candidates: [{
-                    candidate_key: "candidate-a",
-                    covered_pattern_count: "1",
-                  }],
-                  canonical_candidate_keys: ["candidate-a"],
-                  winners: [],
-                  completeness: {
-                    enumeration_complete: true,
-                    reachability_complete: true,
-                    probability_complete: true,
-                    portfolio_complete: true,
-                    exact: true,
-                  },
-                },
-              }),
-            };
-          }
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              kind: "build-probability",
-              summary: {
-                coverage_probability: 0.5,
-                failed_coverage_probability: 0.5,
-                covered_pattern_count: 3,
-                failed_pattern_count: 1,
-                materialized_pattern_count: 4,
-                materialized_probability_mass: 1,
-                probability_complete: true,
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("build", [{ type: 1, name: "cover", options: [] }], undefined, "build-kind-one"),
-    ["build-probability"],
-    null,
-    "ko",
-    "build-cover-v2",
-  );
-  await bot.runInteractionCommand(
-    slashInteraction("cover", [], undefined, "build-kind-two"),
-    ["build-probability"],
-    null,
-    "ko",
-    "cover",
-  );
-
-  assert.equal(messages.length, 2);
-  for (const message of messages) {
-    assert.match(message.payload.content, /Clearra 구축 커버리지 탐색/u);
-    assert.match(message.payload.content, /커버 확률: 50%/u);
-  }
-  assert.match(messages[1].payload.content, /실패 확률: 50%/u);
-  assert.match(messages[1].payload.content, /성공 패턴: 3/u);
-  assert.match(messages[1].payload.content, /실패 패턴: 1/u);
-  assert.match(messages[1].payload.content, /구체화 패턴: 4/u);
-  assert.match(messages[1].payload.content, /구체화 확률 질량: 100%/u);
-  assert.match(messages[1].payload.content, /확률 완전성: 예/u);
-});
-
-test("Discord finesse summaries expose only typed user-level costs", async () => {
-  const messages = [];
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              kind: "build-probability",
-              summary: {
-                coverage_probability: 0.75,
-                workers_used: 8,
-                backend: "private-backend",
-                server: "private-server",
-              },
-              finesse_report: {
-                mode: "search",
-                metric: "inputs",
-                pattern_knowledge: "both",
-                complete: true,
-                exact_total_inputs: "7",
-                representative_witness: {
-                  policy: "oracle",
-                  solution_key: "PRIVATE-SOLUTION",
-                  pattern_ids: [999],
-                  queue: ["T", "I"],
-                  total_inputs: 7,
-                  input_sequence: [
-                    "hold",
-                    "tap-left",
-                    "rotate-clockwise",
-                    "soft-drop",
-                    "das-right",
-                    "rotate-180",
-                    "hard-drop",
-                  ],
-                  placements: [{ piece: "T", rotation: 2, x: 4, y: 0 }],
-                  backend: "private-witness-backend",
-                },
-                policy_results: [
-                  {
-                    policy: "oracle",
-                    overall_average_inputs: "8.25",
-                    complete: true,
-                    solution_averages: [{ private_queue: "PRIVATE", inputs: 8 }],
-                  },
-                  {
-                    policy: "visible-7",
-                    overall_average_inputs: "9.5",
-                    oracle_on_covered_average_inputs: "8.5",
-                    information_penalty_inputs: "1",
-                    success_probability_gap: "0.125",
-                    complete: true,
-                  },
-                ],
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("finesse", []),
-    ["finesse", "search"],
-  );
-  const content = messages[0].payload.content;
-  assert.match(content, /Clearra finesse search completed/);
-  assert.match(content, /Minimum total: 7 inputs/);
-  assert.match(content, /Full-queue average: 8\.25 inputs/);
-  assert.match(content, /Visible-7 average: 9\.5 inputs/);
-  assert.match(content, /Information cost: 1 input/);
-  assert.match(content, /Success probability gap: 12\.5%/);
-  assert.doesNotMatch(content, /Representative queue|Representative inputs/i);
-  assert.doesNotMatch(content, /PRIVATE|999|worker|backend|server/i);
-
-  await bot.runInteractionCommand(
-    slashInteraction("finesse", [], undefined, "finesse-ko"),
-    ["finesse", "search"],
-    null,
-    "ko",
-  );
-  const korean = messages[1].payload.content;
-  assert.doesNotMatch(korean, /대표 큐|대표 입력/u);
-  assert.doesNotMatch(korean, /PRIVATE|999|worker|backend|server/i);
-});
-
-test("Discord pattern finesse reports averages without exposing a representative route", async () => {
-  const messages = [];
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              kind: "build-probability",
-              summary: { coverage_probability: 1 },
-              finesse_report: {
-                mode: "search",
-                metric: "inputs",
-                pattern_knowledge: "oracle",
-                complete: false,
-                exact_total_inputs: null,
-                representative_witness: {
-                  policy: "oracle",
-                  solution_key: "private-solution-key",
-                  pattern_ids: [4],
-                  queue: ["O"],
-                  total_inputs: 1,
-                  input_sequence: ["hard-drop"],
-                  placements: [{ piece: "O", rotation: 0, x: 4, y: 0 }],
-                },
-                policy_results: [{
-                  policy: "oracle",
-                  overall_average_inputs: "1.5",
-                  complete: false,
-                  successful_probability_mass: "1",
-                  successful_unique_queue_count: 2,
-                  total_unique_queue_count: 2,
-                  solution_averages: [],
-                }],
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("finesse", [], undefined, "finesse-pattern"),
-    ["finesse", "search"],
-  );
-  const content = messages[0].payload.content;
-  assert.match(content, /Full-queue average: 1\.5 inputs/);
-  assert.doesNotMatch(content, /Minimum total|Representative queue|Representative inputs|private-solution|pattern_ids/i);
 });
 
 test("spin-structure structured results keep their neutral localized result name", async () => {
@@ -2591,43 +1854,6 @@ test("spin-structure structured results keep their neutral localized result name
   assert.deepEqual(messages[1].files, []);
 });
 
-test("score-finder keeps its public result kind when the engine reports pc-scenario", async () => {
-  const messages = [];
-  const kinds = ["pc-scenario", "damage"];
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({ kind: kinds.shift(), summary: {} }),
-          };
-        },
-      },
-    },
-  );
-
-  for (const [index, name] of ["score-finder", "damage"].entries()) {
-    await bot.runInteractionCommand(
-      slashInteraction(name, [], undefined, `kind-${index}`),
-      findSlashCommand(name).argvPrefix,
-      null,
-      "ko",
-    );
-  }
-
-  assert.match(messages[0].payload.content, /Jstris 점수 퍼펙트 클리어 탐색/u);
-  assert.doesNotMatch(messages[0].payload.content, /대미지/u);
-  assert.match(messages[1].payload.content, /대미지 탐색/u);
-});
-
 test("Discord fails closed on an unrecognized structured result kind", async () => {
   const messages = [];
   const bot = new Clearrabot(
@@ -2662,53 +1888,17 @@ test("Discord fails closed on an unrecognized structured result kind", async () 
   assert.doesNotMatch(messages[0].payload.content, /private|worker|engine/i);
 });
 
-test("score-finder fails closed on an unexpected engine result kind", async () => {
-  const messages = [];
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({ kind: "damage", summary: {} }),
-          };
-        },
-      },
-    },
-  );
-
-  await bot.runInteractionCommand(
-    slashInteraction("score-finder", []),
-    ["sfinder", "score-finder"],
-  );
-
-  assert.match(messages[0].payload.content, /inconsistent result/i);
-  assert.doesNotMatch(messages[0].payload.content, /score-finder|damage/);
-});
-
 test("every public search result kind has an exact allowed engine kind and EN/KO label", async () => {
   const labels = {
     path: ["path search", "경로 탐색"],
-    percent: ["perfect-clear probability", "퍼펙트 클리어 확률 계산"],
-    chance: ["perfect-clear probability", "퍼펙트 클리어 확률 계산"],
     minimals: ["minimum-cover perfect-clear search", "최소 커버 퍼펙트 클리어 탐색"],
     score: ["scored perfect-clear search", "점수 퍼펙트 클리어 탐색"],
-    saves: ["perfect-clear save groups", "퍼펙트 클리어 세이브 그룹"],
-    best_save: ["best perfect-clear save", "최적 퍼펙트 클리어 세이브"],
     score_minimals: ["minimum-cover scored search", "최소 커버 점수 탐색"],
     solutions: ["perfect-clear solution search", "퍼펙트 클리어 해법 탐색"],
     tiling: ["perfect-clear tiling search", "퍼펙트 클리어 타일링 탐색"],
     failed_queue: ["failed-queue search", "실패 큐 탐색"],
     cover: ["build-coverage search", "구축 커버리지 탐색"],
     probability: ["build-probability result aggregation", "구축 확률 결과 집계"],
-    spin_cover: ["forward spin search", "정방향 스핀 탐색"],
     spin: ["forward spin search", "정방향 스핀 탐색"],
     score_finder: ["Jstris-score perfect-clear search", "Jstris 점수 퍼펙트 클리어 탐색"],
     damage: ["damage search", "대미지 탐색"],
@@ -2720,11 +1910,6 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     best_setup: ["build-first setup search", "구축 우선 셋업 탐색"],
     dpc_finder: ["PC-first setup search", "PC 우선 셋업 탐색"],
     setup_score: ["setup score ranking", "셋업 점수 순위 계산"],
-    finesse_search: ["finesse search", "피네스 탐색"],
-    finesse_score: ["finesse score", "피네스 계산"],
-    allspin_sol: ["B2B-preserving PC witness search", "B2B 보존 PC 증거 탐색"],
-    allspin_sol_finder: ["B2B-preserving PC witness search", "B2B 보존 PC 증거 탐색"],
-    allspin_pres_chance: ["B2B-preserving PC probability", "B2B 보존 PC 확률 계산"],
     sequence: ["operation trace validation", "operation trace 유효성 확인"],
     sequence_dependencies: ["operation-order dependency analysis", "operation 순서 의존성 분석"],
     parity: ["field-document parity observation", "field-document 패리티 관찰"],
@@ -2743,9 +1928,8 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     evaluate_score: ["supplied-solution score portfolio", "제공 해법 점수 포트폴리오"],
     evaluate_b2b_cover: ["supplied-solution B2B coverage family", "제공 해법 B2B 커버리지 패밀리"],
     evaluate_cover_percent: ["supplied-solution coverage probability", "제공 해법 커버리지 확률"],
-    boundary_recovery: ["boundary-recovery search", "경계 리커버리 탐색"],
   };
-  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 57);
+  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 38);
   assert.equal(Object.isFrozen(DISCORD_PUBLIC_SEARCH_CONTRACT), true);
   assert.equal(
     DISCORD_PUBLIC_SEARCH_CONTRACT.every((entry) =>
@@ -2766,8 +1950,6 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
   );
   const messages = [];
   let engineKind = "";
-  let finesse = false;
-  let resultContractId = null;
   let requestedPublicKind = null;
   let requestedCapabilityId = null;
   const bot = new Clearrabot(
@@ -2810,41 +1992,6 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
               stdout: JSON.stringify(validPcScoreMinimalsStructured()),
             };
           }
-          if (engineKind === "pc-save-groups.v2") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify(validPcSaveGroupsStructured()),
-            };
-          }
-          if (engineKind === "pc-best-save.v2") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify(validPcBestSaveStructured()),
-            };
-          }
-          if (engineKind === "boundary-recovery") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                kind: "boundary-recovery",
-                summary: {
-                  contract: "boundary-recovery.v1",
-                  knowledge_basis: "full-fixed-queue",
-                  placement_role_scope: "occupancy-only",
-                  status: "no-path-within-declared-scope",
-                  normal_states: 0,
-                  recovery_states: 0,
-                  borrowed_stage_two_count: 0,
-                  stage_one_checkpoint_step: null,
-                  checkpoint_is_pc: null,
-                  steps: [],
-                },
-              }),
-            };
-          }
           if (requestedCapabilityId?.startsWith("build.")) {
             return {
               exitCode: 0,
@@ -2865,10 +2012,7 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
             stderr: "",
             stdout: JSON.stringify({
               kind: engineKind,
-              summary: resultContractId
-                ? validAllspinSummary(resultContractId)
-                : {},
-              ...(finesse ? { finesse_report: {} } : {}),
+              summary: {},
             }),
           };
         },
@@ -2881,17 +2025,14 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     id: publicKind,
     engineKinds,
     resultKey,
-    resultContractId: contractId,
     capabilityId,
   } of DISCORD_PUBLIC_SEARCH_CONTRACT) {
-    resultContractId = contractId?.startsWith("pc-b2b-") ? contractId : null;
     requestedPublicKind = publicKind;
     requestedCapabilityId = capabilityId;
     const [english, korean] = labels[resultKey];
     const route = findSearchRouteByPublicKind(publicKind);
-    finesse = publicKind.startsWith("finesse-");
-    const argv = executableSearchArguments(route);
-    engineKind = resultContractId ? "pc" : engineKinds.at(-1);
+    const argv = route.command.argvPrefix;
+    engineKind = engineKinds.at(-1);
     for (const [locale, label] of [["en", english], ["ko", korean]]) {
       const before = messages.length;
       await bot.runInteractionCommand(
@@ -2929,362 +2070,6 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
   }
 });
 
-test("All-Spin results require the requested contract and expose incomplete status safely", async () => {
-  const messages = [];
-  let structured = null;
-  let rawStdout;
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message.payload.content);
-      },
-      async createChannelMessage(_channelId, message) {
-        messages.push(message.payload.content);
-        return { id: "allspin-result-message" };
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: rawStdout === undefined
-              ? JSON.stringify(structured)
-              : rawStdout,
-          };
-        },
-      },
-    },
-  );
-
-  const exact = findSearchRouteByPublicKind("allspin-sol");
-  const exactArguments = executableSearchArguments(exact);
-  const exactScenarioArguments = executableSearchArguments(exact, { scenario: true });
-  structured = {
-    kind: "pc-scenario",
-    summary: validAllspinSummary("pc-b2b-preserving-witness.v1", {
-      pc_allspin_problem_preset: "scenario-pc",
-      pc_allspin_initial_field_supplied: true,
-      pc_allspin_preserving_queue_count: 1,
-      pc_allspin_preservation_probability: 1,
-      pc_allspin_witness_required: true,
-      pc_allspin_complete: false,
-      pc_allspin_incomplete_reason: "preserving-count-incomplete",
-      pc_allspin_count_complete: false,
-      pc_allspin_preserves_b2b: "not-calculated",
-    }),
-  };
-  await bot.runInteractionCommand(
-    searchRouteInteraction(exact, []),
-    exactScenarioArguments,
-    null,
-    "en",
-    exact.command.publicResultKind,
-  );
-  assert.match(messages.at(-1), /B2B-preserving PC witness search completed with a partial result/);
-  assert.match(messages.at(-1), /B2B-preserving queues: 1/);
-  assert.match(messages.at(-1), /B2B-preservation probability: 100%/);
-  assert.match(messages.at(-1), /Preserves B2B: not-calculated/);
-  assert.match(messages.at(-1), /Witness available: No/);
-  assert.match(messages.at(-1), /Some results may be incomplete/);
-  assert.doesNotMatch(messages.at(-1), /preserving-count-incomplete/);
-
-  const chance = findSearchRouteByPublicKind("allspin-pres-chance");
-  const chanceArguments = executableSearchArguments(chance);
-  const chanceAllMiniArguments = executableSearchArguments(chance, {
-    profile: "all-mini-plus",
-  });
-  structured = {
-    kind: "pc",
-    summary: validAllspinSummary("pc-b2b-preservation-probability.v1", {
-      pc_allspin_spin_profile: "all-mini-plus",
-      pc_allspin_preserving_queue_count: "not-calculated",
-      pc_allspin_original_queue_count: 24,
-      pc_allspin_preservation_probability: "not-calculated",
-      pc_allspin_count_complete: false,
-      pc_allspin_probability_complete: false,
-      pc_allspin_complete: false,
-      pc_allspin_incomplete_reason: "preserving-count-incomplete",
-    }),
-  };
-  await bot.runInteractionCommand(
-    searchRouteInteraction(chance, []),
-    chanceAllMiniArguments,
-    null,
-    "ko",
-    chance.command.publicResultKind,
-  );
-  assert.match(messages.at(-1), /B2B 보존 PC 확률 계산.*일부 결과/u);
-  assert.match(messages.at(-1), /큐 개수 완전성: 아니요/u);
-  assert.match(messages.at(-1), /확률 완전성: 아니요/u);
-  assert.match(messages.at(-1), /일부 결과가 불완전/u);
-
-  for (const { arguments_, kind, summary } of [
-    {
-      arguments_: executableSearchArguments(exact, { profile: "t-spins" }),
-      kind: "pc",
-      summary: validAllspinSummary("pc-b2b-preserving-witness.v1", {
-        pc_allspin_spin_profile: "all-mini-plus",
-      }),
-    },
-    {
-      arguments_: exactArguments,
-      kind: "pc-scenario",
-      summary: validAllspinSummary("pc-b2b-preserving-witness.v1"),
-    },
-    {
-      arguments_: exactScenarioArguments,
-      kind: "pc",
-      summary: validAllspinSummary("pc-b2b-preserving-witness.v1", {
-        pc_allspin_problem_preset: "scenario-pc",
-        pc_allspin_initial_field_supplied: true,
-      }),
-    },
-    {
-      arguments_: exactArguments,
-      kind: "pc",
-      summary: validAllspinSummary("pc-b2b-preserving-witness.v1", {
-        pc_allspin_problem_preset: "scenario-pc",
-        pc_allspin_initial_field_supplied: true,
-      }),
-    },
-    {
-      arguments_: exactScenarioArguments,
-      kind: "pc-scenario",
-      summary: validAllspinSummary("pc-b2b-preserving-witness.v1"),
-    },
-  ]) {
-    structured = { kind, summary };
-    await bot.runInteractionCommand(
-      searchRouteInteraction(exact, []),
-      arguments_,
-      null,
-      "en",
-      exact.command.publicResultKind,
-    );
-    assert.equal(
-      messages.at(-1),
-      "Clearra returned an inconsistent result. Please retry the command.",
-    );
-  }
-
-  for (const [publicKind, contractId, engineKind] of [
-    ["allspin-sol", "pc-b2b-preservation-probability.v1", "pc"],
-    ["allspin-pres-chance", "pc-b2b-preserving-witness.v1", "pc"],
-    ["allspin-sol", "pc-b2b-preserving-witness.v1", "pc-scenario"],
-  ]) {
-    const route = findSearchRouteByPublicKind(publicKind);
-    structured = {
-      kind: engineKind,
-      summary: { pc_allspin_result_contract: contractId },
-    };
-    await bot.runInteractionCommand(
-      searchRouteInteraction(route, []),
-      executableSearchArguments(route),
-      null,
-      "en",
-      route.command.publicResultKind,
-    );
-    assert.equal(
-      messages.at(-1),
-      "Clearra returned an inconsistent result. Please retry the command.",
-    );
-  }
-
-  const adversarial = [
-    {},
-    { pc_allspin_result_contract: "pc-b2b-preserving-witness.v1" },
-    validAllspinSummary("pc-b2b-preserving-witness.v1", {
-      pc_allspin_preserving_queue_count: 4,
-      pc_allspin_original_queue_count: 3,
-      pc_allspin_preservation_probability: 2,
-      pc_allspin_preserves_b2b: false,
-      pc_allspin_witness_available: true,
-    }),
-    validAllspinSummary("pc-b2b-preserving-witness.v1", {
-      pc_allspin_count_complete: "true",
-    }),
-    validAllspinSummary("pc-b2b-preserving-witness.v1", {
-      pc_allspin_unregistered_field: true,
-    }),
-  ];
-  for (const summary of adversarial) {
-    structured = { kind: "pc", summary };
-    await bot.runInteractionCommand(
-      searchRouteInteraction(exact, []),
-      exactArguments,
-      null,
-      "en",
-      exact.command.publicResultKind,
-    );
-    assert.equal(
-      messages.at(-1),
-      "Clearra returned an inconsistent result. Please retry the command.",
-    );
-  }
-
-  for (const [preserving, original, probability] of [
-    [0, 4, 0.5],
-    [4, 4, 0.5],
-    [2, 4, 0],
-    [2, 4, 1],
-  ]) {
-    structured = {
-      kind: "pc",
-      summary: validAllspinSummary("pc-b2b-preservation-probability.v1", {
-        pc_allspin_preserving_queue_count: preserving,
-        pc_allspin_original_queue_count: original,
-        pc_allspin_preservation_probability: probability,
-      }),
-    };
-    await bot.runInteractionCommand(
-      searchRouteInteraction(chance, []),
-      chanceArguments,
-      null,
-      "en",
-      chance.command.publicResultKind,
-    );
-    assert.equal(
-      messages.at(-1),
-      "Clearra returned an inconsistent result. Please retry the command.",
-      `${preserving}/${original}/${probability}`,
-    );
-  }
-
-  for (const [preserving, original, probability] of [
-    [0, 4, 0],
-    [2, 4, 0.25],
-    [4, 4, 1],
-  ]) {
-    structured = {
-      kind: "pc",
-      summary: validAllspinSummary("pc-b2b-preservation-probability.v1", {
-        pc_allspin_preserving_queue_count: preserving,
-        pc_allspin_original_queue_count: original,
-        pc_allspin_preservation_probability: probability,
-      }),
-    };
-    await bot.runInteractionCommand(
-      searchRouteInteraction(chance, []),
-      chanceArguments,
-      null,
-      "en",
-      chance.command.publicResultKind,
-    );
-    assert.match(messages.at(-1), /B2B-preserving PC probability completed/);
-  }
-
-  const exactAlias = findSearchRouteByPublicKind("allspin-sol-finder");
-  for (const invalidStdout of ["", "ok", "search result"]) {
-    rawStdout = invalidStdout;
-    for (const route of [exact, exactAlias, chance]) {
-      await bot.runInteractionCommand(
-        searchRouteInteraction(route, []),
-        executableSearchArguments(route),
-        null,
-        "en",
-        route.command.publicResultKind,
-      );
-      assert.equal(
-        messages.at(-1),
-        "Clearra returned an inconsistent result. Please retry the command.",
-      );
-    }
-  }
-  rawStdout = "ok";
-  await bot.runOracleMessageCommand(
-    oracleMessage("allspin-text-malformed", "$allspin_sol_finder IIOOO"),
-    exactArguments,
-    null,
-    "en",
-    exact.command.publicResultKind,
-  );
-  assert.equal(
-    messages.at(-1),
-    "Clearra returned an inconsistent result. Please retry the command.",
-  );
-  await bot.runOracleMessageCommand(
-    oracleMessage("allspin-invalid-argv", "$allspin_sol_finder IIOOO"),
-    ["pc", "allspin-sol", "--queue", "IIOOO"],
-    null,
-    "en",
-    exact.command.publicResultKind,
-  );
-  assert.equal(
-    messages.at(-1),
-    "Clearra returned an inconsistent result. Please retry the command.",
-  );
-  rawStdout = undefined;
-});
-
-test("public aliases reject every formerly broad alternate engine kind in EN and KO", async () => {
-  const cases = [
-    ["failed-queue", "percent"],
-    ["failed-queue", "pc-scenario"],
-    ["pc-chance", "pc-scenario"],
-    ["pc-chance", "percent"],
-    ["pc-score", "pc-scenario"],
-    ["pc-score", "score"],
-    ["score-minimals", "pc-scenario"],
-    ["score-minimals", "pc-score-summary.v2"],
-    ["tiling", "pc-tiling-family"],
-    ["tiling", "pc-scenario"],
-    ["tiling", "pc"],
-    ["score", "pc-score-summary.v2"],
-    ["chance", "pc-probability.v2"],
-    ["percent", "pc-probability.v2"],
-    ...DISCORD_PUBLIC_SEARCH_CONTRACT
-      .filter(({ engineKinds }) => engineKinds.length === 1 && engineKinds[0] === "pc-scenario")
-      .flatMap(({ id }) => [[id, "pc"], [id, "percent"]]),
-    ...DISCORD_PUBLIC_SEARCH_CONTRACT
-      .filter(({ engineKinds }) => engineKinds.length === 1 && engineKinds[0] === "build-probability")
-      .filter(({ id }) => !id.startsWith("finesse-"))
-      .map(({ id }) => [id, "build-coverage"]),
-  ];
-  const messages = [];
-  let engineKind = "";
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message.payload.content);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({ kind: engineKind, summary: {} }),
-          };
-        },
-      },
-    },
-  );
-
-  for (const [publicKind, forbiddenEngine] of cases) {
-    engineKind = forbiddenEngine;
-    const route = findSearchRouteByPublicKind(publicKind);
-    for (const [locale, expected] of [
-      ["en", "Clearra returned an inconsistent result. Please retry the command."],
-      ["ko", "Clearra 결과가 요청한 명령과 일치하지 않습니다. 명령어를 다시 실행해 주세요."],
-    ]) {
-      await bot.runInteractionCommand(
-        searchRouteInteraction(route, []),
-        route.command.argvPrefix,
-        null,
-        locale,
-        publicKind,
-      );
-      assert.equal(messages.at(-1), expected, `${publicKind}/${forbiddenEngine}/${locale}`);
-    }
-  }
-  assert.equal(messages.length, cases.length * 2);
-});
-
 test("structured result kind mismatches return the stable localized consistency error", async () => {
   const messages = [];
   const bot = new Clearrabot(
@@ -3310,7 +2095,7 @@ test("structured result kind mismatches return the stable localized consistency 
     ["en", "Clearra returned an inconsistent result. Please retry the command."],
     ["ko", "Clearra 결과가 요청한 명령과 일치하지 않습니다. 명령어를 다시 실행해 주세요."],
   ]) {
-    const route = findSearchRouteByPublicKind("path");
+    const route = findSearchRouteByPublicKind("pc-path-v2");
     await bot.runInteractionCommand(
       searchRouteInteraction(route, []),
       route.command.argvPrefix,
@@ -3319,162 +2104,6 @@ test("structured result kind mismatches return the stable localized consistency 
       route.command.publicResultKind,
     );
     assert.equal(messages.at(-1), expected);
-  }
-});
-
-test("CoverageSummary distinguishes not-calculated solution counts from calculated zero", async () => {
-  const messages = [];
-  let calculated;
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message.payload.content);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              kind: "pc-scenario",
-              summary: {
-                solution_count_calculated: calculated,
-                total_solution_count: 0,
-                unique_solution_count: calculated === true ? 0 : "not-calculated",
-                normalized_unique_solution_count: 0,
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  for (const [locale, notCalculated] of [
-    ["en", "Solution count: Not calculated"],
-    ["ko", "해법 수: 계산하지 않음"],
-  ]) {
-    for (const legacyOrExplicitFalse of [false, undefined]) {
-      calculated = legacyOrExplicitFalse;
-      await bot.runInteractionCommand(
-        slashInteraction("path", []),
-        findSlashCommand("path").argvPrefix,
-        null,
-        locale,
-      );
-      assert.match(messages.at(-1), new RegExp(notCalculated));
-      assert.doesNotMatch(messages.at(-1), /(?:Solutions|Unique solutions|Normalized solutions|해법): 0/u);
-    }
-
-    calculated = true;
-    await bot.runInteractionCommand(
-      slashInteraction("path", []),
-      findSlashCommand("path").argvPrefix,
-      null,
-      locale,
-    );
-    assert.doesNotMatch(messages.at(-1), /Not calculated|계산하지 않음/u);
-    if (locale === "en") {
-      assert.match(messages.at(-1), /Solutions: 0/);
-      assert.match(messages.at(-1), /Unique solutions: 0/);
-      assert.match(messages.at(-1), /Normalized solutions: 0/);
-    } else {
-      assert.match(messages.at(-1), /해법: 0/);
-      assert.match(messages.at(-1), /고유 해법: 0/);
-      assert.match(messages.at(-1), /정규화 해법: 0/);
-    }
-  }
-});
-
-test("CoverageSummary availability fails closed atomically without Discord artifacts in EN and KO", async () => {
-  const messages = [];
-  let summary;
-  const staleKey =
-    "ctk1|initial=0000000000000003|placements=T:000000000000003c,I:0000000000003c00";
-  const bot = new Clearrabot(
-    {
-      async editOriginalInteraction(_applicationId, _token, message) {
-        messages.push(message);
-      },
-    },
-    { maxConcurrentSearches: 1 },
-    {
-      executor: {
-        async execute() {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              schema_version: 2,
-              kind: "pc-scenario",
-              summary,
-              contract: {
-                artifacts: {
-                  schema_version: "clearra.solution-data.v1",
-                  solution_keys: [staleKey],
-                },
-              },
-            }),
-          };
-        },
-      },
-    },
-  );
-
-  const canonical = () => ({
-    search_output_policy: "coverage-summary",
-    unique_solution_count: "not-calculated",
-    normalized_unique_solution_count: "not-calculated",
-    solution_count_calculated: false,
-    solution_set_materialized: false,
-    solution_keys_materialized_count: 0,
-    solution_keys_complete: false,
-    solution_page_available: false,
-    normalized_solution_set_hash: "not-calculated",
-    actual_normalized_solution_set_hash: "not-calculated",
-    mirror_normalized_solution_set_hash: "not-calculated",
-  });
-  const malformedCases = [
-    ["canonical", canonical()],
-    ["malformed policy", { ...canonical(), search_output_policy: "coverage_summary" }],
-    ["inconsistent calculated", { ...canonical(), solution_count_calculated: true }],
-    ["inconsistent materialized", { ...canonical(), solution_set_materialized: true }],
-    ["inconsistent key count", { ...canonical(), solution_keys_materialized_count: 1 }],
-    ["stale normalized count", { ...canonical(), normalized_unique_solution_count: 0 }],
-    ["stale normalized hash", { ...canonical(), normalized_solution_set_hash: "cts1:stale" }],
-    ["stale mirror hash", { ...canonical(), mirror_normalized_solution_set_hash: "cts1:stale" }],
-  ];
-  const missingPolicy = canonical();
-  delete missingPolicy.search_output_policy;
-  malformedCases.push(["missing policy", missingPolicy]);
-  const missingPageFlag = canonical();
-  delete missingPageFlag.solution_page_available;
-  malformedCases.push(["missing page flag", missingPageFlag]);
-
-  for (const [locale, notCalculated] of [
-    ["en", "Solution count: Not calculated"],
-    ["ko", "해법 수: 계산하지 않음"],
-  ]) {
-    for (const [label, candidate] of malformedCases) {
-      summary = candidate;
-      await bot.runInteractionCommand(
-        slashInteraction("path", []),
-        findSlashCommand("path").argvPrefix,
-        null,
-        locale,
-      );
-      const message = messages.at(-1);
-      assert.deepEqual(message.files, [], `${locale}/${label}: stale artifact`);
-      assert.match(message.payload.content, new RegExp(notCalculated), `${locale}/${label}`);
-      assert.doesNotMatch(
-        message.payload.content,
-        /(?:Solutions|Unique solutions|Normalized solutions|해법): 0/u,
-        `${locale}/${label}: fake zero`,
-      );
-    }
   }
 });
 
@@ -3503,8 +2132,8 @@ test("tiling-only result delivery warns before Discord output", async () => {
   );
 
   await bot.runInteractionCommand(
-    slashInteraction("path", []),
-    ["pc", "--lines", "2", "--tiling-only"],
+    slashInteraction("pc", [{ type: 1, name: "tiling", options: [] }]),
+    ["pc", "tiling", "--lines", "2"],
   );
 
   assert.equal(messages.length, 1);
@@ -3539,12 +2168,12 @@ test("command failures and malformed structured output do not expose engine diag
   );
 
   await bot.runInteractionCommand(
-    slashInteraction("path", [], undefined, "diagnostic-one"),
-    ["sfinder", "path"],
+    pcPathInteraction([], undefined, "diagnostic-one"),
+    ["pc", "path"],
   );
   await bot.runInteractionCommand(
-    slashInteraction("path", [], undefined, "diagnostic-two"),
-    ["sfinder", "path"],
+    pcPathInteraction([], undefined, "diagnostic-two"),
+    ["pc", "path"],
   );
 
   assert.equal(messages.length, 2);
@@ -3609,12 +2238,12 @@ test("slash search queue is bounded and drains in FIFO order", async () => {
   );
 
   const field = fumenEncoder.encode([{ field: Field.create() }]);
-  const options = validSearchOptions(findSlashCommand("path"), field);
-  const first = bot.handleInteraction(slashInteraction("path", options, undefined, "one"));
+  const options = validSearchOptions(findSlashCommand("pc").subcommands["path"], field);
+  const first = bot.handleInteraction(pcPathInteraction(options, undefined, "one"));
   await new Promise((resolve) => setImmediate(resolve));
-  const second = bot.handleInteraction(slashInteraction("path", options, undefined, "two"));
+  const second = bot.handleInteraction(pcPathInteraction(options, undefined, "two"));
   await new Promise((resolve) => setImmediate(resolve));
-  await bot.handleInteraction(slashInteraction("path", options, undefined, "three"));
+  await bot.handleInteraction(pcPathInteraction(options, undefined, "three"));
 
   assert.equal(executions.length, 1);
   assert.equal(Object.hasOwn(executions[0], "jobId"), false);
@@ -3660,10 +2289,10 @@ test("queued slash work expires before the Discord interaction deadline", async 
   );
 
   const field = fumenEncoder.encode([{ field: Field.create() }]);
-  const options = validSearchOptions(findSlashCommand("path"), field);
-  const first = bot.handleInteraction(slashInteraction("path", options, undefined, "first"));
+  const options = validSearchOptions(findSlashCommand("pc").subcommands["path"], field);
+  const first = bot.handleInteraction(pcPathInteraction(options, undefined, "first"));
   await new Promise((resolve) => setImmediate(resolve));
-  await bot.handleInteraction(slashInteraction("path", options, undefined, "queued"));
+  await bot.handleInteraction(pcPathInteraction(options, undefined, "queued"));
 
   assert.equal(executionCount, 1);
   assert.match(
@@ -3706,7 +2335,7 @@ test("long-running setup interaction publishes one localized progress update bef
 
   const execution = bot.runInteractionCommand(
     slashInteraction("pc-setup", [], undefined, "setup-progress"),
-    ["setup-finder", "--remaining", "IOTSZJL"],
+    ["setup", "joint", "--remaining", "IOTSZJL"],
     null,
     "ko",
   );
@@ -3748,7 +2377,7 @@ test("setup progress timer stays silent for fast searches", async () => {
 
   await bot.runInteractionCommand(
     slashInteraction("best-setup", [], undefined, "setup-fast"),
-    ["setup-finder", "--remaining", "IOTSZJL"],
+    ["setup", "joint", "--remaining", "IOTSZJL"],
   );
   assert.deepEqual(edits, ["```text\nfast setup\n```"]);
 });
@@ -3789,8 +2418,8 @@ test("long-running setup text search replaces its English progress reply", async
   );
 
   const execution = bot.runOracleMessageCommand(
-    oracleMessage("setup-source", "$pc-setup IOTSZJL"),
-    ["setup-finder", "--remaining", "IOTSZJL"],
+    oracleMessage("setup-source", "$setup joint IOTSZJL"),
+    ["setup", "joint", "--remaining", "IOTSZJL"],
     null,
     "en",
   );
@@ -3833,20 +2462,14 @@ test("gateway applies a five-minute reverse deadline and a fourteen-minute Disco
   for (const [ordinal, arguments_] of [
     [0, ["pc", "--lines", "4"]],
     [1, ["damage", "--queue", "I"]],
-    [2, ["setup-finder", "--remaining", "IOTSZJL"]],
-    [3, ["finesse", "search"]],
-    [4, ["finesse", "score"]],
+    [2, ["setup", "joint", "--remaining", "IOTSZJL"]],
+    [3, ["build-probability", "--finesse", "inputs"]],
+    [4, ["spin-structure", "search"]],
   ]) {
     await bot.runInteractionCommand(
       slashInteraction(
-        ordinal === 0
-          ? "path"
-          : ordinal === 1
-            ? "damage"
-            : ordinal === 2
-              ? "pc-setup"
-              : "finesse",
-        [],
+        ["pc", "forward", "setup", "build", "spin-structure"][ordinal],
+        [{ type: 1, name: ["solutions", "damage", "joint", "probability", "search"][ordinal], options: [] }],
         undefined,
         discordSnowflakeAt(createdAt + ordinal),
       ),
@@ -3865,6 +2488,10 @@ test("gateway applies a five-minute reverse deadline and a fourteen-minute Disco
     ],
   );
 });
+
+function pcPathInteraction(options, ...rest) {
+  return slashInteraction("pc", [{ type: 1, name: "path", options }], ...rest);
+}
 
 function slashInteraction(name, options, resolved = undefined, id = "interaction-id") {
   return {
@@ -3909,29 +2536,6 @@ function findSearchRouteByPublicKind(publicResultKind) {
   );
   assert.ok(route, `missing public search route '${publicResultKind}'`);
   return route;
-}
-
-function executableSearchArguments(route, options = {}) {
-  const prefix = route.command.argvPrefix;
-  if (prefix[0] !== "pc" || ![
-    "allspin-sol",
-    "allspin-pres-chance",
-  ].includes(prefix[1])) return prefix;
-  const scenario = options.scenario === true;
-  const profile = options.profile ?? "all-spin-plus";
-  const source = prefix[1] === "allspin-sol"
-    ? ["--queue", "IIOOO"]
-    : ["--patterns", "[IO]!OOO"];
-  return [
-    ...prefix,
-    "--lines", "2",
-    ...(scenario
-      ? ["--board-mask", "0xf", "--height", "2", "--pieces", "4"]
-      : []),
-    ...source,
-    "--spin-profile", profile,
-    "--rule", "srs-plus",
-  ];
 }
 
 function validPcPathStructured() {
@@ -4081,50 +2685,6 @@ function validPcScoreMinimalsStructured() {
   };
 }
 
-function validPcSaveGroup(candidateId = "1") {
-  return {
-    identity: "hold:-|bag:I",
-    successful_pattern_count: 1,
-    unconditional_probability: 1 / 7,
-    conditional_probability_given_pc: 1,
-    canonical_candidate_id: candidateId,
-    witnesses: [{ candidate_id: candidateId }],
-  };
-}
-
-function validPcSaveGroupsStructured() {
-  return {
-    kind: "pc-save-groups.v2",
-    summary: {
-      save_contract: "pc-save-groups.v2",
-      save_pc_probability: 1 / 7,
-      save_groups: [validPcSaveGroup()],
-    },
-  };
-}
-
-function validPcBestSaveStructured() {
-  const group = validPcSaveGroup();
-  const winner = {
-    weighted_total: 6,
-    balanced_jl_count: 0,
-    exact_group_probability: group.unconditional_probability,
-    group,
-  };
-  return {
-    kind: "pc-best-save.v2",
-    summary: {
-      best_save_contract: "pc-best-save.v2",
-      best_save_schema: "clearra-save-v1",
-      best_save_probability_basis: "whole-universe-unconditional",
-      best_save_pc_probability: 1 / 7,
-      best_save_canonical_selection: "smallest-canonical-candidate-id",
-      best_save_canonical_winner: structuredClone(winner),
-      best_save_winners: [winner],
-    },
-  };
-}
-
 function validTypedDocumentUtilityResult(engineKind, publicKind = "fumen") {
   if (engineKind === "parity-report.v1") {
     return {
@@ -4239,46 +2799,6 @@ function validTypedDocumentUtilityResult(engineKind, publicKind = "fumen") {
     };
   }
   return null;
-}
-
-function validAllspinSummary(contractId, overrides = {}) {
-  const witness = contractId === "pc-b2b-preserving-witness.v1";
-  const summary = {
-    pc_allspin_result_contract: contractId,
-    pc_allspin_mode: witness
-      ? "exact-queue-witness"
-      : "pattern-preservation-chance",
-    pc_allspin_spin_profile: "all-spin-plus",
-    pc_allspin_problem_preset: "opening-pc",
-    pc_allspin_initial_field_supplied: false,
-    pc_allspin_target_field_supplied: false,
-    pc_allspin_clear_contract: "inverse-lock-clear-to-empty",
-    pc_allspin_semantics: "clearra-explicit-spin-profile",
-    pc_allspin_compatibility: "sfinderbot-command-intent-only",
-    pc_allspin_complete: true,
-    pc_allspin_incomplete_reason: "none",
-    pc_allspin_denominator_semantics: "original-materialized-queue",
-    pc_allspin_evaluation_basis: "candidate-pattern-existence",
-    pc_allspin_path_multiplicity_counted: false,
-    pc_allspin_preserving_queue_count: 0,
-    pc_allspin_original_queue_count: 1,
-    pc_allspin_preservation_probability: 0,
-    pc_allspin_count_complete: true,
-    pc_allspin_probability_complete: true,
-    ...(witness
-      ? {
-          pc_allspin_preserves_b2b: false,
-          pc_allspin_witness_required: false,
-          pc_allspin_witness_available: false,
-          pc_allspin_witness_deterministic: false,
-          pc_allspin_witness_kind: "none",
-          pc_allspin_witness_candidate_key: "not-materialized",
-          pc_allspin_witness_pattern_index: "not-materialized",
-        }
-      : {}),
-    ...overrides,
-  };
-  return summary;
 }
 
 function searchRouteInteraction(route, options, resolved = undefined) {

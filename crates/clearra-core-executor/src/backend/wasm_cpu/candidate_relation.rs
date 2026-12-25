@@ -2,10 +2,14 @@ use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState}
 use clearra_postprocess::{BackToBackEdgePolicy, BeforeSpinEvidenceDecision};
 use clearra_replay::{ScoringExecutionEdge, ScoringLockEvidence};
 
+#[cfg(any(test, feature = "local-search-ab"))]
 use super::{
-    buildup::{BuildEdge, BuildOrderGraph, CompactRelationAdapter},
-    candidate_row_projection::place_and_clear,
+    buildup::CompactRelationAdapter,
     catalog::{GeometryCatalog, InstantiatedRealizationIter},
+};
+use super::{
+    buildup::{BuildEdge, BuildOrderGraph},
+    candidate_row_projection::place_and_clear,
     extended_board::{merge_deleted_rows, ExtendedBoard},
     extended_buildup::ExtendedRelationAdapter,
     extended_inverse_catalog::{ExtendedInstantiationIter, ExtendedInverseCatalog},
@@ -59,6 +63,7 @@ pub(super) enum RelationTraversalOutcome {
 
 #[derive(Clone, Copy)]
 pub(super) enum CandidateRelationCatalog<'a> {
+    #[cfg(any(test, feature = "local-search-ab"))]
     Compact(&'a GeometryCatalog),
     Extended(&'a ExtendedInverseCatalog),
 }
@@ -66,6 +71,7 @@ pub(super) enum CandidateRelationCatalog<'a> {
 impl<'a> CandidateRelationCatalog<'a> {
     fn width(self) -> u8 {
         match self {
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::Compact(catalog) => catalog.width(),
             Self::Extended(catalog) => catalog.width(),
         }
@@ -73,6 +79,7 @@ impl<'a> CandidateRelationCatalog<'a> {
 
     fn height(self) -> u8 {
         match self {
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::Compact(catalog) => catalog.height(),
             Self::Extended(catalog) => catalog.height(),
         }
@@ -80,6 +87,7 @@ impl<'a> CandidateRelationCatalog<'a> {
 
     fn piece(self, row: u32) -> PieceKind {
         match self {
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::Compact(catalog) => catalog.skeleton(row).piece,
             Self::Extended(catalog) => catalog.skeleton(row).piece,
         }
@@ -87,6 +95,7 @@ impl<'a> CandidateRelationCatalog<'a> {
 
     fn instantiations(self, row: u32, deleted: u32) -> RelationInstantiationIter<'a> {
         match self {
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::Compact(catalog) => {
                 RelationInstantiationIter::Compact(catalog.instantiations(row, deleted as u16))
             }
@@ -98,6 +107,7 @@ impl<'a> CandidateRelationCatalog<'a> {
 }
 
 enum RelationInstantiationIter<'a> {
+    #[cfg(any(test, feature = "local-search-ab"))]
     Compact(InstantiatedRealizationIter<'a>),
     Extended(ExtendedInstantiationIter<'a>),
 }
@@ -107,6 +117,7 @@ impl Iterator for RelationInstantiationIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            #[cfg(any(test, feature = "local-search-ab"))]
             Self::Compact(realizations) => realizations.next().map(|pose| RelationInstantiation {
                 lock_mask: ExtendedBoard::from_words([pose.lock_mask, 0, 0, 0]),
                 rotation: pose.rotation,
@@ -127,6 +138,7 @@ impl Iterator for RelationInstantiationIter<'_> {
 /// and storage carriers, not a different subset traversal. Static enum dispatch
 /// also avoids an indirect call for every concrete lock pose.
 pub(super) enum CandidateRelationOwner<'owner, 'data> {
+    #[cfg(any(test, feature = "local-search-ab"))]
     Compact(&'owner mut CompactRelationAdapter<'data>),
     Extended(&'owner mut ExtendedRelationAdapter<'data>),
 }
@@ -136,6 +148,7 @@ macro_rules! forward_owner_methods {
         impl CandidateRelationOwner<'_, '_> {
             $(fn $name(&mut self, $($arg: $ty),*) -> $result {
                 match self {
+                    #[cfg(any(test, feature = "local-search-ab"))]
                     Self::Compact(owner) => owner.$name($($arg),*),
                     Self::Extended(owner) => owner.$name($($arg),*),
                 }
@@ -406,7 +419,7 @@ fn placement_is_grounded(
     false
 }
 
-fn t_corner_evidence(
+pub(super) fn t_corner_evidence(
     width: u8,
     height: u8,
     board: ExtendedBoard,
@@ -423,13 +436,7 @@ fn t_corner_evidence(
         _ => return (0, 0),
     };
     let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
-    let front = match rotation.quarter_turns() {
-        0 => [(-1, 1), (1, 1)],
-        1 => [(1, -1), (1, 1)],
-        2 => [(-1, -1), (1, -1)],
-        3 => [(-1, -1), (-1, 1)],
-        _ => return (0, 0),
-    };
+    let front = [0b1100_u8, 0b1010, 0b0011, 0b0101][usize::from(rotation.quarter_turns())];
     let blocked = |(dx, dy): (i32, i32)| {
         let cell_x = center_x + dx;
         let cell_y = center_y + dy;
@@ -438,11 +445,9 @@ fn t_corner_evidence(
         }
         cell_y < i32::from(height) && board.contains((cell_y * i32::from(width) + cell_x) as u16)
     };
-    (
-        corners
-            .into_iter()
-            .filter(|corner| blocked(*corner))
-            .count() as u8,
-        front.into_iter().filter(|corner| blocked(*corner)).count() as u8,
-    )
+    let mut mask = 0_u8;
+    for (i, corner) in corners.into_iter().enumerate() {
+        mask |= u8::from(blocked(corner)) << i;
+    }
+    (mask.count_ones() as u8, (mask & front).count_ones() as u8)
 }

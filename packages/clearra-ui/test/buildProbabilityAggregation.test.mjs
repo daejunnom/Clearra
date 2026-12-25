@@ -249,11 +249,13 @@ test('Build result modes lower to CLI-owned products without changing engine agg
     ...base,
     resultMode: 'field-average-score',
     scoreProfile: 'guideline',
+    spinProfile: 'all-spin-plus',
     initialB2B: 7
   });
   assert.equal(score[score.indexOf('--result-mode') + 1], 'field-average-score');
   assert.equal(score[score.indexOf('--score-profile') + 1], 'guideline');
   assert.equal(score[score.indexOf('--initial-b2b') + 1], '7');
+  assert.equal(score[score.indexOf('--spin-profile') + 1], 'all-spin-plus');
 
   const minimum = production.buildProbabilityCommandArguments({
     ...base,
@@ -379,10 +381,9 @@ test('Build compatibility matrix validates only active result inputs', () => {
     'highest-score-minimum-set',
     'failed-queues'
   ]) assert.match(controls, new RegExp(`value="${mode}"`, 'u'));
-  assert.match(
-    controls,
-    /request\.resultMode === 'all-solutions' \? request\.aggregation : 'buildability'/u
-  );
+  assert.match(controls, /active = normalizeBuildProbabilityRequest\(request\)/u);
+  assert.match(controls, /value=\{active\.aggregation\}/u);
+  assert.match(controls, /spinAvailable = scoring \|\| active\.aggregation === 'spin' \|\| active\.preserveB2B/u);
   const pager = readFileSync(
     new URL('../src/lib/workspace/ProductResultPager.svelte', import.meta.url),
     'utf8'
@@ -543,6 +544,6 @@ test('Build rejects malformed or cross-contract coverage summaries as one unit',
   assert.match(resultSource, /authorizedCoverage\.failedPatternCount/u);
   assert.match(resultSource, /coverageAggregation\.state === 'rejected'/u);
   assert.match(resultSource,
-    /buildSolutionComments\(\s*solutionKeys, solutionProbabilityByKey, finesseView, label, language\s*\)/u,
+    /buildSolutionComments\(\s*solutionKeys, language, solutionProbabilityByKey, solutionAverageScoreByKey, finesseView\s*\)/u,
     'solution comments must react to the result family and active language');
 });

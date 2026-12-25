@@ -329,3 +329,130 @@ fn finite_p7_visible_three_keeps_twenty_four_original_suffixes() {
     assert_eq!(terminal.coverage_bits, expected);
     assert_eq!(terminal.path_count, 24);
 }
+
+#[test]
+fn compact_supply_slots_preserve_labeled_choices_across_word_and_hold_boundaries() {
+    // Direct finite-source enumeration has neither compressed cursors nor bit masks.
+    fn visits(
+        sequence: &[PieceKind],
+        cursor: usize,
+        hold: Option<PieceKind>,
+        target: &[PieceKind],
+        enabled: bool,
+        terminal: bool,
+    ) -> u128 {
+        let Some((&wanted, tail)) = target.split_first() else {
+            return 1;
+        };
+        let Some(&current) = sequence.get(cursor) else {
+            return u128::from(
+                enabled
+                    && terminal
+                    && tail.is_empty()
+                    && cursor > 0
+                    && cursor == sequence.len()
+                    && hold == Some(wanted),
+            );
+        };
+        let mut count = 0;
+        if current == wanted {
+            count += visits(sequence, cursor + 1, hold, tail, enabled, terminal);
+        }
+        if enabled {
+            if hold == Some(wanted) {
+                count += visits(sequence, cursor + 1, Some(current), tail, enabled, terminal);
+            } else if hold.is_none() && sequence.get(cursor + 1) == Some(&wanted) {
+                count += visits(sequence, cursor + 2, Some(current), tail, enabled, terminal);
+            }
+        }
+        count
+    }
+    let words = |length: usize| {
+        (0..3_usize.pow(length as u32)).map(move |mut code| {
+            (0..length)
+                .map(|_| {
+                    let piece = [I, O, T][code % 3];
+                    code /= 3;
+                    piece
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let queues: Vec<_> = (0..=4).flat_map(words).collect();
+    let source = universe(queues.clone());
+    let index = PatternPiecePositionIndex::compile(&source).unwrap();
+    let mut evaluator = CoverageProductEvaluator::default();
+    for target in words(3) {
+        let graph = chain(&target);
+        for initial in [None, Some(I), Some(O), Some(T)] {
+            for (enabled, terminal) in [(false, false), (true, false), (true, true)] {
+                for cursor in [0, 1] {
+                    let counts: Vec<_> = queues
+                        .iter()
+                        .map(|queue| visits(queue, cursor, initial, &target, enabled, terminal))
+                        .collect();
+                    let expected = PatternBitSet::from_pattern_indices(
+                        queues.len(),
+                        counts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &n)| (n != 0).then_some(i as u32))
+                            .collect(),
+                    )
+                    .unwrap();
+                    for count_paths in [true, false] {
+                        let actual = evaluator
+                            .evaluate(
+                                &graph,
+                                &index,
+                                hold(cursor as u16, initial),
+                                enabled,
+                                terminal,
+                                false,
+                                count_paths,
+                                false,
+                                &ExecutionControl::default(),
+                            )
+                            .unwrap();
+                        assert_eq!(actual.coverage_bits, expected);
+                        assert!(actual.count_complete);
+                        assert_eq!(
+                            actual.path_count,
+                            if count_paths { counts.iter().sum() } else { 0 }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn setup_catalog_respects_each_original_end_and_inferred_seventh_draw() {
+    use crate::backend::wasm_cpu::setup_finder::{SetupHoldAction, SetupSupplyTransitionCatalog};
+    for project in [false, true] {
+        let source = universe(vec![vec![I, O, T, S, Z, J], vec![I, O]]);
+        let index = PatternPiecePositionIndex::compile(&source).unwrap();
+        // Start with L in Hold. The last standard-bag piece is also L.
+        let catalog =
+            SetupSupplyTransitionCatalog::compile(&index, 0, true, true, project, 0, [3, 0], 1, 7)
+                .unwrap();
+        for (depth, expected) in [(2, 2), (6, if project { 0 } else { 1 })] {
+            let release = |terminal| {
+                catalog
+                    .get(depth, 7, 0, 7, terminal, 0)
+                    .iter()
+                    .filter(|t| t.hold_action == SetupHoldAction::UseHeldTerminal)
+                    .fold(0, |all, t| all | t.mask)
+            };
+            assert_eq!(release(true), expected);
+            assert_eq!(release(false), 0);
+        }
+        if project {
+            assert!(catalog
+                .get(6, 7, 0, 7, true, 0)
+                .iter()
+                .any(|t| t.hold_action == SetupHoldAction::SwapHeld && t.mask & 1 != 0));
+        }
+    }
+}

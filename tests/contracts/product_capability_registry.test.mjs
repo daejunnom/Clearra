@@ -10,7 +10,6 @@ import {
   discordLegacyRouteProjection,
   discordRuntimeProjection,
   findProductCapability,
-  lowerCapabilityRouteRequest,
   productCapabilityRegistry as discordProductCapabilityRegistry,
 } from '../../apps/clearra-discord-bot/src/discord/capability-registry.mjs';
 import {
@@ -18,6 +17,17 @@ import {
   findTextCommand,
   messageCommandCatalog,
 } from '../../apps/clearra-discord-bot/src/discord/slash-command-catalog.mjs';
+
+// Versioned fixtures remain immutable evidence of the larger pre-GUI surface.
+const retiredDiscord = new Set([
+  'pc.chance', 'pc.saves', 'pc.best-save', 'pc.allspin-sol', 'pc.allspin-pres-chance',
+  'recovery.boundary', 'build.finesse-score', 'diagnostic.verify',
+]);
+const archivedEvidence = new Map([
+  ['apps/clearra-discord-bot/src/discord/boundary-recovery-input.mjs', 'docs/history/discord/src/discord/boundary-recovery-input.mjs'],
+  ['apps/clearra-discord-bot/src/discord/pc-save-result.mjs', 'docs/history/discord/src/discord/pc-save-result.mjs'],
+  ['apps/clearra-discord-bot/test/pc-save-result.test.mjs', 'docs/history/discord/test/pc-save-result.test.mjs.txt'],
+]);
 
 const registryUrl = new URL(
   '../fixtures/contracts/product_capability_registry.v1.json',
@@ -336,7 +346,8 @@ test('implementation evidence paths resolve to tracked regular files on the curr
   ];
 
   for (const owner of evidenceOwners) {
-    for (const evidence of owner.evidence) {
+    for (const original of owner.evidence) {
+      const evidence = archivedEvidence.get(original) ?? original;
       assert.match(
         evidence,
         /^(?![A-Za-z]:)(?!\/)(?!.*\\)(?!.*[\u0000-\u001f\u007f])(?!.*(?:^|\/)\.{1,2}(?:\/|$))[^/]+(?:\/[^/]+)*$/u,
@@ -418,7 +429,7 @@ test('capabilities keep algorithm authority, timeout policy, effects, and public
   assert.ok(!publicPaths.some((path) => path === 'verify' || path.startsWith('verify ')));
 });
 
-test('every current Discord capability and legacy route is a fail-closed fieldwise runtime projection', () => {
+test('Discord projects only current GUI capabilities and excludes all retired routes', () => {
   const contract = registry();
   const candidate = recoveryCandidate();
   const projection = contract.runtime_projection;
@@ -453,7 +464,8 @@ test('every current Discord capability and legacy route is a fail-closed fieldwi
     .sort(byStableId);
   assert.deepEqual(
     activeAndHidden,
-    [...projection.current_capabilities, candidate.runtime_capability].sort(byStableId),
+    [...projection.current_capabilities, candidate.runtime_capability]
+      .filter(({ id }) => !retiredDiscord.has(id)).sort(byStableId),
     'active/hidden runtime projection drifted fieldwise',
   );
 
@@ -468,31 +480,13 @@ test('every current Discord capability and legacy route is a fail-closed fieldwi
   })).sort(byStableId);
   assert.deepEqual(planned, plannedAuthority, 'planned runtime projection drifted fieldwise');
 
-  const routeRows = discordLegacyRouteProjection();
-  assert.deepEqual(
-    routeRows.slice().sort(byStableId),
-    projection.legacy_routes.slice().sort(byStableId),
-    'live legacy ingress escaped product authority',
-  );
-
-  const genericCompatibilityRows = discordGenericCompatibilityRouteProjection();
-  assert.deepEqual(
-    genericCompatibilityRows.slice().sort(byStableId),
-    projection.generic_compatibility_routes.slice().sort(byStableId),
-    'generic compatibility routes drifted from their independent product authority',
-  );
-  assert.deepEqual(
-    genericCompatibilityRows.map(({ id }) => id).sort(),
-    ['discord.compat.chance', 'discord.compat.percent', 'discord.compat.score'],
-  );
-  const typedChance = runtime.find(({ id }) => id === 'pc.chance');
+  assert.deepEqual(discordLegacyRouteProjection(), []);
+  assert.deepEqual(discordGenericCompatibilityRouteProjection(), []);
+  for (const id of retiredDiscord) assert.equal(findProductCapability(id), null, id);
   const typedScore = runtime.find(({ id }) => id === 'pc.score');
   const typedTiling = runtime.find(({ id }) => id === 'pc.tiling');
-  assert.ok(typedChance);
   assert.ok(typedScore);
   assert.ok(typedTiling);
-  assert.deepEqual(typedChance.resultAllowlist, ['pc-probability.v2']);
-  assert.deepEqual(typedChance.engine.argvPrefix, ['pc', 'chance']);
   assert.equal(typedScore.problemContractId, 'pc-clear-to-empty.v2');
   assert.equal(typedScore.resultContractId, 'pc-score-summary.v2');
   assert.deepEqual(typedScore.resultAllowlist, ['pc-score-summary.v2']);
@@ -503,23 +497,6 @@ test('every current Discord capability and legacy route is a fail-closed fieldwi
   assert.equal(typedTiling.resultContractId, 'pc-tiling-family.v1');
   assert.deepEqual(typedTiling.resultAllowlist, ['pc-tiling-family.v1']);
   assert.deepEqual(typedTiling.engine.argvPrefix, ['pc', 'tiling']);
-  const genericTypedTarget = new Map([
-    ['discord.compat.chance', typedChance],
-    ['discord.compat.percent', typedChance],
-    ['discord.compat.score', typedScore],
-  ]);
-  for (const generic of genericCompatibilityRows) {
-    const typedTarget = genericTypedTarget.get(generic.id);
-    assert.ok(typedTarget, `generic route lacks a typed migration target: ${generic.id}`);
-    assert.equal(generic.classification, 'generic-compatibility');
-    assert.equal(generic.problemContractId, 'pc-clear-to-empty');
-    assert.equal(generic.resultContractId, 'pc-scenario');
-    assert.deepEqual(generic.resultAllowlist, ['pc-scenario']);
-    assert.notEqual(generic.problemContractId, typedTarget.problemContractId);
-    assert.notEqual(generic.resultContractId, typedTarget.resultContractId);
-    assert.notDeepEqual(generic.resultAllowlist, typedTarget.resultAllowlist);
-  }
-
   assert.deepEqual(
     projection.non_capability_routes.map(({ surface, path, name }) => ({ surface, path, name })),
     [
@@ -539,61 +516,19 @@ test('every current Discord capability and legacy route is a fail-closed fieldwi
   assert.equal(currentRuntime.result_contract_id, productTarget.result_contract_id);
 });
 
-test('legacy route inventory retains lowering identity and immutable fixed presets', () => {
-  const contract = registry();
-  const authority = new Map(contract.runtime_projection.legacy_routes.map((route) => [route.id, route]));
+test('former slash and text aliases cannot be looked up or executed', () => {
   for (const capability of discordProductCapabilityRegistry) {
-    for (const route of capability.aliases) {
-      const id = [capability.id, route.slash ? 'slash' : 'text', route.root, route.subcommand]
-        .filter(Boolean)
-        .join('/');
-      const declared = authority.get(id);
-      assert.ok(declared, `missing alias authority: ${id}`);
-      const projection = lowerCapabilityRouteRequest(capability, route);
-      assert.deepEqual(
-        {
-          input: projection.route.input,
-          input_schema_id: projection.route.inputSchemaId,
-          modal_schema_id: projection.route.modalSchemaId,
-          argv_prefix: projection.route.argvPrefix,
-          public_result_kind: projection.route.publicResultKind,
-        },
-        {
-          input: declared.input,
-          input_schema_id: declared.input_schema_id,
-          modal_schema_id: declared.modal_schema_id,
-          argv_prefix: declared.argv_prefix,
-          public_result_kind: declared.public_result_kind,
-        },
-        id,
-      );
-      assert.deepEqual(projection.parameters, route.preset ?? {}, id);
-    }
+    assert.deepEqual(capability.aliases, [], capability.id);
   }
-
-  const score = findProductCapability('pc.score');
-  assert.deepEqual(score.aliases, [], 'generic score must not claim typed alias equivalence');
-  const genericScore = discordGenericCompatibilityRouteProjection()
-    .find(({ id }) => id === 'discord.compat.score');
-  assert.ok(genericScore);
-  assert.deepEqual(genericScore.argvPrefix, ['sfinder', 'score']);
-  assert.equal(genericScore.problemContractId, 'pc-clear-to-empty');
-  assert.equal(genericScore.resultContractId, 'pc-scenario');
-  assert.notDeepEqual(
-    {
-      input: score.canonical.input,
-      problemContractId: score.problemContractId,
-      resultContractId: score.resultContractId,
-      argvPrefix: score.canonical.argvPrefix,
-    },
-    {
-      input: genericScore.input,
-      problemContractId: genericScore.problemContractId,
-      resultContractId: genericScore.resultContractId,
-      argvPrefix: genericScore.argvPrefix,
-    },
-    'generic Jstris score must never be raw-equivalent to typed pc score',
-  );
+  const { legacy_routes, generic_compatibility_routes } = registry().runtime_projection;
+  for (const { name, path = [name], surface } of legacy_routes) {
+    const root = (surface === 'discord-slash' ? findSlashCommand : findTextCommand)(path[0]);
+    assert.ok(!(path.length > 1 ? root?.subcommands?.[path[1]] : root), path.join(' '));
+  }
+  for (const { argvPrefix: [, name] } of generic_compatibility_routes) {
+    assert.equal(findSlashCommand(name), null);
+    assert.equal(findTextCommand(name), null);
+  }
 });
 
 test('legacy parser fixture exhaustively binds slash and text routes to frozen argv', () => {
@@ -761,7 +696,7 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     'utility.to-gray',
   ]);
   for (const id of runtimeBoundImplementedIds) {
-    assert.ok(findProductCapability(id), `implemented Discord capability missing at runtime: ${id}`);
+    assert.equal(Boolean(findProductCapability(id)), !retiredDiscord.has(id), id);
   }
 
   for (const id of [
@@ -776,6 +711,7 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     'pc.saves',
     'pc.tiling',
   ]) {
+    if (retiredDiscord.has(id)) continue;
     const product = productById.get(id);
     const runtime = findProductCapability(id);
     assert.deepEqual(
@@ -819,35 +755,7 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     ) {
       assert.deepEqual(runtime.effectClasses, product.effect_classes);
       assert.deepEqual(runtime.engineKinds, [product.result_contract_id]);
-      if (id === 'pc.score-minimals') {
-        assert.deepEqual(
-          runtime.aliases.map((alias) => ({
-            slash: alias.slash,
-            text: alias.text,
-            argvPrefix: alias.argvPrefix,
-            publicResultKind: alias.publicResultKind,
-            resultAuthorityId: alias.resultAuthorityId,
-          })),
-          [
-            {
-              slash: true,
-              text: false,
-              argvPrefix: ['pc', 'score-minimals'],
-              publicResultKind: 'score-minimals',
-              resultAuthorityId: 'score-minimals',
-            },
-            {
-              slash: false,
-              text: true,
-              argvPrefix: ['pc', 'score-minimals'],
-              publicResultKind: 'score-minimals',
-              resultAuthorityId: 'score-minimals',
-            },
-          ],
-        );
-      } else {
-        assert.deepEqual(runtime.aliases, []);
-      }
+      assert.deepEqual(runtime.aliases, []);
       assert.equal(runtime.canonical.slash, true);
       assert.equal(runtime.canonical.text, true);
       assert.equal(
@@ -880,67 +788,6 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     }
   }
 
-  {
-    const id = 'build.finesse-score';
-    const product = productById.get(id);
-    const runtime = findProductCapability(id);
-    assert.deepEqual(
-      {
-        id: runtime.id,
-        problemContractId: runtime.problemContractId,
-        algorithmFamily: runtime.algorithmFamily,
-        timeoutClass: runtime.timeoutClass,
-        inputSchemaId: runtime.inputSchemaId,
-        modalSchemaId: runtime.modalSchemaId,
-        resultContractId: runtime.resultContractId,
-        canonicalPath: [runtime.canonical.root, runtime.canonical.subcommand]
-          .filter(Boolean)
-          .join(' '),
-        engineArgvPrefix: runtime.engine.argvPrefix,
-      },
-      {
-        id: product.id,
-        problemContractId: product.problem_contract_id,
-        algorithmFamily: product.algorithm_family,
-        timeoutClass: product.timeout_class,
-        inputSchemaId: product.input_schema_id,
-        modalSchemaId: product.modal_schema_id,
-        resultContractId: product.result_contract_id,
-        canonicalPath: product.command_path.join(' '),
-        engineArgvPrefix: ['finesse', 'score'],
-      },
-      `runtime field drift: ${id}`,
-    );
-    assert.equal(runtime.status, 'active');
-  }
-
-  const verifyProduct = productById.get('diagnostic.verify');
-  const verifyRuntime = findProductCapability('diagnostic.verify');
-  assert.deepEqual(
-    {
-      id: verifyRuntime.id,
-      algorithmFamily: verifyRuntime.algorithmFamily,
-      timeoutClass: verifyRuntime.timeoutClass,
-      status: verifyRuntime.status,
-      helpPolicy: verifyRuntime.helpPolicy,
-      textCommand: verifyRuntime.canonical.root,
-      slash: verifyRuntime.canonical.slash,
-      text: verifyRuntime.canonical.text,
-    },
-    {
-      id: verifyProduct.id,
-      algorithmFamily: verifyProduct.algorithm_family,
-      timeoutClass: verifyProduct.timeout_class,
-      status: 'hidden',
-      helpPolicy: 'hidden',
-      textCommand: verifyProduct.text_command,
-      slash: false,
-      text: true,
-    },
-  );
-
-  // Advanced objective is an option on private text ingress, not a runtime
-  // command capability. Its deliberate absence is part of the projection.
   assert.equal(findProductCapability('advanced.objective'), null);
 });
 

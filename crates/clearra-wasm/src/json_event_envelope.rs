@@ -3660,21 +3660,45 @@ mod exact_json_tests {
         .expect("mapped score portfolio");
         let mut store = CoveragePortfolioPageStore::new(Arc::new(set)).expect("page store");
         let mut alternative_indices = vec!["1".to_owned()];
-        loop {
+        // One oracle can yield even with a full logical budget. Bound the
+        // number of slices and account for every step through the final seal.
+        let mut remaining_work = u64::MAX;
+        let mut sealed = false;
+        for _ in 0..4096 {
             let advance = store
-                .next_page(u64::MAX, &mut || false)
+                .next_page(remaining_work, &mut || false)
                 .expect("advance exact score tie page");
+            remaining_work = remaining_work
+                .checked_sub(advance.work_steps())
+                .expect("page enumeration exceeded its total work budget");
             if let Some(page) = advance.page() {
                 alternative_indices.push(page.alternative_index_decimal().to_owned());
             }
-            assert!(
-                advance.page().is_some() || advance.checkpoint().enumeration_complete(),
-                "an unbounded exact advance must load a page or seal enumeration"
-            );
             if advance.checkpoint().enumeration_complete() {
+                assert_eq!(
+                    advance.stop(),
+                    clearra_app::PortfolioEnumerationStop::Sealed
+                );
+                sealed = true;
                 break;
             }
+            if advance.page().is_none() {
+                assert_eq!(
+                    advance.stop(),
+                    clearra_app::PortfolioEnumerationStop::WorkBudgetExhausted
+                );
+                assert!(advance.work_steps() > 0 && remaining_work > 0);
+            } else {
+                assert_eq!(
+                    advance.stop(),
+                    clearra_app::PortfolioEnumerationStop::PageFull
+                );
+            }
         }
+        assert!(
+            sealed,
+            "the complete six-row fixture must seal in finite slices"
+        );
 
         assert_eq!(alternative_indices.len(), 8, "all 2^3 optimal ties");
         assert_eq!(

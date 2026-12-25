@@ -61,3 +61,29 @@ export function searchExecutionDesktopFields(
     allow_backend_fallback: normalized.allowBackendFallback
   };
 }
+
+/** Workspace prewarming is asynchronous. Each product receives the host's
+ * effective count, including on a restricted host with all threads selected. */
+export function workerCommandArguments(
+  { workers, useAllLogicalProcessors }: Pick<SearchExecutionRequest, 'workers' | 'useAllLogicalProcessors'>
+): string[] {
+  const tokens = ['--workers', String(workers)];
+  if (useAllLogicalProcessors) tokens.push('--use-all-cpu-threads');
+  return tokens;
+}
+
+export function cpuCommandArguments(
+  request: Pick<SearchExecutionRequest, 'workers' | 'useAllLogicalProcessors'>
+): string[] {
+  return ['--backend', 'cpu', '--no-backend-fallback', ...workerCommandArguments(request)];
+}
+
+export function acceleratorOptOuts(request: {
+  legalBoardEnabled: boolean;
+  conditionedReachabilityEnabled: boolean;
+}): string[] {
+  const tokens: string[] = [];
+  if (!request.legalBoardEnabled) tokens.push('--no-legal-board');
+  if (!request.conditionedReachabilityEnabled) tokens.push('--no-conditioned-reachability');
+  return tokens;
+}

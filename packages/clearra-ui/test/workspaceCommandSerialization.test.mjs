@@ -22,14 +22,6 @@ import {
   buildProbabilityRequestForDesktop,
   createDefaultBuildProbabilityRequest
 } from '../src/lib/workspace/buildProbabilityModel.ts';
-import {
-  boundaryRecoveryBagSlots,
-  boundaryRecoveryArguments,
-  boundaryRecoveryCommand,
-  boundaryRecoveryDesktopRequest,
-  createBoundaryRecoveryRequest,
-  validateBoundaryRecoveryRequest
-} from '../src/lib/workspace/boundaryRecoveryModel.ts';
 import { validateBoundaryRecoveryPayload } from '../src/lib/workspace/boundaryRecoveryPayloadValidation.ts';
 import {
   buildSetupFinderCommandArguments,
@@ -201,8 +193,11 @@ test('extended workspace guards result and option capabilities separately from t
   const visibleArgs = buildWorkspaceCommandArguments(visible);
   assert.equal(visibleArgs[visibleArgs.indexOf('--queue-knowledge') + 1], 'visible-7');
   assert.equal(visibleArgs[visibleArgs.indexOf('--workers') + 1], '11');
-  assert.ok(workspaceValidationCodes({ ...visible, scoreMode: 'failed-queue' }, 'web')
-    .includes('pc_extended_options_unavailable'), 'only ordinary all/unique has observation-policy authority');
+  const failed = { ...visible, scoreMode: 'failed-queue' };
+  assert.deepEqual(workspaceValidationCodes(failed, 'web'), []);
+  const failedArgs = buildWorkspaceCommandArguments(failed);
+  assert.equal(failedArgs[failedArgs.indexOf('--queue-knowledge') + 1], 'oracle');
+  assert.deepEqual(workspaceRequestForDesktop(failed, 'ko').arguments, failedArgs);
   for (const scoreMode of ['minimum-cover', 'score-minimals']) {
     assert.ok(workspaceValidationCodes({ ...visible, scoreMode }, 'web')
       .includes('visible-seven-minimum-cover-unsupported'), 'typed minimum policies remain oracle-only');
@@ -261,7 +256,7 @@ test('24L PC score products preserve the chosen CPU worker policy on both surfac
   }
 });
 
-test('extended GUI B2B requests retain the same full-height arguments in Web and Desktop', () => {
+test('extended GUI requests preserve B2B only for supported Web and Desktop products', () => {
   const rows = readFileSync(new URL('../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv', import.meta.url), 'utf8')
     .split(/\r?\n/u).filter(line => line && !line.startsWith('#'));
   for (const row of rows) {
@@ -272,85 +267,14 @@ test('extended GUI B2B requests retain the same full-height arguments in Web and
       assert.deepEqual(workspaceValidationCodes(request, 'web'), [], id);
       assert.deepEqual(workspaceValidationCodes(request, 'desktop'), [], id);
       const args = buildWorkspaceCommandArguments(request);
-      assert.equal(args.includes('--preserve-b2b'), true, id);
+      assert.ok(args.includes('--preserve-b2b'), id);
+      assert.ok(args.includes('--spin-profile'), id);
       assert.equal(args[args.indexOf('--spin-profile') + 1], 'all-spin', id);
       assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), BigInt(`0x${hex}`), id);
       assert.equal(args[args.indexOf('--lines') + 1], height, id);
       assert.deepEqual(workspaceRequestForDesktop(request, 'ko').arguments, args, id);
     }
   }
-});
-
-test('boundary recovery keeps one fixed queue and independent bag B2B choices across browser and Desktop', () => {
-  const request = {
-    ...createBoundaryRecoveryRequest(),
-    initialBoardMask: 0x3f0n,
-    targetBoardMask: 0xc030n,
-    height: 4,
-    queue: 'IO',
-    stageOneCount: 1,
-    placements: 2,
-    maxEarlyPlacements: 1,
-    borrowRolePosition: 2,
-    borrowPlacementMask: 0x300c000n,
-    holdEnabled: false,
-    preserveB2B: undefined, // explicit legacy per-bag request
-    preserveB2BBags: [1]
-  };
-  assert.deepEqual(validateBoundaryRecoveryRequest(request), []);
-  const arguments_ = boundaryRecoveryArguments(request);
-  assert.deepEqual(arguments_.slice(0, 3), ['clearra', 'recovery', 'boundary']);
-  assert.deepEqual(arguments_.slice(arguments_.indexOf('--queue'), arguments_.indexOf('--queue') + 2), ['--queue', 'IO']);
-  assert.deepEqual(arguments_.slice(arguments_.indexOf('--borrow-role-position'), arguments_.indexOf('--borrow-role-position') + 2), ['--borrow-role-position', '2']);
-  assert.equal(arguments_.includes('--preserve-b2b-stage-one'), false);
-  assert.equal(arguments_.includes('--preserve-b2b-stage-two'), false);
-  assert.deepEqual(arguments_.slice(arguments_.indexOf('--preserve-b2b-bag'), arguments_.indexOf('--preserve-b2b-bag') + 2),
-    ['--preserve-b2b-bag', '1']);
-  assert.deepEqual(boundaryRecoveryBagSlots(1, 2), [
-    { position: 1, stage: 1, stageBag: 1 }, { position: 2, stage: 2, stageBag: 1 }
-  ]);
-  assert.deepEqual(validateBoundaryRecoveryRequest({ ...request, preserveB2BBags: [3] }), ['b2b-bags']);
-  assert.deepEqual(boundaryRecoveryDesktopRequest(request, 'ko').arguments, arguments_);
-  assert.deepEqual(tokenizeBrowserCommandForContract(boundaryRecoveryCommand(request)), arguments_);
-});
-test('boundary recovery exact roles serialize every placement mask without a duplicate borrow mask', () => {
-  const request = {
-    ...createBoundaryRecoveryRequest(),
-    queue: 'IO', height: 4, placements: 2, stageOneCount: 1,
-    borrowRolePosition: 2, maxEarlyPlacements: 1, placementRoleMasks: [0xfn, 0x300c000n]
-  };
-  assert.deepEqual(validateBoundaryRecoveryRequest(request), []);
-  const args = boundaryRecoveryArguments(request);
-  assert.equal(args.includes('--borrow-placement-mask'), false);
-  assert.deepEqual(args.flatMap((value, index) => value === '--role-mask' ? [args[index + 1]] : []),
-    ['1:0x000000000000000f', '2:0x000000000300c000']);
-  assert.deepEqual(boundaryRecoveryDesktopRequest(request, 'ko').arguments, args);
-  assert.deepEqual(tokenizeBrowserCommandForContract(boundaryRecoveryCommand(request)), args);
-  assert.deepEqual(validateBoundaryRecoveryRequest({ ...request, placementRoleMasks: [0xfn] }), ['placement-roles']);
-});
-
-test('boundary recovery pattern mode preserves full-bag roles and finite budgets in both hosts', () => {
-  const request = {
-    ...createBoundaryRecoveryRequest(),
-    queue: 'IJLOSTZIJLOSTZ', queuePattern: 'IJLOSTZP7',
-    height: 8, stageOneCount: 7, placements: 14,
-    borrowRolePosition: 8, maxEarlyPlacements: 0,
-    placementRoleMasks: Array.from({ length: 14 }, () => 0xfn),
-    maxPatternEvaluations: 2, maxTotalStates: 1000
-  };
-  assert.deepEqual(validateBoundaryRecoveryRequest(request), []);
-  const args = boundaryRecoveryArguments(request);
-  assert.deepEqual(args.slice(args.indexOf('--queue-pattern'), args.indexOf('--queue-pattern') + 2),
-    ['--queue-pattern', 'IJLOSTZP7']);
-  assert.deepEqual(args.slice(args.indexOf('--max-total-states'), args.indexOf('--max-total-states') + 2),
-    ['--max-total-states', '1000']);
-  assert.deepEqual(boundaryRecoveryDesktopRequest(request, 'ko').arguments, args);
-  assert.deepEqual(tokenizeBrowserCommandForContract(boundaryRecoveryCommand(request)), args);
-  assert.deepEqual(validateBoundaryRecoveryRequest({ ...request, placementRoleMasks: [] }), ['pattern-roles']);
-  const alternatives = { ...request, queuePattern: 'IJLOSTZIJLOSTZ;IJLOSTZIIIIIII' };
-  assert.match(boundaryRecoveryCommand(alternatives), /--queue-pattern "IJLOSTZIJLOSTZ;IJLOSTZIIIIIII"/u);
-  assert.deepEqual(tokenizeBrowserCommandForContract(boundaryRecoveryCommand(alternatives)),
-    boundaryRecoveryArguments(alternatives));
 });
 
 test('weighted recovery payload keeps unresolved supply distinct from proven no-path supply', () => {

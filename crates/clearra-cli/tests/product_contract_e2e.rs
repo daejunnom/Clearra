@@ -212,24 +212,17 @@ fn library_route_product_e2e_setup_family_probability_matches_golden() {
 
 #[test]
 fn library_route_max_score_materializes_profile_specific_nonzero_matrix() {
-    let result = run_json([
-        "pc",
-        "--lines",
-        "2",
-        "--queue",
-        "IIOOO",
-        "--fixed",
-        "--no-hold",
-        "--objective",
-        "all",
-        "--score",
-        "--score-profile",
-        "jstris-ultra",
-        "--backend",
-        "cpu",
-        "--workers",
-        "1",
-    ]);
+    // The matrix remains a library operation. The score CLI has one summary grammar.
+    let args = crate::args::PcArgs::new(2)
+        .with_queue("IIOOO", true)
+        .with_hold_enabled(false)
+        .with_objective("all")
+        .with_score_requested(true)
+        .with_score_profile(Some("jstris-ultra".into()))
+        .with_backend(Some("cpu".into()))
+        .with_workers(Some(1));
+    let output = crate::commands::PcCommand::run(args, crate::output::RenderFormat::Json);
+    let result = serde_json::from_str(output.stdout()).unwrap();
     assert_exact_pc(&result, "pc", 4);
     let summary = &result["summary"];
     assert_eq!(

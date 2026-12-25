@@ -10,7 +10,9 @@ autotests = false
 workspace = true
 
 [features]
-default = ["online-pc4-tablebase", "wasm-cpu-runtime"]
+default = ["online-pc4-tablebase", "wasm-cpu-runtime", "native-tools"]
+native-tools = ["clearra-cli-command/native-tools"]
+gui-only = ["wasm-cpu-runtime"]
 wasm-cpu-runtime = ["clearra-app/parallel"]
 local-search-ab = ["clearra-app/local-search-ab"]
 online-pc4-tablebase = ["clearra-app/online-pc4-tablebase"]

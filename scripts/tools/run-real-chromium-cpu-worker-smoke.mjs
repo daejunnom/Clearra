@@ -1,5 +1,6 @@
 // Functional Chromium execution of the product Worker, not a full Pages/UI
 // build, a signed asset qualification, or a performance measurement.
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
@@ -19,6 +20,7 @@ const HOST = '127.0.0.1';
 const PORT = 4194;
 const ORIGIN = 'http://127.0.0.1:4194';
 const ROOT_WORKER = '/workers/clearraWorker.ts';
+const MANAGER_WORKER = '/workers/clearraManagerWorker.ts';
 const VERIFIER_WORKER = '/workers/clearraVerifierWorker.ts';
 const PLAYWRIGHT_VERSION = '1.56.1';
 const CASE_TIMEOUT_MS = 40_000;
@@ -133,6 +135,7 @@ const scripts = await build({
   outdir: join(owner.transaction, 'chromium-cpu-worker-in-memory'),
   entryPoints: {
     clearraWorker: 'apps/clearra-web/src/workers/clearraWorker.ts',
+    clearraManagerWorker: 'apps/clearra-web/src/workers/clearraManagerWorker.ts',
     clearraVerifierWorker: 'apps/clearra-web/src/workers/clearraVerifierWorker.ts',
     capabilities: 'packages/clearra-ui/src/lib/wasm/hostCapabilitySnapshot.ts',
     workerClient: 'packages/clearra-ui/src/lib/wasm/wasmCommandClient.ts',
@@ -143,8 +146,9 @@ const scripts = await build({
   }
 });
 const compiled = new Map(scripts.outputFiles.map(file => [basename(file.path), file.contents]));
-assert.equal(compiled.size, 8);
+assert.equal(compiled.size, 9);
 for (const [url, entry] of [[ROOT_WORKER, 'clearraWorker.js'],
+  [MANAGER_WORKER, 'clearraManagerWorker.js'],
   [VERIFIER_WORKER, 'clearraVerifierWorker.js'], ['/capabilities.js', 'capabilities.js'],
   ['/worker-client.js', 'workerClient.js'], ['/wasm-runtime.js', 'wasmRuntime.js'],
   ['/product-pager.js', 'productPager.js'],
@@ -196,6 +200,11 @@ try {
   assert.equal(response?.status(), 200);
   const available = await page.evaluate(() => navigator.hardwareConcurrency);
   assert.ok(Number.isSafeInteger(available) && available >= 3, 'the Chromium smoke needs three real logical processors');
+  if (process.env.CLEARRA_GUI_OPTION_MATRIX === '1') {
+    const { checkPcControls } = await import('./pc-controls-browser-acceptance.mjs');
+    await checkPcControls(context);
+    await verifyWorkspaceOptions(page);
+  }
   await readbackLocalSr3(page);
   let forced24GeometryKey;
   for (const test of tests) {
@@ -208,7 +217,7 @@ try {
         timeoutMs: CASE_TIMEOUT_MS, label: test.label, pageKind: test.page ?? null,
         expectedKind: test.kind, empty: test.empty ?? false, targetLines: test.targetLines ?? null,
       });
-      assert.equal(execution.terminal.event, 'final_response', test.label);
+      assert.equal(execution.terminal.event, 'final_response', test.label + ' ' + JSON.stringify(execution.terminal.diagnostics ?? {}));
       assert.equal(execution.terminal.response.status, 'success', JSON.stringify(execution.terminal.response.diagnostics));
       assert.equal(execution.terminal.response.result?.kind, test.kind, test.label);
       assert.deepEqual(execution.terminal.response.runtime_identity, manifest.build.runtime_identity);
@@ -268,6 +277,57 @@ try {
       if (browserDrained) await scratch.release();
     }
   }
+}
+
+// Consume exactly the Web strings emitted alongside desktop argv. Keep one
+// run per distinct command. Every case gets a fresh real product Worker.
+async function verifyWorkspaceOptions(page) {
+  const projections = JSON.parse(execFileSync(process.execPath,
+    ['packages/clearra-ui/test/commandInventory.test.mjs', '--emit-options'],
+    { cwd: repository, encoding: 'utf8', maxBuffer: 8 << 20 }));
+  const commands = new Set(projections.map(([, text]) => text));
+  assert.ok(commands.size > 0);
+  const failures = [];
+  const kinds = new Map();
+  let index = 0;
+  let cancelledSearches = 0;
+  for (const command of commands) {
+    const label = 'gui-' + (++index);
+    const workers = Number(command.match(/ --(?:auto-)?workers (\d+)/u)?.[1] ?? 1);
+    try {
+      // Fully enumerate the fixed-QB examples for all three priorities. The
+      // unrestricted variants exercise the real search and cancellation path.
+      const cancelOnSearch = /^clearra setup (?:joint|build|pc) /u.test(command)
+        && !command.includes(' --mode qb ');
+      const { terminal, cancelledJob } = await page.evaluate(runWorker, {
+        rootWorker: ROOT_WORKER, command, workers, timeoutMs: CASE_TIMEOUT_MS, label, cancelOnSearch
+      });
+      if (cancelOnSearch && terminal.event === 'cancelled') {
+        assert.ok(Number.isSafeInteger(cancelledJob));
+        assert.equal(terminal.job_id, cancelledJob);
+        assert.equal(terminal.scope_released, true);
+        assert.equal(terminal.result_completeness, 'incomplete');
+        assert.equal(terminal.execution_availability?.reason, 'cancelled-by-caller');
+        cancelledSearches++;
+        continue;
+      }
+      const response = terminal.response;
+      if (terminal.event !== 'final_response' || response?.status !== 'success' || !response.result?.kind) {
+        throw new Error(JSON.stringify([terminal.event, response?.status, response?.diagnostics?.at(-1),
+          terminal.diagnostics, terminal.execution_availability]).slice(0, 640));
+      }
+      assert.deepEqual(response.runtime_identity, manifest.build.runtime_identity);
+      const kind = response.result.kind;
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    } catch (error) {
+      failures.push([label, command, error.message]);
+      console.error('chromium_gui_case=failed', label, command, error.message);
+    }
+    if (index % 40 === 0) console.log('chromium_gui_progress=' + index + '/' + commands.size);
+  }
+  console.log('chromium_gui_projections=' + projections.length + ' distinct=' + commands.size +
+    ' cancelled_after_search=' + cancelledSearches + ' failed=' + failures.length + ' kinds=' + JSON.stringify(Object.fromEntries(kinds)));
+  assert.equal(failures.length, 0, JSON.stringify(failures.slice(0, 3)));
 }
 
 async function readbackLocalSr3(page) {
@@ -543,7 +603,7 @@ function typedProjection(test, execution, forced24GeometryKey) {
 // Executed only in Chromium; do not shim the Worker implementation, the
 // executable-authority protocol, or the terminal result.
 async function runWorker({ rootWorker, command, workers, timeoutMs, label, pageKind,
-  expectedKind, empty, targetLines }) {
+  expectedKind, empty, targetLines, cancelOnSearch = false }) {
   const { createHostCapabilitySnapshot, resolveWorkerAuthority } = await import('/capabilities.js');
   const snapshot = createHostCapabilitySnapshot({
     snapshotId: 'exact-chromium-cpu-smoke', source: 'browser-main',
@@ -553,6 +613,7 @@ async function runWorker({ rootWorker, command, workers, timeoutMs, label, pageK
   const worker = new Worker(rootWorker, { type: 'module' });
   let verified = 0;
   let lastPhase = 'preparing';
+  let cancelledJob = null;
   let requestId = 0;
   const lifetime = new AbortController();
   const signal = lifetime.signal;
@@ -563,6 +624,10 @@ async function runWorker({ rootWorker, command, workers, timeoutMs, label, pageK
     if (data.event === 'progress' && data.progress?.telemetry) {
       const telemetry = data.progress.telemetry;
       lastPhase = telemetry.phase;
+      if (cancelOnSearch && lastPhase === 'searching' && cancelledJob === null) {
+        cancelledJob = data.job_id;
+        worker.postMessage({ type: 'cancel_job', jobId: cancelledJob });
+      }
       if (telemetry.execution_mode === 'distributed' && telemetry.availability?.candidates_verified) {
         verified = Math.max(verified, telemetry.candidates_verified);
       }
@@ -596,7 +661,7 @@ async function runWorker({ rootWorker, command, workers, timeoutMs, label, pageK
         workerAuthority: resolveWorkerAuthority(snapshot, workers),
         warmupPolicy: { backend: 'cpu', cpuWarmup: false, gpuWarmup: false, verifierWarmup: false } }));
     if (!pageKind || terminal.event !== 'final_response' || terminal.response.status !== 'success') {
-      return { terminal, verified };
+      return { terminal, verified, cancelledJob };
     }
     lastPhase = 'product-page';
     const client = await import('/worker-client.js');

@@ -41,6 +41,7 @@
     fumenCommentInputs,
     fumenDocumentInputs,
     isBoundedCanonicalFieldDocument,
+    isValidFumenInput,
     validateFieldDocumentPayload,
     type DocumentUtilityCommandInput,
     type DocumentUtilityFumenTransform,
@@ -112,7 +113,7 @@
   $: fumenDocuments = fumenDocumentInputs(document, transform === 'combine');
   $: commentValues = fumenCommentInputs(comments);
   $: validInput = tool === 'fumen'
-    ? validFumenInput()
+    ? isValidFumenInput(transform, fumenDocuments, commentValues, pageNumber, pageShift)
     : isBoundedCanonicalFieldDocument(normalizedDocument) &&
       (tool !== 'render' || artifactFormat === 'gif' || (Number.isInteger(pageNumber) && pageNumber >= 1));
   $: activeParityPage = parityPages[parityPageIndex] ?? null;
@@ -146,15 +147,6 @@
   });
 
   onDestroy(disposeWorkspace);
-
-  function validFumenInput(): boolean {
-    if (transform === 'text-to-fumen') return commentValues.length > 0;
-    if (transform === 'combine') return fumenDocuments.length > 0;
-    if (fumenDocuments.length !== 1) return false;
-    if (transform === 'get-page') return Number.isInteger(pageNumber) && pageNumber >= 1;
-    if (transform === 'page-shift') return Number.isSafeInteger(pageShift);
-    return true;
-  }
 
   function setLanguage(next: WorkspaceLanguage) {
     language = next;

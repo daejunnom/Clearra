@@ -1,9 +1,10 @@
 import type { ClearraDesktopRequest } from '../host';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
 import {
-  searchExecutionCommandArguments,
-  type SearchBackend,
-  type SearchExecutionRequest
+  acceleratorOptOuts,
+  cpuCommandArguments,
+  workerCommandArguments,
+  type SearchBackend
 } from './searchExecutionModel.ts';
 import {
   cliCommandRequestForDesktop,
@@ -121,6 +122,10 @@ export function updateWorkspaceDraft(
   return { ...request, ...change };
 }
 
+export function supportsExtendedFailedQueueB2B(request: SolverWorkspaceRequest): boolean {
+  return request.scoreMode === 'failed-queue' && request.lines > 6;
+}
+
 export function normalizeWorkspaceRequest(
   request: SolverWorkspaceRequest
 ): SolverWorkspaceRequest {
@@ -144,13 +149,15 @@ export function normalizeWorkspaceRequest(
       conditionedReachabilityEnabled: false
     };
   }
-  if (request.scoreMode === 'path') {
+  // Exact failure complements and replays require the complete queue.
+  if (request.scoreMode === 'path' || request.scoreMode === 'failed-queue') {
+    const preserveB2B = supportsExtendedFailedQueueB2B(request) && request.preserveB2B;
     return {
       ...request,
       queueKnowledge: 'oracle',
       scoreProfile: 'tetrio',
-      spinProfile: 't-spins',
-      preserveB2B: false,
+      spinProfile: preserveB2B ? request.spinProfile : 't-spins',
+      preserveB2B,
       initialB2B: 0,
       solutionProbabilities: false
     };
@@ -175,15 +182,6 @@ export function normalizeWorkspaceRequest(
       scoreProfile: 'tetrio',
       spinProfile: request.preserveB2B ? request.spinProfile : 't-spins',
       initialB2B: 0
-    };
-  }
-  if (request.scoreMode === 'failed-queue') {
-    return {
-      ...request,
-      scoreProfile: 'tetrio',
-      spinProfile: request.preserveB2B ? request.spinProfile : 't-spins',
-      initialB2B: 0,
-      solutionProbabilities: false
     };
   }
   return {
@@ -545,22 +543,9 @@ export function workspaceValidationCodes(
 export function buildWorkspaceCommandArguments(request: SolverWorkspaceRequest): string[] {
   request = normalizeWorkspaceRequest(request);
   const openingPreset = workspaceUsesOpeningPcPreset(request);
-  const productSubcommand =
-    request.scoreMode === 'tiling'
-      ? 'tiling'
-      : request.scoreMode === 'path'
-        ? 'path'
-      : request.scoreMode === 'minimum-cover'
-        ? request.pinnedSolutionKeys.length ? 'pinned-minimals' : 'minimals'
-        : request.scoreMode === 'summary'
-          ? 'score'
-          : request.scoreMode === 'score-finder'
-            ? 'score-finder'
-          : request.scoreMode === 'score-minimals'
-            ? 'score-minimals'
-            : request.scoreMode === 'failed-queue'
-              ? 'failed-queue'
-              : null;
+  const productSubcommand = request.scoreMode === 'minimum-cover' && request.pinnedSolutionKeys.length
+    ? 'pinned-minimals'
+    : PC_SUBCOMMANDS[request.scoreMode];
   const tokens = [
     'clearra',
     'pc',
@@ -588,70 +573,33 @@ export function buildWorkspaceCommandArguments(request: SolverWorkspaceRequest):
       parsedQueue?.source ?? request.queue
     );
   }
-  if (request.scoreMode === 'score-finder') {
-    tokens.push('--rule', request.rule);
-    tokens.push('--initial-b2b', String(request.initialB2B));
-    tokens.push(...workspaceScoreWorkerCommandArguments(request));
-  } else if (request.scoreMode === 'summary' || request.scoreMode === 'score-minimals') {
-    tokens.push('--rule', request.rule);
-    tokens.push('--score-profile', request.scoreProfile);
-    tokens.push('--spin-profile', request.spinProfile);
-    tokens.push('--initial-b2b', String(Math.max(0, Math.trunc(request.initialB2B))));
-    tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
-    tokens.push(...workspaceScoreWorkerCommandArguments(request));
-  } else if (request.scoreMode === 'path') {
-    tokens.push('--rule', request.rule);
-    tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
-    tokens.push(...searchExecutionCommandArguments(workspaceSearchExecution(request)));
-    if (request.maxPatterns !== undefined && request.maxPatterns !== 0) {
-      tokens.push('--max-patterns', String(Math.max(1, Math.trunc(request.maxPatterns))));
-    }
-  } else if (request.scoreMode === 'minimum-cover') {
-    tokens.push('--rule', request.rule);
-    tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
-    if (request.solutionProbabilities) tokens.push('--solution-probabilities');
-    if (request.preserveB2B) {
-      tokens.push('--spin-profile', request.spinProfile, '--preserve-b2b');
-    }
-    tokens.push(...searchExecutionCommandArguments(workspaceSearchExecution(request)));
-    if (request.maxPatterns !== undefined && request.maxPatterns !== 0) {
-      tokens.push('--max-patterns', String(Math.max(1, Math.trunc(request.maxPatterns))));
-    }
-    const pinned = [...new Set(request.pinnedSolutionKeys)];
-    if (pinned.length) {
-      tokens.push('--required-format', 'ctk3', '--required-document', request.pinnedSolutionDocument ?? '');
-      if (request.pinnedSourceSetHash) {
-        tokens.push('--expected-source-set-hash', request.pinnedSourceSetHash);
-      }
-    }
-  } else if (request.scoreMode !== 'tiling') {
-    tokens.push('--count', request.scoreMode === 'off' ? 'unique' : 'all');
-    tokens.push('--rule', request.rule);
-    tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
-    tokens.push('--no-build-dependency-dag');
-    if (request.solutionProbabilities) tokens.push('--solution-probabilities');
-    tokens.push('--queue-knowledge', request.queueKnowledge);
-    if (request.preserveB2B) {
-      tokens.push('--spin-profile', request.spinProfile, '--preserve-b2b');
-    }
-    tokens.push(...searchExecutionCommandArguments(workspaceSearchExecution(request)));
-    if (request.maxPatterns !== undefined && request.maxPatterns !== 0) {
-      tokens.push('--max-patterns', String(Math.max(1, Math.trunc(request.maxPatterns))));
-    }
-  } else {
-    tokens.push(...searchExecutionCommandArguments(workspaceSearchExecution(request)));
-    if (request.maxPatterns !== undefined && request.maxPatterns !== 0) {
-      tokens.push('--max-patterns', String(Math.max(1, Math.trunc(request.maxPatterns))));
-    }
-  }
+  const score = isWorkspaceScoreProduct(request.scoreMode);
+  const ordinary = request.scoreMode === 'off' || request.scoreMode === 'failed-queue';
+  if (ordinary) tokens.push('--count', request.scoreMode === 'off' ? 'unique' : 'all');
   if (request.scoreMode !== 'tiling') {
-    if (!request.legalBoardEnabled) {
-      tokens.push('--no-legal-board');
+    tokens.push('--rule', request.rule);
+    if (score) {
+      if (request.scoreMode !== 'score-finder') {
+        tokens.push('--score-profile', request.scoreProfile, '--spin-profile', request.spinProfile);
+      }
+      tokens.push('--initial-b2b', String(request.initialB2B));
     }
-    if (!request.conditionedReachabilityEnabled) {
-      tokens.push('--no-conditioned-reachability');
+    if (request.scoreMode !== 'score-finder') {
+      tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
     }
+    if (request.solutionProbabilities) tokens.push('--solution-probabilities');
+    if (ordinary) tokens.push('--queue-knowledge', request.queueKnowledge);
+    if (request.preserveB2B) tokens.push('--spin-profile', request.spinProfile, '--preserve-b2b');
   }
+  tokens.push(...(score ? workerCommandArguments(request) : cpuCommandArguments(request)));
+  if (request.maxPatterns !== undefined && request.maxPatterns !== 0) {
+    tokens.push('--max-patterns', String(Math.max(1, Math.trunc(request.maxPatterns))));
+  }
+  if (productSubcommand === 'pinned-minimals') {
+    tokens.push('--required-format', 'ctk3', '--required-document', request.pinnedSolutionDocument ?? '');
+    if (request.pinnedSourceSetHash) tokens.push('--expected-source-set-hash', request.pinnedSourceSetHash);
+  }
+  if (request.scoreMode !== 'tiling') tokens.push(...acceleratorOptOuts(request));
   return tokens;
 }
 
@@ -678,43 +626,19 @@ export function workspaceUsesOpeningPcPreset(request: SolverWorkspaceRequest): b
     (request.holdPiece ?? 'empty') === 'empty';
 }
 
-function workspaceSearchExecution(request: SolverWorkspaceRequest): SearchExecutionRequest {
-  return {
-    backend: 'cpu',
-    gpuDevice: 'auto',
-    workers: request.workers,
-    useAllLogicalProcessors: request.useAllLogicalProcessors,
-    allowBackendFallback: false,
-    // The workspace prewarms browser workers asynchronously. Do not inject
-    // the native CLI warmup flag: it joins every CPU worker at a barrier and
-    // prevents a ready worker from taking the first Geometry/proof task.
-    cpuWarmup: false,
-    gpuWarmup: false
-  };
-}
-
-function workspaceScoreWorkerCommandArguments(request: SolverWorkspaceRequest): string[] {
-  const tokens = [
-    '--workers',
-    String(Math.max(1, Math.trunc(request.workers)))
-  ];
-  if (request.useAllLogicalProcessors) tokens.push('--use-all-cpu-threads');
-  return tokens;
-}
-
-const GUI_SCORE_MODES = new Set<string>([
-  'tiling',
-  'path',
-  'off',
-  'minimum-cover',
-  'summary',
-  'score-finder',
-  'score-minimals',
-  'failed-queue'
-]);
+const PC_SUBCOMMANDS: Record<ScoreMode, string | null> = {
+  tiling: 'tiling',
+  path: 'path',
+  off: null,
+  'minimum-cover': 'minimals',
+  summary: 'score',
+  'score-finder': 'score-finder',
+  'score-minimals': 'score-minimals',
+  'failed-queue': 'failed-queue'
+};
 
 function assertGuiScoreMode(scoreMode: string): asserts scoreMode is ScoreMode {
-  if (!GUI_SCORE_MODES.has(scoreMode)) {
+  if (!Object.hasOwn(PC_SUBCOMMANDS, scoreMode)) {
     throw new Error(`Unsupported GUI PC result mode: ${scoreMode}`);
   }
 }

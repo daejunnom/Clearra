@@ -7,25 +7,14 @@ import {
 import { decoder as fumenDecoder } from "tetris-fumen";
 
 import { decodeViewerDocument } from "../viewer/document.mjs";
+import { BUILD_V2_OBJECTIVES, findProductCapability, isBuildScoreCapability } from "./capability-registry.mjs";
 import { DiscordInputError } from "./i18n.mjs";
-import { boundaryRecoveryArguments } from "./boundary-recovery-input.mjs";
 import {
   isStandardBagQueue,
   parseQueuePatternSource,
 } from "./queue-pattern-source.mjs";
-import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows } from "./field-limits.mjs";
+import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows, failedQueueSupportsB2b, mirrorMask } from "./field-limits.mjs";
 export { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS } from "./field-limits.mjs";
-import {
-  booleanSetting,
-  damagePackedArguments,
-  finessePackedArguments,
-  parseSettings,
-  setupFinderPackedArguments,
-  spinStructurePackedArguments,
-} from "./slash-packed-options.mjs";
-
-export { DISCORD_PACKED_OPTION_KEYS } from "./slash-packed-options.mjs";
-
 // SRP rationale: this module has one behavior-level change reason: decoding every
 // Discord search input surface into the canonical typed Clearra argv contract.
 
@@ -47,8 +36,7 @@ const FUMEN_TRANSFORMS = new Set([
   "mirror",
   "text-to-fumen",
 ]);
-const VERIFY_SCOPES = new Set(["pc", "setup", "cover", "build", "kicks"]);
-const SPIN_TYPES = new Set(["TSS", "TSD", "TST", "TSPIN", "T-SPIN", "ANY"]);
+
 const SPIN_STRUCTURE_PROFILES = new Set([
   "t-spins",
   "t-spins-plus",
@@ -71,26 +59,7 @@ const FORWARD_SPIN_LINES = new Set([
 ]);
 const FORWARD_SPIN_CATEGORIES = new Set(["any", "t", "other"]);
 const PC_SCORE_PROFILES = new Set(["tetrio", "guideline", "jstris-ultra"]);
-const BUILD_V2_SCORE_CAPABILITIES = new Set([
-  "build.setup-cover-score",
-  "build.evaluate.score",
-]);
-const BUILD_V2_OBJECTIVES = Object.freeze({
-  "build.cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup": Object.freeze(["unique", "all"]),
-  "build.congruent": Object.freeze(["unique", "all"]),
-  "build.congruent-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover-percent": Object.freeze(["unique", "all"]),
-  "build.setup-cover-score": Object.freeze(["max-score-cover"]),
-  "build.evaluate.cover": Object.freeze(["all"]),
-  "build.evaluate.minimals": Object.freeze(["min-cover"]),
-  "build.evaluate.score": Object.freeze(["max-score-cover"]),
-  "build.evaluate.b2b-cover": Object.freeze(["all"]),
-  "build.evaluate.cover-percent": Object.freeze(["unique"]),
-});
-const SFINDER_KICKTABLES = new Set(["srs-plus", "srs", "srs-x", "jstris-180"]);
-const NATIVE_KICKTABLES = new Set([...SFINDER_KICKTABLES, "no-kick"]);
+const NATIVE_KICKTABLES = new Set(["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"]);
 const SETUP_PRIORITIES = new Set(["all", "build", "pc"]);
 const SETUP_QUEUE_KNOWLEDGE = new Set(["oracle", "visible-7"]);
 const SETUP_LENGTHS = new Set(["auto", "longer", "shorter"]);
@@ -103,14 +72,6 @@ const FUMEN_COLORS = new Set(["X", "GRAY", "I", "O", "T", "S", "Z", "J", "L"]);
 const GRID_OCCUPIED_PATTERN = /^[+■#1XGIOTSZJL]$/i;
 const GRID_EMPTY_PATTERN = /^[C~□._0]$/i;
 
-
-const COMPATIBILITY_PRESET_OPTIONS = Object.freeze({
-  finesse: "finesse",
-  mirror: "mirror",
-  scoreProfile: "score-profile",
-  setupPriority: "priority",
-});
-
 export function buildSlashCommandArguments(command, rawOptions = []) {
   if (!command || command.kind !== "search") {
     throw new Error("This Discord command is not a Clearra search.");
@@ -119,113 +80,42 @@ export function buildSlashCommandArguments(command, rawOptions = []) {
     const selected = resolveGroupedInvocation(command, rawOptions);
     return buildSlashCommandArguments(selected.command, selected.rawOptions);
   }
-  rawOptions = applyCompatibilityPreset(command, rawOptions);
   const values = optionValues(rawOptions, allowedOptionNames(command));
 
   switch (command.input) {
-    case "boundary-recovery-v1":
-      return boundaryRecoveryArguments(command, requiredText(values, "scenario", FIELD_MAX_LENGTH));
-    case "pc":
-      return fieldAndNextArguments(command, values, [
-        ...pcSettings(command, values),
-        ...(command.capabilityId === "pc.path" &&
-          typeof command.pcObjective === "string" &&
-          command.pcObjective !== "all"
-          ? ["--objective", command.pcObjective]
-          : []),
-        ...kicktableArguments(values),
-      ]);
     case "pc-v2":
       return nativePcArguments(command, values);
     case "pc-path-v2":
       return nativePcArguments(command, values, { path: true });
-    case "pc-chance-v2":
-      return nativePcArguments(command, values, { chance: true });
     case "pc-score-v2":
       return nativePcArguments(command, values, { score: true });
-    case "pc-save-v2":
-      return nativePcArguments(command, values, { save: true });
     case "pc-tiling-v2":
       return nativePcArguments(command, values, { tiling: true });
     case "pc-failed-v2":
       return nativePcArguments(command, values, { failedQueue: true });
-    case "pc-allspin-exact-v1":
-      return nativePcAllspinArguments(command, values, true);
-    case "pc-allspin-pattern-v1":
-      return nativePcAllspinArguments(command, values, false);
-    case "cover":
-      return coverArguments(command, values);
     case "build-cover":
       return buildCoverArguments(command, values);
     case "build-v2-cover":
     case "build-v2-target":
     case "build-v2-supplied":
       return buildV2Arguments(command, values);
-    case "colored":
-      return fieldAndNextArguments(command, values, kicktableArguments(values), {
-        wideField: true,
-      });
-    case "spin":
-      return fieldAndNextArguments(command, values, [
-        ...spinSettings(command, values),
-        ...kicktableArguments(values),
-      ], { wideField: true });
     case "forward-spin-v2":
       return forwardSearchArguments(command, values, true);
-    case "fixed-next":
-      return fieldAndNextArguments(command, values, [
-        ...damagePackedArguments(command, values),
-        ...kicktableArguments(values, true),
-      ], {
-        fixedNext: true,
-        wideField: true,
-      });
     case "forward-damage-v2":
       return forwardSearchArguments(command, values, false);
     case "forward-ren-v1":
       return forwardRenArguments(command, values);
-    case "score-fixed-next":
-      return fieldAndNextArguments(command, values, [
-        ...catFinderSettings(command, values),
-        ...kicktableArguments(values),
-      ], {
-        fixedNext: true,
-      });
-    case "score-fixed-next-v2":
-      return fieldAndNextArguments(command, values, [
-        ...catFinderSettings(command, values),
-        ...kicktableArguments(values),
-      ], {
-        fixedNext: true,
-      });
     case "pc-score-finder-v2":
       return nativePcScoreFinderArguments(command, values);
-    case "remaining":
-      return setupFinderArguments(command, values);
     case "setup-v2":
       return setupFinderArguments(command, values);
     case "setup-score-v1":
       return setupScoreArguments(command, values);
-    case "spin-structure":
-      return spinStructureArguments(command, values);
     case "spin-structure-v2":
       return spinStructureArguments(command, values);
     case "spin-structure-cover-v1":
     case "spin-structure-guaranteed-v1":
       return spinStructureArguments(command, values);
-    case "verify": {
-      const scope = optionalText(values, "scope", 16)?.toLowerCase();
-      if (scope && !VERIFY_SCOPES.has(scope)) {
-        throw new Error("Verify scope must be pc, setup, cover, build, or kicks.");
-      }
-      return scope ? [...command.argvPrefix, scope] : [...command.argvPrefix];
-    }
-    case "finesse-search":
-      return finesseSearchArguments(command, values);
-    case "finesse-score":
-      return finesseScoreArguments(command, values);
-    case "finesse-score-v2":
-      return finesseScoreArguments(command, values);
     case "operation-document-v1":
       return operationDocumentArguments(command, values);
     case "field-document-v1":
@@ -237,42 +127,6 @@ export function buildSlashCommandArguments(command, rawOptions = []) {
     default:
       throw new Error(`Unknown slash-command input contract: ${command.input}`);
   }
-}
-
-function applyCompatibilityPreset(command, rawOptions) {
-  const preset = command?.compatibilityPreset;
-  if (!preset) return rawOptions;
-  if (!Array.isArray(rawOptions)) {
-    throw new Error("Discord supplied invalid compatibility options.");
-  }
-
-  const allowed = allowedOptionNames(command);
-  let lowered = [...rawOptions];
-  for (const [field, expected] of Object.entries(preset)) {
-    const optionName = COMPATIBILITY_PRESET_OPTIONS[field];
-    if (!optionName) {
-      throw new Error(`Unknown compatibility preset field '${field}'.`);
-    }
-    const matching = lowered.filter((option) => option?.name === optionName);
-    for (const option of matching) {
-      if (normalizeCompatibilityPresetValue(option.value) !==
-          normalizeCompatibilityPresetValue(expected)) {
-        throw new Error(
-          `Compatibility command /${command.name} fixes ${optionName}=${expected}.`,
-        );
-      }
-    }
-    if (matching.length === 0 && allowed.has(optionName)) {
-      lowered.push({ name: optionName, value: expected });
-    } else if (!allowed.has(optionName)) {
-      lowered = lowered.filter((option) => option?.name !== optionName);
-    }
-  }
-  return lowered;
-}
-
-function normalizeCompatibilityPresetValue(value) {
-  return String(value).trim().toLowerCase().replaceAll("_", "-");
 }
 
 function resolveGroupedInvocation(command, rawOptions) {
@@ -304,13 +158,9 @@ export function buildSlashCommandArgumentPlan(command, rawOptions = []) {
   if ([
     "pc-v2",
     "pc-path-v2",
-    "pc-chance-v2",
     "pc-score-v2",
-    "pc-save-v2",
     "pc-tiling-v2",
     "pc-failed-v2",
-    "pc-allspin-exact-v1",
-    "pc-allspin-pattern-v1",
     "pc-score-finder-v2",
   ].includes(command?.input)) {
     const values = optionValues(rawOptions, allowedOptionNames(command));
@@ -339,28 +189,9 @@ export function buildSlashCommandArgumentPlan(command, rawOptions = []) {
     }
   }
   const arguments_ = buildSlashCommandArguments(command, rawOptions);
-  if (command?.input !== "pc" || arguments_.includes("--lines")) {
-    return Object.freeze({
-      argumentSets: Object.freeze([Object.freeze(arguments_)]),
-      automaticPcTargets: false,
-    });
-  }
-
-  const values = optionValues(rawOptions, allowedOptionNames(command));
-  const next = requiredText(values, "next", NEXT_MAX_LENGTH);
-  const pieceCount = queuePatternPieceCount(next);
-  const maskIndex = arguments_.indexOf("--field-mask-v1");
-  const occupied = BigInt(`0x${arguments_[maskIndex + 1]}`);
-  const lines = automaticPcLines({ occupied, pieceCount });
   return Object.freeze({
-    argumentSets: Object.freeze(
-      lines.map((lineCount) => Object.freeze([
-        ...arguments_,
-        "--lines",
-        String(lineCount),
-      ])),
-    ),
-    automaticPcTargets: true,
+    argumentSets: Object.freeze([Object.freeze(arguments_)]),
+    automaticPcTargets: false,
   });
 }
 
@@ -386,19 +217,6 @@ export function normalizeSearchField(source, options = {}) {
       return readCtk3SearchField(input.source, { maxBits, maxRows, name });
     default:
       throw new Error(`${name} has an unsupported field format.`);
-  }
-}
-
-export function normalizeFinesseDocument(source) {
-  try {
-    return normalizeFinesseDocumentUnchecked(source);
-  } catch (error) {
-    if (error instanceof DiscordInputError) throw error;
-    throw new DiscordInputError(
-      "document.invalid",
-      {},
-      error instanceof Error ? error.message : "document is invalid.",
-    );
   }
 }
 
@@ -616,54 +434,6 @@ export function normalizeBuildV2ColoredDocument(source, options = {}) {
   }
 }
 
-function normalizeFinesseDocumentUnchecked(source) {
-  const value = requiredString(source, "document", FIELD_MAX_LENGTH);
-  const input = extractSlashFieldSource(value);
-  if (input.format !== "ctk3" && input.format !== "fumen") {
-    throw new Error("document must be one CTK3 or v115 Fumen document with placement operations.");
-  }
-  let document;
-  try {
-    document = decodeViewerDocument(input.source, {
-      maxPages: 128,
-      maxSourceChars: FIELD_MAX_LENGTH,
-    });
-  } catch {
-    throw new Error("document could not be decoded as CTK3 or v115 Fumen.");
-  }
-  if (document.width !== 10 || !Array.isArray(document.pages) || document.pages.length === 0) {
-    throw new Error("document must contain at least one 10-column page.");
-  }
-
-  const initial = document.pages[0];
-  const occupied = pageOccupiedMask(initial, "document initial field");
-  const placements = [];
-  let height = Math.max(1, initial.height);
-  for (let index = 0; index < document.pages.length; index += 1) {
-    const page = document.pages[index];
-    pageOccupiedMask(page, `document page ${index + 1}`);
-    if (Array.isArray(page.garbage) && page.garbage.some((cell) => cell !== null)) {
-      throw new Error(`document page ${index + 1} has a non-empty garbage row.`);
-    }
-    if (!page.operation) {
-      throw new Error(`document page ${index + 1} is missing its placement operation.`);
-    }
-    const placement = canonicalFinessePlacement(page.operation, index);
-    placements.push(placement.value);
-    height = Math.max(height, page.height, placement.height);
-  }
-  if (height > DISCORD_WIDE_FIELD_MAX_ROWS) {
-    throw new Error(`document placements exceed the ${DISCORD_WIDE_FIELD_MAX_ROWS}-row limit.`);
-  }
-  return Object.freeze({
-    source: input.source,
-    sourceFormat: input.format,
-    initialMask: hexMask(occupied, 240),
-    height,
-    placements: Object.freeze(placements),
-  });
-}
-
 function pageOccupiedMask(page, name) {
   const height = Number(page?.height);
   if (!Number.isSafeInteger(height) || height < 0 || height > DISCORD_WIDE_FIELD_MAX_ROWS) {
@@ -741,32 +511,9 @@ export function requiresDiscordFieldModal(source) {
   return typeof source === "string" && /[\r\n]/.test(source);
 }
 
-function fieldAndNextArguments(command, values, trailing = [], options = {}) {
-  const wideField = options.wideField === true;
-  const field = normalizeSearchField(values.get("field"), {
-    maxBits: wideField ? 240 : 64,
-    maxRows: wideField
-      ? DISCORD_WIDE_FIELD_MAX_ROWS
-      : DISCORD_PC_FIELD_MAX_ROWS,
-  });
-  const next = validatedNext(values, options.fixedNext);
-  return [
-    ...command.argvPrefix,
-    wideField ? "--board-mask-v1" : "--field-mask-v1",
-    field.mask,
-    ...(/^[IOTSZJL]+$/i.test(next)
-      ? ["--queue", next.toUpperCase()]
-      : ["--patterns", next]),
-    ...trailing,
-  ];
-}
-
 function nativePcArguments(command, values, mode = {}) {
-  const typedScoreSummary = mode.score && command.capabilityId === "pc.score";
-  const typedScoreMinimals = mode.score && command.capabilityId === "pc.score-minimals";
-  const typedScoreProduct = typedScoreSummary || typedScoreMinimals;
+  const typedScoreProduct = mode.score === true;
   const typedMinimumCover = command.capabilityId === "pc.minimals";
-  const typedSave = mode.save === true;
   const maxRows = discordPcMaxRows(command.input);
   const field = normalizeSearchField(values.get("field"), { maxRows, maxBits: maxRows * 10 });
   const next = validatedNext(values, false);
@@ -801,10 +548,10 @@ function nativePcArguments(command, values, mode = {}) {
     );
   }
   const objective = command.pcObjective ?? (
-    mode.failedQueue || mode.chance || typedScoreProduct ? null : "all"
+    mode.failedQueue || typedScoreProduct ? null : "all"
   );
   if (
-    !mode.failedQueue && !mode.chance && !typedScoreProduct &&
+    !mode.failedQueue && !typedScoreProduct &&
     !new Set(["all", "unique", "minimum-cover", "tiling"]).has(objective)
   ) {
     throw new Error(`/${command.name} has an invalid PC objective.`);
@@ -815,10 +562,10 @@ function nativePcArguments(command, values, mode = {}) {
       "queue-knowledge visible-7 is unavailable with minimum-cover.",
     );
   }
-  if (lines > DISCORD_PC_FIELD_MAX_ROWS && mode.failedQueue && queueKnowledge !== "oracle") {
-    throw invalidOption("queue-knowledge", "Visible-7 evaluation above 6 PC lines is not connected yet.");
-  }
   const preserveB2b = onOffValue(values, "preserve-b2b", false);
+  if (mode.failedQueue && preserveB2b && !failedQueueSupportsB2b(lines)) {
+    throw invalidOption("preserve-b2b", "Failed Queue B2B preservation requires 7–24 lines.");
+  }
   const requestedSpinProfile = optionalText(values, "spin-profile", 32);
   const spinProfile = requestedSpinProfile === null
     ? null
@@ -861,20 +608,20 @@ function nativePcArguments(command, values, mode = {}) {
     "--board-mask", `0x${initialBoard.toString(16)}`,
     "--height", String(lines),
     "--pieces", String(emptyCount / 4),
-    ...(!typedSave && /^[IOTSZJL]+$/i.test(next)
+    ...(/^[IOTSZJL]+$/i.test(next)
       ? ["--queue", next.toUpperCase()]
       : ["--patterns", next]),
     ...(hold === "disabled"
       ? ["--no-hold"]
       : ["--hold", hold === "empty" ? "empty" : hold.toUpperCase()]),
-    ...(!mode.path && !mode.failedQueue && !mode.tiling && !mode.chance && !typedScoreProduct && !typedMinimumCover && !typedSave
+    ...(!mode.path && !mode.failedQueue && !mode.tiling && !typedScoreProduct && !typedMinimumCover
       ? ["--objective", objective]
       : []),
     ...(queueKnowledge === "visible-7"
       ? ["--queue-knowledge", "visible-7"]
       : []),
     ...(mode.score
-      ? [...(!typedScoreProduct ? ["--score"] : []), "--score-profile", scoreProfile]
+      ? ["--score-profile", scoreProfile]
       : []),
     ...(spinProfile !== null ? ["--spin-profile", spinProfile] : []),
     ...(preserveB2b ? ["--preserve-b2b"] : []),
@@ -922,70 +669,6 @@ function nativePcScoreFinderArguments(command, values) {
       : ["--hold", hold === "empty" ? "empty" : hold.toUpperCase()]),
     "--initial-b2b", String(initialB2b),
     ...nativeRuleArguments(values),
-  ];
-}
-
-function nativePcAllspinArguments(command, values, exactQueue) {
-  const field = normalizeSearchField(values.get("field"));
-  const next = validatedNext(values, exactQueue);
-  const lines = optionalInteger(values, "lines", 1, DISCORD_PC_FIELD_MAX_ROWS);
-  if (lines === null) {
-    throw new Error("All-Spin PC search requires one exact lines value after automatic target planning.");
-  }
-
-  const initialBoard = clearCompletedPcRows(field.occupied, field.height);
-  const target = (1n << BigInt(lines * 10)) - 1n;
-  if ((initialBoard & ~target) !== 0n) {
-    throw new Error("field has occupied cells above the requested PC target.");
-  }
-  const emptyCount = popcount(target & ~initialBoard);
-  if (emptyCount < 4 || emptyCount % 4 !== 0) {
-    throw new Error("the PC target must contain a positive whole number of tetrominoes.");
-  }
-
-  const spinProfile = normalizedChoice(
-    requiredText(values, "spin-profile", 32),
-  );
-  if (!SPIN_STRUCTURE_PROFILES.has(spinProfile)) {
-    throw invalidOption(
-      "spin-profile",
-      "spin-profile must be T-Spins(+), All-Spin(+), or All-Mini(+).",
-    );
-  }
-  const hold = onOffValue(values, "hold", true);
-  const limits = [
-    ["max-patterns", 4_294_967_295],
-    ["max-nodes", 4_294_967_295],
-    ["max-frontier-states", 4_294_967_295],
-    ["max-candidates", 4_294_967_295],
-    ["max-memory-mib", 1_048_576],
-  ].flatMap(([name, maximum]) => {
-    const value = optionalInteger(values, name, 1, maximum);
-    return value === null ? [] : [`--${name}`, String(value)];
-  });
-
-  // An empty PC field is the native opening-PC contract. Supplying the
-  // scenario trio for that field would select PcScenarioQuery, whose typed
-  // All-Spin boundary correctly rejects an empty initial board. Only a real
-  // initial field may enter the scenario contract.
-  const initialFieldArguments = initialBoard === 0n
-    ? []
-    : [
-        "--board-mask", `0x${initialBoard.toString(16)}`,
-        "--height", String(lines),
-        "--pieces", String(emptyCount / 4),
-      ];
-
-  return [
-    ...command.argvPrefix,
-    "--lines", String(lines),
-    ...initialFieldArguments,
-    exactQueue ? "--queue" : "--patterns",
-    exactQueue ? next.toUpperCase() : next,
-    ...(!hold ? ["--no-hold"] : []),
-    "--spin-profile", spinProfile,
-    ...nativeRuleArguments(values),
-    ...limits,
   ];
 }
 
@@ -1126,51 +809,6 @@ function forwardRenArguments(command, values) {
   ];
 }
 
-function coverArguments(command, values) {
-  const base = normalizeSearchField(values.get("base"), {
-    name: "base",
-    maxBits: 240,
-    maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
-  });
-  const target = normalizeSearchField(values.get("target"), {
-    name: "target",
-    maxBits: 240,
-    maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
-  });
-  if (target.occupied === 0n) {
-    throw new Error("target must contain at least one occupied cell.");
-  }
-  if ((base.occupied & target.occupied) !== 0n) {
-    throw new Error("base and target must not overlap; target contains only cells to add.");
-  }
-  if (popcount(target.occupied) % 4 !== 0) {
-    throw new Error("target occupied-cell count must be divisible by four.");
-  }
-  if (containsCompletedRow(base.occupied, Math.max(base.height, target.height))) {
-    throw new Error("base must not contain an already completed row.");
-  }
-  const next = validatedNext(values, false);
-  const settings = parseSettings(command, values, new Map([["hold", "hold"]]));
-  const hold = settings.has("hold")
-    ? booleanSetting(settings.get("hold"), "hold") === "true"
-    : true;
-  return [
-    ...command.argvPrefix,
-    "--base-mask",
-    base.mask,
-    "--target-mask",
-    target.mask,
-    "--height",
-    String(Math.max(1, base.height, target.height)),
-    ...(/^[IOTSZJL]+$/i.test(next)
-      ? ["--queue", next.toUpperCase()]
-      : ["--patterns", next]),
-    ...(hold ? ["--hold", "empty"] : ["--no-hold"]),
-    "--no-mirror",
-    ...kicktableArguments(values),
-  ];
-}
-
 function buildCoverArguments(command, values) {
   const base = normalizeSearchField(values.get("base"), {
     name: "base",
@@ -1286,17 +924,7 @@ function buildCoverArguments(command, values) {
     }
   }
 
-  const hold = (optionalText(values, "hold", 16) ?? "empty").trim();
-  let holdArguments;
-  if (hold.toLowerCase() === "disabled") {
-    holdArguments = ["--no-hold"];
-  } else if (hold.toLowerCase() === "empty") {
-    holdArguments = ["--hold", "empty"];
-  } else if (/^[IOTSZJL]$/i.test(hold)) {
-    holdArguments = ["--hold", hold.toUpperCase()];
-  } else {
-    throw new Error("hold must be disabled, empty, or one IOTSZJL piece.");
-  }
+  const holdArguments = buildV2HoldArguments(values);
   const sourcePieces = optionalInteger(
     values,
     "source-pieces",
@@ -1351,27 +979,14 @@ function buildCoverArguments(command, values) {
     if (values.has("mirror")) {
       throw new Error("mirror is not available with result-mode=minimum-solutions.");
     }
-    return [
-      "build",
-      "cover",
-      "--base-mask",
-      base.mask,
-      "--target-mask",
-      target.mask,
-      "--height",
-      String(height),
-      ...nextArguments,
-      ...holdArguments,
-      ...(sourcePieces === null ? [] : ["--source-pieces", String(sourcePieces)]),
-      "--queue-knowledge",
-      "oracle",
-      "--objective",
-      "min-cover",
-      ...kicktableArguments(values, true),
-      "--backend",
-      "cpu",
-      "--no-backend-fallback",
-    ];
+    // As in the GUI, minimum solutions is Build cover with a field input.
+    const cover = findProductCapability("build.cover");
+    const request = new Map(values);
+    request.set("base-mask", "0x" + base.occupied.toString(16));
+    request.set("target-mask", "0x" + target.occupied.toString(16));
+    request.set("height", height);
+    request.set(nextArguments[0].slice(2), nextArguments[1]);
+    return buildV2Arguments({ ...cover.canonical, capabilityId: cover.id }, request);
   }
 
   return [
@@ -1388,7 +1003,7 @@ function buildCoverArguments(command, values) {
       ? []
       : ["--source-pieces", String(sourcePieces)]),
     ...(aggregation === "tiling"
-      ? ["--tiling-only"]
+      ? ["--aggregate", "tiling"]
       : [
           ...(aggregationSource !== null || aggregation === "spin"
             ? ["--aggregate", aggregation]
@@ -1417,7 +1032,7 @@ function buildCoverArguments(command, values) {
       ? ["--failed-count", String(failedCount ?? 100)]
       : []),
     ...mirrorArguments,
-    ...(aggregation === "tiling" ? [] : kicktableArguments(values, true)),
+    ...(aggregation === "tiling" ? [] : kicktableArguments(values)),
   ];
 }
 
@@ -1450,7 +1065,7 @@ function buildV2Arguments(command, values) {
   }
 
   const scoreArguments = [];
-  if (BUILD_V2_SCORE_CAPABILITIES.has(command.capabilityId)) {
+  if (isBuildScoreCapability(command.capabilityId)) {
     const scoreProfile = normalizedChoice(
       optionalText(values, "score-profile", 32) ?? "tetrio",
     );
@@ -1490,7 +1105,7 @@ function buildV2MaskSourceArguments(values) {
     values,
     "height",
     1,
-    DISCORD_PC_FIELD_MAX_ROWS,
+    DISCORD_WIDE_FIELD_MAX_ROWS,
   );
   if (height === null) throw new Error("/height input is required.");
   const visibleMask = (1n << BigInt(height * 10)) - 1n;
@@ -1591,61 +1206,6 @@ function buildV2HoldArguments(values) {
   if (hold === "empty") return ["--hold", "empty"];
   if (/^[iotszjl]$/u.test(hold)) return ["--hold", hold.toUpperCase()];
   throw new Error("hold must be disabled, empty, or one IOTSZJL piece.");
-}
-
-function finesseSearchArguments(command, values) {
-  const base = normalizeSearchField(values.get("base"), {
-    name: "base",
-    maxBits: 240,
-    maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
-  });
-  const target = normalizeSearchField(values.get("target"), {
-    name: "target",
-    maxBits: 240,
-    maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
-  });
-  if (target.occupied === 0n) {
-    throw new Error("target must contain at least one occupied cell.");
-  }
-  if ((base.occupied & target.occupied) !== 0n) {
-    throw new Error("base and target must not overlap; target contains only cells to add.");
-  }
-  if (popcount(target.occupied) % 4 !== 0) {
-    throw new Error("target occupied-cell count must be divisible by four.");
-  }
-  return [
-    ...command.argvPrefix,
-    "--base-mask",
-    base.mask,
-    "--target-mask",
-    target.mask,
-    "--height",
-    String(Math.max(8, base.height, target.height)),
-    ...finesseNextArguments(values),
-    ...finessePackedArguments(command, values),
-    "--finesse",
-    "inputs",
-    "--no-mirror",
-    ...kicktableArguments(values, true),
-  ];
-}
-
-function finesseScoreArguments(command, values) {
-  const document = normalizeFinesseDocument(values.get("document"));
-  return [
-    ...command.argvPrefix,
-    "--initial-mask",
-    document.initialMask,
-    "--height",
-    String(document.height),
-    "--placements",
-    document.placements.join(","),
-    ...finesseNextArguments(values),
-    ...(command.input === "finesse-score-v2"
-      ? finesseScoreNamedArguments(values)
-      : finessePackedArguments(command, values)),
-    ...kicktableArguments(values, true),
-  ];
 }
 
 function operationDocumentArguments(command, values) {
@@ -1857,47 +1417,6 @@ function optionalSignedInteger(values, name, minimum, maximum) {
   return value;
 }
 
-function finesseScoreNamedArguments(values) {
-  const hold = normalizedChoice(optionalText(values, "hold", 16) ?? "empty");
-  const output = [];
-  if (hold === "disabled") {
-    output.push("--no-hold");
-  } else if (hold === "empty") {
-    output.push("--hold", "empty");
-  } else if (/^[iotszjl]$/.test(hold)) {
-    output.push("--hold", hold.toUpperCase());
-  } else {
-    throw invalidOption("hold", "hold must be disabled, empty, or one IOTSZJL piece.");
-  }
-
-  const requestedKnowledge = normalizedChoice(
-    optionalText(values, "knowledge", 16) ?? "both",
-  );
-  const knowledge = requestedKnowledge === "full-queue"
-    ? "oracle"
-    : requestedKnowledge;
-  if (!["both", "oracle", "visible-7"].includes(knowledge)) {
-    throw invalidOption(
-      "knowledge",
-      "knowledge must be both, oracle, or visible-7.",
-    );
-  }
-  output.push("--pattern-knowledge", knowledge);
-
-  const sourcePieces = optionalInteger(values, "source-pieces", 1, 128);
-  if (sourcePieces !== null) {
-    output.push("--source-pieces", String(sourcePieces));
-  }
-  return output;
-}
-
-function finesseNextArguments(values) {
-  const next = validatedNext(values, false);
-  return /^[IOTSZJL]+$/i.test(next)
-    ? ["--queue", next.toUpperCase()]
-    : ["--patterns", next];
-}
-
 function spinStructureArguments(command, values) {
   const pieces = pieceInventory(
     requiredText(values, "pieces", 64),
@@ -1907,7 +1426,6 @@ function spinStructureArguments(command, values) {
     maxBits: 240,
     maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
   });
-  const named = command.input !== "spin-structure";
   const requestedHeight = optionalInteger(
     values,
     "height",
@@ -1930,7 +1448,7 @@ function spinStructureArguments(command, values) {
   }
   const profile = (optionalText(
     values,
-    named ? "spin-profile" : "profile",
+    "spin-profile",
     32,
   ) ?? "t-spins")
     .toLowerCase()
@@ -1942,14 +1460,7 @@ function spinStructureArguments(command, values) {
       "profile must be T-Spins, T-Spins+, All-Mini(+), or All-Spin(+).",
     );
   }
-  const settings = named
-    ? spinStructureNamedArguments(values, height, pieces.length)
-    : spinStructurePackedArguments(
-        command,
-        values,
-        field.height,
-        pieces.length,
-      );
+  const settings = spinStructureNamedArguments(values, height, pieces.length);
   const productSettings = spinStructureProductArguments(
     command,
     values,
@@ -1959,14 +1470,14 @@ function spinStructureArguments(command, values) {
   const rule = ["spin-structure-cover-v1", "spin-structure-guaranteed-v1"]
     .includes(command.input)
     ? strictSpinStructureRuleArguments(values)
-    : kicktableArguments(values, true);
+    : kicktableArguments(values);
   return [
     ...command.argvPrefix,
     "--board-mask-v1",
     field.mask,
     "--pieces",
     pieces,
-    ...(named ? ["--height", String(height)] : []),
+    "--height", String(height),
     "--lines",
     lines,
     "--spin-profile",
@@ -2427,83 +1938,6 @@ function safelyDecodeURIComponent(value) {
   }
 }
 
-function pcSettings(command, values) {
-  const settings = command.input === "pc-v2"
-    ? new Map()
-    : parseSettings(command, values, new Map([["hold", "hold"]]));
-  const output = [];
-  const selectedLines = optionalInteger(
-    values,
-    "lines",
-    1,
-    DISCORD_PC_FIELD_MAX_ROWS,
-  );
-  if (selectedLines !== null) {
-    output.push("--lines", String(selectedLines));
-  }
-  const namedHold = command.input === "pc-v2"
-    ? optionalText(values, "hold", 16)
-    : null;
-  if (namedHold !== null) {
-    const normalized = normalizedChoice(namedHold);
-    if (!["use", "avoid"].includes(normalized)) {
-      throw invalidOption("hold", "hold must be use or avoid.");
-    }
-    output.push("--hold", normalized === "use" ? "true" : "false");
-  } else if (settings.has("hold")) {
-    output.push("--hold", booleanSetting(settings.get("hold"), "hold"));
-  }
-  return output;
-}
-
-function spinSettings(command, values) {
-  const settings = parseSettings(command, values, new Map([["type", "type"]]));
-  const type = (settings.get("type") ?? "TSS").toUpperCase();
-  if (!SPIN_TYPES.has(type)) {
-    throw new Error("options type must be TSS, TSD, TST, TSPIN, T-SPIN, or ANY; TSM is unavailable.");
-  }
-  const lines = ({ TSS: "1", TSD: "2", TST: "3" })[type] ?? "any";
-  return [
-    "--hold",
-    "--spin-profile",
-    "t-spins",
-    "--lines",
-    lines,
-    "--spin-category",
-    "t",
-  ];
-}
-
-function catFinderSettings(command, values) {
-  const settings = command.input === "score-fixed-next-v2"
-    ? new Map()
-    : parseSettings(command, values, new Map([
-        ["initial_b2b", "initial_b2b"],
-        ["initial-b2b", "initial_b2b"],
-        ["b2b", "initial_b2b"],
-      ]));
-  const output = [];
-  const selectedLines = optionalInteger(values, "lines", 1, 6);
-  if (selectedLines !== null) {
-    output.push("--lines", String(selectedLines));
-  }
-  const namedInitialB2b = command.input === "score-fixed-next-v2"
-    ? optionalText(values, "initial-b2b", 8)
-    : null;
-  if (namedInitialB2b !== null) {
-    output.push(
-      "--initial-b2b",
-      onOffValue(values, "initial-b2b", false) ? "true" : "false",
-    );
-  } else if (settings.has("initial_b2b")) {
-    output.push(
-      "--initial-b2b",
-      booleanSetting(settings.get("initial_b2b"), "initial_b2b"),
-    );
-  }
-  return output;
-}
-
 function setupScoreArguments(command, values) {
   const documentFormat = normalizedChoice(
     requiredText(values, "document-format", 16),
@@ -2669,12 +2103,8 @@ function setupFinderArguments(command, values) {
     }
     output.push("--setup-length", normalized);
   }
-  output.push(...(
-    command.input === "setup-v2"
-      ? setupNamedArguments(values, remaining)
-      : setupFinderPackedArguments(command, values, remaining)
-  ));
-  output.push(...kicktableArguments(values, true));
+  output.push(...setupNamedArguments(values, remaining));
+  output.push(...kicktableArguments(values));
   return output;
 }
 
@@ -2763,337 +2193,20 @@ function pieceInventory(value, name = "remaining") {
   return value.toUpperCase();
 }
 
+// Every ingress shares the frozen registration schema. Cache just the
+// option names per command so auto-target expansion validates the same set.
+const optionNames = new WeakMap();
 function allowedOptionNames(command) {
-  const input = command.input;
-  switch (input) {
-    case "boundary-recovery-v1":
-      return new Set(["scenario"]);
-    case "pc":
-      return new Set(["field", "next", "lines", "options", "kicktable"]);
-    case "pc-v2":
-      return new Set([
-        "field",
-        "next",
-        "lines",
-        "hold",
-        "kicktable",
-        "queue-knowledge",
-        "spin-profile",
-        "preserve-b2b",
-        "solution-probabilities",
-      ]);
-    case "pc-path-v2":
-      return new Set([
-        "field",
-        "next",
-        "lines",
-        "hold",
-        "kicktable",
-        "spin-profile",
-        "preserve-b2b",
-      ]);
-    case "pc-chance-v2":
-      return new Set(["field", "next", "lines", "hold", "kicktable", "spin-profile", "preserve-b2b"]);
-    case "pc-save-v2":
-      return new Set(["field", "next", "lines", "hold", "kicktable"]);
-    case "pc-score-v2":
-      return ["pc.score", "pc.score-minimals"].includes(command.capabilityId)
-        ? new Set([
-            "field",
-            "next",
-            "lines",
-            "hold",
-            "kicktable",
-            "score-profile",
-            "spin-profile",
-            "initial-b2b",
-          ])
-        : new Set([
-            "field",
-            "next",
-            "lines",
-            "hold",
-            "kicktable",
-            "queue-knowledge",
-            "score-profile",
-            "spin-profile",
-            "preserve-b2b",
-            "initial-b2b",
-            "solution-probabilities",
-          ]);
-    case "pc-tiling-v2":
-      return new Set(["field", "next", "lines", "hold"]);
-    case "pc-failed-v2":
-      return new Set([
-        "field",
-        "next",
-        "lines",
-        "hold",
-        "kicktable",
-        "queue-knowledge",
-        "spin-profile",
-        "preserve-b2b",
-        "failed-count",
-      ]);
-    case "pc-allspin-exact-v1":
-    case "pc-allspin-pattern-v1":
-      return new Set([
-        "field",
-        "next",
-        "lines",
-        "hold",
-        "kicktable",
-        "spin-profile",
-        "max-patterns",
-        "max-nodes",
-        "max-frontier-states",
-        "max-candidates",
-        "max-memory-mib",
-      ]);
-    case "spin":
-      return new Set(["field", "next", "options", "kicktable"]);
-    case "forward-spin-v2":
-      return new Set([
-        "field",
-        "next",
-        "height",
-        "hold",
-        "kicktable",
-        "spin-profile",
-        "lines",
-        "spin-category",
-        "initial-combo",
-        "initial-b2b",
-        "preserve-b2b",
-      ]);
-    case "cover":
-      return new Set(["base", "target", "next", "options", "kicktable"]);
-    case "build-cover":
-      return new Set([
-        "base",
-        "target",
-        "next",
-        "kicktable",
-        "height",
-        "hold",
-        "source-pieces",
-        "aggregation",
-        "result-mode",
-        "spin-profile",
-        "preserve-b2b",
-        "solution-probabilities",
-        "finesse",
-        "finesse-knowledge",
-        "mirror",
-        "score-profile",
-        "initial-b2b",
-        "failed-count",
-      ]);
-    case "build-v2-cover":
-      return new Set([
-        "base-mask",
-        "target-mask",
-        "height",
-        "queue",
-        "patterns",
-        "hold",
-        "queue-knowledge",
-        "objective",
-        "kicktable",
-        "source-pieces",
-      ]);
-    case "build-v2-target":
-      return new Set([
-        "target-format",
-        "target-document",
-        "queue",
-        "patterns",
-        "hold",
-        "queue-knowledge",
-        "objective",
-        "kicktable",
-        ...(BUILD_V2_SCORE_CAPABILITIES.has(command.capabilityId)
-          ? ["score-profile", "initial-b2b"]
-          : []),
-      ]);
-    case "build-v2-supplied":
-      return new Set([
-        "solution-format",
-        "solution-document",
-        "queue",
-        "patterns",
-        "hold",
-        "queue-knowledge",
-        "objective",
-        "kicktable",
-        ...(BUILD_V2_SCORE_CAPABILITIES.has(command.capabilityId)
-          ? ["score-profile", "initial-b2b"]
-          : []),
-      ]);
-    case "colored":
-      return new Set(["field", "next", "kicktable"]);
-    case "fixed-next":
-      return new Set(["field", "next", "kicktable", "options"]);
-    case "forward-damage-v2":
-      return new Set([
-        "field",
-        "next",
-        "height",
-        "hold",
-        "kicktable",
-        "spin-profile",
-        "damage-mode",
-        "minimum-damage",
-        "initial-combo",
-        "initial-b2b",
-        "preserve-b2b",
-      ]);
-    case "forward-ren-v1":
-      return new Set(["field", "next", "height", "hold", "kicktable"]);
-    case "score-fixed-next":
-      return new Set(["field", "next", "lines", "options", "kicktable"]);
-    case "score-fixed-next-v2":
-      return new Set(["field", "next", "lines", "initial-b2b", "kicktable"]);
-    case "pc-score-finder-v2":
-      return new Set(["field", "next", "lines", "hold", "initial-b2b", "kicktable"]);
-    case "remaining":
-      return new Set([
-        "remaining",
-        "priority",
-        "max-setup-pieces",
-        "queue-knowledge",
-        "next-cycle-remaining",
-        "setup-length",
-        "kicktable",
-        "options",
-      ]);
-    case "setup-v2":
-      return new Set([
-        "remaining",
-        "mode",
-        "qb",
-        "queue-knowledge",
-        "next-cycle-remaining",
-        "post-cycle-borrow",
-        "setup-length",
-        "max-setup-pieces",
-        "kicktable",
-      ]);
-    case "setup-score-v1":
-      return new Set([
-        "document-format",
-        "document",
-        "setup-queue",
-        "setup-patterns",
-        "solution-queue",
-        "solution-patterns",
-        "clear",
-        "hold",
-        "score-profile",
-        "initial-b2b",
-        "kicktable",
-        "max-patterns",
-      ]);
-    case "spin-structure":
-      return new Set(["pieces", "field", "lines", "profile", "kicktable", "options"]);
-    case "spin-structure-v2":
-      return new Set([
-        "pieces",
-        "field",
-        "height",
-        "lines",
-        "spin-profile",
-        "kicktable",
-        "fill-bottom",
-        "fill-top",
-        "max-placements",
-        "minimality",
-      ]);
-    case "spin-structure-cover-v1":
-      return new Set([
-        "pieces",
-        "field",
-        "height",
-        "lines",
-        "spin-profile",
-        "kicktable",
-        "fill-bottom",
-        "fill-top",
-        "max-placements",
-        "minimality",
-        "max-patterns",
-      ]);
-    case "spin-structure-guaranteed-v1":
-      return new Set([
-        "pieces",
-        "field",
-        "height",
-        "lines",
-        "spin-profile",
-        "kicktable",
-        "fill-bottom",
-        "fill-top",
-        "max-placements",
-        "minimality",
-        "final-piece",
-        "max-patterns",
-        "dependency-report",
-      ]);
-    case "verify":
-      return new Set(["scope"]);
-    case "finesse-search":
-      return new Set(["target", "next", "base", "kicktable", "options"]);
-    case "finesse-score":
-      return new Set(["document", "next", "kicktable", "options"]);
-    case "finesse-score-v2":
-      return new Set([
-        "document",
-        "next",
-        "kicktable",
-        "hold",
-        "knowledge",
-        "source-pieces",
-      ]);
-    case "operation-document-v1":
-      return new Set([
-        "document",
-        "attachment",
-        "rule-profile",
-        "kick-profile",
-        "timeout-seconds",
-      ]);
-    case "field-document-v1":
-      return new Set(["document", "attachment"]);
-    case "fumen-transform-v1":
-      return new Set([
-        "transform",
-        "document",
-        "attachment",
-        "documents",
-        "page",
-        "offset",
-        "comments",
-      ]);
-    case "render-document-v1":
-      return new Set(["document", "attachment", "artifact-format", "page"]);
-    default:
-      throw new Error(`Unknown slash-command input contract: ${input}`);
+  let allowed = optionNames.get(command);
+  if (!allowed) {
+    allowed = new Set(command.registration.options.map(({ name }) => name));
+    optionNames.set(command, allowed);
   }
+  return allowed;
 }
 
-function kicktableArguments(values, native = false) {
-  const selected = optionalText(values, "kicktable", 32);
-  if (!selected) return [];
-  const normalized = selected.toLowerCase();
-  const supported = native ? NATIVE_KICKTABLES : SFINDER_KICKTABLES;
-  if (!supported.has(normalized)) {
-    throw new Error(
-      native
-        ? "kicktable must be srs-plus, srs, srs-x, jstris-180, or no-kick; custom kick tables are unavailable."
-        : "kicktable must be srs-plus, srs, srs-x, or jstris-180; custom kick tables are unavailable.",
-    );
-  }
-  return ["--rule", normalized];
+function kicktableArguments(values) {
+  return values.has("kicktable") ? nativeRuleArguments(values) : [];
 }
 
 function nativeRuleArguments(values) {
@@ -3130,18 +2243,6 @@ function onOffValue(values, name, defaultValue) {
     default:
       throw new Error(`${name} must be on or off.`);
   }
-}
-
-function mirrorMask(mask, height) {
-  let mirrored = 0n;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < 10; x += 1) {
-      const source = BigInt(y * 10 + x);
-      if ((mask & (1n << source)) === 0n) continue;
-      mirrored |= 1n << BigInt(y * 10 + (9 - x));
-    }
-  }
-  return mirrored;
 }
 
 function optionValues(rawOptions, allowedNames) {

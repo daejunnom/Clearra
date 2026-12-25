@@ -59,7 +59,7 @@ cargo build \
     --locked \
     --release \
     --package clearra-cli \
-    --features wasm-cpu-runtime
+    --no-default-features --features gui-only
 
 BINARY="$CARGO_TARGET_DIR/release/clearra"
 if [[ ! -x "$BINARY" ]]; then
@@ -154,20 +154,6 @@ run_json_smoke() {
                     );
                 }
             }
-            if (name === "rules-export-srs-x") {
-                const embedded = JSON.parse(parsed?.summary?.json ?? "null");
-                const halfTurns = new Set(["0:2", "2:0", "R:L", "L:R"]);
-                const halfTurnCount = Array.isArray(embedded?.entries)
-                    ? embedded.entries.filter((entry) =>
-                        halfTurns.has(`${entry?.from}:${entry?.to}`)).length
-                    : 0;
-                if (embedded?.id !== "srs-x" || embedded?.source_rule !== "srs-x" ||
-                    embedded?.entries?.length !== 84 || halfTurnCount !== 28) {
-                    throw new Error(
-                        "Clearra CLI SRS-X export did not preserve its canonical 84-transition profile"
-                    );
-                }
-            }
         '
     then
         printf 'Clearra CLI %s smoke returned invalid or unexpected JSON\n' "$name" >&2
@@ -189,7 +175,7 @@ run_json_smoke() {
         exit 2
     fi
     case "$name" in
-        pc-path|pc-minimals|pc-score|pc-score-finder|pc-saves|pc-best-save|forward-ren)
+        pc-path|pc-minimals|pc-score|pc-score-finder|forward-ren)
             if ! printf '%s' "$json" | \
                 node "$ROOT/scripts/tools/validate-release-cli-smokes.mjs" \
                     --validate-discord-canonical-result-json "$name"
@@ -201,19 +187,14 @@ run_json_smoke() {
     esac
 }
 
-run_json_smoke rules '{}' \
-    --format json rules list
-run_json_smoke rules-export-srs-x \
-    '{"action":"export","profile":"srs-x"}' \
-    --format json rules export --profile srs-x
 run_json_smoke solver '{}' \
-    --format json pc --lines 2 --queue IJLOO --fixed --no-hold
+    --format json pc --lines 2 --queue IJLOO --no-hold
 run_json_smoke pc-tiling \
     '{"kind":"pc-tiling-family.v1","command_kind":"pc-tiling-family.v1","tiling_family_complete":true,"tiling_family_incomplete_reason":"none","summary":{"coverage_probability":"not-calculated","probability_calculated":false,"probability_complete":false,"supply_probability_complete":false,"resource_probability_complete":false},"resource_report":{"truncated":false,"truncation_reason":null,"probability_complete":false}}' \
     --format json pc tiling --lines 2 --queue IIOOO --no-hold \
     --backend cpu --workers 1
 run_json_smoke failed-queue '{}' \
-    --format json failed-queue --lines 2 --patterns P5 --backend cpu --failed-count 7
+    --format json pc failed-queue --lines 2 --patterns P5 --backend cpu --failed-count 7
 run_json_smoke build-probability \
     '{"actual_backend":"wasm-cpu-build-probability","probability_calculated":true,"solution_found":true}' \
     --format json build-probability \
@@ -221,7 +202,7 @@ run_json_smoke build-probability \
     --queue I --no-hold --no-mirror --backend cpu --workers 1
 run_json_smoke pc-srs-x \
     '{"rule_profile":"srs-x","effective_kick_model":"srs-x","solution_found":true}' \
-    --format json pc --lines 2 --queue IIOOO --fixed --no-hold \
+    --format json pc --lines 2 --queue IIOOO --no-hold \
     --rule srs-x --backend cpu --workers 1
 run_json_smoke pc-path \
     '{"kind":"pc-path-family.v2","command_kind":"pc-path-family.v2","summary":{"capability_id":"pc.path","canonical_selection":"smallest-canonical-candidate-id","complete":true}}' \
@@ -239,14 +220,6 @@ run_json_smoke pc-score-finder \
     '{"kind":"pc-fixed-score-witness.v2","command_kind":"pc-fixed-score-witness.v2","summary":{"capability_id":"pc.score-finder","score_pattern_canonical_selection":"smallest-canonical-candidate-id","score_pattern_winner_complete":true}}' \
     --format json pc score-finder \
     --board-mask 0x3f0 --height 1 --pieces 1 --lines 1 --queue I
-run_json_smoke pc-saves \
-    '{"kind":"pc-save-groups.v2","command_kind":"pc-save-groups.v2","summary":{"save_contract":"pc-save-groups.v2"}}' \
-    --format json pc saves \
-    --board-mask 0x3f0 --height 1 --pieces 1 --lines 1 --patterns I
-run_json_smoke pc-best-save \
-    '{"kind":"pc-best-save.v2","command_kind":"pc-best-save.v2","summary":{"best_save_contract":"pc-best-save.v2","best_save_canonical_selection":"smallest-canonical-candidate-id"}}' \
-    --format json pc best-save \
-    --board-mask 0x3f0 --height 1 --pieces 1 --lines 1 --patterns I
 run_json_smoke forward-ren \
     '{"kind":"ren","command_kind":"ren","summary":{"complete":true,"maximum_ren":0}}' \
     --format json --include-solution-data ren \
@@ -285,9 +258,18 @@ then
 fi
 run_json_smoke terminal-supply-p0 \
     '{"summary":{"actual_backend":"wasm-cpu","unique_solution_count":18,"normalized_unique_solution_count":18,"solution_count_calculated":true,"solution_set_materialized":true,"solution_keys_materialized_count":18,"solution_keys_complete":true,"count_complete":true,"supply_window_resolution":"projected-terminal-lookahead","projects_unplaced_lookahead":true,"projects_standard_bag_lookahead":false,"source_sequence_length":7,"total_possible_pattern_count":"1","normalized_solution_set_hash":"cts1:8a7fc484d9b49994","actual_normalized_solution_set_hash":"cts1:8a7fc484d9b49994"}}' \
-    --format json --include-solution-data pc-scenario \
-    --field 0x1c0701c07 --visible-height 4 --queue STOILJZ \
-    --max-pieces 7 --exact-pieces 7 --count-policy count-unique \
+    --format json --include-solution-data pc \
+    --board-mask 0x1c0701c07 --height 4 --lines 4 --queue STOILJZ \
+    --pieces 7 --count unique \
     --backend cpu --workers 1
+
+# Exercise retired routes as negative probes on the exact artifact.
+for retired in 'sfinder verify' 'finesse score --initial-mask 0 --height 4 --placements O:spawn:4:0 --queue O --no-hold' 'pc chance --lines 2 --queue IIOOO' 'pc --score --lines 2 --queue IIOOO'; do
+    read -r -a tokens <<< "$retired"
+    if "$RELEASE_BINARY" --format json "${tokens[@]}" >/dev/null 2>&1; then
+        printf 'retired Discord input was accepted: %s\n' "$retired" >&2
+        exit 2
+    fi
+done
 
 printf 'cli_release_binary=%s\n' "$RELEASE_BINARY"

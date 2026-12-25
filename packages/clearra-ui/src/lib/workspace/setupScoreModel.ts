@@ -1,3 +1,4 @@
+import { cpuCommandArguments } from './searchExecutionModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
 import {
@@ -125,16 +126,9 @@ export function buildSetupScoreCommandArguments(request: SetupScoreRequest): str
     '--rule',
     request.rule,
     '--max-patterns',
-    String(request.maxPatterns),
-    '--backend',
-    'cpu',
-    '--no-backend-fallback'
+    String(request.maxPatterns)
   ];
-  if (request.useAllLogicalProcessors) {
-    tokens.push('--use-all-logical-processors');
-  } else {
-    tokens.push('--workers', String(request.workers));
-  }
+  tokens.push(...cpuCommandArguments(request));
   return tokens;
 }
 

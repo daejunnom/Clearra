@@ -1,7 +1,6 @@
 # Clearrabot
 
-Clearrabot exposes the represented Sfinder-compatible command contracts as
-Discord slash commands. Oracle Gateway is the single Discord-facing runtime: it
+Clearrabot exposes the same search and utility families as the GUI. Oracle Gateway is the single Discord-facing runtime: it
 owns slash commands, Modals, Message commands, `$`/`>` text commands, standalone
 renders, acknowledgements, and result delivery. Heavy searches are proxied to
 Tokyo `clearra-current-job`; that service never receives the Discord token,
@@ -9,104 +8,53 @@ interaction token, webhook URL, or channel credential.
 
 ## Active Discord surface
 
-`/pc solutions` finds distinct executable PC solutions and returns their colored
-solution fields. It uses the same existing native Unique search as solution-only
-CLI and GUI searches, including movement, Hold, queue knowledge, optional spin/B2B
-filters, and per-solution probabilities. For example:
+The public catalog has 38 executable commands in six groups. Each slash
+subcommand and its corresponding `$` and `>` text forms use the same input,
+worker and result contracts.
+
+| Group | Subcommands |
+| --- | --- |
+| `pc` | solutions, path, minimals, score, score-minimals, tiling, failed-queue, score-finder |
+| `build` | cover, probability, setup, congruent, congruent-cover, setup-cover, setup-cover-percent, setup-cover-score, evaluate-cover-percent, evaluate-cover, evaluate-minimals, evaluate-score, evaluate-b2b-cover |
+| `setup` | joint, build, pc, score |
+| `forward` | spin, damage, ren |
+| `spin-structure` | search, cover, guaranteed |
+| `utility` | sequence, sequence-dependencies, parity, fumen, render, to-gray, mirror |
+
+Use `/help` to list groups and `/help arguments:pc score` or `$help pc score` to
+inspect named options. The settings commands, original GIF retrieval and help
+are handled locally by Oracle. Legacy top-level search aliases, packed option
+strings, compatibility namespaces and hidden text diagnostics are retired.
+The [historical sources](../../docs/history/discord/README.md) are excluded
+from the application package.
 
 ```text
 /pc solutions next:P7P4 field:grid:__________ hold:empty kicktable:srs-plus
 $pc solutions grid:__________ P7P4
-$path grid:__________ P7P4 --objective unique
+>pc path --field grid:######____ --next I --lines 1
+$pc score --field grid:######____ --next I --lines 1 --score-profile guideline
+$build probability --base grid:__________ --target grid:####______ --next I --finesse inputs
 ```
 
-Omitting `lines` evaluates every feasible PC target in order under the same
-interaction deadline. `/pc path` remains the explicit complete replay-path
-search; `/pc chance` calculates success probability. The advanced text
-`--objective unique` option now selects solution search instead of probability
-search. Existing `$path` and `/path` calls without that option keep their replay
-semantics. No CLI or GUI command/default is changed by this Discord addition.
-`/pc chance` also accepts `preserve-b2b:on` with an optional `spin-profile` for
-the probability of a preserving solution. A spin profile without preservation
-is rejected as inactive input; the unfiltered probability route keeps its
-existing default.
+Use `pc solutions` for distinct executable solutions and optional per-solution
+probabilities. Use `pc path` for replay, `pc score` for scoring and `pc tiling`
+for geometry. Omit `lines` to evaluate feasible target heights from 1 through 24
+in ascending order within one interaction deadline. The calculation accounts
+for occupied cells, available pieces, Hold and the selected search options.
+Each result must match its declared engine contract.
 
-The registered slash commands are `/pc`, `/render-file`, `/path`, `/percent`, `/chance`, `/minimals`,
-`/score`, `/score-minimals`, `/saves`, `/best-save`, `/cover`, `/setup`,
-`/congruent`, `/congruent-cover`, `/setup-cover`, `/cover-percent`,
-`/special-cover`, `/spin-cover`, `/spin`, `/spin-structure`, `/score-finder`, `/damage`, `/pc-setup`,
-`/best-setup`, `/dpc-finder`, `/finesse search`, `/finesse score`, and `/help`. `/help` accepts an
-optional command name in `arguments`; without it, the command lists the active
-groups. Search commands use structured primary inputs instead of one raw argv
-string. For example:
+For a multiline board omit the board option to open the guided form, or
+enter a quoted or fenced field in a text message. A static search field is
+10 cells wide. Plain grids use `#` for occupied cells and `_` for empty cells.
+Use `grid:top-row/next-row` for a direct multirow argument. In Build
+probability the target is a disjoint delta of cells to add to the base field.
+For minimum-input evaluation select `finesse:inputs` on that command.
 
-The registered Message command is `Apps -> Get original GIF` (localized as
-`앱 -> 원본 GIF 받기`). Right-click or long-press a Clearra preview message and
-select it to retrieve that exact original GIF without copying a message link or
-ID.
-
-```text
-/render-file [image:<same-channel Clearra preview message link or message ID>]
-/path next:<pattern> field:<grid, CTK3, or Fumen> [lines:<1..6>] [kicktable:<built-in>] [options:<hold=use>]
-/cover next:<pattern> base:<grid, CTK3, or Fumen> target:<grid, CTK3, or Fumen> [kicktable:<built-in>] [options:<hold=use>]
-/spin-cover next:<pattern> field:<grid, CTK3, or Fumen> [kicktable:<built-in>] [options:<type=TSD>]
-/spin-structure pieces:<unordered inventory> field:<grid, CTK3, or Fumen> [lines:<any|0..4|0+..4+>] [profile:<t-spins|t-spins-plus|all-mini|all-mini-plus|all-spin|all-spin-plus>] [kicktable:<built-in>]
-/score-finder next:<exact queue> field:<grid, CTK3, or Fumen> [lines:<1..6>] [kicktable:<built-in>] [options:<initial_b2b=false>]
-/damage next:<exact queue> field:<grid, CTK3, or Fumen> [kicktable:<built-in>]
-/finesse search target:<target delta> next:<queue or pattern> base:<starting field> [kicktable:<built-in>] [options:<hold and knowledge>]
-/finesse score document:<CTK3 or Fumen with operations> next:<queue or pattern> [kicktable:<built-in>] [options:<hold and knowledge>]
-/pc-setup remaining:<unordered piece inventory> [priority:<all|build|pc>] [max-setup-pieces:<1..10>] [queue-knowledge:<full-queue|visible-7>] [next-cycle-remaining:<exact inventory>] [setup-length:<auto|longer|shorter>] [kicktable:<built-in>]
-```
-
-`/best-setup` and `/dpc-finder` expose the same seven setup-ranking options.
-Their default priorities are respectively `build` and `pc`; `/pc-setup`
-defaults to `all`. All three default to nine setup pieces, full-queue
-knowledge, automatic setup length, and no next-cycle restriction. `all` ranks
-joint build and conditional-PC coverage, while `build` and `pc` select one
-metric. Automatic length favors longer setups for `all`/`build` and shorter
-setups for `pc`. When supplied, the required next-cycle inventory length maps
-current remaining counts `7,4,1,5,2,6,3` to `4,1,5,2,6,3,7`; at most one piece
-kind may appear twice and no kind may appear three times.
-
-Board options accept raw CTK3/Fumen, a URL containing one of those values, or a
-plain text grid with exactly 10 columns. Grid rows are written top first; use
-`#` for a filled cell and `_` for an empty cell. Both are easy keyboard inputs,
-visually separate occupied space from the low empty marker, and carry no
-tetromino color. Older grid spellings remain parser-compatible but are not part
-of the displayed syntax. Piece letters and fixed queues are case-insensitive.
-PC commands, including `/score-finder`, support every height from one through
-six rows. Build-probability, forward-search, and `/spin-structure` board
-commands support one through 24 input rows; the structure-search height is
-validated separately by its engine. `/cover` keeps independent `base` and
-`target` editors in one Modal. Longer fields scroll inside the text area, so
-the full 24-row range remains available without retaining page state on the
-Gateway.
-
-Invoking any search command without all of its required runtime inputs opens a
-stateless command-specific Modal. Besides fields, the forms expose `next`, PC
-height, initial B2B state, the built-in kick table, hold policy, T-spin type, or
-remaining pieces as applicable. A setup-ranking Modal
-uses Discord's five-component limit for `remaining`, `kicktable`, `priority`,
-`max-setup-pieces`, and `queue-knowledge`, in that order. The lower-priority
-`next-cycle-remaining` and `setup-length` settings remain available through a
-complete slash or text command. Discord does not permit buttons inside a
-Modal or another Modal as a Modal-submit response, so native previous/next page
-buttons and a draggable grid cannot be implemented in this surface. Dragging
-remains available in Clearra's web board editor; a future Discord Activity or
-bounded external editor can reuse it.
-
-Except for `/finesse score`, each search CTK3/Fumen field must decode to one
-operation-free, static, 10-column page. Finesse scoring instead requires an
-operation on every page. The Discord boundary validates that document and
-forwards only its canonical initial mask, height, and ordered placements; it
-does not submit the source document as a calculation argument.
-CTK3 is read directly with the npm `ctk3` package and is never re-encoded as
-Fumen; Fumen is decoded independently at the Discord boundary. For both formats
-every non-empty color becomes the same occupancy bit. PC field inputs use a
-canonical Board64 mask. The non-PC target, spin, damage, and `/cover` fields use
-canonical Board240 masks so rows 7–24 are not truncated. `/cover` accepts
-`base` plus a non-overlapping `target` delta containing only cells to add and
-compiles to the existing build-probability request with `next`.
+The Linux job service ships the GUI command subset of the CLI. The release
+packager uses `cargo build --locked --release -p clearra-cli --no-default-features --features gui-only`.
+Every request passes through the same command allow-list at the gateway,
+executor and job runner. The worker applies its own CPU limits, output format
+and artifact paths before launching the process.
 
 There is no explicit image-generation command. CTK3, Fumen, and plain fields
 accepted by a search command are rendered inside that command while its search
@@ -134,159 +82,23 @@ Discord does not reliably attach a replied-to message to a slash-command
 interaction, so `/render-file image:` remains the explicit fallback rather than
 pretending a slash command can inherit reply context.
 
-`/path` and the other PC commands accept any explicit `lines` value from 1
-through 6, including 1L/3L/5L as in the GUI's manual dimension input. When it is
-omitted, the Discord boundary considers every height from 1L through 6L and
-runs each valid target in ascending order. A target is valid only when
-the highest occupied cell fits,
-`10 * lines - occupied_blocks` is a positive multiple of four, and `next`
-contains at least that many tetrominoes. The exact target set is therefore
-derived from the occupied-cell count and available queue length; partially
-occupied fields can select either odd or even heights. Results are executed
-serially in one per-instance search slot and delivered as soon as each target
-finishes. This selection mirrors the PC compatibility layer's exact piece
-window; it does not alter search generation or pruning.
-
-Search results expose solution documents only as CTK3. Generated pieces
-preserve their tetromino colors, while occupancy inherited from the input board
-is encoded as `G`. The active Discord result path does not emit Fumen. The
-legacy raw CLI Fumen form of `clearra sfinder cover` remains available outside
-the slash ingress and keeps its existing exact colored-solution boundary.
-Human-readable CLI and Discord summary probabilities are multiplied by 100 and
-shown with `%`. Structured JSON keeps canonical `0..1` numeric probabilities so
-the GUI and CTK3 result formatter do not multiply an already converted value.
-`kicktable` is available on each rule-aware Discord command and accepts exactly
-`srs-plus`, `srs`, `srs-x`, or `jstris-180`; omission selects `srs-plus` across
-the Discord and Sfinder-compatibility boundaries.
-`options` is a command-specific choice: PC commands and `/cover` select
-`hold=use|avoid`, while spin commands select `type=TSS|TSD|TST|ANY`. These
-choices extend to finesse as `hold=use|avoid` plus
-`knowledge=both|full-queue|visible-7`; omission selects
-`hold=use knowledge=both`. The public `full-queue` value is lowered to the
-engine's private wire value only after Discord validation.
-Finesse reports expose an exact total for a fixed queue or policy-level average
-inputs for patterns without expanding per-queue or per-solution lists. None of
-these choices can replace primary field/`next` inputs or select workers, files,
-custom profiles, or output formats.
-
-There is no active `/clearra` catch-all command and no active `/view` command.
-Oracle receives every slash, Modal, Message-command, `$...`, and `>...` event
-through Discord Gateway. It can provide one bounded Fumen/CTK3 GIF for supported
-inputs. The committed service makes all-channel text coverage explicit; these
-message forms are not registered as slash commands and still pass through the
-same curated command policy and hard limits.
-
-`$render-file [image]` and `>render-file [image]` are the text equivalents of
-`/render-file`; `image` has the same current-channel message-link-or-ID
-contract. When either command is sent as a reply with no `image`, the replied-to
-message is selected exactly; otherwise omission uses the same newest-500,
-caller-first lookup. A successful text response is likewise a file-only message
-without a reply reference.
-
-A standalone message containing a valid CTK3 or Fumen document is rendered
-automatically. Plain `#`/`_` fields auto-render only when the complete trimmed
-message is exactly 10 columns by 1–24 rows and contains no character other than
-`#`, `_`, and row breaks. The same strict field may occupy the whole triple-
-backtick block, optionally labelled `text` or `field`; prose outside the block,
-partial fences, spaces, extra columns, and a 25th row prevent automatic
-rendering. Search-command fields continue to render within their own command,
-not through a separate image command, and are never forwarded to ambient
-standalone detection.
-
-Text commands accept the same plain grid, CTK3, Fumen, and payload-URL field
-values as slash commands. A quoted field can span multiple rows. Discord code
-blocks are also preserved as one field argument, so a field can be pasted
-without quotes; `$cover` and `>cover` accept two independent code blocks for
-`base` and `target`. For example:
-
-````text
-$path --field ```text
-__________
-______####
-``` --next I --lines 2
-
->spin-structure ```text
-__________
-____#_____
-``` TIO 1+ all-mini srs-plus
-````
-
-For the `spin-structure` shorthand, positional values are `field`, `pieces`,
-`lines`, `profile`, then `kicktable`. Named forms may use `--pieces` or
-`--inventory`, and `--profile` or `--spin-profile`. Its generated CTK3 pages
-retain a `Spin: Regular` or `Spin: Mini` page comment so the two result
-partitions remain identifiable after download.
-
-Two guild-only administrative commands are intentionally omitted from `/help`:
-
-- `/channel-settings` requires the invoking member's **Manage Channels**
-  permission by default. It shows, sets, or resets the current channel language
-  and disables or enables Clearra in that channel.
-- `/server-settings` requires **Manage Server** by default. It shows, sets, or
-  resets the server language and pauses or resumes Clearra across the server.
-
-Discord's `default_member_permissions` hides these commands from ordinary
-members. Both are also pinned to the guild-install and guild-interaction
-surfaces, and every response is ephemeral. A paused server admits only
-`/server-settings resume`; a disabled channel admits only
-`/channel-settings enable`. The gate runs before a Modal opens, again on Modal
-submit, and before text/document work enters a queue. Work already admitted is
-allowed to finish so a settings change cannot strand a deferred reply.
-
-The immutable application owner and configured bot-administrator IDs retain a
-role-independent, unlisted text recovery path: `$bot-control` or `>bot-control`
-followed by `help`, `server resume`, `channel enable`, or the corresponding
-management action. This path is parsed only for that exact prefix and never
-appears in `/help`. An administrator can use `$bot-control help` or
-`>bot-control help` in a DM with the bot to see the complete private syntax.
-It enters a one-active/two-pending recovery lane only after bot-
-administrator authorization; unauthorized attempts are discarded without a
-reply. Ordinary help/search/render traffic performs no application-owner or
-permission lookup. Access state is persisted atomically in the separately
-configured `CLEARRA_DISCORD_ACCESS_STORE`.
-
-The compatibility boundary owns worker, output-format, tablebase, and
-dependency-DAG policy. It rejects native file/output paths, custom WGSL, custom
-kick JSON, and Sfinder contracts without a typed Clearra representation. Every
-accepted command reaches Clearra as an argument array through `shell: false`.
-The occupancy projection and two-field `/cover` routing are ingress changes
-only; PC/build engines and pruning are unchanged.
-
 ## Active topology
 
-```text
-Discord slash command or Modal submit
-  -> Discord Gateway INTERACTION_CREATE on Oracle
-  -> incomplete runtime input: Oracle returns a Modal without starting work
-  -> complete input: Oracle defers the response
-  -> Oracle renders the command field and calls clearra-current-job /jobs
-     for heavy work
-  -> Oracle edits the original interaction response
-
-$... or >... Discord message
-  -> Oracle applies the same typed command policy
-  -> the command's CTK3/Fumen/plain field renders inside that command
-  -> Oracle proxies heavy search to clearra-current-job /jobs
-  -> Oracle creates or edits its own channel reply
-
-/render-file
-  -> Oracle performs the authenticated current-channel lookup
-  -> selected message is fetched again and its original GIF is reattached
-
-Apps -> Get original GIF on a preview message
-  -> Oracle validates the selected message target
-  -> selected message is fetched again and its original GIF is reattached
-
-$render-file or >render-file
-  -> when sent as a reply, Oracle selects that replied-to preview exactly
-  -> otherwise Oracle performs the same lookup and reattachment contract
-
-standalone CTK3/Fumen or strict 10-column #/_ field message
-  -> Oracle validates and renders the complete message
-
-Both render-file paths
-  -> newest 500 messages maximum, caller's newest then channel newest
-  -> file-only response with no reply or message reference
+```mermaid
+flowchart TD
+  S["Slash or modal"] --> G{"Registered command"}
+  T["Prefixed text"] --> G
+  G -->|No| X["No execution"]
+  G -->|Yes| V{"Complete input"}
+  V -->|No| M["Form or validation error"]
+  V -->|Yes| P["Prepare canonical arguments"]
+  P --> J["Cloud Run CPU job"]
+  P -->|Static field| R["Oracle GIF preview"]
+  J --> A["Verify result and attachments"]
+  A --> D["Edit interaction or reply"]
+  R --> D
+  F["Original GIF request"] --> B["Check selected message"]
+  B --> C["Return original file"]
 ```
 
 Only `clearra-current-job` remains in the active Cloud Run request topology.
@@ -326,13 +138,9 @@ then retains its attachment in the final edit. If searching wins, Oracle waits
 for bounded rendering and sends one combined response. A render failure never
 cancels or invalidates the authoritative search.
 
-The reverse class contains native PC/failed-queue/path/percent/replay work and
-the represented Sfinder PC solution and scoring commands. The forward class
-contains native build/coverage/damage/spin work plus represented Sfinder target,
-coverage, and spin commands. Native setup/setup-finder and Sfinder
-pc-setup/best-setup/dpc-finder are the setup-ranking subclass of forward work;
-this distinct label drives setup-only progress notices without changing the
-15-minute engine limit.
+PC commands use the reverse timeout class. Build, setup, forward and
+spin-structure commands have dedicated timeout classes with a 15-minute
+engine limit. Setup ranking also owns its progress notices.
 
 For slash and text commands, `clearra-current-job` keeps `POST /jobs` open until
 Clearra finishes. After admission it sends the response headers immediately
@@ -935,7 +743,7 @@ if ($LASTEXITCODE -ne 0) { throw "managed zero-traffic candidate smoke failed" }
 # Confirm Ready/startup/error logs, resource/spec parity, and an unchanged IAM
 # policy. This is an authenticated remote boundary, not a local `sudo`: the
 # approved wrapper connects to Oracle without printing credentials, atomically
-# activates the immutable candidate release/settings, waits for a real `/path`,
+# activates the immutable candidate release/settings, waits for a real `/pc path`,
 # and invokes the tracked candidate producer and one-shot consumer as root. The
 # producer observes the active symlink/tree digest, settings digest and all-five
 # configuration, current PID/cwd, READY record, and fresh successful operation.
@@ -1025,7 +833,7 @@ if ($activeRolledBack.Count -ne 1 -or $activeRolledBack[0].revisionName -ne $pri
 
 # Through the same authenticated remote boundary, restore the captured release
 # and settings with the tracked helper. The wrapper then waits for a real
-# bounded `/path`, runs the trusted rollback producer, and consumes its root-only
+# bounded `/pc path`, runs the trusted rollback producer, and consumes its root-only
 # proof. Failure leaves the Oracle service stopped instead of running mixed or
 # unverified state.
 & $oracleRemoteWrapper `
@@ -1121,7 +929,7 @@ explicit `CLEARRA_ORACLE_ALLOW_ALL_TEXT_CHANNELS=1` safety switch. Unknown
 commands, external bots/webhooks, oversized inputs, user worker switches,
 duplicate work, and excess queue work remain rejected. `$help`/`>help` share the
 slash help pages, and omitted PC lines retain and serially execute every
-valid automatic target from 1L through 6L. An Oracle ingress slot is held
+valid automatic target from 1L through 24L. An Oracle ingress slot is held
 through the complete
 render/search/send lifecycle, and integrated automatic followups are not sent
 back through the legacy self-result renderer. Text mode requires the Developer

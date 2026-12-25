@@ -6,7 +6,8 @@ import {
   bindSolutionPageLoader,
   createMaterializedSolutionExportKeySource,
   createPagedSolutionExportKeySource,
-  solutionPageResultIdentity
+  solutionPageResultIdentity,
+  workspaceSolutionSource
 } from '../src/lib/workspace/solutionPageSource.ts';
 
 test('paged solution export reads every key beyond the materialized first hundred', async () => {
@@ -150,7 +151,29 @@ test('solution result identities prefer the canonical set hash', () => {
   );
 });
 
-test('build probability connects the bounded page source to gallery and full export', () => {
+test('PC and Build share result-bound pages, inline annotations and replacement checks', async () => {
+  let identity = 'first';
+  const options = {
+    keyCount: 2, keys: ['a', 'b'], complete: true, loadPage: null,
+    resultIdentity: identity, currentResultIdentity: () => identity,
+    comments: { a: 'score 100' }
+  };
+  const inline = workspaceSolutionSource(options);
+  assert.equal(inline.solutionExportKeySource.commentForKey('a'), 'score 100');
+  assert.deepEqual(await inline.solutionExportKeySource.readKeys(0, 2), ['a', 'b']);
+  const paged = workspaceSolutionSource({
+    ...options, keys: ['a'], complete: false,
+    loadPage: async (start, count) => ({ total: 2, keys: options.keys.slice(start, start + count) })
+  });
+  assert.deepEqual(paged.exportableSolutionKeys, []);
+  assert.deepEqual(await paged.solutionExportKeySource.readKeys(1, 1), ['b']);
+  identity = 'second';
+  for (const source of [inline, paged]) {
+    await assert.rejects(source.solutionExportKeySource.readKeys(0, 1), /replaced/);
+  }
+});
+
+test('both PC and Build connect the bounded page source to gallery and full export', () => {
   const resultSource = readFileSync(
     new URL('../src/lib/workspace/BuildProbabilityResult.svelte', import.meta.url),
     'utf8'
@@ -160,13 +183,14 @@ test('build probability connects the bounded page source to gallery and full exp
     'utf8'
   );
 
-  assert.match(resultSource, /workspaceSolutionPageAvailable\(report\)/u);
-  assert.match(resultSource, /bindSolutionPageLoader\(\{/u);
-  assert.match(resultSource, /createPagedSolutionExportKeySource\(\{/u);
-  assert.match(resultSource, /createMaterializedSolutionExportKeySource\(\{/u);
-  assert.match(resultSource, /keySource=\{solutionExportKeySource\}/u);
-  assert.match(resultSource, /\{solutionCount\}/u);
-  assert.match(resultSource, /loadSolutionPage=\{boundSolutionPageLoader\}/u);
+  const pcSource = readFileSync(new URL('../src/lib/workspace/ResultWorkspace.svelte', import.meta.url), 'utf8');
+  for (const source of [pcSource, resultSource]) {
+    assert.match(source, /workspaceSolutionPageAvailable\(report\)/u);
+    assert.match(source, /workspaceSolutionSource\(\{/u);
+    assert.match(source, /keySource=\{solutionExportKeySource\}/u);
+    assert.match(source, /\{solutionCount\}/u);
+    assert.match(source, /loadSolutionPage=\{boundSolutionPageLoader\}/u);
+  }
   assert.match(
     workspaceSource,
     /loadSolutionPage=\{runtime === 'web'[\s\S]*workerController\.loadSolutionPage\(offset, limit, signal\)/u

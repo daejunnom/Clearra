@@ -323,7 +323,7 @@ test("Oracle ingress owns one privacy-bounded terminal log for text outcomes", a
   await assert.rejects(
     ingress.acceptDispatch(
       "MESSAGE_CREATE",
-      message("failed-log", { content: "$path PRIVATE" }),
+      message("failed-log", { content: "$pc path PRIVATE" }),
     ),
     /Oracle message handling failed/,
   );
@@ -332,7 +332,7 @@ test("Oracle ingress owns one privacy-bounded terminal log for text outcomes", a
     const record = JSON.parse(line);
     return [record.kind, record.command, record.status, record.durationMs];
   }), [
-    ["text", "pc.path", "delegated", 5],
+    ["text", null, "delegated", 5],
     ["text", "pc.path", "failed", 5],
   ]);
   assert.doesNotMatch(lines.join("\n"), /PRIVATE|sfinder-man|guild-owner/i);

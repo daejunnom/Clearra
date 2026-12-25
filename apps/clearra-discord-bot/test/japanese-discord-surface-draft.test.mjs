@@ -121,7 +121,7 @@ test("Japanese registration retains autocomplete and stays within Discord's char
   assert.ok(pc.options.some(command => command.options.some(option => option.autocomplete === true)));
 });
 
-test("all current help pages and objective grammars have Japanese prose and preserve executable examples", () => {
+test("all current help pages  have Japanese prose and preserve executable examples", () => {
   const targets = ["", ...entries.filter(entry => ["search", "render-file"].includes(entry.kind)).map(route),
     "objective", "objective all", "objective unique", "objective min-cover", "objective minimum-cover",
     "objective tiling", "objective invalid", "unknown-command"];
@@ -173,7 +173,7 @@ test("every current modal draft preserves input IDs and values and fits componen
   const finesse = buildJapaneseCommandModalDraft({ type: 2, data: {
     type: 1, name: "finesse", options: [{ type: 1, name: "search", options: [] }],
   } });
-  assert.match(finesse.data.title, /検索/u);
+  assert.equal(finesse, null);
 });
 
 test("draft translation failures cannot silently copy new English strings", () => {

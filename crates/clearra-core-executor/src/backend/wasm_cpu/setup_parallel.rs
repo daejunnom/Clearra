@@ -1689,6 +1689,7 @@ impl SegmentedCoverageWorkspace {
             word_start,
             root_bits,
             lane_count,
+            runtime.initial_hold_code,
         )?;
         self.activate_alpha(
             runtime
@@ -1720,17 +1721,14 @@ impl SegmentedCoverageWorkspace {
                     let target_node = edge.child() as usize;
                     let terminal = self.graph.nodes[target_node].accepting();
                     for (lane, active_word) in active[..lane_count].iter().copied().enumerate() {
-                        for transition in transition_catalog
-                            .get(
-                                node.depth,
-                                edge.piece_code(),
-                                extra_draw,
-                                hold_code,
-                                terminal,
-                                lane,
-                            )
-                            .iter()
-                        {
+                        for transition in transition_catalog.get(
+                            node.depth,
+                            edge.piece_code(),
+                            extra_draw,
+                            hold_code,
+                            terminal,
+                            lane,
+                        ) {
                             self.activate_alpha_lane(
                                 runtime.state_layout.encode(
                                     target_node,
@@ -1801,17 +1799,14 @@ impl SegmentedCoverageWorkspace {
                     let target_node = edge.child() as usize;
                     let terminal = self.graph.nodes[target_node].accepting();
                     for lane in 0..lane_count {
-                        for transition in transition_catalog
-                            .get(
-                                node.depth,
-                                edge.piece_code(),
-                                extra_draw,
-                                hold_code,
-                                terminal,
-                                lane,
-                            )
-                            .iter()
-                        {
+                        for transition in transition_catalog.get(
+                            node.depth,
+                            edge.piece_code(),
+                            extra_draw,
+                            hold_code,
+                            terminal,
+                            lane,
+                        ) {
                             let target = runtime.state_layout.encode(
                                 target_node,
                                 transition.extra_draw,

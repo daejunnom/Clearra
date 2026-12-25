@@ -8,12 +8,18 @@ use super::*;
 fn top_level_help_lists_search_and_explicit_data_lifecycle_entries() {
     let output = CliHelpTopic::TopLevel.into_output(LanguageId::En);
 
-    assert!(output
-        .stdout()
-        .contains("finesse search: clearra finesse search"));
-    assert!(output
-        .stdout()
-        .contains("finesse score: clearra finesse score"));
+    assert_eq!(
+        output
+            .stdout()
+            .contains("finesse search: clearra finesse search"),
+        cfg!(feature = "native-tools")
+    );
+    assert_eq!(
+        output
+            .stdout()
+            .contains("finesse score: clearra finesse score"),
+        cfg!(feature = "native-tools")
+    );
     assert!(output
         .stdout()
         .contains("build-probability finesse: add --finesse inputs"));
@@ -41,22 +47,27 @@ fn ordinary_help_never_exposes_versioned_contracts_or_internal_identity_terms() 
         CliHelpTopic::Convert,
         CliHelpTopic::Continue,
         CliHelpTopic::SpinStructure,
-        CliHelpTopic::Sfinder,
         CliHelpTopic::Product(ProductHelpTopic::PcTiling),
         CliHelpTopic::Product(ProductHelpTopic::PcMinimals),
         CliHelpTopic::Product(ProductHelpTopic::PcPath),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::PcChance),
         CliHelpTopic::Product(ProductHelpTopic::PcScore),
         CliHelpTopic::Product(ProductHelpTopic::PcScoreFinder),
         CliHelpTopic::Product(ProductHelpTopic::PcScoreMinimals),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::PcSaves),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::PcBestSave),
         CliHelpTopic::Product(ProductHelpTopic::PcFailedQueue),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::PcAllSpinSolution),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::PcAllSpinPreservationChance),
         CliHelpTopic::Product(ProductHelpTopic::BuildV2),
         CliHelpTopic::Product(ProductHelpTopic::SetupScore),
         CliHelpTopic::Product(ProductHelpTopic::BuildProbability),
+        #[cfg(feature = "native-tools")]
         CliHelpTopic::Product(ProductHelpTopic::Finesse),
         CliHelpTopic::Product(ProductHelpTopic::Damage),
         CliHelpTopic::Product(ProductHelpTopic::SpinFinder),
@@ -192,6 +203,7 @@ fn setup_score_help_describes_its_exact_accelerator_switches() {
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn pc_allspin_help_keeps_exact_queue_and_pattern_contracts_distinct() {
     let exact =
         CliHelpTopic::Product(ProductHelpTopic::PcAllSpinSolution).into_output(LanguageId::En);
@@ -203,7 +215,7 @@ fn pc_allspin_help_keeps_exact_queue_and_pattern_contracts_distinct() {
         .contains("deterministic B2B-preserving witness"));
     assert!(exact.stdout().contains("denominator is exactly one"));
     assert!(exact.stdout().contains("oracle-fixed"));
-    assert!(exact.stdout().contains("command-intent only"));
+    assert!(!exact.stdout().to_ascii_lowercase().contains("sfinder"));
     assert!(exact
         .stdout()
         .contains("--board-mask HEX --height 1..6 --pieces N"));
@@ -219,7 +231,7 @@ fn pc_allspin_help_keeps_exact_queue_and_pattern_contracts_distinct() {
     assert!(chance
         .stdout()
         .contains("Each original queue is counted once"));
-    assert!(chance.stdout().contains("command-intent only"));
+    assert!(!chance.stdout().to_ascii_lowercase().contains("sfinder"));
     assert!(chance
         .stdout()
         .contains("--board-mask HEX --height 1..6 --pieces N"));
@@ -227,6 +239,7 @@ fn pc_allspin_help_keeps_exact_queue_and_pattern_contracts_distinct() {
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn pc_allspin_subcommands_route_to_the_shared_product_boundary() {
     for subcommand in ["allspin-sol", "allspin-pres-chance"] {
         let parsed = CliParser::parse([
@@ -303,6 +316,7 @@ fn gui_pc_full_solution_argv_routes_to_the_shared_compiler_and_keeps_legacy_pc_i
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn boundary_recovery_reaches_the_native_product_parser_and_its_help() {
     let help = CliParser::parse(["clearra", "recovery", "boundary", "--help"])
         .expect("boundary recovery help")
@@ -381,7 +395,7 @@ fn pc_minimals_routes_only_the_grouped_canonical_spelling_to_product_help_and_to
     };
     assert_eq!(tokens[0..3], ["clearra", "pc", "minimals"]);
 
-    let legacy = CliParser::parse([
+    assert!(CliParser::parse([
         "clearra",
         "sfinder",
         "minimals",
@@ -390,17 +404,13 @@ fn pc_minimals_routes_only_the_grouped_canonical_spelling_to_product_help_and_to
         "--queue",
         "I",
         "--lines",
-        "1",
+        "1"
     ])
-    .expect("legacy sfinder minimals")
-    .into_command();
-    let ParsedCliCommand::Product(tokens) = legacy else {
-        panic!("legacy sfinder minimals must remain a compatibility product route");
-    };
-    assert_eq!(tokens[0..3], ["clearra", "sfinder", "minimals"]);
+    .is_err());
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn pc_chance_routes_only_the_grouped_canonical_spelling_to_product_help_and_tokens() {
     let help = CliParser::parse(["clearra", "pc", "chance", "--help"])
         .expect("canonical pc chance help")
@@ -438,12 +448,7 @@ fn pc_chance_routes_only_the_grouped_canonical_spelling_to_product_help_and_toke
     };
     assert_eq!(tokens[0..3], ["clearra", "pc", "chance"]);
 
-    assert!(matches!(
-        CliParser::parse(["clearra", "chance", "v115@vhAAgH", "P7P3", "4"])
-            .expect("legacy chance")
-            .into_command(),
-        ParsedCliCommand::Product(_)
-    ));
+    assert!(CliParser::parse(["clearra", "chance", "v115@vhAAgH", "P7P3", "4"]).is_err());
     assert!(matches!(
         CliParser::parse(["clearra", "percent", "--queue", "IOT"])
             .expect("legacy percent")
@@ -453,7 +458,7 @@ fn pc_chance_routes_only_the_grouped_canonical_spelling_to_product_help_and_toke
 }
 
 #[test]
-fn pc_score_routes_direct_spellings_to_the_same_help_and_tokens() {
+fn pc_score_owns_the_only_score_summary_command() {
     let help = CliParser::parse(["clearra", "pc", "score", "--help"])
         .expect("canonical pc score help")
         .into_command();
@@ -489,13 +494,8 @@ fn pc_score_routes_direct_spellings_to_the_same_help_and_tokens() {
     assert!(output
         .stdout()
         .contains("one factorized pattern expression"));
-    assert!(output.stdout().contains("pc --score"));
-    assert_eq!(
-        help,
-        CliParser::parse(["clearra", "pc", "--score", "--help"])
-            .unwrap()
-            .into_command()
-    );
+    assert!(!output.stdout().contains("pc --score"));
+    assert!(CliParser::parse(["clearra", "pc", "--score", "--help"]).is_err());
     for hidden in [
         "objective",
         "diagnostic",
@@ -531,12 +531,7 @@ fn pc_score_routes_direct_spellings_to_the_same_help_and_tokens() {
         &["clearra", "score", "v115@vhAAgH", "P7P3", "4"][..],
         &["clearra", "sfinder", "score", "v115@vhAAgH", "P7P3", "4"][..],
     ] {
-        assert!(matches!(
-            CliParser::parse(source.iter().copied())
-                .expect("legacy score")
-                .into_command(),
-            ParsedCliCommand::Product(_)
-        ));
+        assert!(CliParser::parse(source.iter().copied()).is_err());
     }
 }
 
@@ -593,6 +588,7 @@ fn pc_score_finder_help_and_explicit_family_view_are_closed() {
 }
 
 #[test]
+#[cfg(feature = "native-tools")]
 fn pc_save_commands_route_to_distinct_product_help_and_tokens() {
     for (subcommand, topic, product_marker) in [
         ("saves", ProductHelpTopic::PcSaves, "Returns save groups"),
@@ -672,8 +668,11 @@ fn search_help_exposes_only_runnable_rule_and_profile_choices() {
         .stdout()
         .contains("--spin-category other requires an all-spin or all-mini profile"));
 
-    let finesse = CliHelpTopic::Product(ProductHelpTopic::Finesse).into_output(LanguageId::En);
-    assert!(finesse.stdout().contains("--hold empty|PIECE|--no-hold"));
+    #[cfg(feature = "native-tools")]
+    {
+        let finesse = CliHelpTopic::Product(ProductHelpTopic::Finesse).into_output(LanguageId::En);
+        assert!(finesse.stdout().contains("--hold empty|PIECE|--no-hold"));
+    }
 }
 
 #[test]
@@ -775,7 +774,7 @@ fn exact_accelerators_default_on_and_can_be_disabled_independently() {
 }
 
 #[test]
-fn native_tiling_alias_uses_the_same_hold_and_execution_checks() {
+fn native_tiling_command_uses_the_same_hold_and_execution_checks() {
     for option in [
         "--legal-board",
         "--conditioned-reachability",
@@ -783,7 +782,7 @@ fn native_tiling_alias_uses_the_same_hold_and_execution_checks() {
         "--preserve-b2b",
     ] {
         let ParsedCliCommand::Product(tokens) =
-            CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", option])
+            CliParser::parse(["clearra", "pc", "tiling", "--lines", "4", option])
                 .unwrap()
                 .into_command()
         else {
@@ -794,7 +793,7 @@ fn native_tiling_alias_uses_the_same_hold_and_execution_checks() {
     }
     for (option, enabled) in [("--hold", true), ("--no-hold", false)] {
         let ParsedCliCommand::Product(tokens) =
-            CliParser::parse(["clearra", "pc", "--lines", "4", "--tiling-only", option])
+            CliParser::parse(["clearra", "pc", "tiling", "--lines", "4", option])
                 .unwrap()
                 .into_command()
         else {
@@ -1073,29 +1072,32 @@ fn solution_data_requires_structured_json_output() {
 }
 
 #[test]
-fn solution_artifact_flags_are_global_and_default_to_compact_without_rewriting_allspin() {
-    let invocation = CliParser::parse([
-        "clearra",
-        "pc",
+fn solution_artifact_flags_are_global_and_default_to_compact_for_product_commands() {
+    for subcommand in [
+        "path",
+        #[cfg(feature = "native-tools")]
         "allspin-sol",
-        "--queue",
-        "IOTS",
-        "--spin-profile",
-        "all-spin",
-        "--solution-output",
-        "solutions.csa",
-    ])
-    .expect("AllSpin artifact invocation");
-    let artifact = invocation
-        .solution_artifact_output()
-        .expect("artifact request");
-    assert_eq!(artifact.target(), std::path::Path::new("solutions.csa"));
-    assert_eq!(artifact.format(), SolutionArtifactOutputFormat::Compact);
-    let ParsedCliCommand::Product(tokens) = invocation.into_command() else {
-        panic!("AllSpin must keep the product command boundary");
-    };
-    assert_eq!(tokens[0..3], ["clearra", "pc", "allspin-sol"]);
-    assert!(!tokens.iter().any(|token| token == "--solution-output"));
+    ] {
+        let invocation = CliParser::parse([
+            "clearra",
+            "pc",
+            subcommand,
+            "--queue",
+            "IOTS",
+            "--solution-output",
+            "solutions.csa",
+        ])
+        .expect("solution artifact invocation");
+        let artifact = invocation
+            .solution_artifact_output()
+            .expect("artifact request");
+        assert_eq!(artifact.target(), std::path::Path::new("solutions.csa"));
+        assert_eq!(artifact.format(), SolutionArtifactOutputFormat::Compact);
+        let ParsedCliCommand::Product(tokens) = invocation.into_command() else {
+            panic!("{subcommand} must keep the product command boundary");
+        };
+        assert_eq!(tokens, ["clearra", "pc", subcommand, "--queue", "IOTS"]);
+    }
 }
 
 #[test]
@@ -1268,8 +1270,8 @@ fn native_pc_initial_b2b_uses_the_cross_surface_u16_domain() {
                 .unwrap()
                 .into_command()
         };
-        let command = parse("--score");
-        assert_eq!(command, parse("score"));
+        let command = parse("score");
+        assert!(CliParser::parse(["clearra", "pc", "--score", "--initial-b2b", value]).is_err());
         let ParsedCliCommand::Product(tokens) = command else {
             panic!("pc score")
         };
@@ -1421,12 +1423,11 @@ fn parses_spin_structure_help_without_executing_the_search() {
 fn every_generic_product_command_routes_help_without_executing_the_product() {
     let commands = [
         "build-probability",
+        #[cfg(feature = "native-tools")]
         "finesse",
         "damage",
         "spin-finder",
         "spin-structure",
-        "chance",
-        "score",
         "utility",
         "build",
         "ren",
@@ -1544,20 +1545,14 @@ fn native_pc_spin_profile_requires_a_scoring_or_preservation_consumer() {
         ]),
         Err(CliParseError::InvalidValue {
             option: "--spin-profile",
-            value: "requires --score or --preserve-b2b".to_owned(),
+            value: "requires pc score or --preserve-b2b".to_owned(),
         })
     );
 }
 
 #[test]
 fn native_pc_initial_b2b_remains_a_scoring_only_option() {
-    assert_eq!(
-        CliParser::parse(["clearra", "pc", "--lines", "4", "--initial-b2b", "1"]),
-        Err(CliParseError::InvalidValue {
-            option: "--initial-b2b",
-            value: "requires --score".to_owned(),
-        })
-    );
+    assert!(CliParser::parse(["clearra", "pc", "--lines", "4", "--initial-b2b", "1"]).is_err());
 }
 
 #[test]
@@ -1588,50 +1583,18 @@ fn canonical_clearra_commands_match_legacy_aliases() {
 }
 
 #[test]
-fn sfinder_namespace_does_not_collide_with_clearra_legacy_aliases() {
-    let clearra_path = CliParser::parse(["clearra", "path", "--lines", "2"])
-        .expect("Clearra path alias")
-        .into_command();
-    assert!(matches!(clearra_path, ParsedCliCommand::Path(_)));
-
-    let sfinder_path =
-        CliParser::parse(["clearra", "sfinder", "path", "v115@vhAAgH", "*p7,*p3", "4"])
-            .expect("Sfinder path namespace")
-            .into_command();
-    let ParsedCliCommand::Product(tokens) = sfinder_path else {
-        panic!("expected product compatibility command");
-    };
-    assert_eq!(&tokens[..3], ["clearra", "sfinder", "path"]);
-
-    assert_eq!(
-        CliParser::parse(["clearra", "sfinder", "--help"])
-            .expect("Sfinder help")
-            .into_command(),
-        ParsedCliCommand::Help(CliHelpTopic::Sfinder)
-    );
-    let sfinder_help = CliHelpTopic::Sfinder.into_output(LanguageId::En);
-    assert!(sfinder_help
-        .stdout()
-        .contains("spin/spincover are unordered structural searches"));
-    let mapped_commands = sfinder_help
-        .stdout()
-        .lines()
-        .find(|line| line.starts_with("Clearra-native mappings:"))
-        .expect("mapping inventory");
-    assert!(!mapped_commands.contains("spin-cover"));
-    assert!(!mapped_commands.contains(", spin,"));
-
-    let score_finder = CliParser::parse(["clearra", "pc", "score-finder"])
-        .expect("score-finder product command")
-        .into_command();
-    assert!(matches!(score_finder, ParsedCliCommand::Product(_)));
-    for retired in ["cat-finder", "cat_finder", "catfinder"] {
-        assert_eq!(
-            CliParser::parse(["clearra", retired]),
-            Err(CliParseError::UnknownCommand {
-                command: retired.to_owned()
-            })
-        );
+fn legacy_namespace_and_help_are_unavailable() {
+    for subcommand in [
+        "--help", "path", "score", "verify", "percent", "chance", "spin", "minimals",
+    ] {
+        assert!(CliParser::parse(["clearra", "sfinder", subcommand]).is_err());
+    }
+    for language in [LanguageId::En, LanguageId::Ja, LanguageId::Ko] {
+        assert!(!CliHelpTopic::TopLevel
+            .into_output(language)
+            .stdout()
+            .to_ascii_lowercase()
+            .contains("sfinder"));
     }
 }
 
@@ -2467,4 +2430,37 @@ fn reachability_pack_lifecycle_routes_to_the_native_management_boundary() {
             "srs-plus".to_string(),
         ])
     );
+}
+
+#[cfg(not(feature = "native-tools"))]
+#[test]
+fn reduced_cli_does_not_advertise_disabled_search_tools() {
+    for lang in [LanguageId::En, LanguageId::Ko, LanguageId::Ja] {
+        let top = CliHelpTopic::TopLevel.into_output(lang);
+        assert!(!top.stdout().contains("clearra finesse"));
+        assert!(!top.stdout().contains("|finesse|"));
+        assert!(!CliHelpTopic::Pc
+            .into_output(lang)
+            .stdout()
+            .contains("pc allspin-"));
+    }
+    for command in [
+        "pc chance",
+        "pc saves",
+        "pc best-save",
+        "pc allspin-sol",
+        "pc allspin-pres-chance",
+        "recovery boundary",
+        "finesse score",
+    ] {
+        let args = format!("clearra {command} --help");
+        let parsed = CliParser::parse(args.split_whitespace());
+        assert!(
+            !matches!(
+                parsed.map(|inv| inv.into_command()),
+                Ok(ParsedCliCommand::Help(CliHelpTopic::Product(_)))
+            ),
+            "{command}"
+        );
+    }
 }

@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(not(feature = "gui-only"))]
 const MAX_JSON_INPUT_BYTES: u64 = 1024 * 1024;
 const MAX_TYPED_DOCUMENT_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -11,6 +12,7 @@ thread_local! {
     static VERBOSE_PATHS: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(not(feature = "gui-only"))]
 pub(crate) fn read_json_file(path: impl AsRef<Path>) -> Result<String, FileInputError> {
     let path = path.as_ref();
     validate_json_file_path(path)?;
@@ -51,6 +53,7 @@ pub(crate) fn display_input_path(path: impl AsRef<Path>) -> String {
     redacted_path(path)
 }
 
+#[cfg(not(feature = "gui-only"))]
 fn validate_json_file_path(path: &Path) -> Result<(), FileInputError> {
     let display = display_input_path(path);
     if path.as_os_str().is_empty() {
@@ -200,6 +203,7 @@ pub(crate) enum FileInputError {
     SensitivePath {
         path: String,
     },
+    #[cfg(not(feature = "gui-only"))]
     UnsupportedExtension {
         path: String,
     },
@@ -237,6 +241,7 @@ impl fmt::Display for FileInputError {
                     "refusing to read sensitive-looking file path '{path}'"
                 )
             }
+            #[cfg(not(feature = "gui-only"))]
             Self::UnsupportedExtension { path } => {
                 write!(formatter, "file path '{path}' must be a .json file")
             }
@@ -256,6 +261,6 @@ impl fmt::Display for FileInputError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "gui-only")))]
 #[path = "file_input_guard_tests.rs"]
 mod tests;

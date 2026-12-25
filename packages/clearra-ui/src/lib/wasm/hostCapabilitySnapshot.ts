@@ -171,6 +171,23 @@ export function resolveWorkerAuthority(
   });
 }
 
+type WorkspaceWorkerSelection = { workers: number; useAllLogicalProcessors: boolean };
+
+/** Keep the browser's prewarm and run messages bound to the count in argv.
+ * Invalid text edits stay with the form and never start a speculative pool. */
+export function editedWorkerAuthority(
+  snapshot: HostCapabilitySnapshot,
+  current: WorkspaceWorkerSelection,
+  next: WorkspaceWorkerSelection
+): WorkerAuthorityReport | null {
+  if (next.useAllLogicalProcessors !== current.useAllLogicalProcessors) {
+    return automaticWorkerAuthority(snapshot, next.useAllLogicalProcessors);
+  }
+  if (next.workers === current.workers || !Number.isSafeInteger(next.workers) ||
+      next.workers < 1 || next.workers > snapshot.reportedLogicalProcessors) return null;
+  return resolveWorkerAuthority(snapshot, next.workers);
+}
+
 export function normalizeRuntimeWarmupPolicy(
   policy: RuntimeWarmupPolicy = DEFAULT_RUNTIME_WARMUP_POLICY
 ): RuntimeWarmupPolicy {

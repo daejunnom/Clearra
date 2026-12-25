@@ -14,7 +14,7 @@ test("slash input preview emits CTK3 and preserves CTK3 piece colors", () => {
       cells: ["I", "O", "T", "S", "Z", "J", "L", "G", null, null],
     }],
   });
-  const preview = buildSearchPreviewDocument(findSlashCommand("path"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("pc").subcommands["path"], [
     { name: "field", value: source },
     { name: "next", value: "I" },
   ]);
@@ -29,7 +29,7 @@ test("slash input preview emits CTK3 and preserves CTK3 piece colors", () => {
 });
 
 test("grid preview treats lowercase pieces as their colors and occupancy markers as gray", () => {
-  const preview = buildSearchPreviewDocument(findSlashCommand("path"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("pc").subcommands["path"], [
     { name: "field", value: "iotszjlX#." },
     { name: "next", value: "I" },
   ]);
@@ -69,8 +69,6 @@ test("canonical typed schemas preview only their declared board fields", () => {
     ["pc", "score"],
     ["pc", "tiling"],
     ["pc", "failed-queue"],
-    ["pc", "allspin-sol"],
-    ["pc", "allspin-pres-chance"],
     ["forward", "spin"],
     ["forward", "damage"],
     ["spin-structure", "search"],
@@ -120,7 +118,7 @@ test("canonical typed schemas preview only their declared board fields", () => {
 });
 
 test("preview decoding cannot reject legacy cells accepted by the search parser", () => {
-  const preview = buildSearchPreviewDocument(findSlashCommand("path"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("pc").subcommands["path"], [
     { name: "field", value: "+■#1Xc~□0_" },
     { name: "next", value: "I" },
   ]);
@@ -131,7 +129,7 @@ test("preview decoding cannot reject legacy cells accepted by the search parser"
 });
 
 test("cover preview represents both base and target fields in one bounded GIF document", () => {
-  const preview = buildSearchPreviewDocument(findSlashCommand("cover"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("build").subcommands["probability"], [
     { name: "base", value: "GGGG......" },
     { name: "target", value: "....iiii.." },
     { name: "next", value: "I" },
@@ -147,7 +145,7 @@ test("cover preview represents both base and target fields in one bounded GIF do
 });
 
 test("cover preview preserves completed target rows before search-side completion clears", () => {
-  const preview = buildSearchPreviewDocument(findSlashCommand("cover"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("build").subcommands["probability"], [
     { name: "base", value: "grid:__________/__________" },
     { name: "target", value: "grid:##########/##########" },
     { name: "next", value: "IOTSZ" },
@@ -173,7 +171,7 @@ test("preview preserves source comments without manufacturing board labels", () 
       comment: "source note",
     }],
   });
-  const preview = buildSearchPreviewDocument(findSlashCommand("path"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("pc").subcommands["path"], [
     { name: "field", value: source },
     { name: "next", value: "T" },
   ]);
@@ -200,7 +198,7 @@ test("cover preview keeps only source-authored comments", () => {
       comment: "target note",
     }],
   });
-  const preview = buildSearchPreviewDocument(findSlashCommand("cover"), [
+  const preview = buildSearchPreviewDocument(findSlashCommand("build").subcommands["probability"], [
     { name: "base", value: base },
     { name: "target", value: target },
     { name: "next", value: "I" },
