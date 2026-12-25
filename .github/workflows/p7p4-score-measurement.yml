@@ -15,7 +15,7 @@ jobs:
   score:
     if: github.repository == 'daejunnom/Clearra'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       CLEARRA_BUILD_PURPOSE: experiment
       CLEARRA_SOURCE_COMMIT: ${{ github.sha }}
@@ -31,18 +31,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build the CPU CLI and resource supervisor
+          fetch-depth: 14
+      - name: Check the benchmark harness and score code
         run: |
           set -eu
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt
-          cargo +1.98.1 build --release --locked -p clearra-manage
-          cargo +1.98.1 build --release --locked --no-default-features --features gui-only -p clearra-cli
-          stat -c '%s %n' build/cargo/default/release/clearra
-      - name: Compare score cells with the exhaustive Rust oracle
+          rustfmt +1.98.1 --edition 2021 --config skip_children=true --check crates/clearra-postprocess/src/score_batch/score_combinations.rs crates/clearra-postprocess/src/score_batch/score_words.rs crates/clearra-postprocess/src/score_batch/score_dependency_tests.rs crates/clearra-app/src/pc_score_postprocess.rs crates/clearra-core-executor/src/backend/wasm_cpu/result.rs || echo 'Review rustfmt output'
+          rustfmt +1.98.1 --edition 2021 crates/clearra-core-executor/examples/p7p4_score.rs
+          cargo +1.98.1 check --locked -p clearra-core-executor --features parallel --example p7p4_score
+          cargo +1.98.1 check --locked -p clearra-app --lib
+      - name: Build both versions sequentially
         run: |
           set -eu
-          cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
-      - name: Measure the exact SRS+ query and a bounded control serially
+          cargo +1.98.1 build --release --locked -p clearra-manage
+          cargo +1.98.1 build --release --locked -p clearra-core-executor --features parallel --example p7p4_score
+          mkdir -p build/p7score-base
+          git archive 82a8102f2a79f59cfdaa5b0cbe7e9ef672655314 | tar -x -C build/p7score-base
+          cp crates/clearra-core-executor/examples/p7p4_score.rs build/p7score-base/crates/clearra-core-executor/examples/p7p4_score.rs
+          cd build/p7score-base
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/cargo/score-reference" cargo +1.98.1 build --release --locked -p clearra-core-executor --features parallel --example p7p4_score
+      - name: Measure the same fields and every supply in ABBA order
         shell: bash
         run: |
           set -eu
@@ -52,26 +60,25 @@ jobs:
           workers="$(nproc)"
           echo "workers=$workers"
           grep MemTotal /proc/meminfo
-          run_case() {
-            local name=$1 budget=$2
-            shift 2
-            local rc=0
-            "$dir/clearra-manage" runtime run --producer benchmark --profile benchmark-search --timeout "$budget" -- \
-              /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' \
-              "$dir/clearra" --format json --verbose pc score --height 4 --board-mask 0 --pieces 10 --lines 4 \
-              --rule srs-plus --no-tablebase --hold empty --score-profile tetrio --spin-profile t-spins --initial-b2b 0 \
-              --workers "$workers" --use-all-cpu-threads "$@" >"$out/$name.json" 2>"$out/$name.log" || rc=$?
-            echo "case=$name exit=$rc"
-            tail -c 1200 "$out/$name.log"
+          for idx in A1 B1 B2 A2; do
+            binary="$dir/examples/p7p4_score"
+            if [[ "$idx" == A* ]]; then binary=build/cargo/score-reference/release/examples/p7p4_score; fi
+            rc=0
+            "$dir/clearra-manage" runtime run --producer benchmark --profile benchmark-search --timeout 420 -- \
+              /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' "$binary" "$workers" >"$out/$idx.txt" 2>"$out/$idx.log" || rc=$?
+            echo "sample=$idx exit=$rc"
+            tail -c 2400 "$out/$idx.log"
+            head -c 1200 "$out/$idx.txt"
             echo
-            if (( rc == 0 )); then
-              jq -c '.summary | {score_summary_complete,score_solution_field_count,score_success_pattern_count,score_overall_score}' "$out/$name.json"
-            else
-              head -c 420 "$out/$name.json"
-              echo
-            fi
-            return "$rc"
-          }
-          run_case control 90 --queue IIOOOIIOOO || echo 'Fixed control incomplete'
-          run_case fixed_prefix 180 --patterns TIJLSZOP4 || echo 'Prefix control incomplete'
-          run_case full 900 --patterns P7P4
+            if (( rc != 0 )); then exit "$rc"; fi
+            grep -E '^(graphs=|field_scores=)' "$out/$idx.txt" >"$out/$idx.result"
+            test "$(wc -l < "$out/$idx.result")" -eq 2
+            cmp "$out/A1.result" "$out/$idx.result"
+          done
+      - name: Verify score regressions in all affected crates
+        if: always() && !cancelled()
+        run: |
+          set -eu
+          cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-core-executor --features parallel --lib -- score_patterns_reuse --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-app --lib -- pc_score_postprocess --test-threads=1

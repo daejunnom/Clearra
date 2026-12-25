@@ -168,6 +168,10 @@ pub(super) struct Combinations {
     gates: Vec<Gate>,
     deadlines: Deadlines,
     locks: usize,
+    // Necessary supply conditions shared by every suffix expression.
+    // An empty opening also marks graphs without a validated topology.
+    opening: u8,
+    final_counts: u32,
     roots: std::ops::Range<usize>,
     b2b: usize,
 }
@@ -197,6 +201,8 @@ impl Combinations {
             gates: reserved(n * GATES_PER_NODE)?,
             deadlines: Deadlines::try_new(n, patterns)?,
             locks: 0,
+            opening: 0,
+            final_counts: 0,
             roots: 0..0,
             b2b: 0,
         })
@@ -216,6 +222,9 @@ impl Combinations {
         let n = graph.node_count();
         let root = graph.root() as usize;
         self.locks = 0;
+        self.opening = 0;
+        let mut opening = 0_u8;
+        let mut terminal_counts = None;
         if root >= n
             || initial != ScoreState::default().with_b2b_chain(initial.b2b_chain())
             || n > MAX_NODES
@@ -255,6 +264,13 @@ impl Combinations {
                     return Ok(false);
                 }
                 self.locks = depth;
+                // Multiple accepting nodes need not consume the same pieces.
+                // Disable the final test on disagreement, never use a union
+                // of demands from mutually exclusive accepting paths.
+                terminal_counts = Some(match terminal_counts {
+                    Some(previous) if previous != parent.counts => 0,
+                    _ => parent.counts,
+                });
                 continue;
             }
             let Some(edges) = graph.checked_edges(node) else {
@@ -274,6 +290,9 @@ impl Combinations {
                 }
                 let dest = &mut self.nodes[child];
                 let code = piece_tag(edge.piece());
+                if i == root {
+                    opening |= 1 << code;
+                }
                 let counts = parent.counts + (1 << (4 * code));
                 if dest.depth != 0 && dest.counts != counts {
                     return Ok(false);
@@ -307,6 +326,10 @@ impl Combinations {
         if self.locks == 0 || (fixed && self.locks != hint) {
             return Ok(false);
         }
+        // Publish only after the whole topology has passed validation.
+        // An expression budget miss can still reuse these conditions.
+        self.opening = opening;
+        self.final_counts = terminal_counts.unwrap_or_default();
         self.b2b = usize::from(initial.b2b_active());
         let combo = profile.combo_policy();
         let bonus = if combo.enabled() {
@@ -459,16 +482,46 @@ impl Combinations {
         true
     }
 
-    pub(super) fn apply(
+    /// A surviving lane must be able to play some root edge at lock one
+    /// and supply the common terminal multiset by the last lock. Both tests
+    /// use the same deadline table as the exact prefix gates. Passing them
+    /// is necessary only. The original order still selects every winner.
+    pub(super) fn eligible(
         &mut self,
         batch: &ExactScoringExecutionBatch,
         start: usize,
+        count: usize,
+    ) -> u64 {
+        if self.opening == 0 {
+            return u64::MAX >> (64 - count);
+        }
+        let valid = self.deadlines.prepare(batch, start, count, self.locks);
+        let mut opening = self.opening;
+        let mut lanes = 0;
+        while opening != 0 {
+            let piece = opening.trailing_zeros() as u8;
+            opening &= opening - 1;
+            lanes |= self.deadlines.mask(key(1, piece, 1));
+            if lanes == valid {
+                break;
+            }
+        }
+        let mut counts = self.final_counts;
+        while lanes != 0 && counts != 0 {
+            let piece = (counts.trailing_zeros() / 4) as u8;
+            let shift = 4 * piece;
+            let occurrence = ((counts >> shift) & 15) as usize;
+            counts &= !(15 << shift);
+            lanes &= self.deadlines.mask(key(self.locks, piece, occurrence));
+        }
+        lanes
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        mut remaining: u64,
         best: &mut [Option<ScoreCellBestExecution>],
     ) {
-        let mut remaining = self.deadlines.prepare(batch, start, best.len(), self.locks);
-        if remaining == 0 {
-            return;
-        }
         self.terms[0].lanes = remaining;
         for i in 1..self.terms.len() {
             let term = &self.terms[i];

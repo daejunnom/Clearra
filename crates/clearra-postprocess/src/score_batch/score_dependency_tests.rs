@@ -771,3 +771,34 @@ fn all_orders_of_a_repeated_piece_subset_match_physical_dfs_per_queue() {
         }
     }
 }
+
+#[test]
+fn supply_filter_does_not_join_demands_of_different_terminals() {
+    let graph = ExactScoringExecutionGraph::new(
+        1,
+        fixture_graph(1, &[I], Vec::new()).identity(),
+        0,
+        vec![
+            ScoringExecutionNode::new(0, 2, false),
+            ScoringExecutionNode::new(2, 0, true),
+            ScoringExecutionNode::new(2, 0, true),
+        ],
+        vec![lock(1, 0, I, 1, Plain), lock(2, 0, T, 1, FifthKick)],
+    );
+    let batch = ExactScoringExecutionBatch::new(
+        Board64Layout::standard_10_by_lines(4).unwrap(),
+        0,
+        vec![vec![I], vec![T], vec![O]],
+        0,
+        None,
+        false,
+        false,
+        false,
+        1,
+        1,
+        vec![graph],
+        true,
+    );
+    let paths = compare(&batch, ScoreObjectivePolicy::summary());
+    assert_eq!(paths.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 0]);
+}

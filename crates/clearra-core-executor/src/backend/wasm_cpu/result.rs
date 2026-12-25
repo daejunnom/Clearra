@@ -4982,18 +4982,21 @@ impl WasmExactSearchSession {
                     as u128,
             )
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-        let mut pattern_nested_bytes = 0_u128;
-        for pattern_index in 0..universe.pattern_count() {
-            pattern_nested_bytes = pattern_nested_bytes
-                .checked_add(
-                    (universe.sequence_len_at(pattern_index) as u128)
-                        .checked_mul(core::mem::size_of::<
-                            clearra_core_domain::piece::piece_kind::PieceKind,
-                        >() as u128)
-                        .ok_or_else(|| self.scoring_memory_projection_overflow())?,
-                )
-                .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-        }
+        // Compact bag permutations have a single proven length, including
+        // clipped rank ranges. Keep summing real lengths for mixed sources.
+        let piece_bytes = core::mem::size_of::<
+            clearra_core_domain::piece::piece_kind::PieceKind,
+        >() as u128;
+        let draws = if let Some((length, _)) = universe.canonical_bag_permutations() {
+            (length as u128).checked_mul(universe.pattern_count() as u128)
+        } else {
+            (0..universe.pattern_count()).try_fold(0_u128, |total, index| {
+                total.checked_add(universe.sequence_len_at(index) as u128)
+            })
+        };
+        let pattern_nested_bytes = draws
+            .and_then(|total| total.checked_mul(piece_bytes))
+            .ok_or_else(|| self.scoring_memory_projection_overflow())?;
         let graph_bytes = graph_outer_bytes
             .checked_add(retained_graph_nested_bytes)
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
@@ -6572,7 +6575,8 @@ impl WasmExactSearchSession {
             || (execution_constraint_requested && !filters_pc_chance_constraints(&self.problem))
             || save_execution_requested
         {
-            let mut weights = Vec::new();
+            let mut weights: Vec<String> = Vec::new();
+            let mut previous_bits = None;
             weights
                 .try_reserve_exact(universe.pattern_count())
                 .map_err(|_| {
@@ -6583,9 +6587,16 @@ impl WasmExactSearchSession {
                 weight.try_reserve_exact(39).map_err(|_| {
                     WasmExactSearchError::InvalidProblem("wasm_pattern_weight_storage_unavailable")
                 })?;
-                write!(&mut weight, "{}", universe.weight_at(pattern).get()).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("wasm_pattern_weight_format_unavailable")
-                })?;
+                let value = universe.weight_at(pattern).get();
+                let bits = value.to_bits();
+                if let Some(last) = weights.last().filter(|_| previous_bits == Some(bits)) {
+                    weight.push_str(last);
+                } else {
+                    write!(&mut weight, "{value}").map_err(|_| {
+                        WasmExactSearchError::InvalidProblem("wasm_pattern_weight_format_unavailable")
+                    })?;
+                    previous_bits = Some(bits);
+                }
                 weights.push(weight);
             }
             weights

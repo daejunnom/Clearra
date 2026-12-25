@@ -169,11 +169,15 @@ impl WordWorkspace {
             let ok = self.plan.compile(batch, graph, profile, initial, control)?;
             self.compiled = Some((graph_id, ok));
         }
+        if control.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let eligible = self.plan.eligible(batch, start, count);
+        if eligible == 0 {
+            return Ok(true);
+        }
         if self.compiled == Some((graph_id, true)) {
-            if control.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            self.plan.apply(batch, start, &mut self.best[..count]);
+            self.plan.apply(eligible, &mut self.best[..count]);
             return Ok(true);
         }
         if self.word != (start, count) {
@@ -190,7 +194,7 @@ impl WordWorkspace {
             batch.initial_cursor(),
             batch.initial_hold().map_or(0, piece_tag),
             initial,
-            u64::MAX >> (LANES - count),
+            eligible,
         )
     }
 
