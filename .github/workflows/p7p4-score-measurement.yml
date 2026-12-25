@@ -1,0 +1,77 @@
+name: Bounded SRS+ P7P4 score measurement
+on:
+  push:
+    branches: [codex/srs-plus-p7p4-score-20261226]
+    paths:
+      - '.github/workflows/p7p4-score-measurement.yml'
+      - 'crates/clearra-postprocess/src/score_batch/**'
+      - 'crates/clearra-core-executor/examples/p7p4_score.rs'
+permissions:
+  contents: read
+concurrency:
+  group: p7p4-score-measurement
+  cancel-in-progress: false
+jobs:
+  score:
+    if: github.repository == 'daejunnom/Clearra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CLEARRA_BUILD_PURPOSE: experiment
+      CLEARRA_SOURCE_COMMIT: ${{ github.sha }}
+      CLEARRA_ENGINE_BUILD_ID: ${{ github.sha }}
+      RUST_MIN_STACK: '33554432'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the CPU CLI and resource supervisor
+        run: |
+          set -eu
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+          cargo +1.98.1 build --release --locked -p clearra-manage
+          cargo +1.98.1 build --release --locked --no-default-features --features gui-only -p clearra-cli
+          stat -c '%s %n' build/cargo/default/release/clearra
+      - name: Compare score cells with the exhaustive Rust oracle
+        run: |
+          set -eu
+          cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
+      - name: Measure the exact SRS+ query and a bounded control serially
+        shell: bash
+        run: |
+          set -eu
+          dir=build/cargo/default/release
+          out=_local/artifacts/benchmarks/p7p4-score
+          mkdir -p "$out"
+          workers="$(nproc)"
+          echo "workers=$workers"
+          grep MemTotal /proc/meminfo
+          run_case() {
+            local name=$1 budget=$2
+            shift 2
+            local rc=0
+            "$dir/clearra-manage" runtime run --producer benchmark --profile benchmark-search --timeout "$budget" -- \
+              /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' \
+              "$dir/clearra" --format json --verbose pc score --height 4 --board-mask 0 --pieces 10 --lines 4 \
+              --rule srs-plus --no-tablebase --hold empty --score-profile tetrio --spin-profile t-spins --initial-b2b 0 \
+              --workers "$workers" "$@" >"$out/$name.json" 2>"$out/$name.log" || rc=$?
+            echo "case=$name exit=$rc"
+            tail -c 1200 "$out/$name.log"
+            echo
+            if (( rc == 0 )); then
+              jq -c '.summary | {score_summary_complete,score_solution_field_count,score_success_pattern_count,score_overall_score}' "$out/$name.json"
+            else
+              head -c 420 "$out/$name.json"
+              echo
+            fi
+            return "$rc"
+          }
+          run_case control 90 --queue IIOOOIIOOO
+          run_case fixed_prefix 180 --patterns TIJLSZOP4 || echo 'Prefix control incomplete'
+          run_case full 900 --patterns P7P4
