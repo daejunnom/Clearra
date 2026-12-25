@@ -49,6 +49,10 @@ fn main() {
     let universe = problem.piece_source().materialized_universe().unwrap();
     assert_eq!(universe.pattern_count(),TOTAL);
     assert_eq!(universe.sequence_len_at(0),11);
+    assert!(problem.supply().hold_enabled());
+    assert!(!problem.supply().projects_unplaced_lookahead());
+    assert!(!problem.supply().projects_standard_bag_lookahead());
+    eprintln!("cell_size={} bytes",std::mem::size_of::<clearra_postprocess::ExactScoredExecution>());
     let mut meta=None;
     let mut graphs:Vec<ExactScoringExecutionGraph>=Vec::new();
     let mut digest = Sha256::new();
@@ -125,6 +129,7 @@ fn main() {
             global_sum+=score;
         }
     }
+    assert!(successes.iter().all(|&s| s>0));
     eprintln!("score_ms={:.3} projected_tile_bytes={peak}",elapsed.as_secs_f64()*1000.0);
     println!("graphs={n} queues={TOTAL} pairs={} successes={} covered={covered} sum={global_sum} average={:.9} digest={:x}",n*TOTAL,successes.iter().sum::<u64>(),global_sum as f64/TOTAL as f64,digest.finalize());
     println!("field_scores={totals:?} field_successes={successes:?}");

@@ -8,11 +8,46 @@ on:
       - 'crates/clearra-core-executor/examples/p7p4_score.rs'
 permissions:
   contents: read
-concurrency:
-  group: p7p4-score-measurement
-  cancel-in-progress: false
 jobs:
+  verify:
+    if: github.repository == 'daejunnom/Clearra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CLEARRA_BUILD_PURPOSE: experiment
+      CLEARRA_SOURCE_COMMIT: ${{ github.sha }}
+      CLEARRA_ENGINE_BUILD_ID: ${{ github.sha }}
+      RUST_MIN_STACK: '33554432'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check the benchmark harness and score code
+        run: |
+          set -eu
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+          rustfmt +1.98.1 --edition 2021 --config skip_children=true --check crates/clearra-postprocess/src/score_batch/score_combinations.rs crates/clearra-postprocess/src/score_batch/score_words.rs crates/clearra-postprocess/src/score_batch/score_dependency_tests.rs crates/clearra-app/src/pc_score_postprocess.rs crates/clearra-core-executor/src/backend/wasm_cpu/result.rs || echo 'Review rustfmt output'
+          rustfmt +1.98.1 --edition 2021 crates/clearra-core-executor/examples/p7p4_score.rs
+          sed 's/^/BENCH_RS /' crates/clearra-core-executor/examples/p7p4_score.rs
+          cargo +1.98.1 check --locked -p clearra-core-executor --features parallel --example p7p4_score
+      - name: Verify score regressions in all affected crates
+        run: |
+          set -eu
+          cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-core-executor --features parallel --lib -- score_patterns_reuse --test-threads=1
+          cargo +1.98.1 test --locked -p clearra-app --lib -- pc_score_postprocess --test-threads=1
   score:
+    needs: verify
+    concurrency:
+      group: p7p4-score-measurement
+      cancel-in-progress: false
     if: github.repository == 'daejunnom/Clearra'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -32,17 +67,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 14
-      - name: Check the benchmark harness and score code
-        run: |
-          set -eu
-          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
-          rustfmt +1.98.1 --edition 2021 --config skip_children=true --check crates/clearra-postprocess/src/score_batch/score_combinations.rs crates/clearra-postprocess/src/score_batch/score_words.rs crates/clearra-postprocess/src/score_batch/score_dependency_tests.rs crates/clearra-app/src/pc_score_postprocess.rs crates/clearra-core-executor/src/backend/wasm_cpu/result.rs || echo 'Review rustfmt output'
-          rustfmt +1.98.1 --edition 2021 crates/clearra-core-executor/examples/p7p4_score.rs
-          cargo +1.98.1 check --locked -p clearra-core-executor --features parallel --example p7p4_score
-          cargo +1.98.1 check --locked -p clearra-app --lib
       - name: Build both versions sequentially
         run: |
           set -eu
+          rustup toolchain install 1.98.1 --profile minimal
           cargo +1.98.1 build --release --locked -p clearra-manage
           cargo +1.98.1 build --release --locked -p clearra-core-executor --features parallel --example p7p4_score
           mkdir -p build/p7score-base
@@ -75,10 +103,3 @@ jobs:
             test "$(wc -l < "$out/$idx.result")" -eq 2
             cmp "$out/A1.result" "$out/$idx.result"
           done
-      - name: Verify score regressions in all affected crates
-        if: always() && !cancelled()
-        run: |
-          set -eu
-          cargo +1.98.1 test --locked -p clearra-postprocess --lib -- --test-threads=1
-          cargo +1.98.1 test --locked -p clearra-core-executor --features parallel --lib -- score_patterns_reuse --test-threads=1
-          cargo +1.98.1 test --locked -p clearra-app --lib -- pc_score_postprocess --test-threads=1

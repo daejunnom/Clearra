@@ -4984,9 +4984,8 @@ impl WasmExactSearchSession {
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
         // Compact bag permutations have a single proven length, including
         // clipped rank ranges. Keep summing real lengths for mixed sources.
-        let piece_bytes = core::mem::size_of::<
-            clearra_core_domain::piece::piece_kind::PieceKind,
-        >() as u128;
+        let piece_bytes =
+            core::mem::size_of::<clearra_core_domain::piece::piece_kind::PieceKind>() as u128;
         let draws = if let Some((length, _)) = universe.canonical_bag_permutations() {
             (length as u128).checked_mul(universe.pattern_count() as u128)
         } else {

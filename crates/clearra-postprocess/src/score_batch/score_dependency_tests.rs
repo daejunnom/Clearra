@@ -773,6 +773,68 @@ fn all_orders_of_a_repeated_piece_subset_match_physical_dfs_per_queue() {
 }
 
 #[test]
+fn p7p4_opening_and_terminal_filters_agree_with_all_suffix_orders() {
+    let first = [I, T, O, L, J, S, Z];
+    let mut patterns = Vec::new();
+    for prefix in [first, [O, T, I, L, J, S, Z]] {
+        for &a in &first {
+            for &b in &first {
+                for &c in &first {
+                    for &d in &first {
+                        if a == b || a == c || a == d || b == c || b == d || c == d {
+                            continue;
+                        }
+                        let mut queue = prefix.to_vec();
+                        queue.extend([a, b, c, d]);
+                        patterns.push(queue);
+                    }
+                }
+            }
+        }
+    }
+    let chain = |id, pieces: &[PieceKind]| {
+        let rows = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, &piece)| vec![lock(i as u32 + 1, i as u8, piece, 0, Plain)])
+            .collect();
+        fixture_graph(id, pieces, rows)
+    };
+    let graphs = vec![
+        chain(1, &[I, T, O, L, J, S, Z, I, T, O]),
+        chain(2, &[I, T, O, L, J, S, I, T, O, L]),
+    ];
+    let batch = ExactScoringExecutionBatch::new(
+        Board64Layout::standard_10_by_lines(4).unwrap(),
+        0,
+        patterns,
+        0,
+        None,
+        true,
+        false,
+        false,
+        1,
+        1,
+        graphs,
+        true,
+    );
+    let paths = compare_ranges(
+        &batch,
+        ScoreObjectivePolicy::summary(),
+        &[61..136, 827..856, 1657..1743, 3293..3360],
+    );
+    assert_eq!(paths.len(), 3360);
+    // In the second prefix the first two draws cannot supply I. In the
+    // first, each of four suffix sets has 2 * 2 * 2 legal orders for graph
+    // one. In graph two, Z consumes the spare slot so ITOL must be exact.
+    let successes = paths
+        .chunks_exact(840)
+        .map(|chunk| chunk.iter().filter(|p| !p.is_empty()).count())
+        .collect::<Vec<_>>();
+    assert_eq!(successes, [32, 0, 1, 0]);
+}
+
+#[test]
 fn supply_filter_does_not_join_demands_of_different_terminals() {
     let graph = ExactScoringExecutionGraph::new(
         1,
