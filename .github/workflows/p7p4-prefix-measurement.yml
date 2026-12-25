@@ -1,0 +1,48 @@
+name: SRS+ fixed first bag score verification
+on:
+  push:
+    branches: [codex/srs-plus-p7p4-score-20261226]
+    paths:
+      - '.github/workflows/p7p4-prefix-measurement.yml'
+      - 'crates/clearra-core-executor/examples/p7p4_prefix.rs'
+permissions:
+  contents: read
+jobs:
+  score:
+    concurrency:
+      group: p7p4-score-measurement
+      cancel-in-progress: false
+    if: github.repository == 'daejunnom/Clearra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLEARRA_BUILD_PURPOSE: experiment
+      CLEARRA_SOURCE_COMMIT: ${{ github.sha }}
+      CLEARRA_ENGINE_BUILD_ID: ${{ github.sha }}
+      RUST_MIN_STACK: '33554432'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build the fixed queue verification example
+        run: |
+          set -eu
+          rustup toolchain install 1.98.1 --profile minimal
+          cargo +1.98.1 build --release --locked -p clearra-manage
+          cargo +1.98.1 build --release --locked -p clearra-core-executor --features parallel --example p7p4_prefix
+      - name: Score all candidates on each of 840 fixed queues sequentially
+        shell: bash
+        run: |
+          set -eu
+          dir=build/cargo/default/release
+          echo "workers=$(nproc)"
+          grep MemTotal /proc/meminfo
+          "$dir/clearra-manage" runtime run --producer benchmark --profile benchmark-search --timeout 720 -- \
+            /usr/bin/time -f 'elapsed=%e max_rss_kib=%M user=%U sys=%S' "$dir/examples/p7p4_prefix" "$(nproc)"
