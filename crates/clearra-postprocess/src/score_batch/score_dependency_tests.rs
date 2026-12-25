@@ -43,6 +43,15 @@ fn compare_ranges(
     policy: ScoreObjectivePolicy,
     ranges: &[std::ops::Range<usize>],
 ) -> Vec<Vec<(u64, u32)>> {
+    compare_route(batch, policy, ranges, true)
+}
+
+fn compare_route(
+    batch: &ExactScoringExecutionBatch,
+    policy: ScoreObjectivePolicy,
+    ranges: &[std::ops::Range<usize>],
+    expect_compiled: bool,
+) -> Vec<Vec<(u64, u32)>> {
     let control = ExecutionControl::default();
     let (profile, memory) = crate::score_profile_with_memory_guard(policy, 0, 1024 * 1024).unwrap();
     let mut all = Vec::new();
@@ -50,6 +59,16 @@ fn compare_ranges(
     for (graph_id, graph) in batch.graphs().iter().enumerate() {
         let limit = graph.node_count();
         assert!(limit > 0);
+        let mut plan =
+            score_combinations::Combinations::try_new(limit, batch.patterns().len()).unwrap();
+        let initial = ScoreModelEvaluator::initial_state(ScoreEvaluationPolicy::tetrio_pc(
+            policy.initial_b2b(),
+        ));
+        assert_eq!(
+            plan.compile(batch, graph, &profile, initial, &control)
+                .unwrap(),
+            expect_compiled
+        );
         for (pattern_id, sequence) in batch.patterns().iter().enumerate() {
             let mut terminals = Vec::new();
             let mut best = None;
@@ -163,6 +182,14 @@ fn fixture_graph(
             .map(|(i, &piece)| PiecePlacementMask::new(piece, 0xf << (4 * i))),
     )
     .unwrap();
+    graph_from_rows(id, identity, outgoing)
+}
+
+fn graph_from_rows(
+    id: u64,
+    identity: StandardBoard64TilingIdentity,
+    outgoing: Vec<Vec<ScoringExecutionEdge>>,
+) -> ExactScoringExecutionGraph {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     for row in outgoing {
@@ -217,6 +244,33 @@ fn lock(to: u32, op: u8, piece: PieceKind, lines: u8, action: Action) -> Scoring
         front,
         evidence,
     )
+}
+
+#[test]
+fn expression_overflow_and_wide_sources_retain_every_winning_cell() {
+    let wide = fixture(
+        &[I],
+        vec![vec![lock(1, 0, I, 1, Plain); 65]],
+        vec![vec![I], vec![O]],
+        false,
+    );
+    let policy = ScoreObjectivePolicy::summary();
+    let paths = compare_route(&wide, policy, &[], false);
+    assert_eq!(paths[0].len(), 65);
+    assert!(paths[1].is_empty());
+
+    // Distinct adjacent reward functions exhaust the shared term budget.
+    // Even a partially compiled graph must restart from the original root.
+    let rows = (0..8)
+        .map(|i| {
+            [Plain, FifthKick]
+                .map(|a| lock(i + 1, i as u8, T, 1, a))
+                .to_vec()
+        })
+        .collect();
+    let dense = fixture(&[T; 8], rows, vec![vec![T; 8]; 2], false);
+    let paths = compare_route(&dense, policy, &[0..1, 1..2], false);
+    assert_eq!(paths[0].len(), 256);
 }
 
 #[test]
@@ -353,6 +407,121 @@ fn convergent_prefixes_preserve_score_combo_and_back_to_back() {
 }
 
 #[test]
+fn lower_scoring_prefix_wins_after_two_more_clears_on_the_same_board() {
+    use clearra_core_domain::board::standard_pc_board::Board256Mask;
+    use clearra_replay::FullHeightReplayProjector;
+
+    // L is a horizontal I in columns 0..3 and R in 6..9. Compare the
+    // legal hard drops LLRLL and LRLLL. At the join, LLR leads 250 to
+    // 200, but its combo is 0 instead of 1. Both remaining drops clear.
+    let initial = 0xc_3f0f_c3f0;
+    let identity = StandardBoard64TilingIdentity::from_placements(
+        initial,
+        [0, 10, 20, 30, 36].map(|bit| PiecePlacementMask::new(I, 0xf << bit)),
+    )
+    .unwrap();
+    let drop_i = |board, to, op, x, y| {
+        let rotation = RotationState::Zero;
+        let step = FullHeightReplayProjector::project_lock(
+            4,
+            board,
+            I,
+            rotation,
+            i32::from(x),
+            i32::from(y),
+        )
+        .unwrap();
+        let edge = ScoringExecutionEdge::new(
+            to,
+            op,
+            I,
+            rotation,
+            x,
+            y,
+            step.cleared_lines(),
+            0,
+            0,
+            ScoringLockEvidence::no_rotation(rotation),
+        )
+        .with_perfect_clear(step.perfect_clear());
+        (edge, step.after_line_clear())
+    };
+    let (l, first) = drop_i(Board256Mask::from_words([initial, 0, 0, 0]), 1, 0, 0, 0);
+    let (ll, left) = drop_i(first, 2, 1, 0, 0);
+    let (lr, right) = drop_i(first, 3, 4, 6, 2);
+    let (llr, join) = drop_i(left, 4, 4, 6, 1);
+    let (lrl, other) = drop_i(right, 4, 1, 0, 0);
+    assert_eq!(join, other);
+    let (fourth, last) = drop_i(join, 5, 2, 0, 0);
+    let (fifth, empty) = drop_i(last, 6, 3, 0, 0);
+    assert!(empty.is_empty());
+    for reversed in [false, true] {
+        let choices = if reversed { vec![lr, ll] } else { vec![ll, lr] };
+        let graph = graph_from_rows(
+            1,
+            identity,
+            vec![
+                vec![l],
+                choices,
+                vec![llr],
+                vec![lrl],
+                vec![fourth],
+                vec![fifth],
+            ],
+        );
+        let batch = ExactScoringExecutionBatch::new(
+            Board64Layout::standard_10_by_lines(4).unwrap(),
+            initial,
+            vec![vec![I; 5]],
+            0,
+            None,
+            false,
+            false,
+            false,
+            1,
+            1,
+            vec![graph],
+            true,
+        );
+        for (model, mut expected) in [
+            (ScoreProfileSelection::Tetrio, [(3900, 2), (3950, 3)]),
+            (ScoreProfileSelection::Guideline, [(1300, 0), (1350, 0)]),
+            (ScoreProfileSelection::JstrisUltra, [(3500, 0), (3550, 0)]),
+        ] {
+            if reversed {
+                expected.reverse();
+            }
+            let paths = compare(&batch, ScoreObjectivePolicy::summary().with_profile(model));
+            assert_eq!(paths[0], expected);
+        }
+    }
+}
+
+#[test]
+fn spins_available_in_opposite_orders_cannot_be_combined() {
+    // Synthetic graph: only the first lock can spin in either order.
+    // The two per-operation spin maxima never coexist on a single path.
+    let batch = fixture(
+        &[T, J, I],
+        vec![
+            vec![lock(1, 0, T, 2, FifthKick), lock(2, 1, J, 1, Immobile)],
+            vec![lock(3, 1, J, 1, Plain)],
+            vec![lock(3, 0, T, 2, Plain)],
+            vec![lock(4, 2, I, 1, Plain).with_perfect_clear(true)],
+        ],
+        vec![vec![T, J, I], vec![J, T, I], vec![I, T, J]],
+        false,
+    );
+    let paths = compare(
+        &batch,
+        ScoreObjectivePolicy::summary().with_spin_profile(SpinProfileSelection::AllSpin),
+    );
+    assert_eq!(paths[0], [(4950, 3)]);
+    assert_eq!(paths[1], [(4750, 3)]);
+    assert!(paths[2].is_empty());
+}
+
+#[test]
 fn equal_scores_keep_first_attack_in_both_traversal_orders() {
     let single = (Plain, 1);
     let mini = (Mini, 1);
@@ -437,6 +606,17 @@ fn sparse_score_ranges_match_exhaustive_paths_across_words_graphs_and_supply_mod
         } else {
             ScoreObjectivePolicy::summary()
         };
+        // Spanning both graphs needs at most one copy of each supply word.
+        let whole = ExactScoringExecutionMaterializer::checked_score_cell_memory_projection_with_parallelism(&batch,0,2).unwrap();
+        let spanning =
+            ExactScoringExecutionMaterializer::checked_score_cell_range_memory_projection(
+                &batch,
+                1..265,
+                0,
+                2,
+            )
+            .unwrap();
+        assert_eq!(spanning.path_scratch_bytes, whole.path_scratch_bytes);
         let paths = compare_ranges(&batch, policy, &[1..66, 62..132, 127..205, 198..266]);
         assert!(!paths[0].is_empty());
         if cursor == 0 {
@@ -535,4 +715,59 @@ fn canonical_trace_keeps_weighted_spin_count_across_rotations_and_equal_swaps() 
         ),
         accepted.into_iter().min().unwrap()
     );
+}
+
+#[test]
+fn all_orders_of_a_repeated_piece_subset_match_physical_dfs_per_queue() {
+    // Every permutation joins at the same subsets. Whether a given T can
+    // spin depends on the source, even when both T operations look alike.
+    let pieces = [T, I, T, J];
+    let mut rows = Vec::new();
+    for placed in 0u32..15 {
+        let mut row = Vec::new();
+        for (op, &piece) in pieces.iter().enumerate() {
+            let child = placed | (1 << op);
+            if child == placed {
+                continue;
+            }
+            let lines = if child == 15 {
+                2
+            } else {
+                (placed.count_ones() % 2) as u8
+            };
+            let action = match piece {
+                T if placed & 2 != 0 => FifthKick,
+                T if placed & 8 != 0 => Mini,
+                J if placed & 1 != 0 => Immobile,
+                _ => Plain,
+            };
+            let edge = |a| lock(child, op as u8, piece, lines, a).with_perfect_clear(child == 15);
+            row.push(edge(action));
+            if piece == T && placed & 2 != 0 {
+                row.push(edge(Plain));
+            }
+        }
+        rows.push(row);
+    }
+    let patterns: Vec<Vec<_>> = (0..81)
+        .map(|n| (0..4).map(|i| [I, T, J][n / 3usize.pow(i) % 3]).collect())
+        .collect();
+    for hold in [false, true] {
+        for reverse in [false, true] {
+            let mut order = rows.clone();
+            if reverse {
+                for row in &mut order {
+                    row.reverse();
+                }
+            }
+            let batch = fixture(&pieces, order, patterns.clone(), hold);
+            for initial in [0, u32::MAX] {
+                let policy = ScoreObjectivePolicy::summary()
+                    .with_spin_profile(SpinProfileSelection::AllSpinPlus)
+                    .with_initial_b2b(initial);
+                let paths = compare(&batch, policy);
+                assert_eq!(paths.iter().filter(|p| !p.is_empty()).count(), 12);
+            }
+        }
+    }
 }

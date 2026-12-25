@@ -280,14 +280,23 @@ try {
   }
 }
 
-// A nontrivial tail word (5,040 % 64 = 48) with 24 failed patterns.
-// Check all ordered field averages and the denominator across worker counts.
+// Cover a partial word (5,040 % 64 = 48), exact single-queue pruning
+// and a no-Hold case where most patterns fail. All retain the denominator.
 async function verifyScoreWords(page) {
+  await verifyScoreCase(page, 'p7', '--board-mask 0xf03c0f --pieces 7 --patterns P7 --hold empty',
+    { total: 5040, success: 5016, fields: 21, average: 4150.238095238018 });
+  await verifyScoreCase(page, 'fixed', '--board-mask 0 --pieces 10 --queue IIOOOIIOOO --hold empty',
+    { total: 1, success: 1, fields: 165, average: 7300 });
+  await verifyScoreCase(page, 'no_hold', '--board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --no-hold',
+    { total: 5040, success: 1911, fields: 246, average: 1460.5853174603342 });
+}
+
+async function verifyScoreCase(page, name, input, { total, success, fields, average }) {
   let serial;
   for (const workers of [1, 2]) {
-    const label = 'score-p7-' + workers;
-    const command = 'clearra pc score --lines 4 --height 4 --board-mask 0xf03c0f --pieces 7' +
-      ' --patterns P7 --hold empty --rule srs-plus --score-profile tetrio --spin-profile t-spins' +
+    const label = 'score-' + name + '-' + workers;
+    const command = 'clearra pc score --lines 4 --height 4 ' + input +
+      ' --rule srs-plus --score-profile tetrio --spin-profile t-spins' +
       ' --initial-b2b 0 --no-tablebase --workers ' + workers;
     const { terminal } = await page.evaluate(runWorker, {
       rootWorker: ROOT_WORKER, command, workers, timeoutMs: CASE_TIMEOUT_MS, label
@@ -298,15 +307,15 @@ async function verifyScoreWords(page) {
     assert.equal(product.result_kind, 'pc-score-summary.v2');
     const result = product.content.payload;
     assert.equal(result.complete, true);
-    assert.equal(Number(result.materialized_pattern_count), 5040);
-    assert.equal(Number(result.scored_pattern_count), 5016);
-    assert.equal(Number(result.failed_pc_pattern_count), 24);
-    assert.equal(result.fields.length, 21);
-    assert.ok(result.fields.every(field => field.score_complete && Number(field.pattern_count) === 5040));
-    assert.ok(Math.abs(Number(result.overall_score) - 4150.238095238018) < 1e-8, result.overall_score);
+    assert.equal(Number(result.materialized_pattern_count), total);
+    assert.equal(Number(result.scored_pattern_count), success);
+    assert.equal(Number(result.failed_pc_pattern_count), total - success);
+    assert.equal(result.fields.length, fields);
+    assert.ok(result.fields.every(field => field.score_complete && Number(field.pattern_count) === total));
+    assert.ok(Math.abs(Number(result.overall_score) - average) < 1e-8, result.overall_score);
     serial ??= result;
     assert.deepEqual(result, serial, label);
-    console.log('chromium_score_p7=passed workers_requested=' + workers +
+    console.log('chromium_score_' + name + '=passed workers_requested=' + workers +
       ' fields=' + result.fields.length + ' average=' + result.overall_score);
   }
 }

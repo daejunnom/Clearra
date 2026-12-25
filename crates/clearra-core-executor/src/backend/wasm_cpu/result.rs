@@ -3151,10 +3151,12 @@ impl WasmExactSearchSession {
         )
     }
 
-    fn ensure_session_memory_bound(
+    /// Snapshot the live session once while only caller-owned buffers grow.
+    /// Keep the immutable borrow so changes to any session owner require a
+    /// fresh snapshot. Each projected allocation still checks the same cap.
+    fn session_memory_guard(
         &self,
-        checked_future_bytes: u128,
-    ) -> Result<(), WasmExactSearchError> {
+    ) -> Result<impl Fn(u128) -> Result<(), WasmExactSearchError> + '_, WasmExactSearchError> {
         let retained = self
             .checked_allocation_guard_retained_bytes()
             .ok_or_else(|| {
@@ -3162,9 +3164,18 @@ impl WasmExactSearchSession {
                     "checked executor retained-byte overflow is unavailable",
                 )
             })?;
-        self._execution_admission
-            .ensure_memory_bound(retained, checked_future_bytes)
-            .map_err(WasmExactSearchError::resource_admission)
+        Ok(move |checked_future_bytes| {
+            self._execution_admission
+                .ensure_memory_bound(retained, checked_future_bytes)
+                .map_err(WasmExactSearchError::resource_admission)
+        })
+    }
+
+    fn ensure_session_memory_bound(
+        &self,
+        checked_future_bytes: u128,
+    ) -> Result<(), WasmExactSearchError> {
+        self.session_memory_guard()?(checked_future_bytes)
     }
 
     fn ensure_score_session_memory_bound(
@@ -4835,20 +4846,7 @@ impl WasmExactSearchSession {
         self.finished = true;
         let result_span = SearchStageSpan::begin(ExecutorSearchStage::WasmResultCanonicalize);
         let scoring_requested = self.problem.objective().score().requested();
-        let execution_constraints = self.problem.objective().execution_constraints();
-        let save_execution_requested = self
-            .problem
-            .pc_chance_evidence_policy()
-            .retains_pc_save_groups_v2_evidence();
-        let path_execution_requested = self
-            .problem
-            .pc_chance_evidence_policy()
-            .retains_pc_path_v2_evidence();
-        let execution_evidence_requested = scoring_requested
-            || (execution_constraints.requested() && !filters_pc_chance_constraints(&self.problem))
-            || save_execution_requested
-            || path_execution_requested;
-        let scoring_batch = if execution_evidence_requested {
+        let scoring_batch = if exact_execution_evidence_requested(&self.problem) {
             Some(self.prepare_exact_scoring_execution_batch()?)
         } else {
             None
@@ -4999,7 +4997,10 @@ impl WasmExactSearchSession {
         let graph_bytes = graph_outer_bytes
             .checked_add(retained_graph_nested_bytes)
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-        self.ensure_score_session_memory_bound(
+        // Graph workers have joined. The graph and pattern vectors below are
+        // local until handoff, so the retained session cannot change per draw.
+        let guard = self.session_memory_guard()?;
+        guard(
             graph_bytes
                 .checked_add(pattern_outer_bytes)
                 .and_then(|bytes| bytes.checked_add(pattern_nested_bytes))
@@ -5017,10 +5018,12 @@ impl WasmExactSearchSession {
                     as u128,
             )
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-        self.ensure_score_session_memory_bound(
-            graph_bytes
-                .checked_add(pattern_outer_live_bytes)
-                .and_then(|bytes| bytes.checked_add(pattern_nested_bytes))
+        let fixed_bytes = graph_bytes
+            .checked_add(pattern_outer_live_bytes)
+            .ok_or_else(|| self.scoring_memory_projection_overflow())?;
+        guard(
+            fixed_bytes
+                .checked_add(pattern_nested_bytes)
                 .ok_or_else(|| self.scoring_memory_projection_overflow())?,
         )?;
         let mut pattern_nested_live_bytes = 0_u128;
@@ -5032,10 +5035,9 @@ impl WasmExactSearchSession {
                         as u128,
                 )
                 .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-            self.ensure_score_session_memory_bound(
-                graph_bytes
-                    .checked_add(pattern_outer_live_bytes)
-                    .and_then(|bytes| bytes.checked_add(pattern_nested_live_bytes))
+            guard(
+                fixed_bytes
+                    .checked_add(pattern_nested_live_bytes)
                     .and_then(|bytes| bytes.checked_add(requested_pattern_bytes))
                     .ok_or_else(|| self.scoring_memory_projection_overflow())?,
             )?;
@@ -5052,10 +5054,9 @@ impl WasmExactSearchSession {
             pattern_nested_live_bytes = pattern_nested_live_bytes
                 .checked_add(actual_pattern_bytes)
                 .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-            self.ensure_score_session_memory_bound(
-                graph_bytes
-                    .checked_add(pattern_outer_live_bytes)
-                    .and_then(|bytes| bytes.checked_add(pattern_nested_live_bytes))
+            guard(
+                fixed_bytes
+                    .checked_add(pattern_nested_live_bytes)
                     .ok_or_else(|| self.scoring_memory_projection_overflow())?,
             )?;
             universe.write_sequence_at(pattern_index, &mut pattern);
@@ -5088,7 +5089,7 @@ impl WasmExactSearchSession {
                     .ok_or_else(|| self.scoring_memory_projection_overflow())?,
             )
             .ok_or_else(|| self.scoring_memory_projection_overflow())?;
-        self.ensure_score_session_memory_bound(batch_bytes)?;
+        guard(batch_bytes)?;
         Ok(batch)
     }
 
@@ -8140,6 +8141,39 @@ mod tests {
             &result, &problem,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn score_patterns_reuse_exact_session_bound_and_preserve_source_order() {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(1, 0x3f0),
+            PcQueueInput::pattern_expression(QueuePatternExpression::parse("I;O", 2).unwrap()),
+            PieceWindow::new(1),
+        )
+        .with_allow_hold(false)
+        .with_exact_pieces(Some(1))
+        .with_objective(ObjectivePolicy::all().with_score_summary());
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        let mut session = WasmExactSearchSession::new(&problem).unwrap();
+        {
+            let retained = session.checked_allocation_guard_retained_bytes().unwrap();
+            let remaining = session.admitted_memory_cap_bytes() - retained;
+            let guard = session.session_memory_guard().unwrap();
+            for future in [0, remaining, remaining + 1, u128::MAX] {
+                let expected = session
+                    ._execution_admission
+                    .ensure_memory_bound(retained, future)
+                    .map_err(super::WasmExactSearchError::resource_admission);
+                assert_eq!(expected.is_ok(), future <= remaining);
+                assert_eq!(guard(future), expected);
+            }
+        }
+        let batch = session.prepare_exact_scoring_execution_batch().unwrap();
+        let universe = problem.piece_source().materialized_universe().unwrap();
+        assert_eq!(batch.patterns().len(), 2);
+        for (index, pattern) in batch.patterns().iter().enumerate() {
+            assert_eq!(pattern.as_slice(), universe.sequence_at(index).as_ref());
+        }
     }
 
     #[test]

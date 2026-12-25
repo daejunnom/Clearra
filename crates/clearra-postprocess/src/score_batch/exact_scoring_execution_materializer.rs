@@ -36,6 +36,12 @@ use super::{
 #[path = "parallel_score_cells.rs"]
 mod parallel_score_cells;
 
+#[path = "score_combinations.rs"]
+mod score_combinations;
+
+#[path = "score_deadlines.rs"]
+mod score_deadlines;
+
 #[path = "score_words.rs"]
 mod score_words;
 
@@ -873,10 +879,17 @@ impl ExactScoringExecutionMaterializer {
         profile_storage_bytes: u128,
         parallelism: usize,
     ) -> Option<ExactScoreCellMemoryProjection> {
-        let mut projection = Self::checked_score_cell_memory_projection_with_profile_bytes(
+        let projection = Self::checked_score_cell_memory_projection_with_profile_bytes(
             batch,
             profile_storage_bytes,
         )?;
+        Self::add_score_workspaces(projection, parallelism)
+    }
+
+    fn add_score_workspaces(
+        mut projection: ExactScoreCellMemoryProjection,
+        parallelism: usize,
+    ) -> Option<ExactScoreCellMemoryProjection> {
         let workers = parallel_score_cells::workspace_count(projection.cell_capacity, parallelism);
         let extra = projection
             .path_scratch_bytes
@@ -913,25 +926,14 @@ impl ExactScoringExecutionMaterializer {
                 .max()
                 .unwrap_or(0)
         };
-        let mut projection = checked_score_cell_memory_projection_for_shape(
-            1,
+        let projection = checked_score_cell_memory_projection_for_capacity(
+            batch.graphs().len(),
+            patterns,
             range.len(),
             max_path_len,
             profile_storage_bytes,
         )?;
-        projection.graph_count = batch.graphs().len();
-        projection.pattern_count = patterns;
-        let workers = parallel_score_cells::workspace_count(range.len(), parallelism);
-        let extra = projection
-            .path_scratch_bytes
-            .checked_add(projection.hold_scratch_bytes)?
-            .checked_mul(workers.saturating_sub(1) as u128)?;
-        projection.path_scratch_bytes =
-            projection.path_scratch_bytes.checked_mul(workers as u128)?;
-        projection.hold_scratch_bytes =
-            projection.hold_scratch_bytes.checked_mul(workers as u128)?;
-        projection.required_peak_bytes = projection.required_peak_bytes.checked_add(extra)?;
-        Some(projection)
+        Self::add_score_workspaces(projection, parallelism)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1722,13 +1724,31 @@ fn checked_score_cell_memory_projection_for_shape(
     max_path_len: usize,
     profile_storage_bytes: u128,
 ) -> Option<ExactScoreCellMemoryProjection> {
-    let cell_capacity = graph_count.checked_mul(pattern_count)?;
+    checked_score_cell_memory_projection_for_capacity(
+        graph_count,
+        pattern_count,
+        graph_count.checked_mul(pattern_count)?,
+        max_path_len,
+        profile_storage_bytes,
+    )
+}
+
+fn checked_score_cell_memory_projection_for_capacity(
+    graph_count: usize,
+    pattern_count: usize,
+    cell_capacity: usize,
+    max_path_len: usize,
+    profile_storage_bytes: u128,
+) -> Option<ExactScoreCellMemoryProjection> {
     let outer_storage_bytes =
         (cell_capacity as u128).checked_mul(core::mem::size_of::<ExactScoredExecution>() as u128)?;
     let trace_identity_storage_bytes =
         (cell_capacity as u128).checked_mul(COMPACT_SCORE_CELL_TRACE_ID_BYTES as u128)?;
-    let (path_scratch_bytes, hold_scratch_bytes) =
-        score_words::WordWorkspace::scratch_bytes(max_path_len, cell_capacity);
+    let (path_scratch_bytes, hold_scratch_bytes) = score_words::WordWorkspace::scratch_bytes(
+        max_path_len,
+        cell_capacity,
+        pattern_count.min(cell_capacity),
+    );
     let required_peak_bytes = outer_storage_bytes
         .checked_add(trace_identity_storage_bytes)?
         .checked_add(path_scratch_bytes)?

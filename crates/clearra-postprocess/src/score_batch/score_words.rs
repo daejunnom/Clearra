@@ -1,6 +1,7 @@
 //! Lift the success-queue supply product to ordered max-score reduction.
 //! One bit represents one source pattern. DFS order is preserved *per bit*,
 //! including ties whose attacks differ. Only compact scores use this quotient.
+use super::score_combinations::Combinations;
 use super::*;
 use crate::score_batch::execution_supply::available_piece;
 use clearra_supply::execution_automaton::{piece_tag, SupplyWord};
@@ -65,6 +66,8 @@ impl Entry {
 }
 
 pub(super) struct WordWorkspace {
+    plan: Combinations,
+    compiled: Option<(usize, bool)>,
     draws: Vec<Draw>,
     word: (usize, usize),
     memo: Vec<Entry>,
@@ -93,17 +96,22 @@ fn scratch<T: Default + Clone>(len: usize) -> Result<Vec<T>, Error> {
 }
 
 impl WordWorkspace {
-    pub(super) fn scratch_bytes(nodes: usize, cells: usize) -> (u128, u128) {
+    pub(super) fn scratch_bytes(nodes: usize, cells: usize, patterns: usize) -> (u128, u128) {
         let prefixes = slots(nodes) * size_of::<Entry>()
             + cells.min(LANES) * size_of::<Option<ScoreCellBestExecution>>();
         (
-            prefixes as u128,
+            prefixes as u128 + Combinations::scratch_bytes(nodes, patterns),
             (columns(nodes) * size_of::<Draw>()) as u128,
         )
     }
 
     pub(super) fn try_new(projection: ExactScoreCellMemoryProjection) -> Result<Self, Error> {
         Ok(Self {
+            plan: Combinations::try_new(
+                projection.max_path_len,
+                projection.pattern_count.min(projection.cell_capacity),
+            )?,
+            compiled: None,
             draws: scratch(columns(projection.max_path_len))?,
             word: (0, 0),
             memo: scratch(slots(projection.max_path_len))?,
@@ -147,7 +155,7 @@ impl WordWorkspace {
     pub(super) fn run(
         &mut self,
         batch: &ExactScoringExecutionBatch,
-        graph: &ExactScoringExecutionGraph,
+        graph_id: usize,
         start: usize,
         count: usize,
         profile: &ScoreProfile,
@@ -155,12 +163,24 @@ impl WordWorkspace {
         control: &ExecutionControl,
     ) -> Result<bool, Error> {
         debug_assert!((1..=LANES).contains(&count));
+        let graph = &batch.graphs()[graph_id];
+        self.best[..count].fill(None);
+        if self.compiled.map(|v| v.0) != Some(graph_id) {
+            let ok = self.plan.compile(batch, graph, profile, initial, control)?;
+            self.compiled = Some((graph_id, ok));
+        }
+        if self.compiled == Some((graph_id, true)) {
+            if control.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.plan.apply(batch, start, &mut self.best[..count]);
+            return Ok(true);
+        }
         if self.word != (start, count) {
             self.word = (start, count);
             self.draws.fill(Draw::default());
         }
         self.memo[..slots(graph.node_count())].fill(Entry::default());
-        self.best[..count].fill(None);
         self.visit(
             batch,
             graph,

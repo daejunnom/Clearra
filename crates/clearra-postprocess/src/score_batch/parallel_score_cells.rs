@@ -44,12 +44,23 @@ pub(super) fn materialize(
     let patterns = projection.pattern_count;
     let graphs = projection.graph_count;
     let width = (cells / workers).min(patterns).clamp(1, LANES);
-    // Whole batches traverse adjacent graphs with the same transposed word.
+    // Give adjacent words of the same graph to one worker. Split even a
+    // single large graph across workers when graph-level work is scarce.
     // Partial ranges keep the caller's sparse ordinals, even across a graph
     // boundary, without scheduling work outside the requested range.
     let whole = source_start == 0 && graphs.checked_mul(patterns) == Some(cells);
+    let locks = batch
+        .graphs()
+        .first()
+        .map_or(0, |graph| graph.identity().placement_count());
+    let span = width
+        * patterns
+            .div_ceil(width)
+            .div_ceil(workers.div_ceil(graphs.max(1)))
+            .min(super::score_deadlines::Deadlines::tile_words(locks));
+    let parts = patterns.div_ceil(span.max(1));
     let jobs = if whole {
-        graphs * patterns.div_ceil(width)
+        graphs * parts
     } else {
         cells.div_ceil(width)
     };
@@ -61,8 +72,8 @@ pub(super) fn materialize(
         |workspace, range| {
             let job = range.start;
             let (mut ordinal, count) = if whole {
-                let start = job / graphs * width;
-                (job % graphs * patterns + start, width.min(patterns - start))
+                let start = job / graphs * span;
+                (job % graphs * patterns + start, span.min(patterns - start))
             } else {
                 let offset = job * width;
                 (source_start + offset, width.min(cells - offset))
@@ -71,10 +82,10 @@ pub(super) fn materialize(
             while ordinal < end {
                 let graph = &batch.graphs()[ordinal / patterns];
                 let start = ordinal % patterns;
-                let n = (end - ordinal).min(patterns - start);
+                let n = (end - ordinal).min(patterns - start).min(width);
                 if !workspace.run(
                     batch,
-                    graph,
+                    ordinal / patterns,
                     start,
                     n,
                     profile,

@@ -20,6 +20,8 @@ const inputs = {
   score: 'pc score ' + board,
   six: 'pc ' + six + ' --count unique',
   scoreSix: 'pc score ' + six,
+  sixNoHold: 'pc ' + six + ' --no-hold --count unique',
+  scoreSixNoHold: 'pc score ' + six + ' --no-hold',
   seven: 'pc ' + seven + ' --count unique',
   scoreSeven: 'pc score ' + seven,
   target,
@@ -29,10 +31,11 @@ const inputs = {
 };
 
 function comparable(name, { kind, summary }) {
-  const sibling = { score: 'fixed', scoreSix: 'six', scoreSeven: 'seven', targetScore: 'target' }[name];
+  const sibling = { score: 'fixed', scoreSix: 'six', scoreSixNoHold: 'sixNoHold',
+    scoreSeven: 'seven', targetScore: 'target' }[name];
   const expected = sibling ?? name;
-  const fields = { fixed: 165, six: 246, seven: 21, target: 2, visible: 21, build: 44 }[expected];
-  const covered = { fixed: 1, six: 5040, seven: 5016, target: 1160, visible: 5016, build: 5040 }[expected];
+  const fields = { fixed: 165, six: 246, sixNoHold: 246, seven: 21, target: 2, visible: 21, build: 44 }[expected];
+  const covered = { fixed: 1, six: 5040, sixNoHold: 1911, seven: 5016, target: 1160, visible: 5016, build: 5040 }[expected];
   if (sibling) {
     assert.equal(kind, name === 'targetScore' ? 'build-field-average-score.v1' : 'pc-score-summary.v2');
     assert.equal(summary.score_summary_complete, true);
