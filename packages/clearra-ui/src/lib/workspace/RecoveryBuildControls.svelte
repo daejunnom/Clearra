@@ -13,7 +13,6 @@
   import { workspaceMessage, type WorkspaceLanguage } from './workspaceI18n';
   export let request: RecoveryBuildRequest;
   export let language: WorkspaceLanguage;
-  export let validation: string[] = [];
   const dispatch = createEventDispatcher<{ change: RecoveryBuildRequest }>();
   $: label = (key: Parameters<typeof recoveryBuildMessage>[1]) => recoveryBuildMessage(language, key);
   $: standard = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
@@ -66,7 +65,6 @@
       <SpinProfileSelect value={request.spinProfile} {language} on:change={(event) => patch({ spinProfile: event.detail })} />
     </div>
   </section>
-  {#if validation.length > 0}<p class="workspace-validation" role="alert">{label('invalid')}</p>{/if}
 </WorkspaceControlPanel>
 <style>
   .recovery-supplies { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 12px; }

@@ -87,7 +87,8 @@
   $: runtimeView = runtime === 'web'
     ? workspaceViewFromWasm($wasmWorkerState)
     : workspaceViewFromDesktop($desktopJobState);
-  $: validationCodes = forwardSearchValidationCodes(request);
+  $: piecesNeeded = forwardSourcePieceCount(request);
+  $: validationCodes = forwardSearchValidationCodes(request, piecesNeeded);
   $: active = runtimeView.status === 'running' || runtimeView.status === 'cancelling';
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
   $: toolLabelKey = forwardToolLabel[tool];
@@ -286,12 +287,12 @@
     height={request.height}
     existingMask={request.boardMask}
     targetMask={0n}
-    piecesNeeded={forwardSourcePieceCount(request)}
+    {piecesNeeded}
     {language}
     on:change={(event) => setBoardMask(event.detail.existingMask, event.detail.height)}
     on:import={(event) => importBoard(event.detail.existingMask, event.detail.height)}
   />
-  <ForwardSearchControls slot="controls" {request} {language} {validationCodes} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
+  <ForwardSearchControls slot="controls" {request} {language} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
   <ForwardSearchResult
     slot="result"
     report={runtimeView.searchReport}

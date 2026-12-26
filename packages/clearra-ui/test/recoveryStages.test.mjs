@@ -6,6 +6,23 @@ const root=fileURLToPath(new URL('../../../',import.meta.url));
 const result=await build({stdin:{contents:`export * from './packages/clearra-ui/src/lib/workspace/recoveryBuildModel.ts';export * from './packages/clearra-ui/src/lib/workspace/recoveryStages.ts';export * from './packages/clearra-ui/src/lib/workspace/recoveryFieldReferences.ts';`,resolveDir:root},bundle:true,write:false,platform:'node',format:'esm'});
 const api=await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 const base=()=>({...api.createRecoveryBuildRequest(),height:12,middleMask:0xc03n,firstSupply:'O',resultMask:0xc03000000000000000n,secondSupply:'O'});
+test('every recovery stage waits for a complete queue or pattern', () => {
+ const added = api.addRecoveryMiddle(base());
+ const extra = added.extraMiddles[0];
+ const full = { ...added, extraMiddles: [{ ...extra, mask: 0xc03n << 20n, supply: 'P7' }] };
+ for (const input of [base(), full]) {
+  for (const {field} of api.recoveryStageEntries(input)) {
+   for (const draft of ['', ' ', 'P', '[I', 'I;', 'P8']) {
+    assert.deepEqual(api.validateRecoveryBuildRequest(api.updateRecoverySupply(input, field, draft)), ['supply']);
+   }
+   for (const [draft, expected] of [['I-O', 'IO'], ['p7', 'P7'], ['[I, J]!', '[IJ]!']]) {
+    const complete = api.updateRecoverySupply(input, field, draft);
+    assert.deepEqual(api.validateRecoveryBuildRequest(complete), []);
+    assert.ok(api.recoveryBuildArguments(complete).includes(expected));
+   }
+  }
+ }
+});
 test('middle removal remains enabled until only the required middle remains',()=>{
  let q=base();
  assert.equal(api.canRemoveRecoveryMiddle(q),false);

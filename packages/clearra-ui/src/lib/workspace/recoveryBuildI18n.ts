@@ -34,7 +34,6 @@ const text = {
   exchange: ['Allow different-piece repayment', '다른 종류의 미노로 반환 허용', '異なる種類のミノで補完'],
   exchangeHelp: ['Off: preserve each supply’s piece types in its target. On: redistribute types between middle and result while conserving the actual combined supply. Pieces never change shape.', '끄면 각 공급의 미노 종류별 구성을 유지합니다. 켜면 전체 공급을 합친 종류별 수는 유지하면서 중간과 결과에 쓰는 구성을 바꿀 수 있습니다. 미노의 모양을 바꾸지는 않습니다.', 'オフは各供給の種類構成を保持します。オンは全供給の個数を保持したまま中間と結果の構成を変えます。ミノ自体の形は変えません。'],
   b2bHelp: ['Checks every actual clear, including middle placements completed later. Isolated middle candidates are not rejected for B2B alone.', '나중에 완성하는 중간 배치를 포함해 실제 줄 삭제를 검사합니다. 중간을 단독으로 만들 때의 B2B 실패만으로 후보를 버리지 않습니다.', '後から完成する中間配置も含め実際の消去を検証します。中間単独のB2B失敗だけでは候補を除外しません。'],
-  invalid: ['Check every supply and the non-overlapping four-cell target regions. Pattern syntax is verified by the shared engine parser when running.', '각 공급과 겹치지 않는 4칸 단위의 목표 영역을 확인하세요. 패턴 문법은 실행 시 공통 엔진 파서가 검사합니다.', '二つの供給と重ならない4セル単位の領域を確認してください。文法は実行時に共通パーサーが検証します。'],
   normal: ['Normal connection', '정상 연결', '通常接続'],
   recovery: ['Additional recovery', '추가 리커버리', '追加リカバリー'],
   unavailable: ['No connection', '연결 불가', '接続なし'],

@@ -7,16 +7,15 @@
     spinCategoryOptions,
     multipleForwardQueues,
     forwardToolLabel,
-    type ForwardGuaranteeDepth,
     type ForwardDamageAggregation,
     type ForwardSearchRequest,
     type ForwardSpinCategory,
-    type ForwardSpinLines,
-    type ForwardSearchValidationCode
+    type ForwardSpinLines
   } from './forwardSearchModel';
   import RuleProfileSelect from './RuleProfileSelect.svelte';
   import SpinProfileSelect from './SpinProfileSelect.svelte';
-  import QueueTextInput from '../components/QueueTextInput.svelte';
+  import WorkspaceSupplyInput from './WorkspaceSupplyInput.svelte';
+  import WorkspaceToggle from './WorkspaceToggle.svelte';
   import QueuePatternHelp from './QueuePatternHelp.svelte';
   import WorkspaceControlPanel from './WorkspaceControlPanel.svelte';
   import WorkerAuthorityStatus from './WorkerAuthorityStatus.svelte';
@@ -25,7 +24,6 @@
 
   export let request: ForwardSearchRequest;
   export let language: WorkspaceLanguage;
-  export let validationCodes: ForwardSearchValidationCode[];
   export let workerAuthority: WorkerAuthorityReport;
 
   const dispatch = createEventDispatcher<{ change: ForwardSearchRequest }>();
@@ -42,51 +40,21 @@
 <WorkspaceControlPanel ariaLabel={label(toolLabelKey)}>
   <section class="workspace-control-section">
     <h2 class="workspace-control-heading"><Database size={16} strokeWidth={1.8} />{label('source')}</h2>
-    <div class="workspace-field queue-field">
-      <label class="workspace-field-label" for="forward-queue-input">{label('queuePattern')}</label>
-      <QueueTextInput
-        class="workspace-queue-input"
-        id="forward-queue-input"
-        value={request.queue}
-        placeholder="P7 / [^T]4 / TZOISLJ"
-        spellcheck="false"
-        aria-invalid={validationCodes.includes('forward_queue_invalid')}
-        on:value={(event) => update({ queue: event.detail })}
-      />
-    </div>
+    <WorkspaceSupplyInput value={request.queue} {language}
+      on:value={(event) => update({ queue: event.detail })} />
     <QueuePatternHelp {language} />
     {#if request.tool === 'build-100'}
       <p class="guarantee-help">{label('forwardBuildHelp')}</p>
-      <label class="workspace-field wide guarantee">
-        <span>{label('forwardDepth')}</span>
-        <select value={request.guaranteeDepth} on:change={(event) =>
-          update({ guaranteeDepth: (event.currentTarget as HTMLSelectElement).value as ForwardGuaranteeDepth })}>
-          <option value="within">{label('forwardWithin')}</option>
-          <option value="all">{label('forwardLast')}</option>
-        </select>
-      </label>
-      <p class="guarantee-help">{label('forwardMirrorAuto')}</p>
     {:else if multipleForwardQueues(request.queue)}
       <div class="workspace-switch-row">
-        <label class="workspace-switch-label">
-          <input type="checkbox" checked={request.representativePerQueue}
-            on:change={(event) => update({ representativePerQueue: (event.currentTarget as HTMLInputElement).checked })} />
-          <span class="workspace-switch" aria-hidden="true"></span>
-          <span>{label('forwardRepresentative')}</span>
-        </label>
+        <WorkspaceToggle label={label('forwardRepresentative')} checked={request.representativePerQueue}
+          on:change={(event) => update({ representativePerQueue: event.detail })} />
       </div>
     {/if}
 
     <div class="workspace-switch-row">
-      <label class="workspace-switch-label">
-        <input
-          type="checkbox"
-          checked={request.holdEnabled}
-          on:change={(event) => update({ holdEnabled: (event.currentTarget as HTMLInputElement).checked })}
-        />
-        <span class="workspace-switch" aria-hidden="true"></span>
-        <span>{label('hold')}</span>
-      </label>
+      <WorkspaceToggle label={label('hold')} checked={request.holdEnabled}
+        on:change={(event) => update({ holdEnabled: event.detail })} />
     </div>
   </section>
 
@@ -104,29 +72,15 @@
       {/if}
     </div>
 
-    {#if request.tool !== 'ren'}<div class="b2b-preservation-control">
-      <label class="workspace-switch-label">
-        <input
-          type="checkbox"
-          checked={request.preserveB2B}
-          on:change={(event) => update({ preserveB2B: (event.currentTarget as HTMLInputElement).checked })}
-        />
-        <span class="workspace-switch" aria-hidden="true"></span>
-        <span>{label('preserveB2B')}</span>
-      </label>
-    </div>{/if}
+    {#if request.tool !== 'ren'}
+      <div class="workspace-switch-row">
+        <WorkspaceToggle label={label('preserveB2B')} checked={request.preserveB2B}
+          on:change={(event) => update({ preserveB2B: event.detail })} />
+      </div>
+    {/if}
     <div class="worker-policy-control">
-      <label class="workspace-switch-label">
-        <input
-          type="checkbox"
-          checked={request.useAllLogicalProcessors}
-          on:change={(event) => update({
-            useAllLogicalProcessors: (event.currentTarget as HTMLInputElement).checked
-          })}
-        />
-        <span class="workspace-switch" aria-hidden="true"></span>
-        <span>{label('useAllThreads')}</span>
-      </label>
+      <WorkspaceToggle label={label('useAllThreads')} checked={request.useAllLogicalProcessors}
+        on:change={(event) => update({ useAllLogicalProcessors: event.detail })} />
       <WorkerAuthorityStatus authority={workerAuthority} {language} />
     </div>
 
@@ -152,18 +106,20 @@
           max="4294967295"
           step="1"
           value={request.minimumDamage}
-          on:input={(event) => update({ minimumDamage: Number((event.currentTarget as HTMLInputElement).value) })}
+          on:input={(event) => update({ minimumDamage: event.currentTarget.valueAsNumber })}
         />
       </label>
     {/if}
     <div class="workspace-field-grid">
       <label class="workspace-field">
         <span>{label('initialCombo')}</span>
-        <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialCombo} on:input={(event) => update({ initialCombo: Number((event.currentTarget as HTMLInputElement).value) })} />
+        <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialCombo}
+          on:input={(event) => update({ initialCombo: event.currentTarget.valueAsNumber })} />
       </label>
       <label class="workspace-field">
         <span>{label('initialB2B')}</span>
-        <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialB2B} on:input={(event) => update({ initialB2B: Number((event.currentTarget as HTMLInputElement).value) })} />
+        <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialB2B}
+          on:input={(event) => update({ initialB2B: event.currentTarget.valueAsNumber })} />
       </label>
     </div>
   {:else if request.tool === 'spin-finder'}
@@ -198,17 +154,10 @@
   {/if}
   </section>
 
-  {#if validationCodes.length}
-    <div class="workspace-validation" role="alert">
-      {#each validationCodes as code}<p>{label(code)}</p>{/each}
-    </div>
-  {/if}
 </WorkspaceControlPanel>
 
 <style>
-  .damage-mode, .guarantee { margin-top: 12px; }
-  .b2b-preservation-control { display: grid; gap: 5px; margin-top: 14px; }
+  .damage-mode { margin-top: 12px; }
   .worker-policy-control { display: grid; gap: 5px; margin-top: 14px; }
-  .queue-field :global(input[aria-invalid='true']) { border-color: #bd5a3d; }
   .ren-semantics, .guarantee-help { color: #60706a; font-size: 11px; line-height: 1.5; margin: 12px 0 0; }
 </style>

@@ -1,5 +1,5 @@
 import { recoveryAllMiddleMask, recoveryStageEntries, type RecoveryMiddleStage } from './recoveryStages';
-import { boardMaskHex, type RuleProfile, type SpinProfile } from './solverWorkspaceModel';
+import { boardMaskHex, normalizeQueueInput, parseBrowserQueueInput, type RuleProfile, type SpinProfile } from './solverWorkspaceModel';
 import { cliCommandRequestForDesktop, serializeCliCommandArguments } from './cliCommandModel';
 import type { WorkspaceLanguage } from './workspaceI18n';
 import { recoveryResultFrame, recoveryResultMaskForEngine, type RecoveryResultFrame } from './recoveryResultFrame';
@@ -66,7 +66,7 @@ export function validateRecoveryBuildRequest(request: RecoveryBuildRequest): str
   const occupied = recoveryResultFrame(request) === 'shared' ? union : recoveryMiddleBase(request);
   if ((request.startMask & request.middleMask) !== 0n || (occupied & request.resultMask) !== 0n) errors.push('overlap');
   if (stages.some(({mask}) => mask === 0n || countRecoveryCells(mask) % 4 !== 0)) errors.push('target-area');
-  if (stages.some(stage=>!stage.supply.trim())) errors.push('supply');
+  if (stages.some(stage => !parseBrowserQueueInput(stage.supply))) errors.push('supply');
   if (request.maxEarly !== 'auto' && (!Number.isSafeInteger(request.maxEarly) || request.maxEarly < 0)) errors.push('early');
   return errors;
 }
@@ -81,8 +81,8 @@ export function recoveryBuildArguments(request: RecoveryBuildRequest, workers?: 
   const resultMask = recoveryResultMaskForEngine({...request,middleMask:recoveryAllMiddleMask(request)});
   const stageArgs = stages.length === 2
     ? ['--middle-mask',boardMaskHex(request.middleMask),'--result-mask',boardMaskHex(resultMask),
-       '--first-supply',request.firstSupply.trim(),'--second-supply',request.secondSupply.trim()]
-    : stages.flatMap(stage=>['--stage-target',boardMaskHex(stage.mask),'--stage-supply',stage.supply.trim()]);
+       '--first-supply',normalizeQueueInput(request.firstSupply),'--second-supply',normalizeQueueInput(request.secondSupply)]
+    : stages.flatMap(stage=>['--stage-target',boardMaskHex(stage.mask),'--stage-supply',normalizeQueueInput(stage.supply)]);
   return ['clearra', 'recovery', 'build', '--start-mask', boardMaskHex(request.startMask),
     ...stageArgs, '--height', String(request.height), '--max-early', String(request.maxEarly),
     request.allowPieceExchange ? '--allow-piece-exchange' : '--no-piece-exchange',

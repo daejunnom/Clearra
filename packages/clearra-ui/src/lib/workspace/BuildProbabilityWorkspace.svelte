@@ -296,7 +296,7 @@
     on:change={(event) => setMasks(event.detail.existingMask, event.detail.targetMask)}
     on:import={(event) => importExisting(event.detail.existingMask, event.detail.height)}
   />
-  <BuildProbabilityControls slot="controls" {request} {language} {validationCodes} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
+  <BuildProbabilityControls slot="controls" {request} {language} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
   <svelte:fragment slot="result">
     {#if pinError}<p role="alert">{componentMessage(language, 'pinnedDocumentInvalid')}</p>{/if}
   <BuildProbabilityResult

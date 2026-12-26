@@ -31,6 +31,9 @@ await new Promise((ok, fail) => { server.once('error', fail); server.listen(4194
 const browser = await chromium.launch({ headless: true });
 const results = [];
 const failures = [];
+const forwardTools = ['damage', 'spin-finder', 'build-100'];
+const publishedTools = ['pc', 'setup', 'build-probability', 'recovery', ...forwardTools, 'ctk', 'player'];
+const supplyInput = '.workspace-controls .supply-input .workspace-queue-input';
 function recordDiagnostic(entries, entry) {
   if (entries.length < 16) entries.push(entry);
 }
@@ -62,7 +65,7 @@ async function context(mode, logicalProcessors) {
 // URL and the destination component's own active tab must agree before any
 // shared control is queried. Keep strict selection; never pick an old input.
 async function navigateWorkspace(page, tool) {
-  assert.match(tool, /^[a-z][a-z-]*$/u);
+  assert.ok(publishedTools.includes(tool), `unknown workspace: ${tool}`);
   const destination = new URL(`?tool=${tool}`, page.url());
   const tab = `.product-tabs a[href="?tool=${tool}"]`;
   await page.locator(tab).click();
@@ -72,6 +75,11 @@ async function navigateWorkspace(page, tool) {
   });
   await workspace.waitFor({ state: 'visible', timeout: 30000 });
   return workspace;
+}
+async function assertRunState(workspace, enabled, label) {
+  assert.equal(await workspace.locator('.run-actions button.run').isEnabled(), enabled, `${label}: run state`);
+  const warnings = workspace.locator('.workspace-controls').locator('.workspace-validation, [role="alert"], [aria-invalid="true"]');
+  assert.equal(await warnings.count(), 0, `${label}: editing must not show validation warnings`);
 }
 async function keys(page) {
   return page.locator('.solution-gallery > li[data-solution-key]').evaluateAll(nodes => nodes.map(n => n.dataset.solutionKey));
@@ -551,7 +559,6 @@ try {
       await page.goto(`http://127.0.0.1:4194${base}/?tool=pc`);
       await page.locator('.product-tabs').waitFor();
       const nav = await page.locator('.product-tabs a').evaluateAll(nodes => nodes.map(n => n.getAttribute('href')));
-      const publishedTools = ['pc', 'setup', 'build-probability', 'recovery', 'damage', 'spin-finder', 'build-100', 'ctk', 'player'];
       const expectedLinks = publishedTools.map(tool => `?tool=${tool}`);
       assert.deepEqual(nav, expectedLinks, 'Pages must publish the approved tools in order');
       const options = await page.locator('.product-mode-select option').evaluateAll(nodes => nodes.map(n => n.value));
@@ -740,15 +747,20 @@ try {
 
         const build = await navigateWorkspace(page, 'build-probability');
         await page.locator('.recovery-field-editor').waitFor({ state: 'detached' });
-        const buildQueue = build.locator('.workspace-controls .workspace-queue-input');
+        const buildQueue = build.locator(supplyInput);
         await buildQueue.waitFor();
         assert.equal(await buildQueue.count(), 1, 'the mounted Build workspace owns one queue input');
+        await assertRunState(build, false, 'Build with empty field');
         await build.locator('.dimension-field input').fill('4');
         await buildQueue.fill('I');
         const hold = build.getByRole('checkbox', { name: 'Hold', exact: true });
         await hold.uncheck();
         assert.equal(await hold.isChecked(), false, 'build request must disable hold through the real control');
         await paint(page, 0, 0xfn, 4);
+        await buildQueue.fill('[I');
+        await assertRunState(build, false, 'Build with incomplete queue');
+        await buildQueue.fill('I');
+        await assertRunState(build, true, 'Build with valid target and queue');
         await completeRun(page, () => page.getByRole('button', { name: 'Run search', exact: true }).click(), 'mirrored Build source');
         // A symmetric empty base includes both the drawn target and its mirror.
         // These are two tilings covering ONE queue, not two probability events.
@@ -776,6 +788,22 @@ try {
         results.push({ case: 'Build mirror and mandatory source', original: LEFT_I, mirrored: RIGHT_I,
           sourceCount: 2, mirroredPinCount: 1, twoPinsCount: 2, symmetricCount: 1 });
 
+        for (const tool of forwardTools) {
+          const workspace = await navigateWorkspace(page, tool);
+          const queue = workspace.locator(supplyInput);
+          assert.equal(await queue.inputValue(), '', `${tool}: no prefilled queue`);
+          assert.doesNotMatch(await queue.getAttribute('placeholder') ?? '', /P7/iu);
+          await assertRunState(workspace, false, `${tool}: initial`);
+          if (tool === 'build-100') {
+            assert.equal(await workspace.locator('.workspace-controls option[value="within"]').count(), 0);
+            assert.doesNotMatch(await workspace.locator('.workspace-controls').innerText(), /mirror/iu);
+          }
+          for (const [pattern, enabled] of [['P', false], ['P7', true], ['[I', false], ['I', true], ['', false]]) {
+            await queue.fill(pattern);
+            await assertRunState(workspace, enabled, `${tool}: ${pattern || 'cleared'}`);
+          }
+        }
+        results.push({ case: 'Forward queue editing', tools: forwardTools, result: 'passed' });
       }
       assert.deepEqual(errors, []);
       results.push({ mode, result: 'passed', solutionCount: 18 });

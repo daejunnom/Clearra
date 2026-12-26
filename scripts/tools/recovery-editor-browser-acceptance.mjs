@@ -33,7 +33,7 @@ const fixture = `<script>
 <main style="padding:12px;max-width:860px;margin:auto">
   <fieldset style="border:0;padding:0;margin:0;min-width:0">
     <RecoveryBuildFields {request} {language} on:change={event => request=event.detail} />
-    <RecoveryBuildControls {request} {language} {validation} on:change={event => request=event.detail} />
+    <RecoveryBuildControls {request} {language} on:change={event => request=event.detail} />
   </fieldset>
   <output hidden data-testid="request">{JSON.stringify({
     names, validation, masks: [request.startMask, request.middleMask, request.resultMask].map(String),
@@ -89,10 +89,11 @@ try {
       const supplies = page.locator('.recovery-supplies').getByRole('textbox');
       const early = byName('combobox', names.early);
       const rules = byName('combobox', names.rule);
-      const alert = page.locator('.workspace-validation');
+      const warning = page.locator('.workspace-validation, [role="alert"]');
       assert.equal(await page.locator('.recovery-field-editor .board').count(), 1);
       assert.equal(await supplies.count(), 2);
-      assert.equal(await alert.isVisible(), true);
+      assert.ok((await state(page)).validation.includes('supply'));
+      assert.equal(await warning.count(), 0);
       assert.equal(await button(names.removeMiddle).isDisabled(), true);
       assert.equal(maxEarly, 'auto');
       assert.deepEqual(await options(early), ['auto', '0']);
@@ -124,7 +125,7 @@ try {
       const initial = await state(page);
       assert.deepEqual(initial.masks, ['0', '15', '240']);
       assert.deepEqual(initial.validation, []);
-      assert.equal(await alert.isVisible(), false);
+      assert.equal(await warning.count(), 0);
       assert.deepEqual(initial.args.slice(0, 3), ['clearra', 'recovery', 'build']);
       for (const [flag, value] of [['--rule', 'srs'], ['--spin-profile', 't-spins'], ['--max-early', 'auto'],
         ['--first-supply', '[IT]'], ['--second-supply', 'I']]) {
@@ -143,7 +144,8 @@ try {
       assert.deepEqual((await state(page)).masks, ['0', '15', '112']);
       assert.equal((await state(page)).maxEarly, 1);
       assert.equal(await early.inputValue(), '1');
-      assert.equal(await alert.isVisible(), true);
+      assert.ok((await state(page)).validation.includes('target-area'));
+      assert.equal(await warning.count(), 0);
       await activate(button(names.redo));
       assert.deepEqual((await state(page)).masks, initial.masks);
       for (const count of ['1', '0', 'auto']) {
@@ -180,7 +182,8 @@ try {
       // A populated extra middle is promoted with its own supply on removal.
       await activate(button(names.addMiddle));
       assert.equal(await supplies.count(), 3);
-      assert.equal(await alert.isVisible(), true);
+      assert.ok((await state(page)).validation.includes('supply'));
+      assert.equal(await warning.count(), 0);
       assert.equal(await button(spec.fields[1] + ' 2').getAttribute('aria-pressed'), 'true');
       await supplies.nth(1).fill('[ij]');
       for (let x = 1; x <= 4; x++) await activate(cell(1, x, 2));

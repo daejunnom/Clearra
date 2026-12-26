@@ -123,6 +123,10 @@ try {
       await page.locator('.language-control button').filter({ hasText: spec.language.toUpperCase() }).click();
       await flush();
       const height = page.locator('.dimension-field input');
+      const run = page.locator('.run-actions button.run');
+      const warning = page.locator('.workspace-controls .workspace-validation, .workspace-controls [role="alert"]');
+      assert.equal(await run.isDisabled(), true);
+      assert.equal(await warning.count(), 0);
       const board = page.locator('.recovery-field-editor .board');
       const gridSize = () => board.locator('button').count();
       const pressed = () => board.locator('button[aria-pressed="true"]').count();
@@ -195,7 +199,8 @@ try {
       await height.fill(''); await flush();
       assert.equal(await gridSize(), 40, 'an empty draft must not truncate snapshots');
       assert.equal(await pressed(), 1);
-      assert.equal(await page.locator('.run-actions button.run').isDisabled(), true);
+      assert.equal(await run.isDisabled(), true);
+      assert.equal(await warning.count(), 0);
       await height.fill('6'); await flush();
       assert.equal(await gridSize(), 60);
       for (let field = 0; field < 3; field++) {
@@ -227,7 +232,14 @@ try {
         }
       }
       await fields.nth(1).click();
-      assert.equal(await page.locator('.workspace-validation').count(), 0);
+      assert.equal(await run.isEnabled(), true);
+      for (const draft of ['', 'P', '[I']) {
+        await supplies.last().fill(draft); await flush();
+        assert.equal(await run.isDisabled(), true);
+        assert.equal(await warning.count(), 0);
+      }
+      await supplies.last().fill('P7'); await flush();
+      assert.equal(await run.isEnabled(), true);
       assert.equal(await page.locator('.board-stats').count(), 0);
       assert.deepEqual(errors, []);
       await page.screenshot({ path: resolve(reportRoot, `${spec.language}-${spec.width}.png`), fullPage: true });

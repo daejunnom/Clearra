@@ -11,8 +11,7 @@
     isBuildScoreMode,
     normalizeBuildProbabilityRequest,
     updateBuildProbabilityDraft,
-    type BuildProbabilityRequest,
-    type BuildProbabilityValidationCode
+    type BuildProbabilityRequest
   } from './buildProbabilityModel';
   import WorkspaceSupplyInput from './WorkspaceSupplyInput.svelte';
   import QueuePatternHelp from './QueuePatternHelp.svelte';
@@ -23,7 +22,6 @@
 
   export let request: BuildProbabilityRequest;
   export let language: WorkspaceLanguage;
-  export let validationCodes: BuildProbabilityValidationCode[] = [];
   export let workerAuthority: WorkerAuthorityReport;
 
   const dispatch = createEventDispatcher<{ change: BuildProbabilityRequest }>();
@@ -224,12 +222,6 @@
       <WorkerAuthorityStatus authority={workerAuthority} {language} />
     </div>
   </section>
-
-  {#if validationCodes.length}
-    <ul class="workspace-validation" aria-live="polite">
-      {#each validationCodes as code}<li>{label(code)}</li>{/each}
-    </ul>
-  {/if}
 </WorkspaceControlPanel>
 
 <style>

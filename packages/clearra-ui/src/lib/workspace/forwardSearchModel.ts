@@ -28,7 +28,6 @@ export const forwardToolLabel = {
   ren: 'maximumRen'
 } as const satisfies Record<ForwardTool, string>;
 
-export type ForwardGuaranteeDepth = 'within' | 'all';
 export type ForwardDamageAggregation = 'maximum' | 'at-least';
 export type ForwardSpinLines =
   | 'any'
@@ -53,7 +52,6 @@ export type ForwardSearchRequest = {
   spinProfile: SpinProfile;
   damageAggregation: ForwardDamageAggregation;
   representativePerQueue: boolean;
-  guaranteeDepth: ForwardGuaranteeDepth;
   minimumDamage: number;
   initialCombo: number;
   initialB2B: number;
@@ -76,13 +74,12 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     tool,
     height: 8,
     boardMask: 0n,
-    queue: tool === 'build-100' ? 'P7' : '',
+    queue: '',
     holdEnabled: true,
     rule: 'srs-plus',
     spinProfile: tool === 'damage' || tool === 'build-100' ? 'all-mini-plus' : 't-spins',
     damageAggregation: 'maximum',
     representativePerQueue: true,
-    guaranteeDepth: 'within',
     minimumDamage: 0,
     initialCombo: 0,
     initialB2B: 0,
@@ -112,13 +109,13 @@ export function useForwardRepresentative(request: ForwardSearchRequest): boolean
 }
 
 export function forwardSearchValidationCodes(
-  request: ForwardSearchRequest
+  request: ForwardSearchRequest,
+  sourcePieces = forwardSourcePieceCount(request)
 ): ForwardSearchValidationCode[] {
   const errors: ForwardSearchValidationCode[] = [];
-  const queue = parseBrowserQueueInput(request.queue);
-  if (!queue) {
+  if (sourcePieces === null) {
     errors.push('forward_queue_invalid');
-  } else if (queue.sequenceLength > MAX_FORWARD_QUEUE_PIECES) {
+  } else if (sourcePieces > MAX_FORWARD_QUEUE_PIECES) {
     errors.push('forward_queue_too_long');
   }
   if (!Number.isInteger(request.height) || request.height < 1 || request.height > 24) {
@@ -167,7 +164,7 @@ export function buildForwardSearchCommandArguments(
   }
   if (request.tool === 'build-100') {
     // The shared field engine uses damage as its entry point, without a score target.
-    tokens.push('--guarantee', 'build', '--guarantee-depth', request.guaranteeDepth, '--initial-b2b', '0');
+    tokens.push('--guarantee', 'build', '--guarantee-depth', 'within', '--initial-b2b', '0');
   } else if (request.tool === 'damage') {
     if (request.initialCombo > 0) tokens.push('--initial-combo', String(request.initialCombo));
     tokens.push('--initial-b2b', String(request.initialB2B));
