@@ -1,0 +1,126 @@
+use super::*;
+use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+
+// The reference traverses actual hold, lock and clear events. It never
+// restores a row, assigns tiles to pieces or reuses a lock order.
+fn reaches(
+    plan: Plan,
+    engine: &mut Engine,
+    control: &ExecutionControl,
+    bits: u128,
+    input: &str,
+) -> bool {
+    let board = ForwardBoard::from_words([bits as u64, (bits >> 64) as u64, 0, 0]);
+    let target = Target::new(plan.orientations(board), plan.config, 7, false);
+    let queue = input
+        .chars()
+        .map(|c| PieceKind::from_ascii(c).unwrap())
+        .collect();
+    let mut walk = Walk::default();
+    walk.start(queue, Some(&target), plan, engine, control)
+        .unwrap();
+    loop {
+        match walk.step(plan, Some(&target), engine, control).unwrap() {
+            Step::Pending => {}
+            Step::End => return false,
+            Step::Found(_) => return true,
+        }
+    }
+}
+
+fn rows(bottom_up: &[u16]) -> u128 {
+    bottom_up
+        .iter()
+        .rev()
+        .fold(0, |b, &r| (b << 10) | u128::from(r))
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run the concrete P7 walks in release mode")]
+fn reverse_tilings_agree_with_concrete_hold_walks() {
+    let control = ExecutionControl::default();
+    let source = ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap());
+    let query = ForwardSearchQuery::new_with_source(
+        Board256Mask::from_words([0; 4]),
+        8,
+        source,
+        true,
+        RuleProfileId::SrsPlus,
+        SpinProfileId::AllMiniPlus,
+        None,
+        None,
+        ForwardSearchMode::MaximumDamage,
+    )
+    .with_guarantee(ForwardGuarantee {
+        kind: Kind::Build,
+        all_locks: false,
+    });
+    let plan = Plan::new(&query, &control).unwrap();
+    assert!(plan.mirror);
+    let bag = OneBag::compile(
+        plan,
+        query.piece_source(),
+        &mut FirstLocks::default(),
+        &control,
+    )
+    .unwrap()
+    .unwrap();
+    let mut engine = Engine::new(plan).unwrap();
+    let mut solver = tiling::Solver::new();
+    let mut reach = ReachabilityWorkspace::new(8, RuleProfileId::SrsPlus).unwrap();
+
+    // Low and tall positive fixtures for each size. For the counterexamples
+    // I is horizontal (single) or vertical (no clear), with J and L at the
+    // two edges. S and Z can stand on those supports but neither can go first.
+    for (size, positives, negative) in [
+        (
+            14,
+            [0xbdff_u128, 0x0040_1004_1104_43ea],
+            rows(&[513, 513, 771, 258, 3, 3]),
+        ),
+        (
+            18,
+            [0x0007_feff, 0x0e02_0080_2008_0209_c1ab],
+            rows(&[513, 513, 771, 258, 899, 259]),
+        ),
+        (
+            24,
+            [0x07f3_ffef, 0x0409_06e1_284b_9be2],
+            rows(&[919, 529, 529, 787, 258, 3, 3]),
+        ),
+        (
+            28,
+            [0x0001_cffd_dffd, 0x0e02_0080_6090_3d0d_fb36],
+            rows(&[919, 529, 529, 787, 258, 899, 259]),
+        ),
+    ] {
+        for field in positives {
+            assert_eq!(field.count_ones(), size);
+            for input in ["IJLSZOT", "SZIOJLT", "TOJZILS", "LZSIJOT"] {
+                assert!(
+                    reaches(plan, &mut engine, &control, field, input),
+                    "walk {field:020x} {input}"
+                );
+            }
+            assert!(
+                solver.accepts(&bag, &mut reach, field, &control).unwrap(),
+                "tiling {field:020x}"
+            );
+        }
+        assert_eq!(negative.count_ones(), size);
+        assert!(
+            reaches(plan, &mut engine, &control, negative, "IJLSZOT"),
+            "witness {size}"
+        );
+        assert!(
+            !reaches(plan, &mut engine, &control, negative, "SZIOJLT"),
+            "refutation {size}"
+        );
+        assert!(
+            !solver
+                .accepts(&bag, &mut reach, negative, &control)
+                .unwrap(),
+            "tiling {negative:020x}"
+        );
+    }
+}

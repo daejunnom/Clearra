@@ -1841,6 +1841,12 @@ fn expand_locks<const DISCOVER: bool>(
             if needs_rotation && !lock.evidence.last_action_was_rotation() {
                 continue;
             }
+            let rotation = canonical_result_rotation(source.piece, lock.rotation);
+            // In a pure build probe the normalized mask alone determines
+            // the child, including clears. Collapse aliases before compaction.
+            if geometry_only && !seen_lock_outcomes.insert(rotation, lock.x, lock.y, None) {
+                continue;
+            }
             let placed = key.board.union_for_height(lock.mask, config.height);
             let (board_after, cleared_rows, cleared_lines) =
                 place_and_clear(10, config.height, placed);
@@ -1919,14 +1925,15 @@ fn expand_locks<const DISCOVER: bool>(
             {
                 continue;
             }
-            let rotation = canonical_result_rotation(source.piece, lock.rotation);
             debug_assert!(spin.is_none_or(|event| event.piece() == source.piece.as_ascii()));
-            if !seen_lock_outcomes.insert(
-                rotation,
-                lock.x,
-                lock.y,
-                spin.map(|event| event.is_mini()),
-            ) {
+            if !geometry_only
+                && !seen_lock_outcomes.insert(
+                    rotation,
+                    lock.x,
+                    lock.y,
+                    spin.map(|event| event.is_mini()),
+                )
+            {
                 continue;
             }
             let damage = TetrioDamageProfile.evaluate(

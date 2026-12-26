@@ -1,6 +1,7 @@
 //! Discover common post-clear fields. Every universal field has a witness
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
+mod one_bag;
 use super::discovery_target::{cells, FirstLocks, Target};
 use super::*;
 use crate::{
@@ -10,6 +11,7 @@ use clearra_core_domain::{
     board::standard_pc_board::Board256Mask,
     parallel_work::{try_for_each_chunk, ParallelWorkError},
 };
+use one_bag::OneBag;
 use std::sync::{Arc, Mutex};
 
 fn closed(
@@ -365,6 +367,7 @@ struct GroupEntry {
 }
 #[derive(Default)]
 struct Proof {
+    bag: Option<OneBag>,
     order: Vec<GroupEntry>,
     first: FirstLocks,
 }
@@ -379,6 +382,14 @@ fn compile_proof(
         return Ok(Arc::default());
     }
     let mut first = FirstLocks::default();
+    if let Some(bag) = OneBag::compile(plan, source, &mut first, control)? {
+        first.compile(plan.config, reach);
+        return Ok(Arc::new(Proof {
+            bag: Some(bag),
+            first,
+            order: Vec::new(),
+        }));
+    }
     let mut order = Vec::new();
     for index in 0..plan.total {
         if index == plan.seed_index {
@@ -415,6 +426,7 @@ fn compile_proof(
     }
     first.compile(plan.config, reach);
     Ok(Arc::new(Proof {
+        bag: None,
         order: entries,
         first,
     }))
@@ -425,6 +437,8 @@ pub(super) struct Discovery {
     seed: Walk,
     probe: Walk,
     proof: Arc<Proof>,
+    missing: one_bag::Missing,
+    solver: Option<Box<one_bag::tiling::Solver>>,
     check: Option<Check>,
     failed: HashSet<ForwardBoard>,
     fields: Fields,
@@ -453,10 +467,18 @@ impl Discovery {
             seed: Walk::default(),
             probe: Walk::default(),
             proof,
+            missing: OneBag::missing(),
+            solver: None,
             check: None,
             failed: HashSet::new(),
             fields: Fields::new(),
         })
+    }
+    fn refuted(&mut self, key: ForwardBoard) {
+        if self.failed.len() >= 65536 {
+            self.failed.clear();
+        }
+        self.failed.insert(key);
     }
     fn tick(
         &mut self,
@@ -474,15 +496,14 @@ impl Discovery {
             {
                 Step::Pending => return Ok(false),
                 Step::End => {
-                    if self.failed.len() >= 65536 {
-                        self.failed.clear();
-                    }
-                    self.failed.insert(key);
+                    self.refuted(key);
                     self.check = None;
                     return Ok(false);
                 }
                 Step::Found(_) => {
-                    if let Some(entry) = self.proof.order.get(check.next) {
+                    if let Some(bag) = &self.proof.bag {
+                        bag.prove(&mut self.missing, &self.probe.path);
+                    } else if let Some(entry) = self.proof.order.get(check.next) {
                         let path = &self.probe.path;
                         if path
                             .iter()
@@ -503,6 +524,12 @@ impl Discovery {
                 Step::End => return Ok(true),
                 Step::Pending => return Ok(false),
                 Step::Found(b) => {
+                    if self.proof.bag.is_some()
+                        && self.plan.config.board.is_empty()
+                        && one_bag::impossible(cells(b))
+                    {
+                        return Ok(false);
+                    }
                     let pair = self.plan.orientations(b);
                     if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
                         return Ok(false);
@@ -516,13 +543,49 @@ impl Discovery {
                     if !self.proof.first.possible(&target) {
                         return Ok(false);
                     }
+                    if let Some(bag) = &self.proof.bag {
+                        let c = self.plan.config;
+                        // These targets determine the exact lock count and
+                        // have zero or one clear. Keep the original seed path
+                        // as the product witness, including all score events.
+                        if self.plan.mirror
+                            && c.height == 8
+                            && c.board.is_empty()
+                            && c.rule_profile == RuleProfileId::SrsPlus
+                            && c.line_clear_policy == ForwardLineClearPolicy::Any
+                            && matches!(cells(b), 10 | 14 | 18 | 24 | 28)
+                        {
+                            let solver = self
+                                .solver
+                                .get_or_insert_with(|| Box::new(one_bag::tiling::Solver::new()));
+                            let accepted = solver.accepts(
+                                bag,
+                                &mut self.engine.reach,
+                                one_bag::tiling::packed(b),
+                                control,
+                            )?;
+                            self.engine
+                                .metrics
+                                .merge(std::mem::take(&mut solver.metrics));
+                            if !accepted {
+                                self.refuted(pair[0]);
+                                return Ok(false);
+                            }
+                            self.missing.fill(0);
+                        } else {
+                            self.missing = OneBag::missing();
+                            bag.prove(&mut self.missing, &self.seed.path);
+                        }
+                    }
                     self.check = Some(Check { target, next: 0 });
                 }
             }
         }
         let check = self.check.as_ref().unwrap();
-        if check.next < self.plan.total - 1 {
-            let idx = if let Some(entry) = self.proof.order.get(check.next) {
+        let next = if let Some(bag) = &self.proof.bag {
+            bag.next(&self.missing)
+        } else if check.next < self.plan.total - 1 {
+            Some(if let Some(entry) = self.proof.order.get(check.next) {
                 entry.index
             } else {
                 let offset = check.next + 1;
@@ -530,7 +593,11 @@ impl Discovery {
                     .seed_index
                     .checked_sub(offset)
                     .unwrap_or_else(|| self.plan.total - (offset - self.plan.seed_index))
-            };
+            })
+        } else {
+            None
+        };
+        if let Some(idx) = next {
             self.probe.start(
                 query.piece_source().sequence_at(idx),
                 Some(&check.target),
