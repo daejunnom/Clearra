@@ -708,7 +708,7 @@ impl<'a> Pass<'a> {
                 steps: path,
                 checkpoint_step: usize::from(state.checkpoint_step.unwrap_or(0)),
                 checkpoint_is_pc: state.checkpoint_is_pc,
-                borrowed_count: usize::from(state.borrowed_count),
+                borrowed_count: state.borrowed_count,
             },
         );
         Ok((result, self.seen.len()))

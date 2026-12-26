@@ -142,7 +142,6 @@ struct PatternCoordinator {
     query: ForwardSearchQuery,
     layered: bool,
     next_pattern: usize,
-    active_pattern: Option<usize>,
     active_session: Option<ForwardQueueSession>,
     pending: PendingTasks,
     completed: usize,
@@ -303,7 +302,6 @@ impl ForwardParallelCoordinator {
                 query,
                 layered,
                 next_pattern: usize::from(layered),
-                active_pattern: layered.then_some(0),
                 active_session,
                 pending: PendingTasks::new(),
                 completed: 0,
@@ -495,12 +493,7 @@ impl ForwardParallelCoordinator {
                             ForwardParallelBatch::default(),
                         ));
                     };
-                    let pattern_index =
-                        pattern
-                            .active_pattern
-                            .ok_or(ForwardParallelError::InvalidState(
-                                "forward_parallel_pattern_session_without_identity",
-                            ))?;
+                    let pattern_index = session.source_pattern_index as usize;
                     while tasks.len() < capacity && session.current_cursor < session.current.len() {
                         let index = session.current_cursor;
                         session.current_cursor += 1;
@@ -1189,7 +1182,6 @@ fn seal_layered_pattern(
             }
             let pattern_index = pattern.next_pattern;
             pattern.next_pattern += 1;
-            pattern.active_pattern = Some(pattern_index);
             pattern.active_session = Some(ForwardQueueSession::new(
                 config,
                 pattern.query.piece_source().sequence_at(pattern_index),
@@ -1206,10 +1198,7 @@ fn seal_layered_pattern(
             return Ok(());
         }
 
-        let pattern_index = pattern
-            .active_pattern
-            .take()
-            .expect("layered pattern identity exists");
+        let pattern_index = session.source_pattern_index as usize;
         let mut report = pattern
             .active_session
             .take()

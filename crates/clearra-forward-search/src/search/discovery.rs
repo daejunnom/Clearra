@@ -132,13 +132,13 @@ impl Plan {
 fn embeds(board: ForwardBoard, target: ForwardBoard, remaining: usize, all: bool) -> bool {
     let b = cells(board);
     let f = cells(target);
-    if b + 4 * remaining < f || (b + 4 * remaining - f) % 2 != 0 {
+    if b + 4 * remaining < f || !(b + 4 * remaining - f).is_multiple_of(2) {
         return false;
     }
     let mut t = remaining;
     // All feasible depths differ by five. More deletions only relax
     // this subsequence condition; freshly added rows can also disappear.
-    while (b + 4 * t - f) % 10 != 0 {
+    while !(b + 4 * t - f).is_multiple_of(10) {
         if all || t <= 1 || b + 4 * (t - 1) < f {
             return false;
         }
