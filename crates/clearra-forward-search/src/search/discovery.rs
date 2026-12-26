@@ -2,6 +2,8 @@
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
 mod one_bag;
+#[cfg(test)]
+mod p7_profile;
 use super::discovery_target::{cells, FirstLocks, Target};
 use super::*;
 use crate::{
@@ -545,15 +547,14 @@ impl Discovery {
                     }
                     if let Some(bag) = &self.proof.bag {
                         let c = self.plan.config;
-                        // These targets determine the exact lock count and
-                        // have zero or one clear. Keep the original seed path
+                        // Combine all eligible stopping depths before
+                        // testing universality. Keep the original seed path
                         // as the product witness, including all score events.
                         if self.plan.mirror
                             && c.height == 8
                             && c.board.is_empty()
                             && c.rule_profile == RuleProfileId::SrsPlus
                             && c.line_clear_policy == ForwardLineClearPolicy::Any
-                            && matches!(cells(b), 10 | 14 | 18 | 24 | 28)
                         {
                             let solver = self
                                 .solver

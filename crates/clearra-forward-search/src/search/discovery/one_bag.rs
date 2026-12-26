@@ -12,7 +12,8 @@ pub(super) type Missing = [u64; WORDS];
 
 pub(super) struct OneBag {
     indices: Vec<usize>,
-    orders: std::sync::OnceLock<Vec<Missing>>,
+    all_locks: bool,
+    subsets: std::sync::OnceLock<Box<[Missing]>>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
 
@@ -65,7 +66,8 @@ impl OneBag {
         Ok(Some(Self {
             indices,
             ready,
-            orders: Default::default(),
+            all_locks: plan.condition.all_locks,
+            subsets: Default::default(),
         }))
     }
 
@@ -130,3 +132,6 @@ mod small;
 
 #[cfg(test)]
 mod differential;
+
+#[cfg(test)]
+mod coverage_tests;

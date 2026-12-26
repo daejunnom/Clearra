@@ -40,9 +40,27 @@ impl ForwardPlanes {
         output: &mut Vec<ReachableLock>,
     ) -> bool {
         match self {
-            Self::Short(kernel) => kernel.solve(board, retain, immobile, output),
-            Self::Tall(kernel) => kernel.solve(board, retain, immobile, output),
+            Self::Short(kernel) => {
+                kernel.solve::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
+            }
+            Self::Tall(kernel) => {
+                kernel.solve::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
+            }
             Self::Scalar => false,
+        }
+    }
+
+    pub(super) fn can_lock(&mut self, board: ForwardBoard, mask: ForwardBoard) -> Option<bool> {
+        // The membership specialization never emits locks or allocates.
+        let mut unused = Vec::new();
+        match self {
+            Self::Short(kernel) => {
+                Some(kernel.solve::<true>(board, false, false, &mut unused, &mask))
+            }
+            Self::Tall(kernel) => {
+                Some(kernel.solve::<true>(board, false, false, &mut unused, &mask))
+            }
+            Self::Scalar => None,
         }
     }
 }
@@ -278,12 +296,40 @@ impl<const N: usize> Kernel<N> {
             .or(source.without(self.columns[9]).up(1))
     }
 
-    fn solve(
+    // For a fixed orientation, the lowest occupied bit determines the
+    // only possible anchor. Keep every matching orientation separately
+    // because the ordered kick transitions can differ for equal shapes.
+    fn target_anchors(&self, mask: ForwardBoard, grounded: &[Plane<N>; 4]) -> [Plane<N>; 4] {
+        let mut targets = [Plane::EMPTY; 4];
+        let Some(first) = mask
+            .words()
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, word)| (word != 0).then(|| i * 64 + word.trailing_zeros() as usize))
+        else {
+            return targets;
+        };
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let Some(bit) = first.checked_sub(shape.bits.trailing_zeros() as usize) else {
+                continue;
+            };
+            if bit < N * 128 && grounded[i].contains(bit) && shape.placement(bit) == mask {
+                targets[i].0[bit / 128] = 1 << (bit % 128);
+            }
+        }
+        targets
+    }
+
+    // The two specializations share the movement closure. The full query
+    // returns whether its ordered witnesses are ready, while SINGLE returns
+    // membership as soon as any matching grounded anchor is reached.
+    fn solve<const SINGLE: bool>(
         &mut self,
         board: ForwardBoard,
         retain: bool,
         measure_immobility: bool,
         output: &mut Vec<ReachableLock>,
+        mask: &ForwardBoard,
     ) -> bool {
         let words = board.words();
         let occupied = Plane::<N>(std::array::from_fn(|i| {
@@ -318,6 +364,18 @@ impl<const N: usize> Kernel<N> {
             plain[i] = free[i].without(shadow);
         }
 
+        let wanted = if SINGLE {
+            let wanted = self.target_anchors(*mask, &grounded);
+            if !wanted.iter().any(|p| p.any()) {
+                return false;
+            }
+            if (0..4).any(|i| plain[i].and(wanted[i]).any()) {
+                return true;
+            }
+            wanted
+        } else {
+            [Plane::EMPTY; 4]
+        };
         let mut arrived = [[Plane::EMPTY; 2]; 4];
         let mut late_half = [Plane::EMPTY; 4];
         let mut seen = plain;
@@ -326,7 +384,7 @@ impl<const N: usize> Kernel<N> {
         // alternative rotation evidence, a plain arrival already settles
         // its pose, even if later kicks could also reach it. On flat fields
         // straight drops alone often settle the entire upper bound.
-        while retain || (0..4).any(|i| grounded[i].without(plain[i]).any()) {
+        while SINGLE || retain || (0..4).any(|i| grounded[i].without(plain[i]).any()) {
             let mut next = [Plane::EMPTY; 4];
             for from in 0..4 {
                 let sources = frontier[from];
@@ -334,7 +392,9 @@ impl<const N: usize> Kernel<N> {
                     continue;
                 }
                 let moved = free[from].and(self.lateral(sources).or(sources.down(10)));
-                plain[from] = plain[from].or(moved);
+                if !SINGLE {
+                    plain[from] = plain[from].or(moved);
+                }
                 next[from] = next[from].or(moved);
                 for (slot, &to) in [(from + 1) & 3, (from + 3) & 3, (from + 2) & 3]
                     .iter()
@@ -354,19 +414,21 @@ impl<const N: usize> Kernel<N> {
                         remaining = remaining.without(selected);
                         let targets = selected.shifted(kick.shift);
                         next[to] = next[to].or(targets);
-                        let class = usize::from(slot != 2 && kick.rank == 4);
-                        let locks = targets.and(grounded[to]);
-                        if slot == 2 && kick.rank >= 4 {
-                            late_half[to] = late_half[to].or(locks);
+                        if !SINGLE {
+                            let class = usize::from(slot != 2 && kick.rank == 4);
+                            let locks = targets.and(grounded[to]);
+                            if slot == 2 && kick.rank >= 4 {
+                                late_half[to] = late_half[to].or(locks);
+                            }
+                            let fresh = locks.without(arrived[to][class]);
+                            let needed = if retain {
+                                fresh
+                            } else {
+                                fresh.without(plain[to])
+                            };
+                            needed.for_each(|bit| self.witnesses[bit][to][class] = index as u8);
+                            arrived[to][class] = arrived[to][class].or(locks);
                         }
-                        let fresh = locks.without(arrived[to][class]);
-                        let needed = if retain {
-                            fresh
-                        } else {
-                            fresh.without(plain[to])
-                        };
-                        needed.for_each(|bit| self.witnesses[bit][to][class] = index as u8);
-                        arrived[to][class] = arrived[to][class].or(locks);
                         if !remaining.any() {
                             break;
                         }
@@ -375,6 +437,9 @@ impl<const N: usize> Kernel<N> {
             }
             let mut more = false;
             for i in 0..4 {
+                if SINGLE && next[i].and(wanted[i]).any() {
+                    return true;
+                }
                 frontier[i] = next[i].without(seen[i]);
                 more |= frontier[i].any();
                 seen[i] = seen[i].or(frontier[i]);
@@ -382,6 +447,9 @@ impl<const N: usize> Kernel<N> {
             if !more {
                 break;
             }
+        }
+        if SINGLE {
+            return false;
         }
 
         output.clear();
@@ -541,6 +609,75 @@ mod tests {
                 "{profile:?} {lock:?} {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn single_mask_membership_matches_all_grounded_poses() {
+        use crate::reachability::{grounded, ReachabilityTemplate};
+        use std::collections::HashSet;
+
+        let mut seed = 927_u64;
+        let mut saw_alias = false;
+        let mut saw_unreachable = false;
+        for rule in [
+            RuleProfileId::NoKick,
+            RuleProfileId::Srs,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::SrsX,
+            RuleProfileId::Jstris180,
+        ] {
+            for height in [1_u8, 4, 8, 12, 13, 24, 25] {
+                let mut work = ReachabilityWorkspace::new(height, rule).unwrap();
+                for piece in PieceKind::STANDARD_TETROMINOES {
+                    let template = ReachabilityTemplate::compile(height, piece, rule).unwrap();
+                    let mut scattered = ForwardBoard::EMPTY;
+                    for bit in 0..u16::from(height) * 10 {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        if seed >> 62 == 0 {
+                            scattered.insert(bit);
+                        }
+                    }
+                    // The O at (0,0) can slide in from the right but cannot
+                    // drop vertically through the overhang at (0,2).
+                    let roof = ForwardBoard::from_words([1 << 20, 0, 0, 0]);
+                    for board in [ForwardBoard::EMPTY, scattered, roof] {
+                        if board == roof && height < 3 {
+                            continue;
+                        }
+                        let expected: HashSet<_> = work
+                            .forward_locks(board, piece, false, false)
+                            .iter()
+                            .map(|lock| lock.mask)
+                            .collect();
+                        if board == roof && piece == PieceKind::O {
+                            assert!(expected.contains(&ForwardBoard::from_words([0xc03, 0, 0, 0])));
+                        }
+                        assert!(!work.can_lock(board, piece, ForwardBoard::EMPTY));
+                        // Enumerate physical candidates independently of the
+                        // plane kernel, including inaccessible empty pockets.
+                        let mut seen = HashSet::new();
+                        for (i, &mask) in template.state_masks.iter().enumerate() {
+                            if !template.lock_inside_field[i]
+                                || board.intersects_words::<4>(mask)
+                                || !grounded::<4>(&template, board, i)
+                            {
+                                continue;
+                            }
+                            saw_alias |= !seen.insert(mask);
+                            let reachable = expected.contains(&mask);
+                            saw_unreachable |= !reachable;
+                            assert_eq!(
+                                work.can_lock(board, piece, mask),
+                                reachable,
+                                "{rule:?} {height} {piece:?} {board:?} {mask:?}"
+                            );
+                        }
+                        assert!(expected.is_subset(&seen));
+                    }
+                }
+            }
+        }
+        assert!(saw_alias && saw_unreachable);
     }
 
     #[test]

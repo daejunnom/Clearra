@@ -23,7 +23,7 @@ use std::{
 };
 
 use super::tiling::{
-    board, intersect, mirror, packed, poses, reachable, Pose, BAG, COLUMN, FACT, FULL, PIECES,
+    board, intersect, mirror, packed, poses, reachable, Pose, BAG, COLUMN, FULL, PIECES,
 };
 fn canonical(bits: u128) -> u128 {
     bits.min(mirror(bits))
@@ -132,6 +132,27 @@ fn can_clear_pair(mut field: u128, supply: u8) -> bool {
     }
 }
 
+const FACT: [usize; 8] = [1, 1, 2, 6, 24, 120, 720, 5040];
+
+// All completions of one lock prefix form a contiguous factorial-sized
+// interval. Precompute the uncovered inputs for every possible full order.
+fn orders(bag: &OneBag, supply: u8, prefix: &mut Vec<PieceKind>, out: &mut Vec<Missing>) {
+    if supply == 0 {
+        let mut missing = OneBag::missing();
+        bag.apply(&mut missing, prefix.iter().copied());
+        out.push(missing);
+        return;
+    }
+    for (i, piece) in PIECES.into_iter().enumerate() {
+        assert_eq!(piece_index(piece), i);
+        if supply & (1 << i) != 0 {
+            prefix.push(piece);
+            orders(bag, supply ^ (1 << i), prefix, out);
+            prefix.pop();
+        }
+    }
+}
+
 struct Catalog {
     poses: [Vec<Pose>; 7],
     bound: RowBound,
@@ -142,7 +163,9 @@ impl Catalog {
     fn new() -> Self {
         let poses = PIECES.map(poses);
         let bound = RowBound::new(&poses);
-        let missing = compile("P7", true).unwrap().orders().to_vec();
+        let bag = compile("P7", true).unwrap();
+        let mut missing = Vec::with_capacity(FACT[7]);
+        orders(&bag, BAG, &mut Vec::with_capacity(7), &mut missing);
         Self {
             poses,
             bound,
@@ -345,6 +368,38 @@ fn checksum(fields: &[u128]) -> u128 {
 }
 
 #[test]
+#[ignore = "exhaustive P7 two-clear search, use a supervised release build"]
+fn empty_p7_two_clears() {
+    supervised(|control| {
+        let catalog = &Catalog::new();
+        let available = [BAG; 7];
+        let twins = Pass::<7, false> {
+            catalog,
+            available,
+            filter: None,
+        }
+        .run(control);
+        let fields = twins.proofs.keys().copied().collect::<Vec<_>>();
+        assert_eq!(fields.len(), 31_662);
+        let twins = twins.universal();
+        assert_eq!(twins.len(), 1505);
+        assert_eq!(
+            [0, 4, 8].map(|n| twins.iter().filter(|b| b.count_ones() == n).count()),
+            [0, 15, 1490]
+        );
+        assert_eq!(checksum(&twins), 0x28ad3b19d77905a6b9369fef5be0faf9);
+
+        let mut bag = compile("P7", true).unwrap();
+        assert_eq!(reverse(control, &bag, &fields), twins);
+        bag.all_locks = true;
+        let strict = reverse(control, &bag, &fields);
+        assert_eq!(strict.len(), 1485);
+        assert!(strict.iter().all(|b| b.count_ones() == 8));
+        assert_eq!(checksum(&strict), 0x1f1061da5dca66adb7b41f809676ac65);
+    });
+}
+
+#[test]
 #[ignore = "exhaustive P7 search, use a supervised release build"]
 fn empty_p7_small_fields() {
     let control = ExecutionControl::default().with_parallelism(9);
@@ -356,19 +411,6 @@ fn empty_p7_small_fields() {
         |_, _| {
             let catalog = &Catalog::new();
             let available = [BAG; 7];
-            let twins = Pass::<7, false> {
-                catalog,
-                available,
-                filter: None,
-            }
-            .run(&control)
-            .universal();
-            assert_eq!(twins.len(), 1505);
-            assert_eq!(
-                [0, 4, 8].map(|n| twins.iter().filter(|b| b.count_ones() == n).count()),
-                [0, 15, 1490]
-            );
-            assert_eq!(checksum(&twins), 0x28ad3b19d77905a6b9369fef5be0faf9);
             let ten = Pass::<5, false> {
                 catalog,
                 available,
@@ -593,7 +635,12 @@ fn verified<const K: usize, const LINES: u8>(
         assert_eq!(fields.len(), 3_175_111);
     }
     assert!(!fields.is_empty());
-    let bag = compile("P7", true).unwrap();
+    assert!(fields
+        .iter()
+        .all(|f| f.count_ones() as usize == 4 * K - 10 * usize::from(LINES)));
+    reverse(control, &compile("P7", true).unwrap(), &fields)
+}
+fn reverse(control: &ExecutionControl, bag: &OneBag, fields: &[u128]) -> Vec<u128> {
     let accepted = Mutex::new(Vec::new());
     try_for_each_chunk(
         control,
@@ -603,8 +650,7 @@ fn verified<const K: usize, const LINES: u8>(
         |(solver, reach), range| {
             let mut part = Vec::new();
             for &field in &fields[range] {
-                assert_eq!(field.count_ones() as usize, 4 * K - 10 * usize::from(LINES));
-                if solver.accepts(&bag, reach, field, control).unwrap() {
+                if solver.accepts(bag, reach, field, control).unwrap() {
                     part.push(field);
                 }
             }

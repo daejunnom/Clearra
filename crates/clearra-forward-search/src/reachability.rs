@@ -262,6 +262,25 @@ impl ReachabilityWorkspace {
         })
     }
 
+    /// Geometry-only membership. Any physical orientation with this exact
+    /// footprint suffices, including arrivals whose scoring witnesses differ.
+    pub(crate) fn can_lock(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        mask: ForwardBoard,
+    ) -> bool {
+        let planes = self.forward[piece_index(piece)].get_or_insert_with(|| {
+            planes::ForwardPlanes::compile(self.height, piece, self.rule_profile)
+        });
+        if let Some(found) = planes.can_lock(board, mask) {
+            return found;
+        }
+        self.reachable_locks(board, piece, false, false)
+            .iter()
+            .any(|lock| lock.mask == mask)
+    }
+
     /// Forward scoring only exposes the arrival class and the physical pose.
     /// Consumers that need the BFS predecessor itself use reachable_locks.
     pub fn forward_locks(
