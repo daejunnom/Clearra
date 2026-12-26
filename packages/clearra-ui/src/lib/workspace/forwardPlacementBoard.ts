@@ -1,4 +1,9 @@
-import type { ClearraForwardPathStep } from '../wasm/wasmCommandClient';
+import type {
+  ClearraForwardPathStep,
+  ClearraForwardSearchOutcome,
+  ClearraWasmSearchReport
+} from '../wasm/wasmCommandClient';
+import type { ForwardTool } from './forwardSearchModel';
 import type {
   SolutionExportPage,
   SolutionExportPlacement
@@ -13,6 +18,30 @@ export type ForwardPlacementBoard = {
 };
 
 const BOARD_WIDTH = 10;
+
+export function matchesForwardReport(
+  tool: ForwardTool,
+  report: Pick<ClearraWasmSearchReport, 'forward_search_kind' | 'forward_guarantee'> | null
+): boolean {
+  // The build screen and ordinary damage search share the engine command.
+  if (tool === 'build-100') {
+    return report?.forward_search_kind === 'damage' && report.forward_guarantee?.kind === 'build';
+  }
+  return report?.forward_search_kind === tool && !report.forward_guarantee;
+}
+
+export function forwardCommonFieldBoard(
+  outcome: Pick<ClearraForwardSearchOutcome, 'final_board_mask' | 'source_queue'>,
+  height: number
+): ForwardPlacementBoard | null {
+  // Rendering, export and selection must use the same field after all clears.
+  if (!Number.isInteger(height) || height < 1 || height > 24) return null;
+  if (!/^0x[0-9a-f]+$/i.test(outcome.final_board_mask)) return null;
+  const mask = BigInt(outcome.final_board_mask);
+  const board = replayForwardPlacementBoard(mask, height, []);
+  if (board) board.page.comment = outcome.source_queue;
+  return board;
+}
 
 export function replayForwardPlacementBoard(
   initialMask: bigint,

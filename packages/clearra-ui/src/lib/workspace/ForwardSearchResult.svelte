@@ -1,14 +1,18 @@
 <script lang="ts">
-  import { SearchX } from '@lucide/svelte';
-  import { onDestroy } from 'svelte';
+  import { ArrowDownToLine, SearchX } from '@lucide/svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
 
   import type {
     ClearraForwardSearchOutcome,
     ClearraSearchProgressTelemetry,
     ClearraWasmSearchReport
   } from '../wasm/wasmCommandClient';
-  import type { ForwardDamageAggregation, ForwardTool } from './forwardSearchModel';
-  import { replayForwardPlacementBoard } from './forwardPlacementBoard';
+  import { forwardToolLabel, type ForwardDamageAggregation, type ForwardTool } from './forwardSearchModel';
+  import {
+    forwardCommonFieldBoard,
+    matchesForwardReport,
+    replayForwardPlacementBoard
+  } from './forwardPlacementBoard';
   import ResultWorkspaceFrame from './ResultWorkspaceFrame.svelte';
   import SolutionCopyButton from './SolutionCopyButton.svelte';
   import SolutionCopyFormatControl from './SolutionCopyFormatControl.svelte';
@@ -41,6 +45,7 @@
   export let minimumDamage = 0;
   export let representativePerQueue = false;
 
+  const dispatch = createEventDispatcher<{ selectField: bigint }>();
   const RESULT_BATCH_SIZE = 100;
 
   type PreparedForwardOutcome = {
@@ -60,13 +65,9 @@
   let preparationTimer: ReturnType<typeof setTimeout> | null = null;
   let copyFormat: SolutionCopyFormat = 'ctk';
   $: label = (key: Parameters<typeof workspaceMessage>[1], values: Record<string, string | number> = {}) => workspaceMessage(language, key, values);
-  $: toolLabelKey = tool === 'damage'
-    ? 'maximumDamage'
-    : tool === 'spin-finder'
-      ? 'spinFinder'
-      : 'maximumRen';
-  $: guarantee = report?.forward_search_kind === tool ? report.forward_guarantee : null;
-  $: outcomes = report?.forward_search_kind === tool ? report.forward_outcomes : [];
+  $: matchedReport = matchesForwardReport(tool, report) ? report : null;
+  $: guarantee = matchedReport?.forward_guarantee;
+  $: outcomes = matchedReport?.forward_outcomes ?? [];
   $: resultInitialBoardMask = parseInitialBoard(report?.forward_initial_board_mask, initialBoardMask);
   $: if (
     report !== preparedReport ||
@@ -117,15 +118,9 @@
     boardHeight: number,
     outcome: ClearraForwardSearchOutcome
   ) {
-    if (!report?.forward_guarantee) {
-      return replayForwardPlacementBoard(boardMask, boardHeight, outcome.path);
-    }
-    // Copy and display the same common field after clears, independent of the witness.
-    const finalMask = parseInitialBoard(outcome.final_board_mask, -1n);
-    if (finalMask < 0n) return null;
-    const board = replayForwardPlacementBoard(finalMask, boardHeight, []);
-    if (board) board.page.comment = outcome.source_queue;
-    return board;
+    return tool === 'build-100'
+      ? forwardCommonFieldBoard(outcome, boardHeight)
+      : replayForwardPlacementBoard(boardMask, boardHeight, outcome.path);
   }
 
   function prepareOutcomeRange(
@@ -261,14 +256,12 @@
   statusLabel={label(status)}
   elapsedLabel={label('elapsed')}
   elapsedText={`${(elapsedMs / 1000).toFixed(1)}s`}
-  progressProfile={tool === 'damage' ? 'damage' : tool === 'spin-finder' ? 'spin' : 'ren'}
-  progressMode={tool === 'damage'
-    ? damageAggregation === 'at-least'
-      ? 'damage-at-least'
-      : 'damage-maximum'
-    : tool === 'spin-finder'
-      ? 'spin'
-      : 'ren'}
+  progressProfile={tool === 'build-100' ? 'build' : tool === 'spin-finder' ? 'spin' : tool}
+  progressMode={tool === 'build-100'
+    ? 'buildability'
+    : tool === 'damage'
+      ? (damageAggregation === 'at-least' ? 'damage-at-least' : 'damage-maximum')
+      : tool === 'spin-finder' ? 'spin' : 'ren'}
   {language}
   {progressLabel}
   {progressDetail}
@@ -280,21 +273,20 @@
   {publicFailures}
 >
   {#if !active && status !== 'failed' && status !== 'terminated'}
-    {#if !report || report.forward_search_kind !== tool}
+    {#if !matchedReport}
       <div class="empty"><SearchX size={20} strokeWidth={1.7} /><p>{label('noForwardResult')}</p></div>
     {:else}
       <header class="result-header">
-      <h2>{label(guarantee ? (guarantee.kind === 'build' ? 'forwardBuildAll' : guarantee.kind === 'damage' ? 'forwardDamageAll' : 'forwardSpinAll') : toolLabelKey)}</h2>
+      <h2>{label(forwardToolLabel[tool])}</h2>
       <dl>
         {#if guarantee}
           <div><dt>{label('forwardPatterns')}</dt><dd>{guarantee.total_patterns.toLocaleString(language)}</dd></div>
           <div><dt>{label('forwardCommonFields')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>
-          {#if guarantee.kind === 'damage'}<div><dt>{label('minimumDamage')}</dt><dd>{minimumDamage}</dd></div>{/if}
         {:else if tool === 'damage'}
-          <div><dt>{label('maximumDamage')}</dt><dd>{report.maximum_damage ?? '-'}</dd></div>
+          <div><dt>{label('maximumDamage')}</dt><dd>{matchedReport.maximum_damage ?? '-'}</dd></div>
           {#if damageAggregation === 'at-least'}<div><dt>{label('minimumDamage')}</dt><dd>{minimumDamage}</dd></div>{/if}
         {:else if tool === 'ren'}
-          <div><dt>{label('maximumRen')}</dt><dd>{report.maximum_ren ?? '-'}</dd></div>
+          <div><dt>{label('maximumRen')}</dt><dd>{matchedReport.maximum_ren ?? '-'}</dd></div>
         {/if}
         {#if !guarantee}<div><dt>{label(tool === 'damage' ? (damageAggregation === 'maximum' ? 'bestRoutes' : 'matchingDamageRoutes') : tool === 'spin-finder' ? 'spinResults' : 'renResults')}</dt><dd>{outcomes.length.toLocaleString(language)}</dd></div>{/if}
       </dl>
@@ -317,11 +309,11 @@
       {:else}
         <div class="outcome-grid">
           {#each preparedResults.slice(0, visibleCount) as result, index}
-            <article>
+            <article class:selectable={!!guarantee && !!result.board}>
               <div class="card-heading">
                 <strong>{guarantee ? label('forwardField', { number: index + 1 }) : tool === 'damage' ? label('damageRoute', { number: index + 1 }) : tool === 'spin-finder' ? label('spinResult', { number: index + 1 }) : label('renResult', { number: index + 1 })}</strong>
                 <div class="card-actions">
-                  {#if guarantee?.kind === 'build'}<b>100%</b>{:else if tool === 'damage'}<b>{result.outcome.total_damage} {label('damage')}</b>{:else if tool === 'spin-finder'}<b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>{:else}<b>{result.outcome.ren_count ?? 0} REN</b>{/if}
+                  {#if guarantee}<b>100%</b>{:else if tool === 'damage'}<b>{result.outcome.total_damage} {label('damage')}</b>{:else if tool === 'spin-finder'}<b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>{:else}<b>{result.outcome.ren_count ?? 0} REN</b>{/if}
                   <SolutionCopyButton
                     page={result.board?.page ?? null}
                     format={copyFormat}
@@ -340,11 +332,23 @@
                   {/each}
                 </div>
               {/if}
-              <ol>
-                {#each result.outcome.path as step}
-                  <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
-                {/each}
-              </ol>
+              {#if guarantee && result.board}
+                {@const finalMask = result.board.page.initialMask}
+                <button
+                  type="button"
+                  class="select-field"
+                  aria-label={label('forwardSelectField', { number: index + 1 })}
+                  on:click={() => dispatch('selectField', finalMask)}
+                >
+                  <ArrowDownToLine size={15} strokeWidth={1.8} />{label('useAsNextBase')}
+                </button>
+              {:else if !guarantee}
+                <ol>
+                  {#each result.outcome.path as step}
+                    <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
+                  {/each}
+                </ol>
+              {/if}
             </article>
           {/each}
         </div>
@@ -372,6 +376,11 @@
   dd { color: #123f3a; font-size: 17px; font-weight: 800; margin: 0; }
   .outcome-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); margin-top: 20px; }
   article { border: 1px solid #d3dbd6; border-radius: 6px; min-width: 0; padding: 14px; }
+  article.selectable { isolation: isolate; position: relative; }
+  .select-field { align-items: center; background: #fff; border: 1px solid #aebbb5; border-radius: 5px; color: #27403a; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 700; gap: 7px; justify-content: center; margin-top: 10px; min-height: 34px; padding: 7px 10px; position: static; width: 100%; }
+  .select-field::after { border-radius: 6px; content: ''; inset: 0; position: absolute; }
+  .select-field:hover::after, .select-field:focus-visible::after { outline: 2px solid #086c64; }
+  .selectable .card-actions :global(button) { position: relative; z-index: 1; }
   .card-heading { align-items: center; display: flex; font-size: 11px; gap: 12px; justify-content: space-between; margin-bottom: 10px; }
   .card-heading b { color: #086c64; }
   .card-actions { align-items: center; display: flex; gap: 6px; }

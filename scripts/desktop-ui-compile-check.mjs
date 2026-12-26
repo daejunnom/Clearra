@@ -118,6 +118,7 @@ const desktopToolRoutes = {
   'build-probability': 'build-probability',
   damage: 'forward-search',
   'spin-finder': 'forward-search',
+  'build-100': 'forward-search',
   recovery: 'recovery',
   ctk: 'ctk',
   player: 'player'

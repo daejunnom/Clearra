@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { pushState, replaceState } from '$app/navigation';
+  import { page } from '$app/stores';
   import { createWorkspaceElapsedTimer } from './workspaceElapsedTimer';
   import { componentMessage } from '../i18n/componentCatalog';
   import { readWorkspaceLanguage, persistWorkspaceLanguage } from './workspaceLanguagePreference';
-  import { getContext, onDestroy, onMount } from 'svelte';
+  import { getContext, onDestroy, onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
 
   import {
@@ -34,6 +36,7 @@
     buildForwardSearchCommand,
     createDefaultForwardSearchRequest,
     forwardSourcePieceCount,
+    forwardToolLabel,
     forwardSearchRequestForDesktop,
     forwardSearchValidationCodes,
     useForwardRepresentative,
@@ -56,6 +59,9 @@
     workerFactory,
     hostCapabilitySnapshot
   );
+  type FieldState = { height: number; mask: string };
+  let workspaceShell: { scrollWorkspaceIntoView: () => void } | null = null;
+  let boardEditor: { applyForwardField: (mask: bigint, height: number) => void } | null = null;
   let request = createDefaultForwardSearchRequest(tool);
   let language: WorkspaceLanguage = 'en';
   let elapsedMs = 0;
@@ -84,11 +90,8 @@
   $: validationCodes = forwardSearchValidationCodes(request);
   $: active = runtimeView.status === 'running' || runtimeView.status === 'cancelling';
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
-  $: toolLabelKey = tool === 'damage'
-    ? 'maximumDamage'
-    : tool === 'spin-finder'
-      ? 'spinFinder'
-      : 'maximumRen';
+  $: toolLabelKey = forwardToolLabel[tool];
+  $: if (tool === 'build-100') restoreField($page.state);
   $: if (isTerminal(runtimeView.status) && elapsedTimerRunning) elapsedTimer.stop();
 
   onMount(() => {
@@ -154,8 +157,33 @@
     };
   }
 
-  function setBoardMask(boardMask: bigint) {
-    request = { ...request, boardMask: trimForwardBoardMask(boardMask, request.height) };
+  function setBoardMask(boardMask: bigint, height = request.height) {
+    request = { ...request, height, boardMask: trimForwardBoardMask(boardMask, height) };
+  }
+
+  function restoreField(state: { clearraBuildField?: FieldState }) {
+    const saved = state?.clearraBuildField;
+    if (!saved || !Number.isInteger(saved.height) || saved.height < 1 || saved.height > 24 ||
+        !/^0x[0-9a-f]{1,60}$/i.test(saved.mask)) return;
+    const mask = BigInt(saved.mask);
+    if (request.height !== saved.height || request.boardMask !== mask) setBoardMask(mask, saved.height);
+  }
+
+  async function selectField(mask: bigint) {
+    if (tool !== 'build-100' || active || !boardEditor) return;
+    const height = Math.max(request.height, Math.ceil(mask.toString(2).length / 10));
+    if (mask !== request.boardMask || height !== request.height) {
+      // Shallow navigation keeps the current results mounted. Record the actual
+      // editor contents, including any manual edits made after the last search.
+      const state = (board: bigint, rows: number) => ({
+        ...$page.state, clearraBuildField: { mask: '0x' + board.toString(16), height: rows }
+      });
+      replaceState('', state(request.boardMask, request.height));
+      pushState('', state(mask, height));
+      boardEditor.applyForwardField(mask, height);
+      await tick();
+    }
+    workspaceShell?.scrollWorkspaceIntoView();
   }
 
   function importBoard(existingMask: bigint, height: number) {
@@ -197,7 +225,7 @@
     if (active || validationCodes.length) return;
     resultHeight = request.height;
     resultInitialBoardMask = request.boardMask;
-    resultDamageAggregation = request.guarantee === 'damage' ? 'at-least' : request.damageAggregation;
+    resultDamageAggregation = request.damageAggregation;
     resultMinimumDamage = request.minimumDamage;
     resultRepresentative = useForwardRepresentative(request);
     if (runtime === 'web') {
@@ -233,6 +261,7 @@
 </svelte:head>
 
 <WorkspaceShell
+    bind:this={workspaceShell}
     activeMode={tool}
     {language}
     {active}
@@ -251,6 +280,7 @@
     on:run={run}
   >
   <WorkspaceBoardEditor
+    bind:this={boardEditor}
     slot="editor"
     mode="forward"
     height={request.height}
@@ -258,7 +288,7 @@
     targetMask={0n}
     piecesNeeded={forwardSourcePieceCount(request)}
     {language}
-    on:change={(event) => setBoardMask(event.detail.existingMask)}
+    on:change={(event) => setBoardMask(event.detail.existingMask, event.detail.height)}
     on:import={(event) => importBoard(event.detail.existingMask, event.detail.height)}
   />
   <ForwardSearchControls slot="controls" {request} {language} {validationCodes} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
@@ -280,6 +310,7 @@
     damageAggregation={resultDamageAggregation}
     minimumDamage={resultMinimumDamage}
     representativePerQueue={resultRepresentative}
+    on:selectField={(event) => selectField(event.detail)}
     {tool}
   />
 </WorkspaceShell>

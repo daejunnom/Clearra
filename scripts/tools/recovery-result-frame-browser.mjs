@@ -35,7 +35,7 @@ const harness = `<script>
 import { setContext } from 'svelte';
 import Workspace from './packages/clearra-ui/src/lib/workspace/BoundaryRecoveryWorkspace.svelte';
 import { WORKSPACE_MODE_VISIBILITY_CONTEXT } from './packages/clearra-ui/src/lib/workspace/workspaceNavigation.ts';
-setContext(WORKSPACE_MODE_VISIBILITY_CONTEXT, ['pc','setup','build-probability','recovery','damage','spin-finder','ctk','player']);
+setContext(WORKSPACE_MODE_VISIBILITY_CONTEXT, ['pc','setup','build-probability','recovery','damage','spin-finder','build-100','ctk','player']);
 const workerFactory = () => new Worker(${JSON.stringify('/Clearra/' + workers[0].path)}, { type: 'module' });
 </script><Workspace {workerFactory}/>`;
 async function component(source, filename) {

@@ -551,8 +551,11 @@ try {
       await page.goto(`http://127.0.0.1:4194${base}/?tool=pc`);
       await page.locator('.product-tabs').waitFor();
       const nav = await page.locator('.product-tabs a').evaluateAll(nodes => nodes.map(n => n.getAttribute('href')));
-      const publishedTools = ['pc', 'setup', 'build-probability', 'recovery', 'damage', 'spin-finder', 'ctk', 'player'];
-      assert.deepEqual(nav, publishedTools.map(tool => `?tool=${tool}`), 'Pages must publish only the approved eight tools');
+      const publishedTools = ['pc', 'setup', 'build-probability', 'recovery', 'damage', 'spin-finder', 'build-100', 'ctk', 'player'];
+      const expectedLinks = publishedTools.map(tool => `?tool=${tool}`);
+      assert.deepEqual(nav, expectedLinks, 'Pages must publish the approved tools in order');
+      const options = await page.locator('.product-mode-select option').evaluateAll(nodes => nodes.map(n => n.value));
+      assert.deepEqual(options, expectedLinks, 'The compact header must match the desktop tabs');
       const index = nav.indexOf('?tool=recovery');
       assert.equal(nav[index - 1], '?tool=build-probability');
       assert.equal(nav[index + 1], '?tool=damage');

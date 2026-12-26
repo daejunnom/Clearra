@@ -22,7 +22,7 @@
   // library. Keep direct tool links and the desktop menu independent of it.
   const pagesModes = [
     'pc', 'setup', 'build-probability', 'recovery',
-    'damage', 'spin-finder', 'ctk', 'player'
+    'damage', 'spin-finder', 'build-100', 'ctk', 'player'
   ] as const satisfies readonly WorkspaceMode[];
   setContext(WORKSPACE_MODE_VISIBILITY_CONTEXT, pagesModes);
 

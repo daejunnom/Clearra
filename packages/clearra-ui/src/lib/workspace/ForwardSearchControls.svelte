@@ -1,13 +1,12 @@
 <script lang="ts">
-  import { Database, Flame, RotateCw } from '@lucide/svelte';
+  import { Blocks, Database, Flame, RotateCw } from '@lucide/svelte';
   import { createEventDispatcher } from 'svelte';
 
   import {
     MAX_FORWARD_CHAIN,
     spinCategoryOptions,
     multipleForwardQueues,
-    withForwardGuarantee,
-    type ForwardGuarantee,
+    forwardToolLabel,
     type ForwardGuaranteeDepth,
     type ForwardDamageAggregation,
     type ForwardSearchRequest,
@@ -31,11 +30,7 @@
 
   const dispatch = createEventDispatcher<{ change: ForwardSearchRequest }>();
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
-  $: toolLabelKey = request.tool === 'damage'
-    ? 'maximumDamage'
-    : request.tool === 'spin-finder'
-      ? 'spinFinder'
-      : 'maximumRen';
+  $: toolLabelKey = forwardToolLabel[request.tool];
   $: categoryOptions = spinCategoryOptions(request.spinProfile);
   $: if (!categoryOptions.includes(request.spinCategory)) update({ spinCategory: 'any' });
 
@@ -60,34 +55,18 @@
       />
     </div>
     <QueuePatternHelp {language} />
-    {#if request.tool !== 'ren'}
+    {#if request.tool === 'build-100'}
+      <p class="guarantee-help">{label('forwardBuildHelp')}</p>
       <label class="workspace-field wide guarantee">
-        <span>{label('forwardGuarantee')}</span>
-        <select value={request.guarantee} on:change={(event) =>
-          update(withForwardGuarantee(request, (event.currentTarget as HTMLSelectElement).value as ForwardGuarantee))}>
-          <option value="off">{label('forwardOrdinary')}</option>
-          <option value="build">{label('forwardBuildAll')}</option>
-          {#if request.tool === 'damage'}
-            <option value="damage">{label('forwardDamageAll')}</option>
-          {:else}
-            <option value="spin">{label('forwardSpinAll')}</option>
-          {/if}
+        <span>{label('forwardDepth')}</span>
+        <select value={request.guaranteeDepth} on:change={(event) =>
+          update({ guaranteeDepth: (event.currentTarget as HTMLSelectElement).value as ForwardGuaranteeDepth })}>
+          <option value="within">{label('forwardWithin')}</option>
+          <option value="all">{label('forwardLast')}</option>
         </select>
       </label>
-      {#if request.guarantee !== 'off'}
-        <p class="guarantee-help">{label(request.guarantee === 'build' ? 'forwardBuildHelp' : request.guarantee === 'damage' ? 'forwardDamageHelp' : 'forwardSpinHelp')}</p>
-        <label class="workspace-field wide guarantee">
-          <span>{label('forwardDepth')}</span>
-          <select value={request.guaranteeDepth} on:change={(event) =>
-            update({ guaranteeDepth: (event.currentTarget as HTMLSelectElement).value as ForwardGuaranteeDepth })}>
-            <option value="within">{label('forwardWithin')}</option>
-            <option value="all">{label('forwardLast')}</option>
-          </select>
-        </label>
-        <p class="guarantee-help">{label('forwardMirrorAuto')}</p>
-      {/if}
-    {/if}
-    {#if request.guarantee === 'off' && multipleForwardQueues(request.queue)}
+      <p class="guarantee-help">{label('forwardMirrorAuto')}</p>
+    {:else if multipleForwardQueues(request.queue)}
       <div class="workspace-switch-row">
         <label class="workspace-switch-label">
           <input type="checkbox" checked={request.representativePerQueue}
@@ -113,7 +92,7 @@
 
   <section class="workspace-control-section">
     <h2 class="workspace-control-heading">
-      {#if request.tool === 'damage'}<Flame size={16} strokeWidth={1.8} />{:else if request.tool === 'spin-finder'}<RotateCw size={16} strokeWidth={1.8} />{:else}<Database size={16} strokeWidth={1.8} />{/if}
+      {#if request.tool === 'damage'}<Flame size={16} strokeWidth={1.8} />{:else if request.tool === 'spin-finder'}<RotateCw size={16} strokeWidth={1.8} />{:else if request.tool === 'build-100'}<Blocks size={16} strokeWidth={1.8} />{:else}<Database size={16} strokeWidth={1.8} />{/if}
       {label(toolLabelKey)}
     </h2>
     <div class="workspace-field-grid">
@@ -152,26 +131,24 @@
     </div>
 
   {#if request.tool === 'damage'}
-    {#if request.guarantee === 'off'}
-      <label class="workspace-field wide damage-mode">
-        <span>{label('damageResultMode')}</span>
-        <div class="workspace-segmented two" role="group" aria-label={label('damageResultMode')}>
-          {#each ['maximum', 'at-least'] as mode}
-            <button
-              type="button"
-              class:active={request.damageAggregation === mode}
-              on:click={() => update({ damageAggregation: mode as ForwardDamageAggregation })}
-            >{label(mode === 'maximum' ? 'maximumDamageOnly' : 'damageAtLeast')}</button>
-          {/each}
-        </div>
-      </label>
-    {/if}
-    {#if request.guarantee === 'damage' || (request.guarantee === 'off' && request.damageAggregation === 'at-least')}
+    <label class="workspace-field wide damage-mode">
+      <span>{label('damageResultMode')}</span>
+      <div class="workspace-segmented two" role="group" aria-label={label('damageResultMode')}>
+        {#each ['maximum', 'at-least'] as mode}
+          <button
+            type="button"
+            class:active={request.damageAggregation === mode}
+            on:click={() => update({ damageAggregation: mode as ForwardDamageAggregation })}
+          >{label(mode === 'maximum' ? 'maximumDamageOnly' : 'damageAtLeast')}</button>
+        {/each}
+      </div>
+    </label>
+    {#if request.damageAggregation === 'at-least'}
       <label class="workspace-field wide">
         <span>{label('minimumDamage')}</span>
         <input
           type="number"
-          min={request.guarantee === 'damage' ? 1 : 0}
+          min="0"
           max="4294967295"
           step="1"
           value={request.minimumDamage}
@@ -189,7 +166,7 @@
         <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialB2B} on:input={(event) => update({ initialB2B: Number((event.currentTarget as HTMLInputElement).value) })} />
       </label>
     </div>
-  {:else if request.tool === 'spin-finder' && request.guarantee !== 'build'}
+  {:else if request.tool === 'spin-finder'}
     <div class="workspace-field-grid">
       <label class="workspace-field">
         <span>{label('spinLines')}</span>

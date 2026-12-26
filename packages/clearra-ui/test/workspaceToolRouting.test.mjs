@@ -22,7 +22,7 @@ test('one registry admits all existing workspace links and determines their rend
     assert.equal(isWorkspaceMode(tool), true);
     assert.deepEqual(workspaceToolRoute(tool), { kind: 'document-utility', tool });
   }
-  for (const tool of ['damage', 'spin-finder', 'ren']) {
+  for (const tool of ['damage', 'spin-finder', 'build-100', 'ren']) {
     assert.equal(isWorkspaceMode(tool), true);
     assert.deepEqual(workspaceToolRoute(tool), { kind: 'forward-search', tool });
   }

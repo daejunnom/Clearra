@@ -33,7 +33,7 @@
 
   type BoardEditorMode = 'pc' | 'build-probability' | 'forward';
   type Layer = 'existing' | 'target';
-  type Snapshot = { existingMask: bigint; targetMask: bigint };
+  type Snapshot = { existingMask: bigint; targetMask: bigint; height?: number };
 
   export let mode: BoardEditorMode;
   export let height: number;
@@ -178,11 +178,17 @@
     };
   }
 
+  // Use the same undo/redo stack as a paint stroke, even when a field needs more rows.
+  export function applyForwardField(mask: bigint, rows: number) {
+    if (mode === 'forward') commit({ existingMask: mask, targetMask: 0n, height: rows });
+  }
+
   function commit(next: Snapshot, recordHistory = true) {
     const normalized = normalize(next);
-    if (normalized.existingMask === existingMask && normalized.targetMask === targetMask) return;
+    if (normalized.existingMask === existingMask && normalized.targetMask === targetMask &&
+        (normalized.height ?? height) === height) return;
     if (recordHistory) {
-      undoStack = [...undoStack.slice(-63), snapshot()];
+      undoStack = [...undoStack.slice(-63), snapshot(next.height !== undefined)];
       redoStack = [];
     }
     emit(normalized);
@@ -195,27 +201,28 @@
     dispatch('change', normalized);
   }
 
-  function snapshot(): Snapshot {
-    return { existingMask, targetMask };
+  function snapshot(includeHeight = false): Snapshot {
+    return includeHeight ? { existingMask, targetMask, height } : { existingMask, targetMask };
   }
 
   function normalize(next: Snapshot): Snapshot {
-    const existing = trimMask(next.existingMask);
+    const existing = trimMask(next.existingMask, next.height);
     return {
+      ...next,
       existingMask: existing,
       targetMask: mode === 'build-probability' ? trimMask(next.targetMask) & ~existing : 0n
     };
   }
 
-  function trimMask(mask: bigint): bigint {
-    const cells = Math.max(0, Math.min(240, Math.trunc(height) * 10));
+  function trimMask(mask: bigint, rows = height): bigint {
+    const cells = Math.max(0, Math.min(240, Math.trunc(rows) * 10));
     return cells === 0 ? 0n : mask & ((1n << BigInt(cells)) - 1n);
   }
 
   function undo() {
     const previous = undoStack.at(-1);
     if (!previous) return;
-    redoStack = [...redoStack, snapshot()];
+    redoStack = [...redoStack, snapshot(previous.height !== undefined)];
     undoStack = undoStack.slice(0, -1);
     emit(previous);
   }
@@ -223,7 +230,7 @@
   function redo() {
     const next = redoStack.at(-1);
     if (!next) return;
-    undoStack = [...undoStack, snapshot()];
+    undoStack = [...undoStack, snapshot(next.height !== undefined)];
     redoStack = redoStack.slice(0, -1);
     emit(next);
   }

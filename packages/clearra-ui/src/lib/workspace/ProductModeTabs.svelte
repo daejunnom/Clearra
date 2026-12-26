@@ -47,6 +47,7 @@
     { mode: 'to-gray', icon: Palette, text: label('utilityToGray') },
     { mode: 'mirror', icon: RotateCw, text: label('utilityMirror') },
     { mode: 'spin-finder', icon: RotateCw, text: label('spinFinder') },
+    { mode: 'build-100', icon: Blocks, text: label('forwardBuildAll') },
     { mode: 'ren', icon: Layers3, text: label('maximumRen') },
     { mode: 'ctk', icon: Palette, text: label('ctkDrawer') },
     { mode: 'player', icon: Gamepad2, text: label('player') }

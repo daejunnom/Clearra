@@ -19,8 +19,15 @@ export const MAX_FORWARD_QUEUE_PIECES = 0xffff_ffff;
 export const MAX_REN_QUEUE_PIECES = MAX_FORWARD_QUEUE_PIECES;
 export { MAX_FORWARD_CHAIN } from './forwardSearchLimits.ts';
 
-export type ForwardTool = 'damage' | 'spin-finder' | 'ren';
-export type ForwardGuarantee = 'off' | 'build' | 'damage' | 'spin';
+export type ForwardTool = 'damage' | 'spin-finder' | 'build-100' | 'ren';
+
+export const forwardToolLabel = {
+  damage: 'maximumDamage',
+  'spin-finder': 'spinFinder',
+  'build-100': 'forwardBuildAll',
+  ren: 'maximumRen'
+} as const satisfies Record<ForwardTool, string>;
+
 export type ForwardGuaranteeDepth = 'within' | 'all';
 export type ForwardDamageAggregation = 'maximum' | 'at-least';
 export type ForwardSpinLines =
@@ -46,7 +53,6 @@ export type ForwardSearchRequest = {
   spinProfile: SpinProfile;
   damageAggregation: ForwardDamageAggregation;
   representativePerQueue: boolean;
-  guarantee: ForwardGuarantee;
   guaranteeDepth: ForwardGuaranteeDepth;
   minimumDamage: number;
   initialCombo: number;
@@ -60,8 +66,6 @@ export type ForwardSearchRequest = {
 export type ForwardSearchValidationCode =
   | 'forward_queue_invalid'
   | 'forward_queue_too_long'
-  | 'forward_guarantee_invalid'
-  | 'forward_guarantee_damage_invalid'
   | 'forward_height_invalid'
   | 'minimum_damage_invalid'
   | 'initial_combo_invalid'
@@ -72,13 +76,12 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     tool,
     height: 8,
     boardMask: 0n,
-    queue: '',
+    queue: tool === 'build-100' ? 'P7' : '',
     holdEnabled: true,
     rule: 'srs-plus',
-    spinProfile: tool === 'damage' ? 'all-mini-plus' : 't-spins',
+    spinProfile: tool === 'damage' || tool === 'build-100' ? 'all-mini-plus' : 't-spins',
     damageAggregation: 'maximum',
     representativePerQueue: true,
-    guarantee: 'off',
     guaranteeDepth: 'within',
     minimumDamage: 0,
     initialCombo: 0,
@@ -104,20 +107,8 @@ export function multipleForwardQueues(source: string): boolean {
 }
 
 export function useForwardRepresentative(request: ForwardSearchRequest): boolean {
-  return request.guarantee === 'off' && request.representativePerQueue &&
+  return request.tool !== 'build-100' && request.representativePerQueue &&
     multipleForwardQueues(request.queue);
-}
-
-export function withForwardGuarantee(
-  request: ForwardSearchRequest,
-  guarantee: ForwardGuarantee
-): ForwardSearchRequest {
-  return {
-    ...request,
-    guarantee,
-    queue: guarantee === 'off' || request.queue.trim() ? request.queue : 'P7',
-    minimumDamage: guarantee === 'damage' ? Math.max(1, request.minimumDamage) : request.minimumDamage
-  };
 }
 
 export function forwardSearchValidationCodes(
@@ -130,29 +121,23 @@ export function forwardSearchValidationCodes(
   } else if (queue.sequenceLength > MAX_FORWARD_QUEUE_PIECES) {
     errors.push('forward_queue_too_long');
   }
-  if (request.guarantee !== 'off' && (request.tool === 'ren' ||
-      (request.guarantee !== 'build' && request.guarantee !==
-        (request.tool === 'damage' ? 'damage' : 'spin')))) {
-    errors.push('forward_guarantee_invalid');
-  }
   if (!Number.isInteger(request.height) || request.height < 1 || request.height > 24) {
     errors.push('forward_height_invalid');
   }
-  if (request.tool !== 'ren' && !isValidForwardChain(request.initialCombo)) {
+  if (request.tool === 'damage' && !isValidForwardChain(request.initialCombo)) {
     errors.push('initial_combo_invalid');
   }
-  if (request.tool !== 'ren' && !isValidForwardChain(request.initialB2B)) {
+  if (request.tool === 'damage' && !isValidForwardChain(request.initialB2B)) {
     errors.push('initial_b2b_invalid');
   }
   if (
     request.tool === 'damage' &&
-    (request.guarantee === 'damage' ||
-      (request.guarantee === 'off' && request.damageAggregation === 'at-least')) &&
+    request.damageAggregation === 'at-least' &&
     (!Number.isInteger(request.minimumDamage) ||
-      request.minimumDamage < (request.guarantee === 'damage' ? 1 : 0) ||
+      request.minimumDamage < 0 ||
       request.minimumDamage > MAX_DAMAGE)
   ) {
-    errors.push(request.guarantee === 'damage' ? 'forward_guarantee_damage_invalid' : 'minimum_damage_invalid');
+    errors.push('minimum_damage_invalid');
   }
   return errors;
 }
@@ -164,7 +149,7 @@ export function buildForwardSearchCommandArguments(
   const queue = parseBrowserQueueInput(request.queue);
   const tokens = [
     'clearra',
-    request.tool,
+    request.tool === 'build-100' ? 'damage' : request.tool,
     '--board-mask',
     boardMaskHex(trimForwardBoardMask(request.boardMask, request.height)),
     '--height',
@@ -180,17 +165,16 @@ export function buildForwardSearchCommandArguments(
   if (queue?.kind === 'pattern' && useForwardRepresentative(request)) {
     tokens.push('--representative-per-queue');
   }
-  if (request.guarantee !== 'off') {
-    tokens.push('--guarantee', request.guarantee, '--guarantee-depth', request.guaranteeDepth);
-  }
-  if (request.tool === 'damage') {
+  if (request.tool === 'build-100') {
+    // The shared field engine uses damage as its entry point, without a score target.
+    tokens.push('--guarantee', 'build', '--guarantee-depth', request.guaranteeDepth, '--initial-b2b', '0');
+  } else if (request.tool === 'damage') {
     if (request.initialCombo > 0) tokens.push('--initial-combo', String(request.initialCombo));
     tokens.push('--initial-b2b', String(request.initialB2B));
-    if (request.guarantee === 'damage' ||
-        (request.guarantee === 'off' && request.damageAggregation === 'at-least')) {
+    if (request.damageAggregation === 'at-least') {
       tokens.push('--minimum-damage', String(request.minimumDamage));
     }
-  } else if (request.tool === 'spin-finder' && request.guarantee !== 'build') {
+  } else if (request.tool === 'spin-finder') {
     tokens.push('--lines', request.spinLines);
     tokens.push('--spin-category', request.spinCategory);
   }

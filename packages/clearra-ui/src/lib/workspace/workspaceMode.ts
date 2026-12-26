@@ -16,6 +16,7 @@ const workspaceToolRoutes = {
   mirror: { kind: 'document-utility', tool: 'mirror' },
   damage: { kind: 'forward-search', tool: 'damage' },
   'spin-finder': { kind: 'forward-search', tool: 'spin-finder' },
+  'build-100': { kind: 'forward-search', tool: 'build-100' },
   ren: { kind: 'forward-search', tool: 'ren' },
   recovery: { kind: 'recovery' },
   ctk: { kind: 'ctk' },
