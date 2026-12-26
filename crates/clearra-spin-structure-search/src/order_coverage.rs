@@ -10,7 +10,10 @@ use clearra_core_domain::{
 };
 
 use crate::{
-    model::{PieceInventory, SpinStructureOutcome, SpinStructureQuery, SpinStructureReport},
+    model::{
+        PieceInventory, SpinStructureOutcome, SpinStructureQuery, SpinStructureReport,
+        StructureOperation,
+    },
     structural_verify::StructuralBuildVerifier,
 };
 
@@ -19,7 +22,55 @@ use crate::{
 /// smaller product-only pattern ceiling.
 pub const DEFAULT_SPIN_STRUCTURE_MAX_PATTERNS: usize = u32::MAX as usize;
 
-const ORDER_TILE: usize = 64;
+pub(super) const ORDER_TILE: usize = u64::BITS as usize;
+
+/// A no-hold order must consume exactly the non-target multiset, then the
+/// reserved spin. Other copies of the spin piece may occur before that lock.
+#[derive(Clone, Copy)]
+pub(super) struct CoverPrefix {
+    before_spin: PieceInventory,
+    spin: PieceKind,
+    len: usize,
+}
+
+impl CoverPrefix {
+    pub(super) fn new(
+        operations: &[StructureOperation],
+        target: StructureOperation,
+    ) -> Result<Self, SpinStructureOrderCoverageError> {
+        let spin = target.piece();
+        let before_spin = PieceInventory::from_pieces(operations.iter().map(|op| op.piece()))
+            .ok()
+            .and_then(|inventory| inventory.take(spin))
+            .ok_or(SpinStructureOrderCoverageError::WorkerFailed(
+                "spin_order_source_invalid",
+            ))?;
+        Ok(Self {
+            before_spin,
+            spin,
+            len: operations.len(),
+        })
+    }
+
+    fn accepts(&mut self, depth: usize, piece: PieceKind) -> bool {
+        if depth + 1 == self.len {
+            return piece == self.spin;
+        }
+        let Some(rest) = self.before_spin.take(piece) else {
+            return false;
+        };
+        self.before_spin = rest;
+        true
+    }
+}
+
+pub(super) fn append_covered_indices(indices: &mut Vec<u32>, first: usize, mut bits: u64) {
+    indices.reserve(bits.count_ones() as usize);
+    while bits != 0 {
+        indices.push((first + bits.trailing_zeros() as usize) as u32);
+        bits &= bits - 1;
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpinStructureCoverageRow {
@@ -96,7 +147,13 @@ pub fn analyze_spin_structure_coverage_with_control(
     validate_report(query, report)?;
     check_cancelled(control)?;
     let source = InventoryOrderSource::new(query.inventory, max_patterns)?;
-    let outcomes = report.outcomes().collect::<Vec<_>>();
+    let outcomes = report
+        .outcomes()
+        .map(|outcome| {
+            CoverPrefix::new(outcome.logical_operations(), outcome.logical_spin())
+                .map(|prefix| (outcome, prefix))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if outcomes.is_empty() {
         return Ok(SpinStructureCoverageAnalysis {
             pattern_count: source.len(),
@@ -126,35 +183,32 @@ pub fn analyze_spin_structure_coverage_with_control(
                 let candidate = task / tiles_per_candidate;
                 let tile = task % tiles_per_candidate;
                 let first = tile * ORDER_TILE;
-                let end = (first + ORDER_TILE).min(source.len());
-                let outcome = outcomes[candidate];
-                let operation_count = outcome.logical_operations().len();
-                let mut indices = Vec::new();
+                let end = first.saturating_add(ORDER_TILE).min(source.len());
+                let (outcome, prefix) = outcomes[candidate];
                 let mut bits = 0_u64;
-                for rank in first..end {
+                let mut rank = first;
+                while rank < end {
                     check_cancelled(control)?;
-                    source.decode(rank, pattern);
-                    if operation_count <= pattern.len()
+                    let (next, mask) = source.cover_run(rank, first, prefix, pattern);
+                    if mask != 0
                         && verifier.accepts_piece_order_with_control(
                             query,
                             outcome.logical_operations(),
                             outcome.logical_spin(),
-                            &pattern[..operation_count],
+                            pattern,
                             control,
                         )
                     {
-                        indices.push(rank as u32);
-                        bits |= 1_u64 << (rank - first);
+                        bits |= mask;
                     }
+                    rank = next;
                 }
                 check_cancelled(control)?;
-                if !indices.is_empty() {
-                    rows[candidate]
-                        .lock()
-                        .map_err(|_| {
-                            SpinStructureOrderCoverageError::WorkerFailed("spin_order_row_poisoned")
-                        })?
-                        .extend(indices);
+                if bits != 0 {
+                    let mut row = rows[candidate].lock().map_err(|_| {
+                        SpinStructureOrderCoverageError::WorkerFailed("spin_order_row_poisoned")
+                    })?;
+                    append_covered_indices(&mut row, first, bits);
                     covered[tile].fetch_or(bits, Ordering::Relaxed);
                 }
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -437,28 +491,70 @@ impl InventoryOrderSource {
         if rank >= self.count {
             return false;
         }
+        self.decode_prefix(rank, None, output).1
+    }
+
+    /// Returns the first rank after this run and the tile bits to set if the
+    /// shared prefix verifies. Impossible prefixes skip their entire branch.
+    pub(super) fn cover_run(
+        self,
+        rank: usize,
+        first: usize,
+        prefix: CoverPrefix,
+        output: &mut Vec<PieceKind>,
+    ) -> (usize, u64) {
+        let (end, eligible) = self.decode_prefix(rank, Some(prefix), output);
+        let next = end.min(first.saturating_add(ORDER_TILE));
+        let mask = if eligible {
+            (u64::MAX >> (ORDER_TILE - (next - rank))) << (rank - first)
+        } else {
+            0
+        };
+        (next, mask)
+    }
+
+    fn decode_prefix(
+        self,
+        rank: usize,
+        mut prefix: Option<CoverPrefix>,
+        output: &mut Vec<PieceKind>,
+    ) -> (usize, bool) {
+        debug_assert!(rank < self.count);
         output.clear();
         let mut counts = self.inventory.counts();
         let mut remaining = usize::from(self.inventory.total());
-        let mut permutations = self.count as u128;
-        let mut rank = rank as u128;
-        while remaining != 0 {
+        let length = prefix.map_or(remaining, |filter| filter.len);
+        // A u32 number of orders times a u8 multiplicity fits in u64.
+        let mut permutations = self.count as u64;
+        let mut offset = rank as u64;
+        'decode: while remaining != 0 && output.len() < length {
             for (index, piece) in PieceKind::STANDARD_TETROMINOES.into_iter().enumerate() {
                 if counts[index] == 0 {
                     continue;
                 }
-                let branch = permutations * u128::from(counts[index]) / remaining as u128;
-                if rank < branch {
+                let branch = permutations * u64::from(counts[index]) / remaining as u64;
+                if offset < branch {
+                    permutations = branch;
+                    if prefix
+                        .as_mut()
+                        .is_some_and(|filter| !filter.accepts(output.len(), piece))
+                    {
+                        break 'decode;
+                    }
                     output.push(piece);
                     counts[index] -= 1;
                     remaining -= 1;
-                    permutations = branch;
                     break;
                 }
-                rank -= branch;
+                offset -= branch;
             }
         }
-        true
+        // All orders sharing this prefix occupy one contiguous interval.
+        // A tile can start inside it, so only its unconsumed tail is ours.
+        (
+            rank + (permutations - offset) as usize,
+            output.len() == length,
+        )
     }
 }
 
@@ -611,6 +707,49 @@ mod tests {
         assert!(source.decode(source.len() - 1, &mut last));
         first.reverse();
         assert_eq!(first, last);
+    }
+
+    #[test]
+    fn cover_runs_match_recursive_orders_with_duplicate_spins_and_split_tiles() {
+        let inventory = PieceInventory::parse("IOTTSZ").unwrap();
+        let orders = enumerate_inventory_orders(inventory, 360).unwrap();
+        let source = InventoryOrderSource::new(inventory, 360).unwrap();
+        let mut pattern = Vec::new();
+        for before in ["", "T", "IO", "ITS", "IOTSZ", "TT", "IOTTSZ"] {
+            let prefix = CoverPrefix {
+                before_spin: PieceInventory::parse(before).unwrap(),
+                spin: PieceKind::T,
+                len: before.len() + 1,
+            };
+            let mut eligible_runs = 0;
+            let mut rank = 0;
+            while rank < orders.len() {
+                let first = rank / ORDER_TILE * ORDER_TILE;
+                let (next, mask) = source.cover_run(rank, first, prefix, &mut pattern);
+                assert!(rank < next && next <= orders.len().min(first + ORDER_TILE));
+                assert!(pattern.len() <= prefix.len);
+                if mask != 0 {
+                    eligible_runs += 1;
+                    assert_eq!(pattern.len(), prefix.len);
+                }
+                for (offset, order) in orders[rank..next].iter().enumerate() {
+                    let matches = order.get(before.len()) == Some(&prefix.spin)
+                        && PieceInventory::from_pieces(order[..before.len()].iter().copied())
+                            .unwrap()
+                            == prefix.before_spin;
+                    assert_eq!(mask & (1_u64 << (rank + offset - first)) != 0, matches);
+                    if matches {
+                        assert_eq!(pattern.as_slice(), &order[..prefix.len]);
+                    }
+                }
+                rank = next;
+            }
+            if before.is_empty() {
+                // All 120 T-first ranks are checked in only three runs:
+                // [120,128), [128,192), [192,240).
+                assert_eq!(eligible_runs, 3);
+            }
+        }
     }
 
     #[test]

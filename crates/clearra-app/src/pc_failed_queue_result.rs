@@ -6,6 +6,7 @@ use clearra_core_domain::{
 use clearra_core_executor::{
     canonical_probability_v2, CoreExecutionResult, PcFailedQueueEvidence, PcFailedQueueMemoryReport,
 };
+use clearra_coverage::pattern::pattern_bitset::uncovered_pattern_indices;
 use clearra_pc_graph::request::{OpeningPcSearchQuery, PcScenarioQuery};
 use clearra_problem::{ProblemCompiler, SearchOutputPolicy, SearchProblem, SearchProblemPreset};
 use clearra_supply::MaterializedPatternUniverse;
@@ -366,7 +367,7 @@ impl PcFailedQueueCompiledAuthority {
             ValidatedPcFailedQueueExecutionEvidence {
                 report,
                 critical_fields,
-                coverage_pattern_words: evidence.success_coverage().words().to_vec(),
+                coverage_pattern_words: evidence.success_coverage().shared_words(),
             },
         ))
     }
@@ -376,7 +377,7 @@ impl PcFailedQueueCompiledAuthority {
 pub(crate) struct ValidatedPcFailedQueueExecutionEvidence {
     report: PcFailedQueueV2Result,
     critical_fields: Vec<(String, String)>,
-    coverage_pattern_words: Vec<u64>,
+    coverage_pattern_words: Arc<[u64]>,
 }
 
 impl ValidatedPcFailedQueueExecutionEvidence {
@@ -386,7 +387,7 @@ impl ValidatedPcFailedQueueExecutionEvidence {
 
     pub(crate) fn matches_core_result(&self, result: &CoreExecutionResult) -> bool {
         critical_field_snapshot(result).is_ok_and(|fields| fields == self.critical_fields)
-            && result.coverage_pattern_words() == self.coverage_pattern_words
+            && result.coverage_pattern_words() == self.coverage_pattern_words.as_ref()
     }
 }
 
@@ -553,13 +554,10 @@ pub(crate) fn validate_failed_examples<'a>(
 
     let mut verified_example_count = 0_usize;
     let mut expected_pieces = Vec::new();
-    for pattern_index in 0..pattern_count {
-        if coverage_contains(success_coverage_words, pattern_index) {
-            continue;
-        }
-        if verified_example_count == expected_example_count {
-            break;
-        }
+    let uncovered = uncovered_pattern_indices(pattern_count, |index| {
+        success_coverage_words.get(index).copied().unwrap_or(0)
+    });
+    for pattern_index in uncovered.take(expected_example_count) {
         let Some((example_index, example_pieces)) = examples.next() else {
             return Err(rejected(
                 "failed-queue example count does not match the requested limit",
@@ -599,12 +597,6 @@ pub(crate) fn validate_failed_examples<'a>(
         ));
     }
     Ok(())
-}
-
-fn coverage_contains(words: &[u64], pattern_index: usize) -> bool {
-    words
-        .get(pattern_index / u64::BITS as usize)
-        .is_some_and(|word| word & (1_u64 << (pattern_index % u64::BITS as usize)) != 0)
 }
 
 fn report_from_evidence(

@@ -190,6 +190,18 @@ impl ForwardBoard {
         self.words
     }
 
+    /// First row above every occupied cell on a ten-column field.
+    #[inline]
+    pub(crate) fn occupied_height_10(self) -> u8 {
+        for (index, word) in self.words.into_iter().enumerate().rev() {
+            if word != 0 {
+                let highest = index * 64 + 63 - word.leading_zeros() as usize;
+                return (highest / 10 + 1) as u8;
+            }
+        }
+        0
+    }
+
     pub const fn is_empty(self) -> bool {
         self.words[0] == 0 && self.words[1] == 0 && self.words[2] == 0 && self.words[3] == 0
     }
@@ -252,12 +264,37 @@ impl ForwardBoard {
     }
 }
 
+// Re-align each six-row group at bit zero, including rows spanning a
+// machine-word boundary. Only runs starting at a row boundary count.
+#[inline]
+fn has_full_row_10([a, b, c, d]: [u64; 4], height: u8) -> bool {
+    #[inline]
+    fn full(bits: u64) -> bool {
+        const STARTS: u64 = 1 | 1 << 10 | 1 << 20 | 1 << 30 | 1 << 40 | 1 << 50;
+        let pairs = bits & (bits >> 1);
+        let fours = pairs & (pairs >> 2);
+        let eights = fours & (fours >> 4);
+        eights & (pairs >> 8) & STARTS != 0
+    }
+    full(a)
+        || (height > 6 && full((a >> 60) | (b << 4)))
+        || (height > 12 && full((b >> 56) | (c << 8)))
+        || (height > 18 && full((c >> 52) | (d << 12)))
+}
+
 pub(crate) fn place_and_clear(
     width: u8,
     height: u8,
     board: ForwardBoard,
 ) -> (ForwardBoard, u32, u8) {
     if width == 10 {
+        // Preserve clipping for inputs with cells outside the requested field.
+        if height <= 24
+            && !has_full_row_10(board.words, height)
+            && board.occupied_height_10() <= height
+        {
+            return (board, 0, 0);
+        }
         return match height {
             0..=6 => place_and_clear_10_u64(height, board),
             7..=12 => place_and_clear_10_words::<2>(height, board),
@@ -355,4 +392,36 @@ fn place_and_clear_cells(width: u8, height: u8, board: ForwardBoard) -> (Forward
         output_row += 1;
     }
     (compacted, cleared_rows, cleared_rows.count_ones() as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_clear_matches_cell_reference_across_word_boundaries() {
+        let mut random = 91239921_u64;
+        for height in 1..=24_u8 {
+            for row in 0..=height {
+                for gaps in [0, 1, 2, 8, 16, 256, 512, 1023] {
+                    let mut board = ForwardBoard::EMPTY;
+                    for i in 0..u16::from(height) * 10 {
+                        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        if i / 10 != u16::from(row) && random >> 63 != 0 {
+                            board.insert(i);
+                        }
+                    }
+                    for bit in 0..10 {
+                        if gaps & (1 << bit) == 0 {
+                            board.insert(u16::from(row) * 10 + bit);
+                        }
+                    }
+                    assert_eq!(
+                        place_and_clear(10, height, board),
+                        place_and_clear_cells(10, height, board)
+                    );
+                }
+            }
+        }
+    }
 }

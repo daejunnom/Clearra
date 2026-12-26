@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -19,8 +19,8 @@ use crate::{
         ForwardSpinGroup,
     },
     search::{
-        expand_search_node, validate_query, CanonicalLockOutcomeKey, ExpandedAction,
-        ForwardQueueSession, ForwardSearchConfig, ForwardSearchError, StateKey,
+        expand_search_node, validate_query, ExpandedAction, ForwardQueueSession,
+        ForwardSearchConfig, ForwardSearchError, SeenLockOutcomes, StateKey,
     },
 };
 
@@ -196,7 +196,7 @@ pub struct ForwardParallelWorker {
     reachability: ReachabilityWorkspace,
     pattern_queues: Vec<Vec<PieceKind>>,
     actions: Vec<ExpandedAction>,
-    seen_lock_outcomes: HashSet<CanonicalLockOutcomeKey>,
+    seen_lock_outcomes: SeenLockOutcomes,
     visited_states: u64,
     generated_locks: u64,
 }
@@ -736,7 +736,7 @@ impl ForwardParallelWorker {
             reachability,
             pattern_queues,
             actions: Vec::new(),
-            seen_lock_outcomes: HashSet::new(),
+            seen_lock_outcomes: SeenLockOutcomes::default(),
             visited_states: 0,
             generated_locks: 0,
         })
@@ -906,7 +906,7 @@ fn expand_terminal_actions(
     control: &ExecutionControl,
     reachability: &mut ReachabilityWorkspace,
     actions: &mut [ExpandedAction],
-    seen_lock_outcomes: &mut HashSet<CanonicalLockOutcomeKey>,
+    seen_lock_outcomes: &mut SeenLockOutcomes,
 ) -> Result<(u64, u64), ForwardSearchError> {
     let mut states = 0_u64;
     let mut locks = 0_u64;
@@ -2098,7 +2098,7 @@ mod tests {
             let mut workspace =
                 ReachabilityWorkspace::new(config.height, config.rule_profile).unwrap();
             let mut actions = Vec::new();
-            let mut seen = HashSet::new();
+            let mut seen = SeenLockOutcomes::default();
             let generated = expand_search_node(
                 config,
                 &queue,

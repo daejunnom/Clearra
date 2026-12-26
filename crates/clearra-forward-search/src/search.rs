@@ -537,10 +537,27 @@ struct DamagePathKey {
     steps: Vec<DamagePathStepKey>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct CanonicalLockOutcomeKey {
-    placement_mask: [u64; 4],
-    spin: Option<(char, bool)>,
+// Reset for each placement source. For a fixed tetromino, normalized
+// rotation and (x,y) identify its mask bijectively. Each pose can still
+// produce three distinct scoring outcomes through different arrivals.
+#[derive(Default)]
+pub(crate) struct SeenLockOutcomes {
+    rows: [[[u32; 10]; 4]; 3],
+}
+
+impl SeenLockOutcomes {
+    fn insert(&mut self, rotation: RotationState, x: i8, y: i8, mini: Option<bool>) -> bool {
+        let class = match mini {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let row = &mut self.rows[class][rotation.quarter_turns() as usize][x as usize];
+        let bit = 1_u32 << y;
+        let fresh = *row & bit == 0;
+        *row |= bit;
+        fresh
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -724,7 +741,7 @@ pub(crate) struct ForwardQueueSession {
     pub(crate) completed: bool,
     expansion_actions: Vec<ExpandedAction>,
     terminal_actions: Vec<ExpandedAction>,
-    seen_lock_outcomes: HashSet<CanonicalLockOutcomeKey>,
+    seen_lock_outcomes: SeenLockOutcomes,
 }
 
 impl ForwardQueueSession {
@@ -772,7 +789,7 @@ impl ForwardQueueSession {
             completed: false,
             expansion_actions: Vec::new(),
             terminal_actions: Vec::new(),
-            seen_lock_outcomes: HashSet::new(),
+            seen_lock_outcomes: SeenLockOutcomes::default(),
         }
     }
 
@@ -1580,7 +1597,7 @@ pub(crate) fn expand_search_node(
     control: &ExecutionControl,
     reachability: &mut ReachabilityWorkspace,
     actions: &mut Vec<ExpandedAction>,
-    seen_lock_outcomes: &mut HashSet<CanonicalLockOutcomeKey>,
+    seen_lock_outcomes: &mut SeenLockOutcomes,
 ) -> Result<u64, ForwardSearchError> {
     actions.clear();
     let mut generated_locks = 0_u64;
@@ -1603,7 +1620,7 @@ pub(crate) fn expand_search_node(
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
         }
-        seen_lock_outcomes.clear();
+        *seen_lock_outcomes = SeenLockOutcomes::default();
         let retain_rotation_evidence =
             rotation_evidence_affects_result(config.spin_profile, source.piece);
         let measure_immobility = immobility_affects_result(config.spin_profile, source.piece);
@@ -1614,6 +1631,16 @@ pub(crate) fn expand_search_node(
             measure_immobility,
         );
         generated_locks = generated_locks.saturating_add(locks.len() as u64);
+        let (next_piece, next_cursor, next_hold) = next_active(
+            queue,
+            source.cursor_after_selection,
+            source.hold_after_selection,
+        );
+        let continuation_can_reach_target = next_piece.is_some_and(|active| {
+            t_spin_acceleration.is_none_or(|acceleration| {
+                acceleration.supply_can_reach_target(queue, active, next_cursor, next_hold)
+            })
+        });
         for lock in locks.iter().copied() {
             let placed = key.board.union_for_height(lock.mask, config.height);
             let needs_t_corners = t_spin_acceleration.map_or_else(
@@ -1678,20 +1705,20 @@ pub(crate) fn expand_search_node(
                 | ForwardSearchMode::DamageAtLeast(_)
                 | ForwardSearchMode::MaximumRen => None,
             };
-            let (next_piece, next_cursor, next_hold) = next_active(
-                queue,
-                source.cursor_after_selection,
-                source.hold_after_selection,
-            );
-            let continuation_can_reach_target = next_piece.is_some_and(|active| {
-                t_spin_acceleration.is_none_or(|acceleration| {
-                    acceleration.supply_can_reach_target(queue, active, next_cursor, next_hold)
-                })
-            });
             if matches!(config.mode, ForwardSearchMode::SpinFinder(_))
                 && matching_spin.is_none()
                 && !continuation_can_reach_target
             {
+                continue;
+            }
+            let rotation = canonical_result_rotation(source.piece, lock.rotation);
+            debug_assert!(spin.is_none_or(|event| event.piece() == source.piece.as_ascii()));
+            if !seen_lock_outcomes.insert(
+                rotation,
+                lock.x,
+                lock.y,
+                spin.map(|event| event.is_mini()),
+            ) {
                 continue;
             }
             let damage = TetrioDamageProfile.evaluate(
@@ -1699,15 +1726,9 @@ pub(crate) fn expand_search_node(
                 TetrioDamageAction::from_clear(cleared_lines, spin),
                 perfect_clear,
             );
-            if !seen_lock_outcomes.insert(CanonicalLockOutcomeKey {
-                placement_mask: lock.mask.words(),
-                spin: spin.map(|event| (event.piece(), event.is_mini())),
-            }) {
-                continue;
-            }
             let step = ForwardPathStep::new(
                 source.piece,
-                canonical_result_rotation(source.piece, lock.rotation),
+                rotation,
                 lock.rotation,
                 lock.x,
                 lock.y,
@@ -1749,9 +1770,7 @@ pub(crate) fn expand_search_node(
                     combo: damage.state().combo(),
                     back_to_back: damage.state().back_to_back(),
                 };
-                if t_spin_acceleration.is_none_or(|acceleration| {
-                    acceleration.state_can_reach_target(queue, child_key)
-                }) {
+                if continuation_can_reach_target {
                     actions.push(ExpandedAction::Child {
                         key: child_key,
                         damage_state: damage.state(),
@@ -2022,6 +2041,43 @@ mod tests {
 
     use super::*;
     use crate::query::ForwardPieceSource;
+
+    #[test]
+    fn dense_lock_identity_matches_mask_and_spin_for_every_standard_pose() {
+        use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
+        for piece in PieceKind::STANDARD_TETROMINOES {
+            let definition = standard_tetromino_registry().get(piece).unwrap();
+            let mut dense = SeenLockOutcomes::default();
+            let mut reference = HashSet::new();
+            for rotation in RotationState::ALL {
+                for x in 0..10_i8 {
+                    'pose: for y in 0..24_i8 {
+                        let mut mask = ForwardBoard::EMPTY;
+                        for cell in definition.shape(rotation).cells() {
+                            let cx = i16::from(x) + i16::from(cell.x());
+                            let cy = i16::from(y) + i16::from(cell.y());
+                            if !(0..10).contains(&cx) || !(0..24).contains(&cy) {
+                                continue 'pose;
+                            }
+                            mask.insert((cy * 10 + cx) as u16);
+                        }
+                        for mini in [None, Some(false), Some(true), None] {
+                            assert_eq!(
+                                dense.insert(
+                                    canonical_result_rotation(piece, rotation),
+                                    x,
+                                    y,
+                                    mini
+                                ),
+                                reference.insert((mask, mini)),
+                                "{piece:?} {rotation:?} {x} {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn run(query: ForwardSearchQuery) -> ForwardSearchReport {
         let token = ExecutionCancellationToken::new();

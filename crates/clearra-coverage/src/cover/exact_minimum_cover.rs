@@ -6265,6 +6265,7 @@ impl MinimumCoverSearch {
         let prepared = self.prepare_reduced_node(
             rows,
             &covered,
+            None,
             base_live_bytes,
             recursive_scratch_bytes,
             memory_guard,
@@ -7209,16 +7210,34 @@ impl MinimumCoverSearch {
         }
     }
 
+    fn current_pivot(&mut self) -> Option<(usize, usize)> {
+        #[cfg(feature = "diagnostic-probes")]
+        let rarest_started = Instant::now();
+        let rarest = self.rarest_uncovered_pattern(&self.covered);
+        #[cfg(feature = "diagnostic-probes")]
+        {
+            self.diagnostic_hot_cost.rarest_support_calls = self
+                .diagnostic_hot_cost
+                .rarest_support_calls
+                .saturating_add(1);
+            self.diagnostic_hot_cost.rarest_support_nanoseconds = self
+                .diagnostic_hot_cost
+                .rarest_support_nanoseconds
+                .saturating_add(rarest_started.elapsed().as_nanos());
+        }
+        rarest
+    }
+
     fn enter_node(
         &mut self,
         rows: &[DenseRow],
         base_live_bytes: u128,
         memory_guard: &mut impl FnMut(u128) -> Result<(), ExactMinimumCoverError>,
     ) -> Result<MinimumCoverNodeEntry, ExactMinimumCoverError> {
-        let Some((first_pivot, first_support)) = self.rarest_uncovered_pattern(&self.covered)
-        else {
+        let Some((first_pivot, first_support)) = self.current_pivot() else {
             return self.prepare_and_push_frame(
                 rows,
+                None,
                 Vec::new(),
                 Vec::new(),
                 base_live_bytes,
@@ -7231,6 +7250,7 @@ impl MinimumCoverSearch {
         if first_support > 1 {
             return self.prepare_and_push_frame(
                 rows,
+                Some((first_pivot, first_support)),
                 Vec::new(),
                 Vec::new(),
                 base_live_bytes,
@@ -7280,7 +7300,7 @@ impl MinimumCoverSearch {
             if is_superset(&self.covered, &self.target_words) {
                 next = None;
             } else {
-                next = self.rarest_uncovered_pattern(&self.covered);
+                next = self.current_pivot();
             }
         }
 
@@ -7290,6 +7310,7 @@ impl MinimumCoverSearch {
         }
         self.prepare_and_push_frame(
             rows,
+            next,
             saved_covered,
             forced_rows,
             base_live_bytes,
@@ -7300,6 +7321,7 @@ impl MinimumCoverSearch {
     fn prepare_and_push_frame(
         &mut self,
         rows: &[DenseRow],
+        known_pivot: Option<(usize, usize)>,
         saved_covered: Vec<u64>,
         forced_rows: Vec<usize>,
         base_live_bytes: u128,
@@ -7316,6 +7338,7 @@ impl MinimumCoverSearch {
         let prepared = self.prepare_reduced_node(
             rows,
             &covered,
+            known_pivot,
             base_live_bytes,
             node_scratch_bytes,
             memory_guard,
@@ -7366,6 +7389,7 @@ impl MinimumCoverSearch {
         &mut self,
         rows: &[DenseRow],
         covered: &[u64],
+        known_pivot: Option<(usize, usize)>,
         base_live_bytes: u128,
         recursive_scratch_bytes: u128,
         memory_guard: &mut impl FnMut(u128) -> Result<(), ExactMinimumCoverError>,
@@ -7409,20 +7433,9 @@ impl MinimumCoverSearch {
             }
         }
 
-        #[cfg(feature = "diagnostic-probes")]
-        let rarest_started = Instant::now();
-        let rarest = self.rarest_uncovered_pattern(covered);
-        #[cfg(feature = "diagnostic-probes")]
-        {
-            self.diagnostic_hot_cost.rarest_support_calls = self
-                .diagnostic_hot_cost
-                .rarest_support_calls
-                .saturating_add(1);
-            self.diagnostic_hot_cost.rarest_support_nanoseconds = self
-                .diagnostic_hot_cost
-                .rarest_support_nanoseconds
-                .saturating_add(rarest_started.elapsed().as_nanos());
-        }
+        // The production cursor already computed the pivot after the last
+        // forced row. Only reference and direct callers need a fresh lookup.
+        let rarest = known_pivot.or_else(|| self.rarest_uncovered_pattern(covered));
         let Some((pivot, support)) = rarest else {
             return Ok(None);
         };
@@ -7447,11 +7460,16 @@ impl MinimumCoverSearch {
             .min(MAX_TOP_GAIN_BOUND_SLOTS);
         let mut largest_gains = [0_usize; MAX_TOP_GAIN_BOUND_SLOTS];
         let mut max_gain = 0_usize;
+        // The unit gain is also the row's degree in the residual incidence
+        // matrix. Reset every slot, including excluded rows, since packing
+        // sorts this same workspace in place at the preceding node.
         for (row_index, row) in rows.iter().enumerate() {
             if self.selected[row_index] || self.row_is_excluded(row_index) {
+                self.packing_adjusted_degrees[row_index] = 0;
                 continue;
             }
             let gain = uncovered_unit_gain(&row.words, covered, &self.target_words);
+            self.packing_adjusted_degrees[row_index] = gain;
             max_gain = max_gain.max(gain);
             if top_gain_slots == 0 || gain <= largest_gains[top_gain_slots - 1] {
                 continue;
@@ -7543,8 +7561,11 @@ impl MinimumCoverSearch {
             }
             #[cfg(feature = "diagnostic-probes")]
             let packing_started = Instant::now();
-            let packing_exceeds =
-                self.sum_over_disjoint_support_packing_exceeds(covered, row_limit);
+            let packing_exceeds = self.sum_over_disjoint_support_packing_exceeds(
+                covered,
+                row_limit,
+                uncovered_weight,
+            );
             #[cfg(feature = "diagnostic-probes")]
             {
                 self.diagnostic_hot_cost.packing_calls =
@@ -7697,10 +7718,18 @@ impl MinimumCoverSearch {
 
         #[cfg(feature = "diagnostic-probes")]
         let branch_started = Instant::now();
-        let branch_count = self.support_by_pattern[pivot]
-            .iter()
-            .filter(|index| !self.selected[**index] && !self.row_is_excluded(**index))
-            .count();
+        // A competing support truncated at the incumbent never wins.
+        // The chosen pivot's count is therefore exact, and none of the
+        // bounds above changes selected rows or branch exclusions.
+        let branch_count = support;
+        #[cfg(test)]
+        assert_eq!(
+            branch_count,
+            self.support_by_pattern[pivot]
+                .iter()
+                .filter(|index| !self.selected[**index] && !self.row_is_excluded(**index))
+                .count()
+        );
         let mut branches = try_vec_with_capacity(
             branch_count,
             base_live_bytes
@@ -7834,6 +7863,7 @@ impl MinimumCoverSearch {
         &mut self,
         covered: &[u64],
         row_limit: usize,
+        uncovered_constraint_count: usize,
     ) -> bool {
         self.packing_generation = self.packing_generation.wrapping_add(1);
         if self.packing_generation == 0 {
@@ -7871,20 +7901,27 @@ impl MinimumCoverSearch {
             }
         }
 
-        self.packing_adjusted_degrees.fill(0);
-        let mut uncovered_constraint_count = 0_usize;
-        for pattern in 0..self.constraint_weights.len() {
-            let word_index = pattern / u64::BITS as usize;
-            let bit = pattern % u64::BITS as usize;
-            if self.target_words[word_index] & !covered[word_index] & (1_u64 << bit) == 0 {
-                continue;
-            }
-            uncovered_constraint_count += 1;
-            for row_index in &self.support_by_pattern[pattern] {
-                if !self.selected[*row_index] && !self.row_is_excluded(*row_index) {
-                    self.packing_adjusted_degrees[*row_index] += 1;
+        // Small exhaustive tests check the independent column-wise count
+        // before this bound starts mutating the row-wise degrees.
+        #[cfg(test)]
+        if self.constraint_weights.len() <= 128 && self.selected.len() <= 128 {
+            let mut reference = vec![0_usize; self.packing_adjusted_degrees.len()];
+            let mut reference_count = 0_usize;
+            for pattern in 0..self.constraint_weights.len() {
+                let word_index = pattern / u64::BITS as usize;
+                let bit = pattern % u64::BITS as usize;
+                if self.target_words[word_index] & !covered[word_index] & (1_u64 << bit) == 0 {
+                    continue;
+                }
+                reference_count += 1;
+                for row_index in &self.support_by_pattern[pattern] {
+                    if !self.selected[*row_index] && !self.row_is_excluded(*row_index) {
+                        reference[*row_index] += 1;
+                    }
                 }
             }
+            assert_eq!(reference_count, uncovered_constraint_count);
+            assert_eq!(reference, self.packing_adjusted_degrees);
         }
 
         let mut optimistically_covered_constraints = 0_usize;
@@ -10554,11 +10591,11 @@ mod tests {
         let mut baseline_probe = baseline.clone();
         let mut filtered_probe = filtered.clone();
         let baseline_branches = baseline_probe
-            .prepare_reduced_node(&rows, &[0], rows_live, 0, &mut |_| Ok(()))
+            .prepare_reduced_node(&rows, &[0], None, rows_live, 0, &mut |_| Ok(()))
             .unwrap()
             .expect("baseline pivot");
         let filtered_branches = filtered_probe
-            .prepare_reduced_node(&rows, &[0], rows_live, 0, &mut |_| Ok(()))
+            .prepare_reduced_node(&rows, &[0], None, rows_live, 0, &mut |_| Ok(()))
             .unwrap()
             .expect("filtered pivot");
         assert_eq!(filtered_probe.diagnostic_conditional_rows.assessed_nodes, 1);
@@ -10644,7 +10681,7 @@ mod tests {
         assert!(search.best.capacity() >= rows.len());
         search.best.resize(rows.len(), 0);
         let branches = search
-            .prepare_reduced_node(&rows, &[0], rows_live, 0, &mut |_| Ok(()))
+            .prepare_reduced_node(&rows, &[0], None, rows_live, 0, &mut |_| Ok(()))
             .expect("weighted branch preparation")
             .expect("weighted fixture must branch");
         assert_eq!(branches, vec![0, 1]);

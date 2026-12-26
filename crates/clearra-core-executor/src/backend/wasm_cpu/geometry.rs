@@ -757,28 +757,37 @@ impl FamilyCompileDomain {
 struct GeometryCompilerState {
     family: GeometrySolutionFamily,
     residual_memo: ResidualMemo,
-    geometry_prefixes: Vec<u32>,
     projection_cache: ProjectionReachabilityCache,
     compile_domain: FamilyCompileDomain,
 }
 
 impl GeometryCompilerState {
-    fn empty_post_clear_permutation_closed(target_depth: u8, geometry_prefixes: Vec<u32>) -> Self {
+    fn empty_post_clear_permutation_closed(target_depth: u8) -> Self {
         Self {
             family: GeometrySolutionFamily::new(),
             residual_memo: ResidualMemo::new(target_depth),
-            geometry_prefixes,
             projection_cache: ProjectionReachabilityCache::default(),
             compile_domain: FamilyCompileDomain::PermutationClosedPostClearResidual,
         }
     }
 }
 
+// Only the permutation-closed prefix table is common to both clear frames.
+// Their residual memos and families stay separate. A failed mask allocation
+// leaves an empty vector so later residuals use the exact lookup without retrying.
+#[derive(Default)]
+struct SetupGeometryPrefixes {
+    counts: Vec<u32>,
+    next_piece_masks: Option<Vec<u8>>,
+}
+
 pub(super) struct GeometryCompletionOracle {
     permutation_closed_state: Option<GeometryCompilerState>,
     post_clear_state: Option<GeometryCompilerState>,
     targets: Arc<[TargetGroup]>,
+    geometry_prefixes: SetupGeometryPrefixes,
     execution_prefixes: Vec<u32>,
+    execution_next_piece_masks: Option<Vec<u8>>,
     target_depth: u8,
     traversal_marks: Vec<u32>,
     row_marks: Vec<u32>,
@@ -793,7 +802,7 @@ pub(super) struct GeometryCompletionOracle {
 
 impl GeometryCompletionOracle {
     fn new(
-        state: GeometryCompilerState,
+        (state, geometry_prefixes): (GeometryCompilerState, SetupGeometryPrefixes),
         targets: Arc<[TargetGroup]>,
         execution_prefixes: Vec<u32>,
         target_depth: u8,
@@ -814,15 +823,15 @@ impl GeometryCompletionOracle {
             WasmExactSearchError::InvalidProblem("setup_completion_row_storage_unavailable")
         })?;
         row_marks.resize(skeleton_count, 0);
-        let post_clear_state = GeometryCompilerState::empty_post_clear_permutation_closed(
-            target_depth,
-            state.geometry_prefixes.clone(),
-        );
+        let post_clear_state =
+            GeometryCompilerState::empty_post_clear_permutation_closed(target_depth);
         Ok(Self {
             permutation_closed_state: Some(state),
             post_clear_state: Some(post_clear_state),
             targets,
+            geometry_prefixes,
             execution_prefixes,
+            execution_next_piece_masks: None,
             target_depth,
             traversal_marks,
             row_marks,
@@ -872,14 +881,12 @@ impl GeometryCompletionOracle {
         control: &ExecutionControl,
     ) -> Result<Option<AvailableRowSlice>, WasmExactSearchError> {
         output.clear();
-        if remaining == 0
-            || self
-                .execution_prefixes
-                .binary_search(&packed_counts)
-                .is_err()
-        {
+        if remaining == 0 {
             return Ok(None);
         }
+        let Ok(prefix_index) = self.execution_prefixes.binary_search(&packed_counts) else {
+            return Ok(None);
+        };
         let cache_key = AvailableRowKey {
             remaining,
             packed_counts,
@@ -908,6 +915,24 @@ impl GeometryCompletionOracle {
         self.ensure_traversal_capacity(compile_domain)?;
         self.collect_family_rows(root, compile_domain)?;
 
+        // Spend at most the old post-clear u32 prefix copy: one byte per
+        // geometry mask, the rest for the independent supply domain.
+        let execution_mask = self
+            .execution_next_piece_masks
+            .get_or_insert_with(|| {
+                let budget = self
+                    .geometry_prefixes
+                    .counts
+                    .len()
+                    .saturating_mul(core::mem::size_of::<u32>() - 1);
+                if self.execution_prefixes.len() <= budget {
+                    compile_next_piece_masks(&self.execution_prefixes)
+                } else {
+                    Vec::new()
+                }
+            })
+            .get(prefix_index)
+            .copied();
         let mut candidates = std::mem::take(&mut self.candidate_rows);
         candidates.sort_unstable();
         candidates.dedup();
@@ -919,10 +944,13 @@ impl GeometryCompletionOracle {
             if row.cells & remaining != row.cells {
                 continue;
             }
-            let Some(next_counts) = add_packed_piece(packed_counts, piece_index(row.piece)) else {
-                continue;
+            let piece = piece_index(row.piece);
+            let allowed = match execution_mask {
+                Some(mask) => mask & (1 << piece) != 0,
+                None => add_packed_piece(packed_counts, piece)
+                    .is_some_and(|next| self.execution_prefixes.binary_search(&next).is_ok()),
             };
-            if self.execution_prefixes.binary_search(&next_counts).is_ok() {
+            if allowed {
                 output.push(row_id);
             }
         }
@@ -1044,12 +1072,12 @@ impl GeometryCompletionOracle {
 
         let used_counts = unpack_piece_counts(key.packed_counts);
         let used_total = used_counts.iter().copied().sum::<u8>();
-        let state = self.compiler_state(compile_domain);
         let valid = used_total <= self.target_depth
             && key.remaining.count_ones() as usize
                 == usize::from(self.target_depth - used_total) * 4
-            && state
+            && self
                 .geometry_prefixes
+                .counts
                 .binary_search(&key.packed_counts)
                 .is_ok();
         if !valid {
@@ -1068,31 +1096,28 @@ impl GeometryCompletionOracle {
             Arc::clone(&self.targets),
             used_counts,
             state,
+            std::mem::take(&mut self.geometry_prefixes),
         );
         let mut work = 0_usize;
-        loop {
+        let result = loop {
             if work & 1023 == 0 && control.is_cancelled() {
-                *self.compiler_state_slot(compile_domain) = Some(compiler.into_completion_state());
-                return Err(WasmExactSearchError::Cancelled);
+                break Err(WasmExactSearchError::Cancelled);
             }
             work = work.saturating_add(1);
             match compiler.advance(catalog) {
                 CompileAdvance::Pending => {}
-                CompileAdvance::Complete => {
-                    let root = compiler.root_family;
-                    *self.compiler_state_slot(compile_domain) =
-                        Some(compiler.into_completion_state());
-                    return Ok((root, false));
-                }
+                CompileAdvance::Complete => break Ok((compiler.root_family, false)),
                 CompileAdvance::ResourceIncomplete => {
-                    *self.compiler_state_slot(compile_domain) =
-                        Some(compiler.into_completion_state());
-                    return Err(WasmExactSearchError::InvalidProblem(
+                    break Err(WasmExactSearchError::InvalidProblem(
                         "setup_completion_family_storage_unavailable",
                     ));
                 }
             }
-        }
+        };
+        let (state, prefixes) = compiler.into_completion_state();
+        *self.compiler_state_slot(compile_domain) = Some(state);
+        self.geometry_prefixes = prefixes;
+        result
     }
 
     fn ensure_traversal_capacity(
@@ -1383,14 +1408,17 @@ impl FamilyCompiler {
         targets: Arc<[TargetGroup]>,
         used_counts: [u8; 7],
         state: GeometryCompilerState,
+        prefixes: SetupGeometryPrefixes,
     ) -> Self {
         let target_depth = targets.first().map_or(0, |target| target.key.total_count());
         let depth = used_counts.iter().copied().sum();
         Self {
             equivalent_inventory: None,
             targets,
-            admissible_prefixes: state.geometry_prefixes,
-            next_piece_masks: Vec::new(),
+            next_piece_masks: prefixes
+                .next_piece_masks
+                .unwrap_or_else(|| compile_next_piece_masks(&prefixes.counts)),
+            admissible_prefixes: prefixes.counts,
             compile_domain: state.compile_domain,
             used_counts,
             stack: vec![CompileFrame::child(remaining, depth, NO_ROW, 0)],
@@ -1417,14 +1445,19 @@ impl FamilyCompiler {
         }
     }
 
-    fn into_completion_state(self) -> GeometryCompilerState {
-        GeometryCompilerState {
-            family: self.family,
-            residual_memo: self.residual_memo,
-            geometry_prefixes: self.admissible_prefixes,
-            projection_cache: self.projection_cache,
-            compile_domain: self.compile_domain,
-        }
+    fn into_completion_state(self) -> (GeometryCompilerState, SetupGeometryPrefixes) {
+        (
+            GeometryCompilerState {
+                family: self.family,
+                residual_memo: self.residual_memo,
+                projection_cache: self.projection_cache,
+                compile_domain: self.compile_domain,
+            },
+            SetupGeometryPrefixes {
+                counts: self.admissible_prefixes,
+                next_piece_masks: Some(self.next_piece_masks),
+            },
+        )
     }
 
     fn advance(&mut self, catalog: &GeometryCatalog) -> CompileAdvance {
@@ -2226,6 +2259,74 @@ mod precomputed_geometry_tests {
     }
 
     #[test]
+    fn setup_reuses_geometry_masks_without_widening_supply_after_a_clear() {
+        use clearra_core_domain::piece::piece_kind::PieceKind;
+
+        let problem =
+            ProblemCompiler::compile_opening_pc(&OpeningPcSearchQuery::new(PcTarget::two_lines()))
+                .unwrap();
+        let catalog = GeometryCatalog::compile(&problem).unwrap();
+        let control = ExecutionControl::default();
+        // Four Is and one O tile the rectangle. Geometry permits either
+        // piece first but the ordered supply permits only O at the root.
+        let counts = |i| [i, 1, 0, 0, 0, 0, 0];
+        let session = GeometryFamilyCompileSession::new(
+            catalog.required_cells(),
+            vec![PieceMultisetKey::from_counts(counts(4))],
+            std::iter::once(0)
+                .chain((0..=4).map(|i| pack_piece_counts(counts(i))))
+                .collect(),
+        )
+        .unwrap();
+        let mut oracle = compile_session(session, &catalog, &control).completion_oracle;
+        assert!(oracle.execution_next_piece_masks.is_none());
+        let masks = oracle.geometry_prefixes.next_piece_masks.as_ref().unwrap();
+        assert_eq!(masks[0], 0b11);
+        let original = masks.as_ptr();
+        let mut rows = Vec::new();
+        oracle
+            .collect_available_rows(
+                catalog.required_cells(),
+                0,
+                false,
+                &catalog,
+                &mut rows,
+                &control,
+            )
+            .unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|&id| catalog.skeleton(id).piece == PieceKind::O));
+        assert_eq!(oracle.execution_next_piece_masks.as_ref().unwrap()[0], 0b10);
+
+        // Query the same residual in the second memo, forcing a fresh
+        // compilation. Simulate the allocation-free supply fallback.
+        oracle.execution_next_piece_masks = Some(Vec::new());
+        let mut fallback = Vec::new();
+        oracle
+            .collect_available_rows(
+                catalog.required_cells(),
+                0,
+                true,
+                &catalog,
+                &mut fallback,
+                &control,
+            )
+            .unwrap();
+        assert_eq!(fallback, rows);
+        assert_eq!(
+            oracle
+                .geometry_prefixes
+                .next_piece_masks
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            original
+        );
+    }
+
+    #[test]
     fn sealed_candidates_seed_the_same_root_rows_as_exact_geometry() {
         let query = OpeningPcSearchQuery::new(PcTarget::two_lines())
             .with_queue(PcQueueInput::default())
@@ -2458,7 +2559,7 @@ impl CompleteCandidateFamilyCompiler {
         Ok(())
     }
 
-    fn into_completion_state(self) -> GeometryCompilerState {
+    fn into_completion_state(self) -> (GeometryCompilerState, SetupGeometryPrefixes) {
         let mut residual_memo = ResidualMemo::new(self.target_depth);
         residual_memo.insert_after_miss(
             ResidualKey {
@@ -2467,13 +2568,18 @@ impl CompleteCandidateFamilyCompiler {
             },
             self.root_family,
         );
-        GeometryCompilerState {
-            family: self.family,
-            residual_memo,
-            geometry_prefixes: self.geometry_prefixes,
-            projection_cache: ProjectionReachabilityCache::default(),
-            compile_domain: FamilyCompileDomain::PermutationClosedGeometry,
-        }
+        (
+            GeometryCompilerState {
+                family: self.family,
+                residual_memo,
+                projection_cache: ProjectionReachabilityCache::default(),
+                compile_domain: FamilyCompileDomain::PermutationClosedGeometry,
+            },
+            SetupGeometryPrefixes {
+                counts: self.geometry_prefixes,
+                next_piece_masks: None,
+            },
+        )
     }
 }
 
@@ -2481,7 +2587,7 @@ impl CompleteCandidateFamilyCompiler {
 // this mechanical lint repair does not change Setup execution authority.
 #[allow(clippy::too_many_arguments)]
 fn finish_setup_geometry_family(
-    state: GeometryCompilerState,
+    state: (GeometryCompilerState, SetupGeometryPrefixes),
     targets: Arc<[TargetGroup]>,
     execution_prefixes: Vec<u32>,
     target_depth: u8,

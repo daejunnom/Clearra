@@ -1144,15 +1144,7 @@ pub(crate) fn validate_build_solution_probability_result(
         return Err(BuildSolutionProbabilityResultError::ReportCompletenessMismatch);
     }
 
-    validate_streaming_solution_probability_reports(
-        result,
-        pattern_count,
-        coverage,
-        reports,
-        input.complete,
-    )?;
-
-    Ok(())
+    validate_streaming_solution_probability_reports(result, pattern_count, coverage, reports)
 }
 
 pub(crate) fn validate_build_solution_probability_reducer_input(
@@ -1433,41 +1425,64 @@ fn validate_streaming_solution_probability_reports(
     pattern_count: usize,
     coverage: &[clearra_core_executor::NormalizedSolutionCoverage],
     reports: &[clearra_core_executor::SolutionProbabilityReport],
-    complete: bool,
 ) -> Result<(), BuildSolutionProbabilityResultError> {
-    validate_streaming_pattern_weight_authority(result, pattern_count)?;
-    let serialized_weights = result.postprocess_pattern_weights();
+    let weights = validate_streaming_pattern_weight_authority(result, pattern_count)?;
 
     for (row, report) in coverage.iter().zip(reports) {
-        let covered_count = row.covered_patterns().count_ones() as usize;
+        // The caller already checked the row counts and completeness flags.
+        // Preserve pattern-order addition even for repeated weights.
         let expected_probability =
             covered_weight_in_pattern_order(pattern_count, row.covered_patterns(), |pattern| {
-                // The whole source was checked above, including uncovered
-                // weights. This callback only streams canonical covered values.
-                let value =
-                    parse_canonical_probability(serialized_weights.get(pattern.index())?).ok()?;
-                ProbabilityValue::new(value).ok()
+                weights.get(pattern.index())
             })
             .ok_or(BuildSolutionProbabilityResultError::ReportProbabilityInvalid)?
             .get();
-        let reported_probability = parse_canonical_probability(report.probability())
-            .map_err(|_| BuildSolutionProbabilityResultError::ReportProbabilityInvalid)?;
-        if reported_probability.to_bits() != expected_probability.to_bits()
-            || !canonical_probability_text_matches(expected_probability, report.probability())
-            || report.covered_pattern_count() != covered_count
-            || report.pattern_count() != pattern_count
-            || report.probability_complete() != complete
-        {
+        // Canonical decimal text round-trips exactly. Only a mismatch needs
+        // another parse to distinguish malformed text from a wrong result.
+        if !canonical_probability_text_matches(expected_probability, report.probability()) {
+            parse_canonical_probability(report.probability())
+                .map_err(|_| BuildSolutionProbabilityResultError::ReportProbabilityInvalid)?;
             return Err(BuildSolutionProbabilityResultError::ReportVectorMismatch);
         }
     }
     Ok(())
 }
 
+// Reuse the common serialized distribution without rebuilding a weight vector.
+// The last value is read from the source, never inferred from the denominator.
+enum ValidatedPatternWeights<'a> {
+    RepeatedPrefix {
+        weight: ProbabilityValue,
+        terminal: ProbabilityValue,
+        terminal_index: usize,
+    },
+    Explicit(&'a [String]),
+}
+
+impl ValidatedPatternWeights<'_> {
+    fn get(&self, index: usize) -> Option<ProbabilityValue> {
+        match self {
+            Self::RepeatedPrefix {
+                weight,
+                terminal,
+                terminal_index,
+            } => match index.cmp(terminal_index) {
+                core::cmp::Ordering::Less => Some(*weight),
+                core::cmp::Ordering::Equal => Some(*terminal),
+                core::cmp::Ordering::Greater => None,
+            },
+            // Every spelling, including uncovered weights, was checked once.
+            Self::Explicit(weights) => {
+                ProbabilityValue::new(weights.get(index)?.parse().ok()?).ok()
+            }
+        }
+    }
+}
+
 fn validate_streaming_pattern_weight_authority(
     result: &CoreExecutionResult,
     pattern_count: usize,
-) -> Result<f64, BuildSolutionProbabilityResultError> {
+) -> Result<ValidatedPatternWeights<'_>, BuildSolutionProbabilityResultError> {
     let serialized_weights = result.postprocess_pattern_weights();
     if serialized_weights.len() != pattern_count {
         return Err(
@@ -1476,9 +1491,23 @@ fn validate_streaming_pattern_weight_authority(
             ),
         );
     }
-    let mut total = 0.0_f64;
-    for serialized_weight in serialized_weights {
-        total += parse_canonical_probability(serialized_weight).map_err(canonical_weight_error)?;
+    let Some((first, rest)) = serialized_weights.split_first() else {
+        return Ok(ValidatedPatternWeights::Explicit(serialized_weights));
+    };
+    let weight = parse_canonical_probability(first).map_err(canonical_weight_error)?;
+    let mut total = weight.get();
+    let mut repeated_prefix = true;
+    let mut terminal = weight;
+    for (index, text) in rest.iter().enumerate() {
+        terminal = if text == first {
+            weight
+        } else {
+            if index + 1 != rest.len() {
+                repeated_prefix = false;
+            }
+            parse_canonical_probability(text).map_err(canonical_weight_error)?
+        };
+        total += terminal.get();
     }
     let summation_tolerance = f64::EPSILON * pattern_count.max(1) as f64 * 2.0;
     if total > 1.0 + summation_tolerance {
@@ -1488,7 +1517,15 @@ fn validate_streaming_pattern_weight_authority(
             ),
         );
     }
-    Ok(total)
+    if repeated_prefix {
+        Ok(ValidatedPatternWeights::RepeatedPrefix {
+            weight,
+            terminal,
+            terminal_index: rest.len(),
+        })
+    } else {
+        Ok(ValidatedPatternWeights::Explicit(serialized_weights))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1497,7 +1534,9 @@ enum CanonicalProbabilityParseError {
     NotCanonical,
 }
 
-fn parse_canonical_probability(serialized: &str) -> Result<f64, CanonicalProbabilityParseError> {
+fn parse_canonical_probability(
+    serialized: &str,
+) -> Result<ProbabilityValue, CanonicalProbabilityParseError> {
     let parsed = serialized
         .parse::<f64>()
         .ok()
@@ -1506,7 +1545,7 @@ fn parse_canonical_probability(serialized: &str) -> Result<f64, CanonicalProbabi
     if !canonical_probability_text_matches(parsed.get(), serialized) {
         return Err(CanonicalProbabilityParseError::NotCanonical);
     }
-    Ok(parsed.get())
+    Ok(parsed)
 }
 
 fn canonical_weight_error(
@@ -2510,6 +2549,55 @@ mod tests {
             ),
             Err(BuildSolutionProbabilityResultError::PatternWeightAuthorityInvalid(_))
         ));
+    }
+
+    #[test]
+    fn streaming_weight_reuse_preserves_order_and_the_actual_terminal_weight() {
+        for (weights, repeated) in [
+            (["0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.1"], true),
+            (["0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.2"], true),
+            (["0.1", "0.1", "0.2", "0.1", "0.1", "0.1", "0.1"], false),
+        ] {
+            // Six additions of 0.1 differ from 6 * 0.1 by one ULP. The
+            // terminal weight may be omitted or selected independently.
+            for mask in [0b011_1111, 0b100_0000, 0b101_0101, 0b111_1111] {
+                let result = weighted_included_result(&weights, vec![mask]);
+                assert_eq!(
+                    matches!(
+                        super::validate_streaming_pattern_weight_authority(&result, weights.len()),
+                        Ok(super::ValidatedPatternWeights::RepeatedPrefix { .. })
+                    ),
+                    repeated
+                );
+                assert_eq!(
+                    validate_build_solution_probability_result(
+                        BuildSolutionProbabilityPolicy::Include,
+                        &result,
+                    ),
+                    Ok(())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_weight_reuse_still_rejects_noncanonical_uncovered_weights() {
+        for invalid_index in [1, 3] {
+            let mut weights = ["0.25"; 4];
+            weights[invalid_index] = "0.250";
+            let result = weighted_included_result(&weights, vec![0b0101]);
+            assert_eq!(
+                validate_build_solution_probability_result(
+                    BuildSolutionProbabilityPolicy::Include,
+                    &result,
+                ),
+                Err(
+                    BuildSolutionProbabilityResultError::PatternWeightAuthorityInvalid(
+                        "solution_probability_pattern_weight_not_canonical",
+                    )
+                )
+            );
+        }
     }
 
     #[test]

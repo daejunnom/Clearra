@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind};
 
 use crate::{
-    order_coverage::{SpinStructureCoverageAnalysis, SpinStructureCoverageRow},
+    order_coverage::{
+        append_covered_indices, CoverPrefix, SpinStructureCoverageAnalysis,
+        SpinStructureCoverageRow, ORDER_TILE as TILE,
+    },
     structural_verify::{StructuralBuildVerifier, VerificationCursor},
     InventoryOrderSource, PieceInventory, SpinStructureOrderCoverageError, SpinStructureOutcome,
     SpinStructureQuery, SpinStructureReport, StructureOperation,
 };
-
-const TILE: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpinStructureParallelMode {
@@ -80,8 +81,9 @@ pub(crate) struct OrderWorker {
     query: SpinStructureQuery,
     task: OrderTask,
     source: InventoryOrderSource,
+    prefix: Option<CoverPrefix>,
     verifier: StructuralBuildVerifier,
-    verification: Option<VerificationCursor>,
+    verification: Option<(VerificationCursor, u64)>,
     next: usize,
     covered: u64,
     done: bool,
@@ -118,11 +120,15 @@ impl OrderWorker {
             ));
         }
         let next = task.first;
+        let prefix = matches!(task.mode, SpinStructureParallelMode::Cover { .. })
+            .then(|| CoverPrefix::new(&task.operations, task.target))
+            .transpose()?;
         let verifier = StructuralBuildVerifier::new_with_control(&query, control);
         Ok(Self {
             query,
             task,
             source,
+            prefix,
             verifier,
             verification: None,
             next,
@@ -143,42 +149,40 @@ impl OrderWorker {
             if self.done {
                 return Ok(true);
             }
-            if let Some(verification) = self.verification.as_mut() {
+            if let Some((verification, _)) = self.verification.as_mut() {
                 if verification.step(&self.query, &mut self.verifier) {
-                    if self
-                        .verification
-                        .take()
-                        .unwrap()
-                        .finish()
-                        .unwrap()
-                        .is_some()
-                    {
-                        self.covered |= 1 << (self.next - self.task.first);
+                    let (verification, mask) = self.verification.take().unwrap();
+                    if verification.finish().unwrap().is_some() {
+                        self.covered |= mask;
                     }
-                    self.next += 1;
                 }
             } else if self.next == self.task.first + self.task.count {
                 self.done = true;
             } else {
                 let mut order = Vec::new();
-                self.source.decode(self.next, &mut order);
-                match self.task.mode {
-                    SpinStructureParallelMode::Cover { .. } => {
-                        order.truncate(self.task.operations.len())
-                    }
-                    SpinStructureParallelMode::Guaranteed { final_piece, .. } => {
-                        order.push(final_piece)
-                    }
-                    SpinStructureParallelMode::Search => {
-                        unreachable!("orders require an analysis mode")
-                    }
+                let (next, mask) = if let Some(prefix) = self.prefix {
+                    self.source
+                        .cover_run(self.next, self.task.first, prefix, &mut order)
+                } else if let SpinStructureParallelMode::Guaranteed { final_piece, .. } =
+                    self.task.mode
+                {
+                    self.source.decode(self.next, &mut order);
+                    order.push(final_piece);
+                    (self.next + 1, 1_u64 << (self.next - self.task.first))
+                } else {
+                    unreachable!("orders require an analysis mode")
+                };
+                self.next = next;
+                if mask == 0 {
+                    continue;
                 }
-                self.verification = Some(VerificationCursor::new(
+                let verification = VerificationCursor::new(
                     &self.query,
                     &self.task.operations,
                     self.task.target,
                     Some(order),
-                ));
+                );
+                self.verification = Some((verification, mask));
             }
         }
         Ok(self.done)
@@ -448,12 +452,8 @@ impl OrderCoordinator {
                             rows: std::mem::take(&mut self.coverage_rows),
                         }),
                     ));
-                } else if let Some((first, mut bits)) = self.rows[self.publish_row].pop_first() {
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros();
-                        self.publish_indices.push((first + bit as usize) as u32);
-                        bits &= bits - 1;
-                    }
+                } else if let Some((first, bits)) = self.rows[self.publish_row].pop_first() {
+                    append_covered_indices(&mut self.publish_indices, first, bits);
                 } else {
                     self.coverage_rows.push(SpinStructureCoverageRow {
                         covered_pattern_indices: std::mem::take(&mut self.publish_indices),
@@ -570,6 +570,38 @@ mod tests {
             );
             assert_eq!(actual_report, report);
             assert_eq!(actual.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn cover_worker_yields_and_cancels_before_publishing_a_shared_prefix() {
+        let mut query = query();
+        query.inventory = PieceInventory::parse("IOTTSZ").unwrap();
+        let report = SpinStructureSearcher::run(query.clone()).unwrap();
+        let outcome = report.outcomes().next().unwrap();
+        let control = ExecutionControl::default();
+        let cancelled = ExecutionControl::default();
+        cancelled.cancellation.handle().cancel();
+        for (first, next, mask) in [(0, 60, 0), (128, 192, u64::MAX)] {
+            let task = OrderTask {
+                mode: SpinStructureParallelMode::Cover { max_patterns: 360 },
+                candidate: 0,
+                first,
+                count: TILE,
+                target: outcome.logical_spin(),
+                operations: outcome.logical_operations().to_vec(),
+            };
+            let mut worker = OrderWorker::new(query.clone(), task, &control).unwrap();
+            assert!(!worker.advance(1, &control).unwrap());
+            assert_eq!(worker.next, next);
+            assert_eq!(worker.covered, 0);
+            assert_eq!(worker.verification.is_some(), mask != 0);
+            assert_eq!(
+                worker.advance(1, &cancelled),
+                Err(SpinStructureOrderCoverageError::Cancelled)
+            );
+            while !worker.advance(1, &control).unwrap() {}
+            assert_eq!(worker.finish().unwrap().covered, mask);
         }
     }
 

@@ -180,6 +180,28 @@ impl Iterator for CoveredPatternIter<'_> {
     }
 }
 
+/// Iterates zero bits in ascending pattern order. Reads only the words needed
+/// by the caller and excludes padding in the final word.
+pub fn uncovered_pattern_indices(
+    pattern_count: usize,
+    mut word_at: impl FnMut(usize) -> u64,
+) -> impl Iterator<Item = usize> {
+    const BITS: usize = u64::BITS as usize;
+    (0..pattern_count.div_ceil(BITS)).flat_map(move |word_index| {
+        let base = word_index * BITS;
+        let valid = (pattern_count - base).min(BITS);
+        let mut remaining = !word_at(word_index) & (u64::MAX >> (BITS - valid));
+        core::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let bit = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            Some(base + bit)
+        })
+    })
+}
+
 impl PartialEq for PatternBitSet {
     fn eq(&self, other: &Self) -> bool {
         if self.pattern_count != other.pattern_count {
@@ -885,6 +907,11 @@ impl PatternBitSet {
         }
     }
 
+    /// Visits the complement without populating compact storage's dense cache.
+    pub fn uncovered_pattern_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        uncovered_pattern_indices(self.pattern_count, move |index| self.word_at(index))
+    }
+
     pub fn covered_patterns(&self) -> Vec<PatternId> {
         self.covered_patterns_before(self.pattern_count).collect()
     }
@@ -1085,6 +1112,45 @@ pub enum PatternBitSetError {
 #[cfg(test)]
 #[path = "pattern_bitset_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod uncovered_tests {
+    use super::*;
+
+    #[test]
+    fn uncovered_indices_match_scalar_membership_without_promoting_storage() {
+        for n in [0_usize, 1, 63, 64, 65, 127, 128, 129, 4099] {
+            for coverage in [
+                PatternBitSet::new(n),
+                PatternBitSet::all(n),
+                PatternBitSet::from_contiguous_range(n, n / 3..n).unwrap(),
+                PatternBitSet::from_patterns(n, (0..n).step_by(97).map(PatternId::new)).unwrap(),
+                PatternBitSet::from_patterns(n, (0..n).step_by(3).map(PatternId::new)).unwrap(),
+            ] {
+                let before = coverage.storage_component_count();
+                let expected = (0..n).filter(|&i| !coverage.contains(PatternId::new(i)));
+                assert!(coverage.uncovered_pattern_indices().eq(expected));
+                assert_eq!(coverage.storage_component_count(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn uncovered_limit_reads_only_the_required_words() {
+        for (limit, reads) in [(0, 0), (1, 2), (2, 2), (3, 3)] {
+            let words = [u64::MAX, !(1 | (1_u64 << 63)), 0];
+            let mut visited = 0;
+            let uncovered = uncovered_pattern_indices(129, |i| {
+                visited += 1;
+                words[i]
+            });
+            assert!(uncovered
+                .take(limit)
+                .eq([64, 127, 128].into_iter().take(limit)));
+            assert_eq!(visited, reads);
+        }
+    }
+}
 
 #[cfg(test)]
 mod allocation_projection_tests {

@@ -303,6 +303,12 @@ impl ReachabilityWorkspace {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SkyCut {
+    queued: usize,
+    processed: usize,
+}
+
 struct ReachabilityTemplate {
     ceiling: i8,
     allow_180: bool,
@@ -311,6 +317,8 @@ struct ReachabilityTemplate {
     translations: Vec<[u16; 3]>,
     upward_translations: Vec<u16>,
     sky_seeds: Vec<u16>,
+    sky_order: Vec<u16>,
+    sky_cuts: Vec<SkyCut>,
     rotations: RotationTargets,
 }
 
@@ -373,7 +381,7 @@ impl ReachabilityTemplate {
             .collect();
         let rotations =
             RotationTargets::compile(width, ceiling, piece, allow_180, &profile, &valid_states);
-        Ok(Self {
+        let mut template = Self {
             ceiling,
             allow_180,
             state_masks,
@@ -381,8 +389,60 @@ impl ReachabilityTemplate {
             translations,
             upward_translations,
             sky_seeds,
+            sky_order: Vec::new(),
+            sky_cuts: vec![SkyCut::default(); usize::from(height) + 1],
             rotations,
-        })
+        };
+        template.compile_sky_order(height);
+        Ok(template)
+    }
+
+    // Replay the empty-board BFS once. A prefix is reusable only while
+    // every enqueued pose lies strictly above the occupied height. Even
+    // its downward neighbor is then collision-free, so none can lock.
+    // Stop BEFORE the first source whose translation or first legal kick
+    // could enter the contact region. This preserves queue order as well
+    // as the first witness of each rotation class.
+    fn compile_sky_order(&mut self, height: u8) {
+        let mut visited = vec![false; self.state_masks.len()];
+        let mut limit = height;
+        for &seed in &self.sky_seeds {
+            if !self.state_masks[usize::from(seed)].is_empty() {
+                return;
+            }
+            visited[usize::from(seed)] = true;
+            self.sky_order.push(seed);
+        }
+        let mut cursor = 0;
+        while cursor < self.sky_order.len() && limit != 0 {
+            let source = usize::from(self.sky_order[cursor]);
+            let before = SkyCut {
+                queued: self.sky_order.len(),
+                processed: cursor,
+            };
+            let slots = if self.allow_180 { 3 } else { 2 };
+            let rotations = (0..slots).filter_map(|slot| {
+                self.rotations
+                    .candidates(source, slot)
+                    .first()
+                    .map(|kick| kick.state)
+            });
+            for target in self.translations[source].into_iter().chain(rotations) {
+                if target == INVALID_STATE || visited[usize::from(target)] {
+                    continue;
+                }
+                let index = usize::from(target);
+                let y = state_from_index(10, self.ceiling, index).y as u8;
+                if y < limit {
+                    self.sky_cuts[usize::from(y)..usize::from(limit)].fill(before);
+                    limit = y;
+                }
+                visited[index] = true;
+                self.sky_order.push(target);
+            }
+            cursor += 1;
+        }
+        self.sky_order.truncate(self.sky_cuts[0].queued);
     }
 }
 
@@ -396,10 +456,27 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
     measure_immobility: bool,
 ) {
     let generation = scratch.begin(template.state_masks.len());
-    for &seed in &template.sky_seeds {
-        push_translation_or_seed::<ACTIVE_WORDS>(template, board, seed, scratch, generation);
+    let cut = template
+        .sky_cuts
+        .get(usize::from(board.occupied_height_10()))
+        .copied()
+        .unwrap_or_default();
+    if cut.queued == 0 {
+        for &seed in &template.sky_seeds {
+            push_translation_or_seed::<ACTIVE_WORDS>(template, board, seed, scratch, generation);
+        }
+    } else {
+        scratch
+            .queue
+            .extend_from_slice(&template.sky_order[..cut.queued]);
+        for &state in &scratch.queue {
+            let index = usize::from(state);
+            scratch.visited[index] = generation;
+            // Later rotations may point back to the prefilled sky.
+            scratch.lock_immobility[index] = None;
+        }
     }
-    let mut cursor = 0_usize;
+    let mut cursor = cut.processed;
     while cursor < scratch.queue.len() {
         let source = scratch.queue[cursor];
         cursor += 1;
@@ -440,7 +517,7 @@ fn search_reachable_locks<const ACTIVE_WORDS: usize>(
     }
 
     locks.begin(template.state_masks.len());
-    for &state_id in &scratch.queue {
+    for &state_id in &scratch.queue[cut.queued..] {
         let index = usize::from(state_id);
         if !template.lock_inside_field[index] || !grounded::<ACTIVE_WORDS>(template, board, index) {
             scratch.lock_immobility[index] = None;
@@ -535,7 +612,9 @@ fn push_translation_or_seed<const ACTIVE_WORDS: usize>(
     generation: u16,
 ) {
     let index = usize::from(state);
-    if board.intersects_words::<ACTIVE_WORDS>(template.state_masks[index]) {
+    if scratch.non_rotation_arrival[index] == generation
+        || board.intersects_words::<ACTIVE_WORDS>(template.state_masks[index])
+    {
         return;
     }
     scratch.non_rotation_arrival[index] = generation;
@@ -550,10 +629,6 @@ fn grounded<const ACTIVE_WORDS: usize>(
     board: ForwardBoard,
     source: usize,
 ) -> bool {
-    let state = state_from_index(10, template.ceiling, source);
-    if state.y == 0 {
-        return true;
-    }
     let down = template.translations[source][0];
     down == INVALID_STATE
         || board.intersects_words::<ACTIVE_WORDS>(template.state_masks[usize::from(down)])
@@ -661,6 +736,47 @@ const fn piece_index(piece: PieceKind) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_prefix_preserves_every_lock_and_kick_in_bfs_order() {
+        let mut seed = 713_u64;
+        for rule in [
+            RuleProfileId::Srs,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::SrsX,
+            RuleProfileId::NoKick,
+            RuleProfileId::Jstris180,
+        ] {
+            for height in [4_u8, 8, 13, 24, 25] {
+                let mut fast = ReachabilityWorkspace::new(height, rule).unwrap();
+                let mut reference = ReachabilityWorkspace::new(height, rule).unwrap();
+                for piece in PieceKind::STANDARD_TETROMINOES {
+                    let mut raw = ReachabilityTemplate::compile(height, piece, rule).unwrap();
+                    if height >= 8 {
+                        assert!(raw.sky_cuts[0].processed > 0);
+                    }
+                    raw.sky_cuts.fill(SkyCut::default());
+                    reference.templates[piece_index(piece)] = Some(raw);
+                    for top in (0..=height).rev() {
+                        let mut board = ForwardBoard::EMPTY;
+                        for i in 0..u16::from(top) * 10 {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            if seed >> 62 == 0 || i + 1 == u16::from(top) * 10 {
+                                board.insert(i);
+                            }
+                        }
+                        for (retain, immobile) in [(false, false), (true, true)] {
+                            assert_eq!(
+                                fast.reachable_locks(board, piece, retain, immobile),
+                                reference.reachable_locks(board, piece, retain, immobile),
+                                "{rule:?} {height} {piece:?} {top} {retain}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn shared_rotation_ranges_preserve_order_and_original_kick_evidence() {

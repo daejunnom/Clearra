@@ -5,8 +5,10 @@ use clearra_core_domain::{
     piece::piece_kind::PieceKind, probability::probability_value::ProbabilityValue,
     resource::ResourceReport,
 };
+#[cfg(test)]
+use clearra_coverage::pattern::pattern_id::PatternId;
 use clearra_coverage::{
-    pattern::{pattern_bitset::PatternBitSet, pattern_id::PatternId},
+    pattern::pattern_bitset::PatternBitSet,
     reducer::pattern_coverage_aggregation::{
         PatternCoverageAggregation, PatternCoverageCompleteness,
     },
@@ -480,13 +482,10 @@ fn produce_from_raw_rows<R: RawFailedQueueCoverageRow>(
     let example_count = example_limit.min(failed_pattern_count);
     let mut example_piece_count = 0_usize;
     let mut remaining_examples = example_count;
-    for pattern_index in 0..pattern_count {
-        if remaining_examples == 0 {
-            break;
-        }
-        if success_coverage.contains(PatternId::new(pattern_index)) {
-            continue;
-        }
+    for pattern_index in success_coverage
+        .uncovered_pattern_indices()
+        .take(example_count)
+    {
         example_piece_count = example_piece_count
             .checked_add(universe.sequence_len_at(pattern_index))
             .ok_or(PcFailedQueueEvidenceError::MemoryProjectionOverflow)?;
@@ -513,7 +512,7 @@ fn produce_from_raw_rows<R: RawFailedQueueCoverageRow>(
         .ok_or(PcFailedQueueEvidenceError::MemoryProjectionOverflow)?;
     let examples = materialize_examples(
         universe,
-        success_coverage.words(),
+        &success_coverage,
         example_count,
         admission,
         producer_base_peak_bytes,
@@ -818,7 +817,7 @@ fn summation_tolerance(term_count: usize) -> f64 {
 
 fn materialize_examples(
     universe: &clearra_supply::MaterializedPatternUniverse,
-    success_words: &[u64],
+    success_coverage: &PatternBitSet,
     example_count: usize,
     admission: PcFailedQueueProducerAdmission,
     producer_base_peak_bytes: u128,
@@ -835,13 +834,10 @@ fn materialize_examples(
             .checked_add(actual_example_bytes)
             .ok_or(PcFailedQueueEvidenceError::MemoryProjectionOverflow)?,
     )?;
-    for pattern_index in 0..universe.pattern_count() {
-        if examples.len() == example_count {
-            break;
-        }
-        if word_contains(success_words, pattern_index) {
-            continue;
-        }
+    for pattern_index in success_coverage
+        .uncovered_pattern_indices()
+        .take(example_count)
+    {
         let expected_piece_count = universe.sequence_len_at(pattern_index);
         let mut pieces = Vec::new();
         pieces
@@ -891,6 +887,7 @@ fn materialize_examples(
     Ok(examples)
 }
 
+#[cfg(test)]
 fn word_contains(words: &[u64], pattern_index: usize) -> bool {
     words
         .get(pattern_index / u64::BITS as usize)

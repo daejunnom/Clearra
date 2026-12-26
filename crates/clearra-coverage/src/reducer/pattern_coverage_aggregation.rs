@@ -161,14 +161,25 @@ impl PatternCoverageAggregation {
             .pattern_count()
             .checked_sub(success_pattern_count)
             .ok_or(PatternCoverageAggregationError::CountOverflow)?;
-        let success_probability = weights.covered_weight(success_coverage).ok_or(
-            PatternCoverageAggregationError::PatternWeightCountMismatch {
-                expected: authority.pattern_count(),
-                actual: weights.len(),
-            },
-        )?;
-        let failed_probability = uncovered_probability(success_coverage, weights)?;
         let materialized_probability_mass = weights.total_weight();
+        // A full partition has the exact mass of the validated universe. For
+        // example, adding 1/42 repeatedly can round above the uniform total.
+        let (success_probability, failed_probability) = if failed_pattern_count == 0 {
+            (materialized_probability_mass, ProbabilityValue::ZERO)
+        } else if success_pattern_count == 0 {
+            (ProbabilityValue::ZERO, materialized_probability_mass)
+        } else {
+            let success_probability = weights.covered_weight(success_coverage).ok_or(
+                PatternCoverageAggregationError::PatternWeightCountMismatch {
+                    expected: authority.pattern_count(),
+                    actual: weights.len(),
+                },
+            )?;
+            (
+                success_probability,
+                uncovered_probability(success_coverage, weights)?,
+            )
+        };
         let partitioned = success_probability.get() + failed_probability.get();
         if !partitioned.is_finite()
             || (partitioned - materialized_probability_mass.get()).abs()
@@ -326,17 +337,9 @@ fn uncovered_probability(
     success_coverage: &PatternBitSet,
     weights: &WeightedPatternSet,
 ) -> Result<ProbabilityValue, PatternCoverageAggregationError> {
-    // An empty success set has the exact same mass as the validated universe.
-    // In particular, 42 repeated additions of 1/42 can round above one even
-    // though the compact uniform weight authority has total mass exactly one.
-    if success_coverage.count_ones() == 0 {
-        return Ok(weights.total_weight());
-    }
+    // Keep the exact order of additions, including any terminal remainder.
     let mut failed = 0.0_f64;
-    for pattern_index in 0..weights.len() {
-        if success_coverage.contains(PatternId::new(pattern_index)) {
-            continue;
-        }
+    for pattern_index in success_coverage.uncovered_pattern_indices() {
         failed += weights
             .weight(PatternId::new(pattern_index))
             .ok_or(PatternCoverageAggregationError::MissingPatternWeight { pattern_index })?
@@ -423,6 +426,46 @@ mod tests {
                 assert_eq!(
                     summary.failed_probability().get(),
                     if covered { 0.0 } else { 1.0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncovered_probability_matches_ordered_scalar_sum_across_word_boundaries() {
+        let n = 131;
+        let explicit = (0..n)
+            .map(|i| ProbabilityValue::new((i % 9) as f64 / 1000.0).unwrap())
+            .collect();
+        for weights in [
+            WeightedPatternSet::new(explicit).unwrap(),
+            WeightedPatternSet::uniform(n).unwrap(),
+            WeightedPatternSet::uniform_with_terminal_remainder(
+                n,
+                ProbabilityValue::new(1.0 / n as f64).unwrap(),
+            )
+            .unwrap(),
+        ] {
+            for coverage in [
+                PatternBitSet::from_pattern_indices(n, vec![0, 63, 64, 130]).unwrap(),
+                PatternBitSet::from_contiguous_range(n, 1..129).unwrap(),
+                PatternBitSet::from_patterns(n, (0..n).step_by(3).map(PatternId::new)).unwrap(),
+            ] {
+                let expected = (0..n)
+                    .map(PatternId::new)
+                    .filter(|&id| !coverage.contains(id))
+                    .fold(0.0_f64, |sum, id| sum + weights.weight(id).unwrap().get());
+                let summary = PatternCoverageAggregation::from_success_coverage(
+                    authority(n),
+                    1,
+                    &coverage,
+                    &weights,
+                    PatternCoverageCompleteness::complete(),
+                )
+                .unwrap();
+                assert_eq!(
+                    summary.failed_probability().get().to_bits(),
+                    expected.to_bits()
                 );
             }
         }

@@ -21,6 +21,11 @@ struct LanguageLease<'a> {
 
 impl LanguageLease<'_> {
     fn admit(&mut self, bytes: u128) -> Result<(), ExactReplayMaterializationError> {
+        // Replay checks the workspace after each step. Only this lease can
+        // change its share of the ledger, and the wave's limit is fixed.
+        if bytes == self.bytes && !self.owner.is_poisoned() {
+            return Ok(());
+        }
         let mut owner = self
             .owner
             .lock()
@@ -424,3 +429,70 @@ impl PcReplaySourceBuildSession {
 #[cfg(test)]
 #[path = "pc_replay_parallel_manifest_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod language_lease_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_admissions_preserve_shared_limit_and_release() {
+        let owner = Mutex::new(LiveMemory {
+            bytes: 24,
+            maximum: 64,
+        });
+        let lease = || LanguageLease {
+            owner: &owner,
+            bytes: 0,
+            failure: None,
+        };
+        let mut first = lease();
+        let mut second = lease();
+        first.admit(16).unwrap();
+        second.admit(24).unwrap();
+        first.admit(16).unwrap();
+        let over_limit = first.admit(17);
+        assert_eq!(
+            first.map(over_limit),
+            Err(PcReplayPageError::MemoryLimit {
+                required: 65,
+                maximum: 64,
+            })
+        );
+        assert_eq!(first.bytes, 16);
+        assert_eq!(owner.lock().unwrap().bytes, 64);
+        second.admit(8).unwrap();
+        first.admit(32).unwrap();
+        drop(second);
+        assert_eq!(owner.lock().unwrap().bytes, 56);
+        first.admit(0).unwrap();
+        first.admit(0).unwrap();
+        drop(first);
+        assert_eq!(owner.lock().unwrap().bytes, 24);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unchanged_admissions_still_reject_a_poisoned_ledger() {
+        let owner = Mutex::new(LiveMemory {
+            bytes: 0,
+            maximum: 64,
+        });
+        let mut lease = LanguageLease {
+            owner: &owner,
+            bytes: 0,
+            failure: None,
+        };
+        lease.admit(16).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = owner.lock().unwrap();
+            panic!("simulate a failed replay worker");
+        });
+        assert!(owner.is_poisoned());
+        for bytes in [16, 17] {
+            assert!(matches!(
+                lease.admit(bytes),
+                Err(ExactReplayMaterializationError::InvalidEvidence)
+            ));
+        }
+    }
+}
