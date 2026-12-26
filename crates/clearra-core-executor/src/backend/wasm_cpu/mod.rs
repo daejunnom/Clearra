@@ -86,6 +86,8 @@ mod queue_observation_policy;
 mod reachability;
 mod realization_feasibility;
 mod result;
+#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+mod score_tiles;
 mod setup_all_paths;
 mod setup_coverage_graph;
 mod setup_finder;

@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+mod tiles;
+
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
     solution::normalized_tiling_solution::StandardBoard64TilingIdentity,
@@ -146,6 +148,7 @@ impl PcScoreDerivation {
 enum ScoreCellMaterialization {
     Compact(clearra_postprocess::ExactScoreCellMaterialization),
     FullHeight(FullHeightScoreCellMaterialization),
+    Tiled(tiles::Reduction),
 }
 
 impl ScoreCellMaterialization {
@@ -153,6 +156,7 @@ impl ScoreCellMaterialization {
         match self {
             Self::Compact(value) => value.scored_executions().len(),
             Self::FullHeight(value) => value.cells().len(),
+            Self::Tiled(value) => value.winners.len(),
         }
     }
 }
@@ -176,6 +180,15 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
     result: CoreExecutionResult,
     control: &ExecutionControl,
     memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+) -> Result<PcScorePostprocessOutput, CoreExecutionError> {
+    apply_with_tile_size(result, control, memory_guard, tiles::TILE_CELLS)
+}
+
+fn apply_with_tile_size(
+    result: CoreExecutionResult,
+    control: &ExecutionControl,
+    memory_guard: &mut impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
+    tile_cells: usize,
 ) -> Result<PcScorePostprocessOutput, CoreExecutionError> {
     if control.is_cancelled() {
         return Err(CoreExecutionError::Cancelled);
@@ -366,6 +379,36 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
                 retained,
                 complete,
             )
+        } else if let Some(batch) = compact_batch.filter(|batch| {
+            score_policy.mode() == ScoreObjectiveMode::Summary
+                && search_objective_complete
+                && tiles::eligible(batch, &result, pattern_count, tile_cells)
+        }) {
+            let reduced = tiles::reduce(
+                batch,
+                &pattern_weights,
+                score_policy,
+                &profile,
+                profile_retained_bytes,
+                control,
+                tile_cells,
+                |bytes| {
+                    memory_guard(
+                        &result,
+                        checked_score_add(
+                            bytes,
+                            pattern_weight_bytes,
+                            "pc_score_cell_memory_projection_overflow",
+                        )?,
+                    )
+                },
+            )?;
+            let retained = reduced.retained_bytes()?;
+            (
+                Some(ScoreCellMaterialization::Tiled(reduced)),
+                retained,
+                true,
+            )
         } else {
             let batch = compact_batch.ok_or(CoreExecutionError::RuntimeUnavailable {
                 component: "pc_score_exact_batch_missing",
@@ -447,18 +490,20 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         || result.postprocess_score_cells().len(),
         ScoreCellMaterialization::len,
     );
-    let projected_cell_outer_bytes =
-        if matches!(materialized, Some(ScoreCellMaterialization::FullHeight(_))) {
-            // Full-height materialization moves the existing cells into the common
-            // matrix; no second output Vec is allocated.
-            0
-        } else {
-            checked_score_product(
-                scored_execution_count,
-                core::mem::size_of::<ScoreCell>(),
-                "pc_score_matrix_memory_projection_overflow",
-            )?
-        };
+    let moves_cells = matches!(
+        materialized,
+        Some(ScoreCellMaterialization::FullHeight(_) | ScoreCellMaterialization::Tiled(_))
+    );
+    let projected_cell_outer_bytes = if moves_cells {
+        // The existing cells move into the common matrix.
+        0
+    } else {
+        checked_score_product(
+            scored_execution_count,
+            core::mem::size_of::<ScoreCell>(),
+            "pc_score_matrix_memory_projection_overflow",
+        )?
+    };
     let projected_trace_identity_bytes = if distributed_score_available {
         result
             .postprocess_score_cells()
@@ -491,7 +536,7 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         )?,
     )?;
     let mut cells = Vec::new();
-    if !matches!(materialized, Some(ScoreCellMaterialization::FullHeight(_))) {
+    if !moves_cells {
         cells
             .try_reserve_exact(scored_execution_count)
             .map_err(|_| CoreExecutionError::RuntimeUnavailable {
@@ -499,8 +544,19 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
             })?;
     }
     let mut trace_identity_bytes = 0_u128;
+    let mut tile_averages = None;
+    let mut tile_field_bytes = 0_u128;
+    let mut tiled_cell_count = None;
     if let Some(materialized) = materialized {
         match materialized {
+            ScoreCellMaterialization::Tiled(reduced) => {
+                tile_field_bytes =
+                    checked_solution_field_average_retained_bytes(reduced.averages.capacity())?;
+                tiled_cell_count = Some(reduced.successful_cells);
+                trace_identity_bytes = reduced.trace_bytes;
+                tile_averages = Some(reduced.averages);
+                cells = reduced.winners;
+            }
             ScoreCellMaterialization::FullHeight(materialized) => {
                 let retained = materialized.checked_retained_bytes().ok_or(
                     CoreExecutionError::RuntimeUnavailable {
@@ -620,7 +676,12 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         cell_retained_bytes
     );
     let matrix_external_retained_bytes = checked_score_sum(
-        &[profile_retained_bytes, pattern_weight_bytes, identity_bytes],
+        &[
+            profile_retained_bytes,
+            pattern_weight_bytes,
+            identity_bytes,
+            tile_field_bytes,
+        ],
         "pc_score_matrix_memory_projection_overflow",
     )?;
     memory_guard(
@@ -649,6 +710,7 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
                 pattern_weight_bytes,
                 identity_bytes,
                 matrix_retained_bytes,
+                tile_field_bytes,
             ],
             "pc_score_matrix_memory_projection_overflow",
         )?,
@@ -658,7 +720,7 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
     let projected_pattern_winner_retained_bytes =
         checked_pattern_winner_retained_bytes(projected_pattern_winner_count)?;
     let projected_solution_field_average_retained_bytes =
-        checked_solution_field_average_retained_bytes(identities.len())?;
+        checked_solution_field_average_retained_bytes(identities.len())?.max(tile_field_bytes);
     memory_guard(
         &result,
         checked_score_sum(
@@ -703,29 +765,33 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
             component: "pc_score_pattern_winner_count_mismatch",
         });
     }
-    let solution_field_averages = Arc::new(try_materialize_solution_field_averages(
-        &matrix,
-        &identities,
-        &pattern_weights,
-        |reserved_capacity| {
-            let actual_solution_field_average_retained_bytes =
-                checked_solution_field_average_retained_bytes(reserved_capacity)?;
-            memory_guard(
-                &result,
-                checked_score_sum(
-                    &[
-                        profile_retained_bytes,
-                        pattern_weight_bytes,
-                        identity_bytes,
-                        matrix_retained_bytes,
-                        pattern_winner_retained_bytes,
-                        actual_solution_field_average_retained_bytes,
-                    ],
-                    "pc_score_solution_field_average_memory_projection_overflow",
-                )?,
-            )
-        },
-    )?);
+    let solution_field_averages = Arc::new(if let Some(averages) = tile_averages {
+        averages
+    } else {
+        try_materialize_solution_field_averages(
+            &matrix,
+            &identities,
+            &pattern_weights,
+            |reserved_capacity| {
+                let actual_solution_field_average_retained_bytes =
+                    checked_solution_field_average_retained_bytes(reserved_capacity)?;
+                memory_guard(
+                    &result,
+                    checked_score_sum(
+                        &[
+                            profile_retained_bytes,
+                            pattern_weight_bytes,
+                            identity_bytes,
+                            matrix_retained_bytes,
+                            pattern_winner_retained_bytes,
+                            actual_solution_field_average_retained_bytes,
+                        ],
+                        "pc_score_solution_field_average_memory_projection_overflow",
+                    )?,
+                )
+            },
+        )?
+    });
     let solution_field_average_retained_bytes =
         checked_solution_field_average_retained_bytes(solution_field_averages.capacity())?;
     if solution_field_averages.len() != identities.len() {
@@ -817,6 +883,13 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
     let appended_field_projection = checked_score_sum(
         &[
             postprocess_report.result_retained_bytes,
+            // At most two replacement decimal strings for the logical
+            // cell count. The original strings are still live here.
+            if tiled_cell_count.is_some() {
+                2 * 20
+            } else {
+                0
+            },
             checked_score_product(
                 fields
                     .len()
@@ -854,6 +927,18 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         .map_err(|_| CoreExecutionError::RuntimeUnavailable {
             component: "pc_score_summary_field_allocation_failed",
         })?;
+    if let Some(count) = tiled_cell_count {
+        // Each sparse tile materialized every successful execution. Only
+        // its maxima were retained for the shared weighted summary.
+        for (key, value) in &mut fields {
+            if matches!(
+                key.as_str(),
+                "score_matrix_cell_count" | "score_evaluation_trace_count"
+            ) {
+                *value = try_score_usize_string(count)?;
+            }
+        }
+    }
     fields.push((
         try_score_string("score_execution_distribution")?,
         try_score_string(score_execution_distribution)?,

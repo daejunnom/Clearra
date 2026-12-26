@@ -1,9 +1,6 @@
-use std::collections::BTreeSet;
-
 use clearra_core_domain::{
     execution_cancellation::{ExecutionCancellationToken, ExecutionControl},
     pc::pc_target::PcTarget,
-    solution::normalized_tiling_solution::StandardBoard64TilingIdentity,
 };
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
 use clearra_pc_graph::request::{OpeningPcSearchQuery, PcHoldPolicy, PcQueueInput};
@@ -38,10 +35,14 @@ fn assert_serial_and_partitioned_geometry_match(problem: SearchProblem, workers:
     let control = ExecutionControl::new(ExecutionCancellationToken::new());
 
     let mut serial = geometry_for(&problem, &catalog);
-    let mut remaining_serial_identities = collect_identities(&mut serial, &catalog);
+    let mut expected = Vec::new();
+    collect_identities(&mut serial, &catalog, &mut expected);
+    expected.sort_unstable();
+    expected.dedup();
     let serial_count = serial
         .candidate_family_count()
-        .expect("P7P3 family path count");
+        .expect("serial family path count");
+    drop(serial);
 
     let prepared = geometry_for(&problem, &catalog)
         .prepare_parallel(&catalog, &control, workers, |count, requested| {
@@ -69,20 +70,18 @@ fn assert_serial_and_partitioned_geometry_match(problem: SearchProblem, workers:
                 .expect("partition path count")
         })
         .sum::<u128>();
-    for mut search in plan.searches {
-        visit_identities(&mut search, &catalog, |identity| {
-            assert!(
-                remaining_serial_identities.remove(&identity),
-                "partition traversal emitted an extra or duplicate identity"
-            );
-        });
-    }
-
     assert_eq!(partition_count, serial_count);
-    assert!(
-        remaining_serial_identities.is_empty(),
-        "partition traversal omitted serial identities"
-    );
+    let mut actual = Vec::with_capacity(expected.len());
+    for mut search in plan.searches {
+        collect_identities(&mut search, &catalog, &mut actual);
+    }
+    // Only the serial reference is a set. Sorting the actual traversal
+    // without deduplication still exposes duplicate partition emissions.
+    actual.sort_unstable();
+    assert_eq!(actual.len(), expected.len(), "partition candidate count");
+    for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(a, b, "different normalized identity at index {index}");
+    }
 }
 
 fn empty_four_line_p7p4_problem() -> SearchProblem {
@@ -125,27 +124,33 @@ fn geometry_for(problem: &SearchProblem, catalog: &GeometryCatalog) -> GeometryS
         .expect("geometry search")
 }
 
+// Both fixtures share a fixed initial board within each comparison. A
+// skeleton number identifies (piece, cells) exactly in this one catalog.
+// Pack up to ten normalized placements in 120 bits plus a length prefix.
+// No hash or traversal-specific candidate ordinal participates in equality.
 fn collect_identities(
     search: &mut GeometrySearch,
     catalog: &GeometryCatalog,
-) -> BTreeSet<StandardBoard64TilingIdentity> {
-    let mut identities = BTreeSet::new();
-    visit_identities(search, catalog, |identity| {
-        identities.insert(identity);
-    });
-    identities
-}
-
-fn visit_identities(
-    search: &mut GeometrySearch,
-    catalog: &GeometryCatalog,
-    mut visit: impl FnMut(StandardBoard64TilingIdentity),
+    identities: &mut Vec<u128>,
 ) {
+    assert!(catalog.skeleton_count() <= 1 << 12);
     loop {
         match search.advance(catalog) {
             GeometryAdvance::Pending => {}
             GeometryAdvance::Candidate(candidate) => {
-                visit(candidate.identity);
+                let id = candidate.identity;
+                assert_eq!(id.initial_board_mask(), catalog.initial_board());
+                let n = id.placement_count();
+                assert!(n <= 10);
+                let mut key = n as u128;
+                for i in 0..n {
+                    let p = id.placement(i).expect("normalized placement");
+                    let row = catalog
+                        .skeleton_id(p.piece(), p.cells_mask())
+                        .expect("catalog row");
+                    key = (key << 12) | u128::from(row);
+                }
+                identities.push(key);
             }
             GeometryAdvance::Complete => return,
             GeometryAdvance::ResourceIncomplete(reason) => {

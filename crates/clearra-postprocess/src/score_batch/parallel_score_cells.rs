@@ -42,27 +42,28 @@ pub(super) fn materialize(
     let cells = projection.cell_capacity;
     let workers = workspace_count(cells, control.parallelism());
     let patterns = projection.pattern_count;
-    let graphs = projection.graph_count;
     let width = (cells / workers).min(patterns).clamp(1, LANES);
     // Give adjacent words of the same graph to one worker. Split even a
     // single large graph across workers when graph-level work is scarce.
     // Partial ranges keep the caller's sparse ordinals, even across a graph
     // boundary, without scheduling work outside the requested range.
-    let whole = source_start == 0 && graphs.checked_mul(patterns) == Some(cells);
+    let aligned =
+        patterns != 0 && source_start.is_multiple_of(patterns) && cells.is_multiple_of(patterns);
+    let graphs = if aligned { cells / patterns } else { 1 };
     let locks = batch
         .graphs()
-        .first()
+        .get(source_start.checked_div(patterns).unwrap_or(0))
         .map_or(0, |graph| graph.identity().placement_count());
     let span = width
-        * patterns
+        * (if aligned { patterns } else { cells })
             .div_ceil(width)
             .div_ceil(workers.div_ceil(graphs.max(1)))
             .min(super::score_deadlines::Deadlines::tile_words(locks));
     let parts = patterns.div_ceil(span.max(1));
-    let jobs = if whole {
+    let jobs = if aligned {
         graphs * parts
     } else {
-        cells.div_ceil(width)
+        cells.div_ceil(span.max(1))
     };
     try_for_each_chunk(
         control,
@@ -71,12 +72,15 @@ pub(super) fn materialize(
         || WordWorkspace::try_new(projection),
         |workspace, range| {
             let job = range.start;
-            let (mut ordinal, count) = if whole {
+            let (mut ordinal, count) = if aligned {
                 let start = job / graphs * span;
-                (job % graphs * patterns + start, span.min(patterns - start))
+                (
+                    source_start + job % graphs * patterns + start,
+                    span.min(patterns - start),
+                )
             } else {
-                let offset = job * width;
-                (source_start + offset, width.min(cells - offset))
+                let offset = job * span;
+                (source_start + offset, span.min(cells - offset))
             };
             let end = ordinal + count;
             while ordinal < end {
