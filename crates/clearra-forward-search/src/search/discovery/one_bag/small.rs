@@ -434,7 +434,7 @@ impl Bloom {
     }
 }
 
-struct Sweep<'a> {
+struct Sweep<'a, const K: usize, const LINES: u8> {
     poses: &'a [Vec<Pose>; 7],
     bound: &'a RowBound,
     available: [u8; 7],
@@ -448,14 +448,20 @@ struct Worker {
     fields: Vec<u128>,
 }
 
-impl Sweep<'_> {
+impl<const K: usize, const LINES: u8> Sweep<'_, K, LINES> {
     fn walk(&self, worker: &mut Worker, before: u128, remaining: u8, cleared: u8) {
         let used = 7 - remaining.count_ones() as usize;
-        if (3..=5).contains(&used) {
+        if (3..=6).contains(&used) {
             // Same seed, field and remaining identities determine all
             // future choices. The lock and clear counts follow from them.
             // Compare full keys so eviction can only cause a repeated visit.
-            let key = before | (u128::from(remaining) << 80);
+            let key = if used + 1 == K && K == 6 && LINES == 0 {
+                // A T-last seed always plays T at this step.
+                debug_assert_eq!(self.available[5], 1 << piece_index(PieceKind::T));
+                before
+            } else {
+                before | (u128::from(remaining) << 80)
+            };
             let index = hash(key) as usize & (worker.cache.len() - 1);
             if worker.cache[index] == key {
                 return;
@@ -471,11 +477,11 @@ impl Sweep<'_> {
             placements(&self.poses[p], before, |mask| {
                 let (after, added) = compact(before | mask);
                 let lines = cleared + added;
-                if lines > 1 {
+                if lines > LINES {
                     return;
                 }
-                if rest == 0 {
-                    if lines != 1 {
+                if used + 1 == K {
+                    if lines != LINES {
                         return;
                     }
                     let field = canonical(after);
@@ -490,7 +496,7 @@ impl Sweep<'_> {
                     } else {
                         worker.fields.push(field);
                     }
-                } else if (lines == 1 || self.bound.possible(after, rest, 6 - used))
+                } else if (lines == LINES || self.bound.possible(after, rest, K - 1 - used))
                     && reachable(&mut worker.reach, before, p, mask)
                 {
                     self.walk(worker, after, rest, lines);
@@ -546,35 +552,76 @@ impl Sweep<'_> {
     }
 }
 
-fn single_clear_candidates(control: &ExecutionControl) -> Vec<u128> {
-    let poses = PIECES.map(poses);
+// For no-clear targets every prefix stays inside the final height.
+// The movement solver still uses all eight physical rows.
+fn verified<const K: usize, const LINES: u8>(
+    control: &ExecutionControl,
+    height: usize,
+    seeds: &[&str],
+) -> Vec<u128> {
+    let mut poses = PIECES.map(poses);
+    for pose in poses.iter_mut().flatten() {
+        let span = pose.cells.ilog2() as usize / 10 + 1;
+        let anchors = (1u128 << ((height + 1 - span) * 10)) - 1;
+        pose.anchors &= anchors;
+    }
     let bound = RowBound::new(&poses);
     let mut previous = None;
-    for q in ["OISZJLT", "SZOLJTI", "JLTOISZ", "ISLOTZJ"] {
-        let next = Bloom::new();
-        let sweep = Sweep {
+    let mut fields = Vec::new();
+    for (i, &q) in seeds.iter().enumerate() {
+        let mut available = draws(q);
+        assert_eq!(available[5], BAG);
+        if K == 6 {
+            // An unbalanced six-lock field contains T. With T drawn
+            // last, the only possible time to play it is lock six.
+            assert_eq!(LINES, 0);
+            assert!(q.ends_with('T'));
+            available[5] = 1 << piece_index(PieceKind::T);
+        }
+        let next = (i + 1 < seeds.len()).then(Bloom::new);
+        let sweep = Sweep::<K, LINES> {
             poses: &poses,
             bound: &bound,
-            available: draws(q),
+            available,
             previous: previous.as_ref(),
-            next: Some(&next),
+            next: next.as_ref(),
         };
-        assert!(sweep.run(control).is_empty());
-        previous = Some(next);
+        fields = sweep.run(control);
+        previous = next;
     }
-    Sweep {
-        poses: &poses,
-        bound: &bound,
-        available: draws("OJZITSL"),
-        previous: previous.as_ref(),
-        next: None,
+    if LINES == 1 {
+        assert_eq!(fields.len(), 3_175_111);
     }
-    .run(control)
+    assert!(!fields.is_empty());
+    let bag = compile("P7", true).unwrap();
+    let accepted = Mutex::new(Vec::new());
+    try_for_each_chunk(
+        control,
+        fields.len(),
+        64,
+        || Ok::<_, ()>((super::tiling::Solver::new(), workspace())),
+        |(solver, reach), range| {
+            let mut part = Vec::new();
+            for &field in &fields[range] {
+                assert_eq!(field.count_ones() as usize, 4 * K - 10 * usize::from(LINES));
+                if solver.accepts(&bag, reach, field, control).unwrap() {
+                    part.push(field);
+                }
+            }
+            if !part.is_empty() {
+                accepted.lock().unwrap().append(&mut part);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let mut accepted = accepted.into_inner().unwrap();
+    accepted.sort_unstable();
+
+    accepted
 }
 
-#[test]
-#[ignore = "exhaustive P7 single-clear search, use a supervised release build"]
-fn empty_p7_eighteen_cells() {
+fn supervised(check: impl Fn(&ExecutionControl) + Sync) {
     let control = ExecutionControl::default().with_parallelism(9);
     try_for_each_chunk(
         &control,
@@ -582,39 +629,37 @@ fn empty_p7_eighteen_cells() {
         1,
         || Ok::<_, ()>(()),
         |_, _| {
-            let fields = single_clear_candidates(&control);
-            assert_eq!(fields.len(), 3_175_111);
-            let bag = compile("P7", true).unwrap();
-            let accepted = Mutex::new(Vec::new());
-            try_for_each_chunk(
-                &control,
-                fields.len(),
-                64,
-                || Ok::<_, ()>((super::tiling::Solver::new(), workspace())),
-                |(solver, reach), range| {
-                    let mut part = Vec::new();
-                    for &field in &fields[range] {
-                        assert_eq!(field.count_ones(), 18);
-                        if solver.accepts(&bag, reach, field, &control).unwrap() {
-                            part.push(field);
-                        }
-                    }
-                    if !part.is_empty() {
-                        accepted.lock().unwrap().append(&mut part);
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-            let mut accepted = accepted.into_inner().unwrap();
-            accepted.sort_unstable();
-            assert_eq!(accepted.len(), 610445);
-            assert_eq!(checksum(&accepted), 0x1b5a329cdf2edca9975935aeb9c09388);
+            check(&control);
             Ok(())
         },
     )
     .unwrap();
 }
 
+#[test]
+#[ignore = "exhaustive P7 single-clear search, use a supervised release build"]
+fn empty_p7_eighteen_cells() {
+    supervised(|control| {
+        let fields = verified::<7, 1>(
+            control,
+            8,
+            &["OISZJLT", "SZOLJTI", "JLTOISZ", "ISLOTZJ", "OJZITSL"],
+        );
+        assert_eq!(fields.len(), 610445);
+        assert_eq!(checksum(&fields), 0x1b5a329cdf2edca9975935aeb9c09388);
+    });
+}
+#[test]
+#[ignore = "exhaustive P7 low targets, use a supervised release build"]
+fn empty_p7_low_fields() {
+    supervised(|control| {
+        let six = verified::<6, 0>(control, 4, &["OISZJLT", "SZJLIOT", "JLOIZST", "IZOLSJT"]);
+        assert_eq!(six.len(), 199646);
+        assert_eq!(checksum(&six), 0xf8fa988af58e415ad7f3e4d7780132dd);
+        let seven = verified::<7, 0>(control, 4, &["OISZJLT", "SZJLTIO", "JLOITZS", "TOZILJS"]);
+        assert_eq!(seven.len(), 245216);
+        assert_eq!(checksum(&seven), 0xbccb3ddb1382812f22fde44da8c75983);
+    });
+}
 mod balanced;
 mod floor;
