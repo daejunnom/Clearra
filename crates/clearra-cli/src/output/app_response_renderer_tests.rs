@@ -1682,6 +1682,48 @@ fn coverage_summary_text_preserves_not_calculated_without_json_contract_metadata
 }
 
 #[test]
+fn streamed_forward_json_matches_materialized_summary_and_artifact_bytes() {
+    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    for command in [
+        DAMAGE_TWO_WORKERS,
+        SPIN_TWO_WORKERS,
+        "clearra ren --board-mask 0x3f --height 4 --queue I --no-hold --workers 1",
+    ] {
+        let request = CliCommandParser::parse_with_worker_limit(command, 8)
+            .unwrap()
+            .to_app_request()
+            .unwrap();
+        let response = AppContext::default().run(request);
+        let model = response.render_model().unwrap();
+        let rows = model.forward_search_result().unwrap().outcomes();
+        assert!(!rows.is_empty());
+        for status in [
+            SolutionDataStatus::NotRequested,
+            SolutionDataStatus::Partial,
+            SolutionDataStatus::Complete,
+        ] {
+            let format = RenderFormat::Json;
+            for subset in [&rows[..0], rows] {
+                let expected = CommandRenderer::render(
+                    model.kind().as_str(),
+                    forward_fields(model, format, status, subset),
+                    format,
+                )
+                .unwrap();
+                let streamed = forward_json(
+                    model.kind(),
+                    forward_fields(model, format, status, &[]),
+                    subset,
+                    status,
+                )
+                .expect("one outcomes array in the forward envelope");
+                assert_eq!(streamed.stdout(), expected, "{command} {status:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn damage_and_spin_json_report_the_two_requested_workers() {
     for command in [DAMAGE_TWO_WORKERS, SPIN_TWO_WORKERS] {
         let rendered = render_forward(command, RenderFormat::Json);

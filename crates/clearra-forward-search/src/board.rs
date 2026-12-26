@@ -253,6 +253,11 @@ impl ForwardBoard {
         true
     }
 
+    #[inline]
+    pub(crate) fn row_10(self, row: u8) -> u16 {
+        read_packed_row_10::<4>(self.words, row)
+    }
+
     pub fn row_bits(self, width: u8, row: u8) -> u16 {
         let mut bits = 0_u16;
         for x in 0..width {

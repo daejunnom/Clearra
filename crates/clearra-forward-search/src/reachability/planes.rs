@@ -1,0 +1,617 @@
+//! One bit per anchor (10*y+x), one plane per physical orientation. A
+//! translation or an ordered kick acts on every eligible anchor at once.
+//! Scoring receives a legal representative of each arrival class. The
+//! replay and recovery APIs that expose a particular BFS edge stay separate.
+
+use clearra_rules::kicks::{normalized_kick_delta, KickTransition};
+
+use super::{
+    builtin_kick_profile, replay_rotation_request, source_ceiling, standard_tetromino_registry,
+    ForwardBoard, KickTableProfile, LockEvidence, PieceKind, ReachableLock, RotationMove,
+    RotationState, RuleProfileId,
+};
+
+// The common eight-row queries, including their sources above the field,
+// fit in one native u128. Larger queries use the very same transfer algebra.
+pub(super) enum ForwardPlanes {
+    Short(Box<Kernel<1>>),
+    Tall(Box<Kernel<3>>),
+    Scalar,
+}
+
+impl ForwardPlanes {
+    pub(super) fn compile(height: u8, piece: PieceKind, rule: RuleProfileId) -> Self {
+        let profile = builtin_kick_profile(rule).expect("validated kick profile");
+        let ceiling = source_ceiling(height, piece, profile.supports_180(), profile);
+        match (ceiling as usize + 1) * 10 {
+            0..=128 => Self::Short(Box::new(Kernel::new(height, ceiling, piece, profile))),
+            129..=384 if height <= 25 => {
+                Self::Tall(Box::new(Kernel::new(height, ceiling, piece, profile)))
+            }
+            _ => Self::Scalar,
+        }
+    }
+
+    pub(super) fn solve(
+        &mut self,
+        board: ForwardBoard,
+        retain: bool,
+        immobile: bool,
+        output: &mut Vec<ReachableLock>,
+    ) -> bool {
+        match self {
+            Self::Short(kernel) => kernel.solve(board, retain, immobile, output),
+            Self::Tall(kernel) => kernel.solve(board, retain, immobile, output),
+            Self::Scalar => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plane<const N: usize>([u128; N]);
+
+impl<const N: usize> Plane<N> {
+    const EMPTY: Self = Self([0; N]);
+
+    fn column(x: usize, rows: usize) -> Self {
+        let mut plane = Self::EMPTY;
+        for y in 0..rows {
+            let bit = 10 * y + x;
+            plane.0[bit / 128] |= 1 << (bit % 128);
+        }
+        plane
+    }
+
+    #[inline]
+    fn any(self) -> bool {
+        self.0.into_iter().any(|word| word != 0)
+    }
+
+    #[inline]
+    fn or(self, other: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] | other.0[i]))
+    }
+
+    #[inline]
+    fn and(self, other: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
+    #[inline]
+    fn without(self, other: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] & !other.0[i]))
+    }
+
+    #[inline]
+    fn down(self, n: u32) -> Self {
+        debug_assert!(n < 128);
+        Self(std::array::from_fn(|i| {
+            let mut value = self.0[i] >> n;
+            if i + 1 < N && n != 0 {
+                value |= self.0[i + 1] << (128 - n);
+            }
+            value
+        }))
+    }
+
+    #[inline]
+    fn up(self, n: u32) -> Self {
+        debug_assert!(n < 128);
+        Self(std::array::from_fn(|i| {
+            let mut value = self.0[i] << n;
+            if i != 0 && n != 0 {
+                value |= self.0[i - 1] >> (128 - n);
+            }
+            value
+        }))
+    }
+
+    #[inline]
+    fn shifted(self, delta: i16) -> Self {
+        if delta < 0 {
+            self.down((-delta) as u32)
+        } else {
+            self.up(delta as u32)
+        }
+    }
+
+    #[inline]
+    fn contains(self, bit: usize) -> bool {
+        self.0[bit / 128] & (1 << (bit % 128)) != 0
+    }
+
+    #[inline]
+    fn for_each(self, mut emit: impl FnMut(usize)) {
+        for (index, mut word) in self.0.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                emit(128 * index + bit);
+            }
+        }
+    }
+}
+
+struct Shape<const N: usize> {
+    offsets: [u32; 4],
+    bits: u64,
+    valid: Plane<N>,
+    inside: Plane<N>,
+}
+
+impl<const N: usize> Shape<N> {
+    fn placement(&self, bit: usize) -> ForwardBoard {
+        let mut words = [0; 4];
+        let word = bit / 64;
+        let shift = bit % 64;
+        words[word] = self.bits << shift;
+        if shift != 0 && word < 3 {
+            words[word + 1] = self.bits >> (64 - shift);
+        }
+        ForwardBoard::from_words(words)
+    }
+}
+
+struct Kick<const N: usize> {
+    // A linear shift alone could wrap from x=9 to x=0 of another row.
+    columns: Plane<N>,
+    shift: i16,
+    dx: i8,
+    dy: i8,
+    raw_x: i8,
+    raw_y: i8,
+    rank: u8,
+    from: RotationState,
+    request: RotationMove,
+}
+
+impl<const N: usize> Kick<N> {
+    fn evidence(&self, x: i8, y: i8) -> LockEvidence {
+        LockEvidence::Rotation {
+            from: self.from,
+            request: self.request,
+            kick_index: self.rank,
+            kick_dx: self.raw_x,
+            kick_dy: self.raw_y,
+            predecessor_x: x - self.dx,
+            predecessor_y: y - self.dy,
+        }
+    }
+}
+
+pub(super) struct Kernel<const N: usize> {
+    columns: [Plane<N>; 10],
+    shapes: [Shape<N>; 4],
+    kicks: Vec<Kick<N>>,
+    ranges: [[std::ops::Range<usize>; 3]; 4],
+    // Two rotation classes. Only slots marked in the current arrival
+    // planes are read, so reuse requires no full-table initialization.
+    witnesses: Vec<[[u8; 2]; 4]>,
+}
+
+impl<const N: usize> Kernel<N> {
+    fn new(height: u8, ceiling: i8, piece: PieceKind, profile: &KickTableProfile) -> Self {
+        let definition = standard_tetromino_registry()
+            .get(piece)
+            .expect("standard piece");
+        let columns = std::array::from_fn(|x| Plane::column(x, ceiling as usize + 1));
+        let shapes = RotationState::ALL.map(|rotation| {
+            let shape = definition.shape(rotation);
+            let cells = shape.cells();
+            let mut valid = Plane::EMPTY;
+            let mut inside = Plane::EMPTY;
+            let width = cells.iter().map(|cell| cell.x()).max().unwrap() as usize + 1;
+            let span = cells.iter().map(|cell| cell.y()).max().unwrap() as usize + 1;
+            let levels = (usize::from(height) + 1).saturating_sub(span);
+            for (x, column) in columns.iter().enumerate().take(11 - width) {
+                valid = valid.or(*column);
+                inside = inside.or(Plane::column(x, levels));
+            }
+            let offsets = std::array::from_fn(|i| (cells[i].y() * 10 + cells[i].x()) as u32);
+            let bits = offsets
+                .iter()
+                .fold(0_u64, |bits, &shift| bits | (1 << shift));
+            Shape {
+                offsets,
+                bits,
+                valid,
+                inside,
+            }
+        });
+        let mut kicks = Vec::new();
+        let ranges = RotationState::ALL.map(|from| {
+            std::array::from_fn(|slot| {
+                let to = [
+                    from.clockwise(),
+                    from.counter_clockwise(),
+                    from.rotated_180(),
+                ][slot];
+                let first = kicks.len();
+                let transition = KickTransition::new(piece, from, to);
+                if let Some(sequence) = profile
+                    .sequence_for(transition)
+                    .filter(|_| slot != 2 || profile.supports_180())
+                {
+                    for (rank, offset) in sequence.offsets().iter().enumerate() {
+                        let (dx, dy) =
+                            normalized_kick_delta(piece, from, to, offset.dx(), offset.dy());
+                        let mut allowed = Plane::EMPTY;
+                        for (x, &column) in columns.iter().enumerate() {
+                            if (0..10).contains(&(x as i8 + dx)) {
+                                allowed = allowed.or(column);
+                            }
+                        }
+                        kicks.push(Kick {
+                            columns: allowed,
+                            shift: i16::from(dy) * 10 + i16::from(dx),
+                            dx,
+                            dy,
+                            raw_x: offset.dx(),
+                            raw_y: offset.dy(),
+                            rank: rank as u8,
+                            from,
+                            request: replay_rotation_request(slot),
+                        });
+                    }
+                }
+                first..kicks.len()
+            })
+        });
+        assert!(
+            kicks.len() <= 256,
+            "built-in kick table outgrew witness index"
+        );
+        Self {
+            columns,
+            shapes,
+            kicks,
+            ranges,
+            witnesses: vec![[[0; 2]; 4]; usize::from(height) * 10],
+        }
+    }
+
+    #[inline]
+    fn lateral(&self, source: Plane<N>) -> Plane<N> {
+        source
+            .without(self.columns[0])
+            .down(1)
+            .or(source.without(self.columns[9]).up(1))
+    }
+
+    fn solve(
+        &mut self,
+        board: ForwardBoard,
+        retain: bool,
+        measure_immobility: bool,
+        output: &mut Vec<ReachableLock>,
+    ) -> bool {
+        let words = board.words();
+        let occupied = Plane::<N>(std::array::from_fn(|i| {
+            if i < 2 {
+                u128::from(words[2 * i]) | (u128::from(words[2 * i + 1]) << 64)
+            } else {
+                0
+            }
+        }));
+        let mut free = [Plane::EMPTY; 4];
+        let mut grounded = [Plane::EMPTY; 4];
+        let mut plain = [Plane::EMPTY; 4];
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let blocked = shape
+                .offsets
+                .iter()
+                .fold(Plane::EMPTY, |bits, &offset| bits.or(occupied.down(offset)));
+            free[i] = shape.valid.without(blocked);
+            grounded[i] = shape.inside.and(free[i]).without(free[i].up(10));
+
+            // Exactly the sky seeds and all of their straight drops. A
+            // collision shadows the anchors directly below it. Doubling
+            // extends the shadow to at least the full 25-row field.
+            let mut shadow = blocked.or(blocked.down(10));
+            shadow = shadow.or(shadow.down(20));
+            shadow = shadow.or(shadow.down(40));
+            shadow = shadow.or(shadow.down(80));
+            if N > 1 {
+                shadow = shadow.or(shadow.down(80));
+                shadow = shadow.or(shadow.down(80));
+            }
+            plain[i] = free[i].without(shadow);
+        }
+
+        let mut arrived = [[Plane::EMPTY; 2]; 4];
+        let mut late_half = [Plane::EMPTY; 4];
+        let mut seen = plain;
+        let mut frontier = plain;
+        // Grounded poses are an upper bound on any future lock. Without
+        // alternative rotation evidence, a plain arrival already settles
+        // its pose, even if later kicks could also reach it. On flat fields
+        // straight drops alone often settle the entire upper bound.
+        while retain || (0..4).any(|i| grounded[i].without(plain[i]).any()) {
+            let mut next = [Plane::EMPTY; 4];
+            for from in 0..4 {
+                let sources = frontier[from];
+                if !sources.any() {
+                    continue;
+                }
+                let moved = free[from].and(self.lateral(sources).or(sources.down(10)));
+                plain[from] = plain[from].or(moved);
+                next[from] = next[from].or(moved);
+                for (slot, &to) in [(from + 1) & 3, (from + 3) & 3, (from + 2) & 3]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut remaining = sources;
+                    for index in self.ranges[from][slot].clone() {
+                        let kick = &self.kicks[index];
+                        let selected = remaining
+                            .and(kick.columns)
+                            .and(free[to].shifted(-kick.shift));
+                        if !selected.any() {
+                            continue;
+                        }
+                        // A hit removes its source even when the destination
+                        // was seen already. Such arrivals still witness spins.
+                        remaining = remaining.without(selected);
+                        let targets = selected.shifted(kick.shift);
+                        next[to] = next[to].or(targets);
+                        let class = usize::from(slot != 2 && kick.rank == 4);
+                        let locks = targets.and(grounded[to]);
+                        if slot == 2 && kick.rank >= 4 {
+                            late_half[to] = late_half[to].or(locks);
+                        }
+                        let fresh = locks.without(arrived[to][class]);
+                        let needed = if retain {
+                            fresh
+                        } else {
+                            fresh.without(plain[to])
+                        };
+                        needed.for_each(|bit| self.witnesses[bit][to][class] = index as u8);
+                        arrived[to][class] = arrived[to][class].or(locks);
+                        if !remaining.any() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut more = false;
+            for i in 0..4 {
+                frontier[i] = next[i].without(seen[i]);
+                more |= frontier[i].any();
+                seen[i] = seen[i].or(frontier[i]);
+            }
+            if !more {
+                break;
+            }
+        }
+
+        output.clear();
+        for (i, rotation) in RotationState::ALL.into_iter().enumerate() {
+            let [normal, last] = arrived[i];
+            // BFS orders representative edges by kick rank. Only a late
+            // half turn can tie or outrank a fifth quarter-turn test. If a
+            // rotation-only lock needs one of two classes, BFS also breaks
+            // the tie for consumers asking for a single representative.
+            if (retain && last.and(late_half[i]).any())
+                || (!retain && normal.and(last).without(plain[i]).any())
+            {
+                return false;
+            }
+            let locks = grounded[i].and(seen[i]);
+            let immobile = if measure_immobility {
+                locks.without(self.lateral(free[i]).or(free[i].down(10)))
+            } else {
+                Plane::EMPTY
+            };
+            for (x, column) in self.columns.iter().enumerate() {
+                locks.and(*column).for_each(|bit| {
+                    let y = (bit / 10) as i8;
+                    let lock = ReachableLock {
+                        rotation,
+                        x: x as i8,
+                        y,
+                        mask: self.shapes[i].placement(bit),
+                        evidence: LockEvidence::NoRotation,
+                        immobile: immobile.contains(bit),
+                    };
+                    if plain[i].contains(bit) {
+                        output.push(lock);
+                        if !retain {
+                            return;
+                        }
+                    }
+                    for (class, mask) in arrived[i].iter().enumerate() {
+                        if mask.contains(bit) {
+                            let index = self.witnesses[bit][i][class];
+                            let evidence = self.kicks[usize::from(index)].evidence(lock.x, lock.y);
+                            output.push(ReachableLock { evidence, ..lock });
+                        }
+                    }
+                });
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reachability::{
+        first_successful_kick, piece_index, state_index, ReachabilityWorkspace, RotationTarget,
+        ScoringEvidenceClass, State,
+    };
+    use clearra_replay::ScoringExecutionEdge;
+    use clearra_scoring::{event::SpinDetector, profile::SpinProfileId};
+
+    // A different legal edge may be chosen inside the same scoring class.
+    // Check that its source was reachable and that *all* earlier tests for
+    // this source and request failed, using the independent scalar tables.
+    fn verify_witness(
+        bfs: &ReachabilityWorkspace,
+        board: ForwardBoard,
+        piece: PieceKind,
+        lock: ReachableLock,
+    ) {
+        let LockEvidence::Rotation {
+            from,
+            request,
+            kick_index,
+            kick_dx,
+            kick_dy,
+            predecessor_x,
+            predecessor_y,
+        } = lock.evidence
+        else {
+            return;
+        };
+        let template = bfs.templates[piece_index(piece)].as_ref().unwrap();
+        let source = state_index(
+            10,
+            template.ceiling,
+            State {
+                rotation: from,
+                x: predecessor_x,
+                y: predecessor_y,
+            },
+        )
+        .unwrap();
+        let target = state_index(
+            10,
+            template.ceiling,
+            State {
+                rotation: lock.rotation,
+                x: lock.x,
+                y: lock.y,
+            },
+        )
+        .unwrap();
+        let slot = (0..3)
+            .find(|&slot| replay_rotation_request(slot) == request)
+            .unwrap();
+        assert_eq!(bfs.scratch.visited[source], bfs.scratch.generation);
+        assert_eq!(
+            first_successful_kick::<4>(template, board, source, slot),
+            Some(RotationTarget {
+                state: target as u16,
+                kick_index,
+                kick_dx,
+                kick_dy
+            })
+        );
+    }
+
+    fn verify_scoring(
+        board: ForwardBoard,
+        height: u8,
+        piece: PieceKind,
+        lock: ReachableLock,
+        expected: ReachableLock,
+    ) {
+        let (corners, front) =
+            crate::search::t_corner_counts(board, height, piece, lock.rotation, lock.x, lock.y);
+        let (_, _, cleared) = crate::board::place_and_clear(10, height, board.union(lock.mask));
+        let edge = |l: ReachableLock| {
+            ScoringExecutionEdge::new(
+                0,
+                0,
+                piece,
+                l.rotation,
+                l.x,
+                l.y,
+                cleared,
+                corners,
+                front,
+                l.evidence.scoring(l.rotation, l.immobile),
+            )
+        };
+        use SpinProfileId::*;
+        for profile in [
+            Disabled,
+            TSpinSimple,
+            TSpins,
+            TSpinsPlus,
+            AllSpin,
+            AllSpinPlus,
+            AllMini,
+            AllMiniPlus,
+        ] {
+            assert_eq!(
+                SpinDetector::detect_scoring_edge(edge(lock), profile),
+                SpinDetector::detect_scoring_edge(edge(expected), profile),
+                "{profile:?} {lock:?} {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planes_match_bfs_in_lock_order_classes_and_spin_for_all_rules() {
+        let mut seed = 321_u64;
+        let mut saw_fifth = false;
+        let mut saw_half = false;
+        let mut saw_immobile = false;
+        for rule in [
+            RuleProfileId::NoKick,
+            RuleProfileId::Srs,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::SrsX,
+            RuleProfileId::Jstris180,
+        ] {
+            for height in [1_u8, 4, 8, 12, 13, 24, 25] {
+                let mut fast = ReachabilityWorkspace::new(height, rule).unwrap();
+                let mut bfs = ReachabilityWorkspace::new(height, rule).unwrap();
+                for piece in PieceKind::STANDARD_TETROMINOES {
+                    // Reuse the workspace across empty sky, overhangs,
+                    // floating pockets and top-out. Include anchors across
+                    // the 64-, 128- and 192-bit placement boundaries.
+                    for top in [0, height.saturating_sub(4), height] {
+                        let mut board = ForwardBoard::EMPTY;
+                        for bit in 0..u16::from(top) * 10 {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            if seed >> 62 == 0 {
+                                board.insert(bit);
+                            }
+                        }
+                        for (retain, immobile) in
+                            [(true, true), (false, false), (true, false), (false, true)]
+                        {
+                            let expected =
+                                bfs.reachable_locks(board, piece, retain, immobile).to_vec();
+                            let actual = fast.forward_locks(board, piece, retain, immobile);
+                            assert_eq!(
+                                actual.len(),
+                                expected.len(),
+                                "{rule:?} {height} {piece:?} {board:?} {retain} {immobile}"
+                            );
+                            for (&lock, old) in actual.iter().zip(expected) {
+                                assert_eq!(
+                                    ReachableLock {
+                                        evidence: old.evidence,
+                                        ..lock
+                                    },
+                                    old
+                                );
+                                let class = lock.evidence.scoring_class();
+                                assert_eq!(class, old.evidence.scoring_class(),
+                                    "{rule:?} {height} {piece:?} {board:?} {retain} {lock:?} {old:?}");
+                                verify_witness(&bfs, board, piece, lock);
+                                if lock.evidence != old.evidence {
+                                    verify_scoring(board, height, piece, lock, old);
+                                }
+                                saw_fifth |= class == ScoringEvidenceClass::FinalKickOverride;
+                                saw_half |= matches!(
+                                    lock.evidence,
+                                    LockEvidence::Rotation {
+                                        request: RotationMove::HalfTurn,
+                                        ..
+                                    }
+                                );
+                                saw_immobile |= lock.immobile;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_fifth && saw_half && saw_immobile);
+    }
+}

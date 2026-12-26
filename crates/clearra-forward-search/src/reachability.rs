@@ -13,6 +13,8 @@ use clearra_rules::{
 
 use crate::board::ForwardBoard;
 
+mod planes;
+
 const INVALID_STATE: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -238,6 +240,7 @@ impl ReachabilityScratch {
 
 pub(crate) struct ReachabilityWorkspace {
     templates: [Option<ReachabilityTemplate>; 7],
+    forward: [Option<planes::ForwardPlanes>; 7],
     scratch: ReachabilityScratch,
     locks: DenseLockTable,
     lock_output: Vec<ReachableLock>,
@@ -250,12 +253,37 @@ impl ReachabilityWorkspace {
         builtin_kick_profile(rule_profile)?;
         Ok(Self {
             templates: std::array::from_fn(|_| None),
+            forward: std::array::from_fn(|_| None),
             scratch: ReachabilityScratch::default(),
             locks: DenseLockTable::default(),
             lock_output: Vec::new(),
             rule_profile,
             height,
         })
+    }
+
+    /// Forward scoring only exposes the arrival class and the physical pose.
+    /// Consumers that need the BFS predecessor itself use reachable_locks.
+    pub fn forward_locks(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        retain_rotation_evidence: bool,
+        measure_immobility: bool,
+    ) -> &[ReachableLock] {
+        let planes = self.forward[piece_index(piece)].get_or_insert_with(|| {
+            planes::ForwardPlanes::compile(self.height, piece, self.rule_profile)
+        });
+        if planes.solve(
+            board,
+            retain_rotation_evidence,
+            measure_immobility,
+            &mut self.lock_output,
+        ) {
+            &self.lock_output
+        } else {
+            self.reachable_locks(board, piece, retain_rotation_evidence, measure_immobility)
+        }
     }
 
     pub fn reachable_locks(
@@ -331,7 +359,7 @@ impl ReachabilityTemplate {
         let width = 10_u8;
         let profile = builtin_kick_profile(rule_profile)?;
         let allow_180 = profile.supports_180();
-        let ceiling = source_ceiling(height, piece, allow_180, &profile);
+        let ceiling = source_ceiling(height, piece, allow_180, profile);
         let state_count = 4 * (ceiling as usize + 1) * width as usize;
         let definition = standard_tetromino_registry()
             .get(piece)
@@ -380,7 +408,7 @@ impl ReachabilityTemplate {
             .filter_map(|index| u16::try_from(index).ok())
             .collect();
         let rotations =
-            RotationTargets::compile(width, ceiling, piece, allow_180, &profile, &valid_states);
+            RotationTargets::compile(width, ceiling, piece, allow_180, profile, &valid_states);
         let mut template = Self {
             ceiling,
             allow_180,
@@ -708,20 +736,28 @@ impl RotationMove {
     }
 }
 
-fn builtin_kick_profile(rule: RuleProfileId) -> Result<KickTableProfile, &'static str> {
+// These five immutable tables depend only on the rule, not on a worker,
+// piece, or field. Share them across template compilation and validation.
+fn builtin_kick_profile(rule: RuleProfileId) -> Result<&'static KickTableProfile, &'static str> {
+    use std::sync::LazyLock;
+    static SRS_PLUS: LazyLock<KickTableProfile> = LazyLock::new(SrsKicks::srs_plus_profile);
+    static SRS: LazyLock<KickTableProfile> = LazyLock::new(SrsKicks::profile);
+    static SRS_X: LazyLock<KickTableProfile> = LazyLock::new(SrsKicks::srs_x_profile);
+    static JSTRIS: LazyLock<KickTableProfile> = LazyLock::new(SrsKicks::jstris_180_profile);
+    static NO_KICK: LazyLock<KickTableProfile> = LazyLock::new(NoKick::profile);
     match rule {
-        RuleProfileId::SrsPlus => Ok(SrsKicks::srs_plus_profile()),
-        RuleProfileId::Srs => Ok(SrsKicks::profile()),
-        RuleProfileId::SrsX => Ok(SrsKicks::srs_x_profile()),
-        RuleProfileId::Jstris180 => Ok(SrsKicks::jstris_180_profile()),
-        RuleProfileId::NoKick => Ok(NoKick::profile()),
+        RuleProfileId::SrsPlus => Ok(&SRS_PLUS),
+        RuleProfileId::Srs => Ok(&SRS),
+        RuleProfileId::SrsX => Ok(&SRS_X),
+        RuleProfileId::Jstris180 => Ok(&JSTRIS),
+        RuleProfileId::NoKick => Ok(&NO_KICK),
         RuleProfileId::Asc | RuleProfileId::Ars | RuleProfileId::Custom => {
             Err("forward_search_rule_profile_not_connected")
         }
     }
 }
 
-const fn piece_index(piece: PieceKind) -> usize {
+pub(crate) const fn piece_index(piece: PieceKind) -> usize {
     match piece {
         PieceKind::I => 0,
         PieceKind::O => 1,

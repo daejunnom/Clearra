@@ -341,7 +341,10 @@ impl TraceStep {
 #[derive(Clone, Debug)]
 struct TraceNode {
     parent_head: u32,
-    next: u32,
+    // A spin prefix keeps only its first witness, so its sibling link is
+    // available for the number of paths reaching the same semantic state.
+    // Damage, REN and spin terminal lists always use a regular next link.
+    next_or_count: u32,
     step: TraceStep,
 }
 
@@ -353,6 +356,8 @@ const TRACE_CHUNK_MASK: usize = TRACE_CHUNK_LEN - 1;
 struct TraceArena {
     chunks: Vec<Vec<TraceNode>>,
     len: u32,
+    // Only spin prefixes whose multiplicity needs more than one limb.
+    spin_overflow: BTreeMap<u32, ExactPathCount>,
 }
 
 impl TraceArena {
@@ -376,8 +381,54 @@ impl TraceArena {
         &mut self.chunks[id as usize >> TRACE_CHUNK_SHIFT][id as usize & TRACE_CHUNK_MASK]
     }
 
-    const fn len(&self) -> u32 {
-        self.len
+    fn append(&mut self, chain: &mut TraceChain, trace: u32) {
+        if chain.is_empty() {
+            *chain = TraceChain::singleton(trace);
+            return;
+        }
+        self.get_mut(chain.tail).next_or_count = trace;
+        chain.tail = trace;
+    }
+
+    fn spin_weight(&self, parent: u32) -> u32 {
+        if parent == NO_TRACE {
+            1
+        } else {
+            self.get(parent).next_or_count
+        }
+    }
+
+    fn add_spin_weight(&self, sum: &mut ExactPathCount, parent: u32) {
+        let weight = self.spin_weight(parent);
+        if weight == NO_TRACE {
+            sum.add_assign(&self.spin_overflow[&parent]);
+        } else {
+            sum.add_limbs(&[weight]);
+        }
+    }
+
+    // The previous layer is sealed before any child is visited. Each
+    // distinct action contributes its parent's full multiplicity exactly
+    // once, including actions arriving through a fused final expansion.
+    fn merge_spin_prefix(&mut self, trace: u32, parent: u32) {
+        let current = self.get(trace).next_or_count;
+        let incoming = self.spin_weight(parent);
+        if u64::from(current) + u64::from(incoming) < ExactPathCount::BASE {
+            self.get_mut(trace).next_or_count = current + incoming;
+            return;
+        }
+        let mut count = if current == NO_TRACE {
+            self.spin_overflow
+                .remove(&trace)
+                .expect("large spin prefix")
+        } else {
+            ExactPathCount {
+                limbs: vec![current],
+            }
+        };
+        self.add_spin_weight(&mut count, parent);
+        self.spin_overflow.insert(trace, count);
+        self.get_mut(trace).next_or_count = NO_TRACE;
     }
 }
 
@@ -455,12 +506,6 @@ struct SpinOutcomeKey {
 }
 
 #[derive(Clone)]
-struct PendingOutcome {
-    key: SpinOutcomeKey,
-    traces: Vec<u32>,
-}
-
-#[derive(Clone)]
 struct DamageOutcome {
     board: ForwardBoard,
     traces: Vec<u32>,
@@ -487,17 +532,17 @@ struct ExactPathCount {
 impl ExactPathCount {
     const BASE: u64 = 1_000_000_000;
 
-    fn one() -> Self {
-        Self { limbs: vec![1] }
+    fn add_assign(&mut self, other: &Self) {
+        self.add_limbs(&other.limbs);
     }
 
-    fn add_assign(&mut self, other: &Self) {
-        if self.limbs.len() < other.limbs.len() {
-            self.limbs.resize(other.limbs.len(), 0);
+    fn add_limbs(&mut self, limbs: &[u32]) {
+        if self.limbs.len() < limbs.len() {
+            self.limbs.resize(limbs.len(), 0);
         }
         let mut carry = 0_u64;
         for index in 0..self.limbs.len() {
-            let right = other.limbs.get(index).copied().unwrap_or(0) as u64;
+            let right = limbs.get(index).copied().unwrap_or(0) as u64;
             let sum = self.limbs[index] as u64 + right + carry;
             self.limbs[index] = (sum % Self::BASE) as u32;
             carry = sum / Self::BASE;
@@ -640,13 +685,13 @@ impl ForwardSearchSession {
         {
             ForwardSearchAdvance::Pending => Ok(ForwardSearchAdvance::Pending),
             ForwardSearchAdvance::Cancelled => Ok(ForwardSearchAdvance::Cancelled),
-            ForwardSearchAdvance::Completed(report) => {
+            ForwardSearchAdvance::Completed(mut report) => {
                 self.visited_states = self.visited_states.saturating_add(report.visited_states());
                 self.generated_locks = self
                     .generated_locks
                     .saturating_add(report.generated_locks());
                 self.peak_frontier = self.peak_frontier.max(report.peak_frontier());
-                for mut outcome in report.outcomes().iter().cloned() {
+                for mut outcome in report.outcomes_mut().drain(..) {
                     if control.is_cancelled() {
                         return Ok(ForwardSearchAdvance::Cancelled);
                     }
@@ -730,7 +775,7 @@ pub(crate) struct ForwardQueueSession {
     pub(crate) next_index: StateIndexTable,
     boards: ForwardBoardCatalog,
     trace: TraceArena,
-    spin_outcomes: BTreeMap<SpinOutcomeKey, PendingOutcome>,
+    spin_outcomes: BTreeMap<SpinOutcomeKey, TraceChain>,
     damage_outcomes: BTreeMap<(u32, ForwardBoard), DamageOutcome>,
     maximum_damage: Option<u32>,
     ren_outcomes: BTreeMap<(u8, ForwardBoard), RenOutcome>,
@@ -931,7 +976,7 @@ impl ForwardQueueSession {
             .iter()
             .any(|action| self.terminal_action_is_retainable(action));
         if record_damage_prefix || record_ren_prefix || retain_terminal {
-            let trace = self.push_trace(parents, step);
+            let trace = self.push_prefix_trace(parents, step);
             let child_parents = TraceChain::singleton(trace);
             if record_damage_prefix {
                 self.record_damage_candidate(key.board, trace, damage_state.total_damage());
@@ -1040,18 +1085,18 @@ impl ForwardQueueSession {
     fn push_trace(&mut self, parents: TraceChain, step: ForwardPathStep) -> u32 {
         self.trace.push(TraceNode {
             parent_head: parents.head,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: TraceStep::compact(step),
         })
     }
 
-    fn append_trace(&mut self, chain: &mut TraceChain, trace: u32) {
-        if chain.is_empty() {
-            *chain = TraceChain::singleton(trace);
-            return;
+    fn push_prefix_trace(&mut self, parents: TraceChain, step: ForwardPathStep) -> u32 {
+        let trace = self.push_trace(parents, step);
+        if matches!(self.config.mode, ForwardSearchMode::SpinFinder(_)) {
+            self.trace.get_mut(trace).next_or_count = 0;
+            self.trace.merge_spin_prefix(trace, parents.head);
         }
-        self.trace.get_mut(chain.tail).next = trace;
-        chain.tail = trace;
+        trace
     }
 
     fn insert_child(
@@ -1070,19 +1115,17 @@ impl ForwardQueueSession {
         let index_key = state_index_key(self.config.mode, stored_key, damage_state);
         let trace = if let Some(index) = self.next_index.get(&index_key, &self.next) {
             if matches!(self.config.mode, ForwardSearchMode::SpinFinder(_)) {
-                // Accumulated damage is informational for forward-spin. Combo and B2B, which can
-                // affect future scoring and preservation, are already part of the state key.
-                // Keep every witness reaching this semantic state in the multi-parent trace DAG.
-                let trace = self.push_trace(parents, step);
-                let mut traces = self.next[index].traces;
-                self.append_trace(&mut traces, trace);
-                self.next[index].traces = traces;
+                // The existing first parent determines reconstruction. All
+                // later arrivals have the same continuation language and
+                // per-step damage, since combo and B2B are in the key.
+                self.trace
+                    .merge_spin_prefix(self.next[index].traces.head, parents.head);
                 return;
             }
             if matches!(self.config.mode, ForwardSearchMode::MaximumRen) {
                 let trace = self.push_trace(parents, step);
                 let mut traces = self.next[index].traces;
-                self.append_trace(&mut traces, trace);
+                self.trace.append(&mut traces, trace);
                 self.next[index].traces = traces;
                 if record_maximum_ren_prefix {
                     self.record_ren_candidate(
@@ -1109,7 +1152,7 @@ impl ForwardQueueSession {
             } else if self.config.mode.preserves_all_paths() {
                 let trace = self.push_trace(parents, step);
                 let mut traces = self.next[index].traces;
-                self.append_trace(&mut traces, trace);
+                self.trace.append(&mut traces, trace);
                 self.next[index].traces = traces;
                 trace
             } else {
@@ -1118,7 +1161,7 @@ impl ForwardQueueSession {
         } else {
             self.next_index.reserve_for_insert(&self.next);
             let index = self.next.len();
-            let trace = self.push_trace(parents, step);
+            let trace = self.push_prefix_trace(parents, step);
             self.next.push(SearchNode {
                 key: stored_key,
                 total_damage: damage_state.total_damage(),
@@ -1258,16 +1301,10 @@ impl ForwardQueueSession {
             mini,
             group,
         };
-        let pending = self
-            .spin_outcomes
-            .entry(key)
-            .or_insert_with(|| PendingOutcome {
-                key,
-                traces: Vec::new(),
-            });
-        if !pending.traces.contains(&trace) {
-            pending.traces.push(trace);
-        }
+        // Each terminal action owns a newly allocated trace. Link those
+        // traces in insertion order without a per-outcome allocation.
+        let pending = self.spin_outcomes.entry(key).or_insert(TraceChain::EMPTY);
+        self.trace.append(pending, trace);
     }
 
     pub(crate) fn build_report(
@@ -1334,20 +1371,23 @@ impl ForwardQueueSession {
                 outcomes
             }
             ForwardSearchMode::SpinFinder(_) => {
-                let trace_path_counts = self.trace_path_counts(control)?;
                 let mut outcomes = Vec::with_capacity(self.spin_outcomes.len());
-                for (index, pending) in self.spin_outcomes.values().enumerate() {
+                for (index, (key, pending)) in self.spin_outcomes.iter().enumerate() {
                     if control.is_cancelled() {
                         return Err(ForwardSearchError::Cancelled);
                     }
                     let mut evidence_path_count = ExactPathCount::default();
                     let mut canonical_path: Option<Vec<ForwardPathStep>> = None;
-                    for trace in &pending.traces {
+                    let mut trace = pending.head;
+                    while trace != NO_TRACE {
                         if control.is_cancelled() {
                             return Err(ForwardSearchError::Cancelled);
                         }
-                        evidence_path_count.add_assign(&trace_path_counts[*trace as usize]);
-                        let candidate = self.reconstruct_first_path(*trace, control)?;
+                        let node = self.trace.get(trace);
+                        self.trace
+                            .add_spin_weight(&mut evidence_path_count, node.parent_head);
+                        let candidate = self.reconstruct_first_path(trace, control)?;
+                        trace = node.next_or_count;
                         if canonical_path
                             .as_ref()
                             .is_none_or(|current| candidate < *current)
@@ -1362,11 +1402,11 @@ impl ForwardQueueSession {
                             index as u64 + 1,
                             self.source_pattern_index,
                             self.queue.clone(),
-                            Some(pending.key.group),
-                            pending.key.board.words(),
-                            Some(pending.key.piece),
-                            pending.key.mini,
-                            pending.key.lines,
+                            Some(key.group),
+                            key.board.words(),
+                            Some(key.piece),
+                            key.mini,
+                            key.lines,
                             None,
                             total_damage,
                             path,
@@ -1462,34 +1502,6 @@ impl ForwardQueueSession {
         self.materialize_reverse_path(&reverse_path, control)
     }
 
-    fn trace_path_counts(
-        &self,
-        control: &ExecutionControl,
-    ) -> Result<Vec<ExactPathCount>, ForwardSearchError> {
-        let mut counts = Vec::with_capacity(self.trace.len() as usize);
-        for trace in 0..self.trace.len() {
-            if control.is_cancelled() {
-                return Err(ForwardSearchError::Cancelled);
-            }
-            let node = self.trace.get(trace);
-            let mut count = if node.parent_head == NO_TRACE {
-                ExactPathCount::one()
-            } else {
-                ExactPathCount::default()
-            };
-            let mut parent = node.parent_head;
-            while parent != NO_TRACE {
-                if control.is_cancelled() {
-                    return Err(ForwardSearchError::Cancelled);
-                }
-                count.add_assign(&counts[parent as usize]);
-                parent = self.trace.get(parent).next;
-            }
-            counts.push(count);
-        }
-        Ok(counts)
-    }
-
     fn for_each_reconstructed_path(
         &self,
         trace: u32,
@@ -1535,7 +1547,7 @@ impl ForwardQueueSession {
 
             let parent = frame.next_parent;
             let node = self.trace.get(parent);
-            frame.next_parent = node.next;
+            frame.next_parent = node.next_or_count;
             reverse_path.push(node.step);
             if node.parent_head == NO_TRACE {
                 visit(&reverse_path)?;
@@ -1588,6 +1600,8 @@ impl ForwardQueueSession {
     }
 }
 
+mod demand;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_search_node(
     config: ForwardSearchConfig,
@@ -1616,6 +1630,17 @@ pub(crate) fn expand_search_node(
     {
         return Ok(0);
     }
+    let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
+    // Hold can mix remaining depths when the coordinator fuses layers.
+    // Keep those frontier sizes (and representative order) stable by
+    // testing a terminal spin on entry, before solving its movement.
+    let defer_spin = spin_search && config.hold_enabled;
+    if (defer_spin || queue.len() == 1 && spin_search)
+        && demand::Demand::compile(config, queue, key.active, key.cursor, key.hold)
+            .is_some_and(|goal| !goal.accepts(key.board, damage_state))
+    {
+        return Ok(0);
+    }
     for source in placement_sources(config.hold_enabled, queue, key) {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
@@ -1624,12 +1649,21 @@ pub(crate) fn expand_search_node(
         let retain_rotation_evidence =
             rotation_evidence_affects_result(config.spin_profile, source.piece);
         let measure_immobility = immobility_affects_result(config.spin_profile, source.piece);
-        let locks = reachability.reachable_locks(
-            key.board,
-            source.piece,
-            retain_rotation_evidence,
-            measure_immobility,
-        );
+        let locks = if config.mode.is_ren() {
+            reachability.reachable_locks(
+                key.board,
+                source.piece,
+                retain_rotation_evidence,
+                measure_immobility,
+            )
+        } else {
+            reachability.forward_locks(
+                key.board,
+                source.piece,
+                retain_rotation_evidence,
+                measure_immobility,
+            )
+        };
         generated_locks = generated_locks.saturating_add(locks.len() as u64);
         let (next_piece, next_cursor, next_hold) = next_active(
             queue,
@@ -1641,8 +1675,30 @@ pub(crate) fn expand_search_node(
                 acceleration.supply_can_reach_target(queue, active, next_cursor, next_hold)
             })
         });
+        let demand = next_piece.filter(|_| !defer_spin).and_then(|active| {
+            demand::Demand::compile(config, queue, active, next_cursor, next_hold)
+        });
+        let needs_rotation = spin_search
+            && !continuation_can_reach_target
+            && config.spin_profile != SpinProfileId::TSpinSimple;
+        let needs_clear = config.mode.is_ren()
+            || next_piece.is_none()
+                && match config.mode {
+                    ForwardSearchMode::MaximumDamage => key.cursor != 1 || key.hold.is_some(),
+                    ForwardSearchMode::DamageAtLeast(goal) => damage_state.total_damage() < goal,
+                    ForwardSearchMode::SpinFinder(target) => target.lines().unwrap_or(0) > 0,
+                    ForwardSearchMode::MaximumRen => true,
+                };
         for lock in locks.iter().copied() {
+            if needs_rotation && !lock.evidence.last_action_was_rotation() {
+                continue;
+            }
             let placed = key.board.union_for_height(lock.mask, config.height);
+            let (board_after, cleared_rows, cleared_lines) =
+                place_and_clear(10, config.height, placed);
+            if needs_clear && cleared_lines == 0 {
+                continue;
+            }
             let needs_t_corners = t_spin_acceleration.map_or_else(
                 || t_corners_affect_result(config.spin_profile, source.piece),
                 |acceleration| acceleration.needs_corner_counts(source.piece, lock.evidence),
@@ -1659,11 +1715,6 @@ pub(crate) fn expand_search_node(
             } else {
                 (0, 0)
             };
-            let (board_after, cleared_rows, cleared_lines) =
-                place_and_clear(10, config.height, placed);
-            if matches!(config.mode, ForwardSearchMode::MaximumRen) && cleared_lines == 0 {
-                continue;
-            }
             let perfect_clear = board_after.is_empty() && cleared_lines > 0;
             let edge = ScoringExecutionEdge::new(
                 0,
@@ -1726,6 +1777,28 @@ pub(crate) fn expand_search_node(
                 TetrioDamageAction::from_clear(cleared_lines, spin),
                 perfect_clear,
             );
+            // A threshold result must consume the whole queue. Maximum
+            // damage instead accepts the first step and every scoring prefix.
+            let extend = continuation_can_reach_target
+                && demand
+                    .as_ref()
+                    .is_none_or(|d| d.accepts(board_after, damage.state()));
+            if !extend && matching_spin.is_none() {
+                match config.mode {
+                    ForwardSearchMode::SpinFinder(_) => continue,
+                    ForwardSearchMode::DamageAtLeast(goal)
+                        if next_piece.is_some() || damage.state().total_damage() < goal =>
+                    {
+                        continue
+                    }
+                    ForwardSearchMode::MaximumDamage
+                        if damage.damage() == 0 && (key.cursor != 1 || key.hold.is_some()) =>
+                    {
+                        continue
+                    }
+                    _ => {}
+                }
+            }
             let step = ForwardPathStep::new(
                 source.piece,
                 rotation,
@@ -1753,7 +1826,7 @@ pub(crate) fn expand_search_node(
                     total_damage: damage.state().total_damage(),
                     step,
                 };
-                if retain_matching_continuations {
+                if retain_matching_continuations && extend {
                     actions.push(spin_action(step.clone()));
                 } else {
                     actions.push(spin_action(step));
@@ -1761,7 +1834,7 @@ pub(crate) fn expand_search_node(
                 }
             }
 
-            if let Some(active) = next_piece {
+            if let Some(active) = next_piece.filter(|_| extend) {
                 let child_key = StateKey {
                     board: board_after,
                     active,
@@ -1770,13 +1843,11 @@ pub(crate) fn expand_search_node(
                     combo: damage.state().combo(),
                     back_to_back: damage.state().back_to_back(),
                 };
-                if continuation_can_reach_target {
-                    actions.push(ExpandedAction::Child {
-                        key: child_key,
-                        damage_state: damage.state(),
-                        step,
-                    });
-                }
+                actions.push(ExpandedAction::Child {
+                    key: child_key,
+                    damage_state: damage.state(),
+                    step,
+                });
             } else if config.mode.is_damage() {
                 actions.push(ExpandedAction::DamageTerminal {
                     board: board_after,
@@ -2169,15 +2240,15 @@ mod tests {
     ) -> u32 {
         let left = session.trace.push(TraceNode {
             parent_head,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: compact_o_step(left_x),
         });
         let right = session.trace.push(TraceNode {
             parent_head,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: compact_o_step(right_x),
         });
-        session.trace.get_mut(left).next = right;
+        session.trace.get_mut(left).next_or_count = right;
         left
     }
 
@@ -2189,7 +2260,7 @@ mod tests {
         let parents = push_trace_choice(&mut session, NO_TRACE, 0, 2);
         let terminal = session.trace.push(TraceNode {
             parent_head: parents,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: compact_o_step(4),
         });
         let control = ExecutionControl::default();
@@ -2207,11 +2278,12 @@ mod tests {
 
     #[test]
     fn spin_terminal_identity_folds_multi_parent_paths_into_exact_evidence() {
+        let queue = vec![PieceKind::O, PieceKind::O, PieceKind::T];
         let query = ForwardSearchQuery::new(
             Board256Mask::EMPTY,
             4,
-            vec![PieceKind::O, PieceKind::T],
-            false,
+            queue.clone(),
+            true,
             RuleProfileId::SrsPlus,
             SpinProfileId::TSpins,
             None,
@@ -2219,11 +2291,41 @@ mod tests {
             ForwardSearchMode::SpinFinder(ForwardSpinTarget::default()),
         );
         let config = ForwardSearchConfig::from_query(&query);
-        let mut session = ForwardQueueSession::new(config, vec![PieceKind::O, PieceKind::T], 0);
-        let parents = push_trace_choice(&mut session, NO_TRACE, 0, 2);
+        let mut session = ForwardQueueSession::new(config, queue, 0);
+        let board = trace_placement(PieceKind::O, RotationState::Zero, 0, 0)
+            .union(trace_placement(PieceKind::O, RotationState::Zero, 2, 0));
+        let key = StateKey {
+            board,
+            active: PieceKind::T,
+            cursor: 3,
+            hold: None,
+            combo: None,
+            back_to_back: None,
+        };
+        let control = ExecutionControl::default();
+        // The first witness must survive even when a later arrival has a smaller x.
+        for (first, second) in [(2, 0), (0, 2)] {
+            let mut path = session
+                .materialize_reverse_path(
+                    &[compact_o_step(second), compact_o_step(first)],
+                    &control,
+                )
+                .expect("two placements")
+                .into_iter();
+            let parent = session.push_prefix_trace(TraceChain::EMPTY, path.next().unwrap());
+            session.insert_child(
+                key,
+                TetrioDamageState::new(None, None),
+                TraceChain::singleton(parent),
+                path.next().unwrap(),
+            );
+        }
+        assert_eq!(session.next.len(), 1);
+        assert_eq!(session.trace.len, 3);
+        let parents = session.next[0].traces.head;
         let terminal = session.trace.push(TraceNode {
             parent_head: parents,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: TraceStep {
                 piece: PieceKind::T,
                 rotation: RotationState::Zero,
@@ -2236,7 +2338,7 @@ mod tests {
             },
         });
         session.record_spin_outcome(
-            ForwardBoard::EMPTY,
+            board.union(trace_placement(PieceKind::T, RotationState::Zero, 4, 0)),
             RotationState::Zero,
             4,
             0,
@@ -2254,12 +2356,62 @@ mod tests {
         assert_eq!(report.outcomes().len(), 1);
         assert_eq!(report.outcomes()[0].evidence_path_count(), "2");
         assert!(report.outcomes()[0].evidence_complete());
-        assert_eq!(report.outcomes()[0].path().len(), 2);
+        assert_eq!(report.outcomes()[0].path().len(), 3);
+        assert_eq!(report.outcomes()[0].path()[0].x(), 2);
+
+        // A distinct terminal trace for the same outcome contributes its
+        // whole weight and competes with the previous first-parent path.
+        let mut held = compact_o_step(0);
+        held.hold = TraceHoldDecision::Store;
+        let mut swapped = compact_o_step(2);
+        swapped.hold = TraceHoldDecision::Swap;
+        let mut path = session
+            .materialize_reverse_path(&[session.trace.get(terminal).step, swapped, held], &control)
+            .expect("held route")
+            .into_iter();
+        let first = session.push_prefix_trace(TraceChain::EMPTY, path.next().unwrap());
+        let second = session.push_prefix_trace(TraceChain::singleton(first), path.next().unwrap());
+        let alternate = session.push_trace(TraceChain::singleton(second), path.next().unwrap());
+        session.record_spin_outcome(
+            board.union(trace_placement(PieceKind::T, RotationState::Zero, 4, 0)),
+            RotationState::Zero,
+            4,
+            0,
+            PieceKind::T,
+            false,
+            0,
+            alternate,
+            0,
+        );
+        let report = session.build_report(&control).expect("merged spin report");
+        assert_eq!(report.outcomes().len(), 1);
+        assert_eq!(report.outcomes()[0].evidence_path_count(), "3");
+        assert_eq!(report.outcomes()[0].path()[0].x(), 0);
+        assert_eq!(report.outcomes()[0].path()[0].hold_decision(), "store");
+    }
+
+    #[test]
+    fn spin_prefix_counts_promote_and_propagate_beyond_u128() {
+        let mut arena = TraceArena::default();
+        let mut parent = NO_TRACE;
+        for _ in 0..128 {
+            let trace = arena.push(TraceNode {
+                parent_head: parent,
+                next_or_count: 0,
+                step: compact_o_step(0),
+            });
+            arena.merge_spin_prefix(trace, parent);
+            arena.merge_spin_prefix(trace, parent);
+            parent = trace;
+        }
+        let mut sum = ExactPathCount::default();
+        arena.add_spin_weight(&mut sum, parent);
+        assert_eq!(sum.decimal(), "340282366920938463463374607431768211456");
     }
 
     #[test]
     fn exact_path_count_does_not_saturate_machine_integers() {
-        let mut count = ExactPathCount::one();
+        let mut count = ExactPathCount { limbs: vec![1] };
         for _ in 0..128 {
             let previous = count.clone();
             count.add_assign(&previous);
@@ -2278,7 +2430,7 @@ mod tests {
         }
         let terminal = session.trace.push(TraceNode {
             parent_head: parents,
-            next: NO_TRACE,
+            next_or_count: NO_TRACE,
             step: compact_o_step(4),
         });
         let token = ExecutionCancellationToken::new();

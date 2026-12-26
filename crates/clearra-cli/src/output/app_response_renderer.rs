@@ -777,238 +777,17 @@ fn render_success(
         AppRenderModel::Damage(result)
         | AppRenderModel::SpinFinder(result)
         | AppRenderModel::Ren(result) => {
-            let outcomes = RenderFieldValue::array(result.outcomes().iter().map(|outcome| {
-                RenderFieldValue::object([
-                    ("id", RenderFieldValue::number(outcome.id().to_string())),
-                    (
-                        "source_pattern_index",
-                        RenderFieldValue::number(outcome.source_pattern_index().to_string()),
-                    ),
-                    (
-                        "source_queue",
-                        RenderFieldValue::string(
-                            outcome
-                                .source_queue()
-                                .iter()
-                                .map(|piece| piece.as_ascii())
-                                .collect::<String>(),
-                        ),
-                    ),
-                    (
-                        "group",
-                        outcome.group().map_or(RenderFieldValue::Null, |group| {
-                            RenderFieldValue::string(group.as_str())
-                        }),
-                    ),
-                    (
-                        "spin_piece",
-                        outcome
-                            .spin_piece()
-                            .map_or(RenderFieldValue::Null, |piece| {
-                                RenderFieldValue::string(piece.as_ascii().to_string())
-                            }),
-                    ),
-                    ("spin_mini", RenderFieldValue::bool(outcome.spin_mini())),
-                    (
-                        "spin_lines",
-                        RenderFieldValue::number(outcome.spin_lines().to_string()),
-                    ),
-                    (
-                        "ren_count",
-                        outcome.ren_count().map_or(RenderFieldValue::Null, |value| {
-                            RenderFieldValue::number(value.to_string())
-                        }),
-                    ),
-                    (
-                        "total_damage",
-                        RenderFieldValue::number(outcome.total_damage().to_string()),
-                    ),
-                    (
-                        "evidence_path_count",
-                        RenderFieldValue::string(outcome.evidence_path_count()),
-                    ),
-                    (
-                        "evidence_complete",
-                        RenderFieldValue::bool(outcome.evidence_complete()),
-                    ),
-                    (
-                        "path",
-                        RenderFieldValue::array(outcome.path().iter().map(|step| {
-                            RenderFieldValue::object([
-                                (
-                                    "piece",
-                                    RenderFieldValue::string(step.piece().as_ascii().to_string()),
-                                ),
-                                (
-                                    "rotation",
-                                    RenderFieldValue::number(
-                                        step.rotation().quarter_turns().to_string(),
-                                    ),
-                                ),
-                                ("x", RenderFieldValue::number(step.x().to_string())),
-                                ("y", RenderFieldValue::number(step.y().to_string())),
-                                ("hold", RenderFieldValue::string(step.hold_decision())),
-                                (
-                                    "cleared_lines",
-                                    RenderFieldValue::number(step.cleared_lines().to_string()),
-                                ),
-                                (
-                                    "damage",
-                                    RenderFieldValue::number(step.damage().to_string()),
-                                ),
-                            ])
-                        })),
-                    ),
-                ])
-            }));
-            let mut fields = vec![
-                RenderField::new("complete", result.complete()),
-                RenderField::new("workers_used", result.workers_used()),
-                RenderField::new("visited_states", result.visited_states()),
-                RenderField::new("generated_locks", result.generated_locks()),
-                RenderField::new("peak_frontier", result.peak_frontier()),
-                RenderField::new(
-                    "maximum_damage",
-                    result
-                        .maximum_damage()
-                        .map_or(RenderFieldValue::Null, |value| {
-                            RenderFieldValue::number(value.to_string())
-                        }),
-                ),
-                RenderField::new(
-                    "maximum_ren",
-                    result
-                        .maximum_ren()
-                        .map_or(RenderFieldValue::Null, |value| {
-                            RenderFieldValue::number(value.to_string())
-                        }),
-                ),
-                RenderField::new("outcomes", outcomes),
-            ];
-            let solution_data_status =
+            let status =
                 SolutionDataStatus::for_request(include_solution_data, true, result.complete());
-            append_solution_data_contract(&mut fields, solution_data_status, format);
-            if solution_data_status.exposes_artifacts() {
-                let forward_solution_outcome_value = |outcome: &ForwardSearchOutcome| {
-                    RenderFieldValue::object([
-                        ("id", RenderFieldValue::string(outcome.id().to_string())),
-                        (
-                            "source_pattern_index",
-                            RenderFieldValue::from(outcome.source_pattern_index()),
-                        ),
-                        (
-                            "source_queue",
-                            RenderFieldValue::string(
-                                outcome
-                                    .source_queue()
-                                    .iter()
-                                    .map(|piece| piece.as_ascii())
-                                    .collect::<String>(),
-                            ),
-                        ),
-                        (
-                            "group",
-                            outcome.group().map_or(RenderFieldValue::Null, |group| {
-                                RenderFieldValue::string(group.as_str())
-                            }),
-                        ),
-                        (
-                            "spin_piece",
-                            outcome
-                                .spin_piece()
-                                .map_or(RenderFieldValue::Null, |piece| {
-                                    RenderFieldValue::string(piece.as_ascii().to_string())
-                                }),
-                        ),
-                        ("spin_mini", RenderFieldValue::bool(outcome.spin_mini())),
-                        ("spin_lines", RenderFieldValue::from(outcome.spin_lines())),
-                        (
-                            "ren_count",
-                            outcome
-                                .ren_count()
-                                .map_or(RenderFieldValue::Null, RenderFieldValue::from),
-                        ),
-                        (
-                            "total_damage",
-                            RenderFieldValue::from(outcome.total_damage()),
-                        ),
-                        (
-                            "evidence_path_count",
-                            RenderFieldValue::string(outcome.evidence_path_count()),
-                        ),
-                        (
-                            "evidence_complete",
-                            RenderFieldValue::bool(outcome.evidence_complete()),
-                        ),
-                        (
-                            "final_board",
-                            RenderFieldValue::string(board_mask_hex(outcome.final_board())),
-                        ),
-                        (
-                            "path",
-                            RenderFieldValue::array(outcome.path().iter().map(|step| {
-                                RenderFieldValue::object([
-                                    (
-                                        "piece",
-                                        RenderFieldValue::string(
-                                            step.piece().as_ascii().to_string(),
-                                        ),
-                                    ),
-                                    (
-                                        "placement_mask",
-                                        RenderFieldValue::string(board_mask_hex(
-                                            step.placement_mask(),
-                                        )),
-                                    ),
-                                    (
-                                        "cleared_row_mask",
-                                        RenderFieldValue::from(step.cleared_row_mask()),
-                                    ),
-                                    (
-                                        "board_after",
-                                        RenderFieldValue::string(board_mask_hex(
-                                            step.board_after(),
-                                        )),
-                                    ),
-                                ])
-                            })),
-                        ),
-                    ])
-                };
-                let artifact_outcomes = result
-                    .outcomes()
-                    .iter()
-                    .map(&forward_solution_outcome_value)
-                    .collect::<Vec<_>>();
-                let mut forward_fields = vec![
-                    (
-                        "initial_board",
-                        RenderFieldValue::string(board_mask_hex(result.initial_board())),
-                    ),
-                    (
-                        "outcomes",
-                        RenderFieldValue::array(artifact_outcomes.iter().cloned()),
-                    ),
-                ];
-                if model.kind() == AppResultKind::Ren {
-                    forward_fields.extend([
-                        (
-                            "canonical_selection",
-                            RenderFieldValue::string("smallest-canonical-candidate-id"),
-                        ),
-                        (
-                            "canonical_outcome",
-                            result
-                                .canonical_outcome()
-                                .map_or(RenderFieldValue::Null, &forward_solution_outcome_value),
-                        ),
-                    ]);
+            if format == RenderFormat::Json {
+                let envelope = forward_fields(model, format, status, &[]);
+                if let Some(output) =
+                    forward_json(model.kind(), envelope, result.outcomes(), status)
+                {
+                    return output;
                 }
-                fields.extend([RenderField::new(
-                    "forward_solution_data",
-                    RenderFieldValue::object(forward_fields),
-                )]);
             }
+            let fields = forward_fields(model, format, status, result.outcomes());
             CommandRenderer::render_output(model.kind().as_str(), fields, format)
         }
         AppRenderModel::SpinStructure(result) => {
@@ -3028,6 +2807,236 @@ fn pc_save_completeness_value(completeness: PcSaveCompletenessEvidence) -> Rende
         ),
         ("complete", RenderFieldValue::bool(completeness.complete())),
     ])
+}
+
+// One projection for the ordinary renderer, streamed JSON and REN's
+// canonical outcome. The artifact schema uses string IDs and board masks.
+fn forward_outcome_value(outcome: &ForwardSearchOutcome, artifact: bool) -> RenderFieldValue {
+    use RenderFieldValue as V;
+    let id = if artifact {
+        V::string(outcome.id().to_string())
+    } else {
+        V::from(outcome.id())
+    };
+    let mut fields = vec![
+        ("id", id),
+        (
+            "source_pattern_index",
+            V::from(outcome.source_pattern_index()),
+        ),
+        (
+            "source_queue",
+            V::string(
+                outcome
+                    .source_queue()
+                    .iter()
+                    .map(|piece| piece.as_ascii())
+                    .collect::<String>(),
+            ),
+        ),
+        (
+            "group",
+            outcome
+                .group()
+                .map_or(V::Null, |group| V::string(group.as_str())),
+        ),
+        (
+            "spin_piece",
+            outcome
+                .spin_piece()
+                .map_or(V::Null, |piece| V::string(piece.as_ascii().to_string())),
+        ),
+        ("spin_mini", V::bool(outcome.spin_mini())),
+        ("spin_lines", V::from(outcome.spin_lines())),
+        ("ren_count", outcome.ren_count().map_or(V::Null, V::from)),
+        ("total_damage", V::from(outcome.total_damage())),
+        (
+            "evidence_path_count",
+            V::string(outcome.evidence_path_count()),
+        ),
+        ("evidence_complete", V::bool(outcome.evidence_complete())),
+    ];
+    if artifact {
+        fields.push((
+            "final_board",
+            V::string(board_mask_hex(outcome.final_board())),
+        ));
+    }
+    let path = V::array(outcome.path().iter().map(|step| {
+        let piece = V::string(step.piece().as_ascii().to_string());
+        if artifact {
+            V::object([
+                ("piece", piece),
+                (
+                    "placement_mask",
+                    V::string(board_mask_hex(step.placement_mask())),
+                ),
+                ("cleared_row_mask", V::from(step.cleared_row_mask())),
+                ("board_after", V::string(board_mask_hex(step.board_after()))),
+            ])
+        } else {
+            V::object([
+                ("piece", piece),
+                ("rotation", V::from(step.rotation().quarter_turns())),
+                ("x", V::from(step.x())),
+                ("y", V::from(step.y())),
+                ("hold", V::string(step.hold_decision())),
+                ("cleared_lines", V::from(step.cleared_lines())),
+                ("damage", V::from(step.damage())),
+            ])
+        }
+    }));
+    fields.push(("path", path));
+    V::object(fields)
+}
+
+fn forward_fields(
+    model: &AppRenderModel,
+    format: RenderFormat,
+    solution_data_status: SolutionDataStatus,
+    rows: &[ForwardSearchOutcome],
+) -> Vec<RenderField> {
+    let result = model.forward_search_result().expect("forward render model");
+    let outcomes = RenderFieldValue::array(
+        rows.iter()
+            .map(|outcome| forward_outcome_value(outcome, false)),
+    );
+    let mut fields = vec![
+        RenderField::new("complete", result.complete()),
+        RenderField::new("workers_used", result.workers_used()),
+        RenderField::new("visited_states", result.visited_states()),
+        RenderField::new("generated_locks", result.generated_locks()),
+        RenderField::new("peak_frontier", result.peak_frontier()),
+        RenderField::new(
+            "maximum_damage",
+            result
+                .maximum_damage()
+                .map_or(RenderFieldValue::Null, |value| {
+                    RenderFieldValue::number(value.to_string())
+                }),
+        ),
+        RenderField::new(
+            "maximum_ren",
+            result
+                .maximum_ren()
+                .map_or(RenderFieldValue::Null, |value| {
+                    RenderFieldValue::number(value.to_string())
+                }),
+        ),
+        RenderField::new("outcomes", outcomes),
+    ];
+
+    append_solution_data_contract(&mut fields, solution_data_status, format);
+    if solution_data_status.exposes_artifacts() {
+        let mut forward_fields = vec![
+            (
+                "initial_board",
+                RenderFieldValue::string(board_mask_hex(result.initial_board())),
+            ),
+            (
+                "outcomes",
+                RenderFieldValue::array(
+                    rows.iter()
+                        .map(|outcome| forward_outcome_value(outcome, true)),
+                ),
+            ),
+        ];
+        if model.kind() == AppResultKind::Ren {
+            forward_fields.extend([
+                (
+                    "canonical_selection",
+                    RenderFieldValue::string("smallest-canonical-candidate-id"),
+                ),
+                (
+                    "canonical_outcome",
+                    result
+                        .canonical_outcome()
+                        .map_or(RenderFieldValue::Null, |outcome| {
+                            forward_outcome_value(outcome, true)
+                        }),
+                ),
+            ]);
+        }
+        fields.extend([RenderField::new(
+            "forward_solution_data",
+            RenderFieldValue::object(forward_fields),
+        )]);
+    }
+
+    fields
+}
+
+// Serialize the projected row by reference. collect_map preserves insertion
+// order, including the order of each step, and numbers stay JSON numbers.
+struct ForwardJsonValue<'a>(&'a RenderFieldValue);
+
+impl serde::Serialize for ForwardJsonValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use RenderFieldValue as V;
+        match self.0 {
+            V::Null => serializer.serialize_none(),
+            V::Bool(value) => serializer.serialize_bool(*value),
+            V::String(value) => serializer.serialize_str(value),
+            V::Number(value) => value
+                .parse::<serde_json::Number>()
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+            V::Array(values) => serializer.collect_seq(values.iter().map(ForwardJsonValue)),
+            V::Object(fields) => serializer.collect_map(
+                fields
+                    .iter()
+                    .map(|field| (field.key(), ForwardJsonValue(field.value()))),
+            ),
+        }
+    }
+}
+
+// Like the PC score field renderer, let the product contract choose where
+// the array lives. It appears exactly once, either in the summary or in
+// solution artifacts. Fall back if the common contract ever changes shape.
+// Only the final CLI buffer and one projected outcome grow with the input.
+fn forward_json(
+    kind: AppResultKind,
+    fields: Vec<RenderField>,
+    rows: &[ForwardSearchOutcome],
+    status: SolutionDataStatus,
+) -> Option<CliOutput> {
+    let envelope = CommandRenderer::render(kind.as_str(), fields, RenderFormat::Json).ok()?;
+    const KEY: &str = "\"outcomes\":";
+    let (before, rest) = envelope.split_once(KEY)?;
+    let after = rest.strip_prefix("[]")?;
+    if after.contains(KEY) {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut row = Vec::new();
+    let allocation_error = || {
+        Some(CliOutput::error(
+            CliErrorCode::CliOutputLimitExceeded,
+            "forward JSON output allocation failed",
+        ))
+    };
+    if output.try_reserve(envelope.len()).is_err() {
+        return allocation_error();
+    }
+    output.extend_from_slice(before.as_bytes());
+    output.extend_from_slice(KEY.as_bytes());
+    output.push(b'[');
+    for (index, outcome) in rows.iter().enumerate() {
+        row.clear();
+        let value = forward_outcome_value(outcome, status.exposes_artifacts());
+        serde_json::to_writer(&mut row, &ForwardJsonValue(&value)).ok()?;
+        if output.try_reserve(row.len() + 1 + after.len() + 1).is_err() {
+            return allocation_error();
+        }
+        if index != 0 {
+            output.push(b',');
+        }
+        output.extend_from_slice(&row);
+    }
+    output.push(b']');
+    output.extend_from_slice(after.as_bytes());
+    Some(CliOutput::success(String::from_utf8(output).ok()?))
 }
 
 fn append_solution_data_contract(

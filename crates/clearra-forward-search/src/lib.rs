@@ -34,8 +34,9 @@ pub use cross_stage_recovery::{
     CrossStageRole, CrossStageSearchError,
 };
 pub use parallel::{
-    ForwardParallelBatchPolicy, ForwardParallelCoordinator, ForwardParallelError,
-    ForwardParallelProduce, ForwardParallelProgress, ForwardParallelWorker,
+    ForwardParallelBatch, ForwardParallelBatchPolicy, ForwardParallelCoordinator,
+    ForwardParallelError, ForwardParallelProduce, ForwardParallelProgress, ForwardParallelResult,
+    ForwardParallelWorker, ForwardParallelWorkerInitialization,
 };
 pub use query::{
     ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode, ForwardSearchQuery,
