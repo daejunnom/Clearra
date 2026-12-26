@@ -1,6 +1,7 @@
 //! Discover common post-clear fields. Every universal field has a witness
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
+use super::discovery_target::{cells, FirstLocks, Target};
 use super::*;
 use crate::{
     ForwardGuarantee, ForwardGuaranteeKind as Kind, ForwardGuaranteeReport, ForwardPieceSource,
@@ -9,7 +10,7 @@ use clearra_core_domain::{
     board::standard_pc_board::Board256Mask,
     parallel_work::{try_for_each_chunk, ParallelWorkError},
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 fn closed(
     source: &ForwardPieceSource,
@@ -69,20 +70,19 @@ impl Plan {
         };
         plan.mirror =
             plan.reverse(config.board) == config.board && closed(query.piece_source(), control)?;
-        // For first-bag doubles, an early T forces the holder to
-        // reserve it. Start from the most constrained prefix and try
-        // adjacent queues first. This only permutes the proof order.
+        // A T-leading input constrains when hold can be used. Selecting
+        // any actual input as seed is sound, even for a partial universe.
         let source = query.piece_source();
-        if plan.total == 5040
-            && source.sequence_len() == 7
+        if (2..=65536).contains(&plan.total)
+            && source.sequence_len() <= 7
             && matches!(
                 (condition.kind, config.mode),
                 (Kind::Spin, ForwardSearchMode::SpinFinder(_))
-                    | (Kind::Damage, ForwardSearchMode::DamageAtLeast(4..))
+                    | (Kind::Damage, ForwardSearchMode::DamageAtLeast(2..))
             )
             && bag::Bag::compile(config, &source.sequence_at(0), 0).is_some()
         {
-            for i in (0..plan.total).rev() {
+            for i in 0..plan.total {
                 if control.is_cancelled() {
                     return Err(ForwardSearchError::Cancelled);
                 }
@@ -124,10 +124,6 @@ impl Plan {
             _ => false,
         }
     }
-}
-
-fn cells(b: ForwardBoard) -> usize {
-    b.words().iter().map(|w| w.count_ones() as usize).sum()
 }
 
 // After t locks, exactly d=(|B|+4t-|F|)/10 rows were deleted.
@@ -207,6 +203,7 @@ impl Engine {
             metrics: Default::default(),
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn expand(
         &mut self,
         plan: Plan,
@@ -215,6 +212,7 @@ impl Engine {
         state: TetrioDamageState,
         control: &ExecutionControl,
         actions: &mut Vec<ExpandedAction>,
+        target: Option<&Target>,
     ) -> Result<(), ForwardSearchError> {
         self.metrics.visited += 1;
         actions.clear();
@@ -233,6 +231,7 @@ impl Engine {
             &mut self.reach,
             actions,
             &mut self.locks,
+            target,
         )?;
         actions.reverse();
         Ok(())
@@ -257,6 +256,7 @@ impl Walk {
     fn start(
         &mut self,
         q: Vec<PieceKind>,
+        target: Option<&Target>,
         plan: Plan,
         engine: &mut Engine,
         control: &ExecutionControl,
@@ -276,7 +276,7 @@ impl Walk {
             back_to_back: state.back_to_back(),
         };
         let mut a = self.free.pop().unwrap_or_default();
-        engine.expand(plan, &self.queue, key, state, control, &mut a)?;
+        engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
         self.pending = a.len();
         self.stack.push(a);
         Ok(())
@@ -284,7 +284,7 @@ impl Walk {
     fn step(
         &mut self,
         plan: Plan,
-        target: Option<[ForwardBoard; 2]>,
+        target: Option<&Target>,
         engine: &mut Engine,
         control: &ExecutionControl,
     ) -> Result<Step, ForwardSearchError> {
@@ -309,14 +309,18 @@ impl Walk {
             _ => unreachable!("discovery consumes raw legal locks"),
         };
         let hit = plan.accepts(&step, self.path.len() + 1 == self.queue.len())
-            && target.is_none_or(|t| t.contains(&board));
+            && target.is_none_or(|t| t.pair.contains(&board));
         self.path.push(step);
         if hit && (target.is_some() || plan.config.representative_per_queue) {
             return Ok(Step::Found(board));
         }
         if let Some((key, state)) = child {
             let left = self.queue.len() - self.path.len();
-            let plausible = target.is_none_or(|[a, b]| {
+            let plausible = target.is_none_or(|t| {
+                if t.compiled() {
+                    return true;
+                }
+                let [a, b] = t.pair;
                 embeds(board, a, left, plan.condition.all_locks)
                     || (a != b && embeds(board, b, left, plan.condition.all_locks))
             });
@@ -332,7 +336,7 @@ impl Walk {
             };
             if plausible && self.seen.insert((key, score)) {
                 let mut a = self.free.pop().unwrap_or_default();
-                engine.expand(plan, &self.queue, key, state, control, &mut a)?;
+                engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
                 self.pending += a.len();
                 self.stack.push(a);
             }
@@ -347,14 +351,80 @@ impl Walk {
 
 type Fields = BTreeMap<ForwardBoard, ForwardSearchOutcome>;
 struct Check {
-    pair: [ForwardBoard; 2],
+    target: Target,
     next: usize,
+}
+
+// Every member can play the projected order by storing the first T and
+// emptying hold at the end. A successful prefix of that order is a proof
+// for the entire group. A different witness proves only its own input.
+struct GroupEntry {
+    index: usize,
+    end: usize,
+    projected: [PieceKind; 7],
+}
+#[derive(Default)]
+struct Proof {
+    order: Vec<GroupEntry>,
+    first: FirstLocks,
+}
+fn compile_proof(
+    plan: Plan,
+    source: &ForwardPieceSource,
+    control: &ExecutionControl,
+    reach: &mut ReachabilityWorkspace,
+) -> Result<Arc<Proof>, ForwardSearchError> {
+    let len = source.sequence_len();
+    if len > 7 || !(3..=65536).contains(&plan.total) {
+        return Ok(Arc::default());
+    }
+    let mut first = FirstLocks::default();
+    let mut order = Vec::new();
+    for index in 0..plan.total {
+        if index == plan.seed_index {
+            continue;
+        }
+        if control.is_cancelled() {
+            return Err(ForwardSearchError::Cancelled);
+        }
+        let q = source.sequence_at(index);
+        first.add_input(&q, plan.config.hold_enabled);
+        if !plan.config.hold_enabled {
+            continue;
+        }
+        let mut projected = [PieceKind::I; 7];
+        projected[..len].copy_from_slice(&q);
+        let pos = q.iter().position(|&p| p == PieceKind::T).unwrap_or(len);
+        projected[pos..len].rotate_left(usize::from(pos < len));
+        // Try disparate prefixes early. This is a permutation only:
+        // always compare all projected pieces before skipping an input.
+        let rank = projected
+            .iter()
+            .fold(0u32, |n, &p| n * 7 + u32::from(p.as_ascii() as u8));
+        order.push((rank.wrapping_mul(0x9e3779b9), projected, pos, index));
+    }
+    order.sort_unstable();
+    let mut entries = Vec::with_capacity(order.len());
+    for group in order.chunk_by(|a, b| a.1 == b.1) {
+        let end = entries.len() + group.len();
+        entries.extend(group.iter().map(|&(_, projected, _, index)| GroupEntry {
+            index,
+            end,
+            projected,
+        }));
+    }
+    first.compile(plan.config, reach);
+    Ok(Arc::new(Proof {
+        order: entries,
+        first,
+    }))
 }
 pub(super) struct Discovery {
     plan: Plan,
     engine: Engine,
     seed: Walk,
     probe: Walk,
+    proof: Arc<Proof>,
     check: Option<Check>,
     failed: HashSet<ForwardBoard>,
     fields: Fields,
@@ -365,21 +435,24 @@ impl Discovery {
         control: &ExecutionControl,
     ) -> Result<Self, ForwardSearchError> {
         let plan = Plan::new(query, control)?;
-        let mut d = Self::empty(plan)?;
+        let mut d = Self::empty(plan, Arc::default())?;
+        d.proof = compile_proof(plan, query.piece_source(), control, &mut d.engine.reach)?;
         d.seed.start(
             query.piece_source().sequence_at(plan.seed_index),
+            None,
             plan,
             &mut d.engine,
             control,
         )?;
         Ok(d)
     }
-    fn empty(plan: Plan) -> Result<Self, ForwardSearchError> {
+    fn empty(plan: Plan, proof: Arc<Proof>) -> Result<Self, ForwardSearchError> {
         Ok(Self {
             plan,
             engine: Engine::new(plan)?,
             seed: Walk::default(),
             probe: Walk::default(),
+            proof,
             check: None,
             failed: HashSet::new(),
             fields: Fields::new(),
@@ -394,10 +467,10 @@ impl Discovery {
             return Err(ForwardSearchError::Cancelled);
         }
         if let Some(check) = &mut self.check {
-            let key = check.pair[0];
+            let key = check.target.pair[0];
             match self
                 .probe
-                .step(self.plan, Some(check.pair), &mut self.engine, control)?
+                .step(self.plan, Some(&check.target), &mut self.engine, control)?
             {
                 Step::Pending => return Ok(false),
                 Step::End => {
@@ -408,7 +481,22 @@ impl Discovery {
                     self.check = None;
                     return Ok(false);
                 }
-                Step::Found(_) => check.next += 1,
+                Step::Found(_) => {
+                    if let Some(entry) = self.proof.order.get(check.next) {
+                        let path = &self.probe.path;
+                        if path
+                            .iter()
+                            .map(ForwardPathStep::piece)
+                            .eq(entry.projected[..path.len()].iter().copied())
+                        {
+                            check.next = entry.end;
+                        } else {
+                            check.next += 1;
+                        }
+                    } else {
+                        check.next += 1;
+                    }
+                }
             }
         } else {
             match self.seed.step(self.plan, None, &mut self.engine, control)? {
@@ -419,20 +507,33 @@ impl Discovery {
                     if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
                         return Ok(false);
                     }
-                    self.check = Some(Check { pair, next: 1 });
+                    let target = Target::new(
+                        pair,
+                        self.plan.config,
+                        self.seed.queue.len(),
+                        self.plan.condition.kind == Kind::Damage,
+                    );
+                    if !self.proof.first.possible(&target) {
+                        return Ok(false);
+                    }
+                    self.check = Some(Check { target, next: 0 });
                 }
             }
         }
         let check = self.check.as_ref().unwrap();
-        if check.next < self.plan.total {
-            // Walk backwards from the seed modulo the size of the universe.
-            let idx = self
-                .plan
-                .seed_index
-                .checked_sub(check.next)
-                .unwrap_or_else(|| self.plan.total - (check.next - self.plan.seed_index));
+        if check.next < self.plan.total - 1 {
+            let idx = if let Some(entry) = self.proof.order.get(check.next) {
+                entry.index
+            } else {
+                let offset = check.next + 1;
+                self.plan
+                    .seed_index
+                    .checked_sub(offset)
+                    .unwrap_or_else(|| self.plan.total - (offset - self.plan.seed_index))
+            };
             self.probe.start(
                 query.piece_source().sequence_at(idx),
+                Some(&check.target),
                 self.plan,
                 &mut self.engine,
                 control,
@@ -460,7 +561,7 @@ impl Discovery {
                 self.seed.path.clone(),
             );
             out.mark_representative();
-            self.fields.insert(check.pair[0], out);
+            self.fields.insert(check.target.pair[0], out);
             self.check = None;
         }
         Ok(false)
@@ -559,7 +660,7 @@ pub fn discover_guaranteed_fields(
                 control,
                 roots.len(),
                 1,
-                || Discovery::empty(d.plan),
+                || Discovery::empty(d.plan, Arc::clone(&d.proof)),
                 |job, range| {
                     for i in range {
                         let a = roots[i].lock().unwrap().take().unwrap();
@@ -694,7 +795,7 @@ impl Probe {
         } else {
             probe
                 .walk
-                .start(ordered, plan, &mut probe.engine, control)?;
+                .start(ordered, None, plan, &mut probe.engine, control)?;
         }
         Ok(Some(probe))
     }
@@ -722,8 +823,13 @@ impl Probe {
                     if self.deferred.take().is_some() {
                         // Failure in the subset proves nothing for general hold.
                         self.plan.config.hold_enabled = true;
-                        self.walk
-                            .start(source.to_vec(), self.plan, &mut self.engine, control)?;
+                        self.walk.start(
+                            source.to_vec(),
+                            None,
+                            self.plan,
+                            &mut self.engine,
+                            control,
+                        )?;
                         continue;
                     }
                     let floor = match self.mode {
@@ -738,7 +844,7 @@ impl Probe {
                     self.plan.config.mode = ForwardSearchMode::DamageAtLeast(self.goal);
                     let queue = std::mem::take(&mut self.walk.queue);
                     self.walk
-                        .start(queue, self.plan, &mut self.engine, control)?;
+                        .start(queue, None, self.plan, &mut self.engine, control)?;
                 }
                 Step::Found(b) => {
                     if let Some(cache) = &self.deferred {
@@ -939,3 +1045,6 @@ mod tests {
         assert!(fields.outcomes().iter().any(|o| o.final_board() == [0; 4]));
     }
 }
+
+#[cfg(test)]
+mod tests_equivalence;

@@ -1,0 +1,139 @@
+use super::*;
+use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+
+fn query(patterns: &str, base: u64, height: u8, kind: Kind, all_locks: bool) -> ForwardSearchQuery {
+    let mode = match kind {
+        Kind::Build => ForwardSearchMode::MaximumDamage,
+        Kind::Damage => ForwardSearchMode::DamageAtLeast(2),
+        Kind::Spin => {
+            ForwardSearchMode::SpinFinder(ForwardSpinTarget::new(Some(1), ForwardSpinCategory::T))
+        }
+    };
+    ForwardSearchQuery::new_with_source(
+        Board256Mask::from_words([base, 0, 0, 0]),
+        height,
+        ForwardPieceSource::pattern(QueuePatternExpression::parse(patterns, 16).unwrap()),
+        true,
+        RuleProfileId::SrsPlus,
+        SpinProfileId::AllMiniPlus,
+        None,
+        None,
+        mode,
+    )
+    .with_guarantee(ForwardGuarantee { kind, all_locks })
+}
+
+// Every queue is its own seed. No target filters, projected order skips or
+// shared refutations may participate in this reference intersection.
+fn compare(q: ForwardSearchQuery, mirror: bool) -> HashSet<ForwardBoard> {
+    let control = ExecutionControl::default().with_parallelism(2);
+    let plan = Plan::new(&q, &control).unwrap();
+    assert_eq!(plan.mirror, mirror);
+    let mut engine = Engine::new(plan).unwrap();
+    let mut walk = Walk::default();
+    let expected = (0..q.piece_source().pattern_count())
+        .map(|i| {
+            let mut fields = HashSet::new();
+            let queue = q.piece_source().sequence_at(i);
+            walk.start(queue, None, plan, &mut engine, &control)
+                .unwrap();
+            loop {
+                match walk.step(plan, None, &mut engine, &control).unwrap() {
+                    Step::Pending => {}
+                    Step::Found(b) => {
+                        fields.insert(plan.orientations(b)[0]);
+                    }
+                    Step::End => break fields,
+                }
+            }
+        })
+        .reduce(|mut common, next| {
+            common.retain(|field| next.contains(field));
+            common
+        })
+        .unwrap();
+    let serial = ForwardSearchSession::new(q.clone())
+        .unwrap()
+        .run_to_completion(&control)
+        .unwrap();
+    let parallel = discover_guaranteed_fields(q, &control).unwrap();
+    assert!(serial.complete() && parallel.complete());
+    assert_eq!(serial.outcomes(), parallel.outcomes());
+    let report = serial.guarantee().unwrap();
+    assert_eq!(report.total_patterns, plan.total);
+    assert_eq!(report.covered_fields, expected.len());
+    let actual: HashSet<_> = serial
+        .outcomes()
+        .iter()
+        .map(|out| plan.orientations(ForwardBoard::from_words(out.final_board()))[0])
+        .collect();
+    assert_eq!(actual, expected);
+    actual
+}
+
+#[test]
+fn projected_hold_prefixes_include_repeated_t_and_nonprojected_witnesses() {
+    let base = 15 | (15 << 10);
+    for patterns in ["TIO;ITO;IOT", "IIT;ITT;TIT"] {
+        let fields = compare(query(patterns, base, 2, Kind::Build, false), false);
+        // Each input can put a horizontal I next to the initial wall.
+        assert!(fields.contains(&ForwardBoard::from_words([base | 240, 0, 0, 0])));
+    }
+}
+
+#[test]
+fn mirrored_no_t_inputs_share_final_fields_after_every_lock_is_used() {
+    let fields = compare(query("JO;OJ;LO;OL", 0, 2, Kind::Build, true), true);
+    assert!(!fields.is_empty());
+    assert!(fields.iter().all(|&field| cells(field) == 8));
+}
+
+#[test]
+fn preservation_excludes_a_single_but_keeps_a_two_row_perfect_clear() {
+    let hole = 0b1111001111;
+    let single = query("OI;IO;OO", hole, 2, Kind::Build, false);
+    let remnant = ForwardBoard::from_words([0b110000, 0, 0, 0]);
+    assert!(compare(single.clone(), true).contains(&remnant));
+    let preserve = ForwardLineClearPolicy::PreserveBackToBack;
+    assert!(!compare(single.with_line_clear_policy(preserve), true).contains(&remnant));
+    let double = query("OI;IO;OO", hole | (hole << 10), 2, Kind::Damage, false);
+    assert!(compare(double.with_line_clear_policy(preserve), true).contains(&ForwardBoard::EMPTY));
+}
+
+#[test]
+fn a_t_single_matches_both_damage_and_spin_targets() {
+    // I J L already locked. O fills the right side, then T clears the bottom.
+    let base = 0xf7 | (1 << 10) | (7 << 20) | (4 << 30);
+    let end = ForwardBoard::from_words([0x31d | (7 << 10) | (4 << 20), 0, 0, 0]);
+    for kind in [Kind::Damage, Kind::Spin] {
+        let q = query("OT;TO", base, 8, kind, true);
+        assert!(compare(q, false).contains(&end));
+    }
+
+    // Exercise the empty-board T reservation for this same witness without
+    // enumerating every five-piece seed field in a unit test.
+    let q = query("TIJLO;ITJLO;IJLOT", 0, 8, Kind::Damage, true);
+    let control = ExecutionControl::default();
+    let plan = Plan::new(&q, &control).unwrap();
+    let target = Target::new([end; 2], plan.config, 5, true);
+    let mut engine = Engine::new(plan).unwrap();
+    for i in 0..plan.total {
+        let queue = q.piece_source().sequence_at(i);
+        let mut walk = Walk::default();
+        walk.start(queue, Some(&target), plan, &mut engine, &control)
+            .unwrap();
+        loop {
+            match walk
+                .step(plan, Some(&target), &mut engine, &control)
+                .unwrap()
+            {
+                Step::Pending => {}
+                Step::Found(b) => {
+                    assert_eq!(b, end);
+                    break;
+                }
+                Step::End => panic!("lost the IJLOT witness for input {i}"),
+            }
+        }
+    }
+}

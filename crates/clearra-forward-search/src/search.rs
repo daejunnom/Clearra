@@ -1697,6 +1697,7 @@ impl ForwardQueueSession {
 
 mod bag;
 pub(crate) mod discovery;
+mod discovery_target;
 pub use discovery::discover_guaranteed_fields;
 mod demand;
 mod pair;
@@ -1724,6 +1725,7 @@ pub(crate) fn expand_search_node(
         reachability,
         actions,
         seen_lock_outcomes,
+        None,
     )
 }
 
@@ -1739,6 +1741,7 @@ fn expand_locks<const DISCOVER: bool>(
     reachability: &mut ReachabilityWorkspace,
     actions: &mut Vec<ExpandedAction>,
     seen_lock_outcomes: &mut SeenLockOutcomes,
+    target: Option<&discovery_target::Target>,
 ) -> Result<u64, ForwardSearchError> {
     actions.clear();
     let mut generated_locks = 0_u64;
@@ -1758,6 +1761,13 @@ fn expand_locks<const DISCOVER: bool>(
         return Ok(0);
     }
     let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
+    let unconstrained = matches!(config.mode, ForwardSearchMode::DamageAtLeast(0));
+    // Pure build probes never expose their paths. A B2B restriction still
+    // requires the original rotation evidence and immobility tests.
+    let geometry_only = DISCOVER
+        && target.is_some()
+        && unconstrained
+        && config.line_clear_policy == ForwardLineClearPolicy::Any;
     if spin_search
         && (key.cursor == 1 || config.hold_enabled)
         && (key.hold.is_some() || (key.cursor as usize) < queue.len())
@@ -1782,8 +1792,9 @@ fn expand_locks<const DISCOVER: bool>(
         }
         *seen_lock_outcomes = SeenLockOutcomes::default();
         let retain_rotation_evidence =
-            rotation_evidence_affects_result(config.spin_profile, source.piece);
-        let measure_immobility = immobility_affects_result(config.spin_profile, source.piece);
+            !geometry_only && rotation_evidence_affects_result(config.spin_profile, source.piece);
+        let measure_immobility =
+            !geometry_only && immobility_affects_result(config.spin_profile, source.piece);
         let locks = if config.mode.is_ren() {
             reachability.reachable_locks(
                 key.board,
@@ -1810,9 +1821,11 @@ fn expand_locks<const DISCOVER: bool>(
                 acceleration.supply_can_reach_target(queue, active, next_cursor, next_hold)
             })
         });
-        let demand = next_piece.filter(|_| !defer_spin).and_then(|active| {
-            demand::Demand::compile(config, queue, active, next_cursor, next_hold)
-        });
+        let demand = next_piece
+            .filter(|_| !defer_spin && !unconstrained)
+            .and_then(|active| {
+                demand::Demand::compile(config, queue, active, next_cursor, next_hold)
+            });
         let needs_rotation = spin_search
             && !continuation_can_reach_target
             && config.spin_profile != SpinProfileId::TSpinSimple;
@@ -1834,10 +1847,17 @@ fn expand_locks<const DISCOVER: bool>(
             if needs_clear && cleared_lines == 0 {
                 continue;
             }
-            let needs_t_corners = t_spin_acceleration.map_or_else(
-                || t_corners_affect_result(config.spin_profile, source.piece),
-                |acceleration| acceleration.needs_corner_counts(source.piece, lock.evidence),
-            );
+            if DISCOVER
+                && target
+                    .is_some_and(|filter| !filter.allows(board_after, source.piece, cleared_lines))
+            {
+                continue;
+            }
+            let needs_t_corners = !geometry_only
+                && t_spin_acceleration.map_or_else(
+                    || t_corners_affect_result(config.spin_profile, source.piece),
+                    |acceleration| acceleration.needs_corner_counts(source.piece, lock.evidence),
+                );
             let (blocked_corners, blocked_front) = if needs_t_corners {
                 t_corner_counts(
                     key.board,
@@ -1869,14 +1889,16 @@ fn expand_locks<const DISCOVER: bool>(
                 ForwardLineClearPolicy::PreserveBackToBack
             )
                 && BackToBackPreservationPolicy::requires_recognized_spin(edge);
-            let needs_exact_spin_confirmation = t_spin_acceleration.is_none_or(|acceleration| {
-                acceleration.needs_exact_confirmation(
-                    source.piece,
-                    lock.evidence,
-                    lock.immobile,
-                    blocked_corners,
-                )
-            }) || preservation_requires_spin;
+            let needs_exact_spin_confirmation = !geometry_only
+                && t_spin_acceleration.is_none_or(|acceleration| {
+                    acceleration.needs_exact_confirmation(
+                        source.piece,
+                        lock.evidence,
+                        lock.immobile,
+                        blocked_corners,
+                    )
+                })
+                || preservation_requires_spin;
             let spin = needs_exact_spin_confirmation
                 .then(|| SpinDetector::detect_scoring_edge_with_profile(edge, spin_profile))
                 .flatten();
