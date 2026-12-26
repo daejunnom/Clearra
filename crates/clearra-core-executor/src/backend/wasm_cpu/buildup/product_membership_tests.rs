@@ -66,6 +66,37 @@ fn all_orders(pieces: [PieceKind; 7]) -> BuildOrderGraph {
     BuildOrderGraph::from_topological_parts(nodes, edges, 0, 0, true).unwrap()
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn shared_canonical_bag_splits_cache_allowance_and_keeps_the_exact_union() {
+    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let control = ExecutionControl::default().with_parallelism(4);
+    let request = Arc::new(SharedStandardBagRequest::default());
+    let graph = all_one_bag_words();
+    for shared in [false, true] {
+        let mut worker = BuildUpWorkspace::default();
+        if shared {
+            worker
+                .set_shared_standard_bag_request(Arc::clone(&request))
+                .unwrap();
+        }
+        let language = worker.piece_order_languages.canonicalize(&graph).unwrap();
+        let answer = worker
+            .cover_standard_bag_language(&problem, language, None, &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker.shared_symbolic_workers, if shared { 4 } else { 1 });
+        // Force the safe-boundary eviction with a small one-bag fixture.
+        worker.shared_symbolic_workers = SYMBOLIC_CACHE_LIVE_LIMIT;
+        worker.merge_standard_bag_coverage(answer.root).unwrap();
+        assert_eq!(worker.piece_order_languages.node_count(), 0);
+        assert_eq!(
+            worker.materialize_standard_bag_coverage().unwrap().unwrap(),
+            PatternBitSet::all(5_040)
+        );
+    }
+}
+
 #[test]
 fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     let problem = problem(PcSolutionProbabilityPolicy::Omit);
@@ -87,7 +118,7 @@ fn product_membership_requires_full_original_coverage_and_no_retained_rows() {
     // An impossible supply has no root to merge. A successful supply must
     // keep its root alive until the merge consumes it.
     // Bind the one-bag owner before forcing the test limit. Normal lazy
-    // initialization resets the divisor to one for non-permutation sources.
+    // initialization uses one share for an isolated canonical bag owner.
     let mut tiny = BuildUpWorkspace {
         standard_bag_coverage: StandardBagCoverage::for_universe(
             universe,

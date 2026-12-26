@@ -2536,7 +2536,10 @@ mod tests {
             PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
             PieceWindow::new(1),
         )
-        .with_exact_pieces(Some(1));
+        .with_exact_pieces(Some(1))
+        .with_execution_policy(
+            crate::build_solution_probability_result::direct_build_fixture_policy(),
+        );
         let field = BuildProbabilityField::from_words_preserving_height(4, [0; 4], [0xf, 0, 0, 0])
             .expect("canonical target");
         BuildProbabilityQuery::new(core, field)

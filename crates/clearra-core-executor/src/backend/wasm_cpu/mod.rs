@@ -88,6 +88,8 @@ mod realization_feasibility;
 mod result;
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 mod score_tiles;
+#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+pub use score_tiles::bag_split;
 mod setup_all_paths;
 mod setup_coverage_graph;
 mod setup_finder;

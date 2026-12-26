@@ -1701,6 +1701,12 @@ impl CoreExecutionResult {
         &self.normalized_solution_keys
     }
 
+    /// Transfer the original canonical keys into a final projection after
+    /// all consumers of the packed identities have finished.
+    pub fn into_normalized_solution_keys(self) -> Vec<String> {
+        self.normalized_solution_keys
+    }
+
     pub fn tiling_solution_page_store(&self) -> Option<&Arc<TilingSolutionPageStore>> {
         self.tiling_solution_page_store.as_ref()
     }

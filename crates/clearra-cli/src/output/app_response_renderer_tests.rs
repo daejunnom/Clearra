@@ -13,6 +13,68 @@ use crate::{args::CliParser, assemble::CliAppRequestAssembler, output::RenderFor
 
 use super::*;
 
+#[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
+#[test]
+fn borrowed_pc_score_rows_keep_the_product_envelope_and_field_order() {
+    use clearra_host_contract::PcScoreFieldPayload;
+
+    let error = CliErrorCode::ProductRuntimeUnsupported;
+    for rows in [
+        vec![],
+        vec![
+            PcScoreFieldPayload::new("ctk1|a", "5.000000000000004", "1", "2", true),
+            PcScoreFieldPayload::new(
+                "escaped \"score_solution_fields\":[]\\",
+                "6",
+                "2",
+                "2",
+                true,
+            ),
+        ],
+    ] {
+        let covered = !rows.is_empty();
+        let summary = PcScoreFieldSummaryPayload::new(
+            "pc-score-solution-field-average.v1",
+            "normalized-solution-field-order",
+            "whole-materialized-pattern-universe-failed-pc-zero",
+            "all-traces",
+            "full",
+            "all-materialized-patterns-failed-pc-zero",
+            "1",
+            "2",
+            "3",
+            "2",
+            rows.len().to_string(),
+            if covered { "2" } else { "0" },
+            if covered { "0" } else { "2" },
+            if covered { "1" } else { "0" },
+            if covered { "6" } else { "0" },
+            covered.then(|| "6".to_owned()),
+            true,
+            rows,
+        );
+        let payload = ProductResultPayload::new(
+            ProductCapabilityContract::PcScore.as_str(),
+            ProductCapabilityResultKind::PcScoreSummaryV2.as_str(),
+            ProductResultPayloadContent::PcScoreFieldSummary(summary),
+        );
+        let ProductResultPayloadContent::PcScoreFieldSummary(summary) = payload.content() else {
+            unreachable!()
+        };
+        let expected =
+            render_public_build_result(&payload, RenderFormat::Json, None, None, false, error)
+                .expect("ordinary score summary");
+        assert_eq!(
+            pc_score_field_json(&payload, summary),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            AppResponseRenderer::render_pc_score_field_payload(&payload, RenderFormat::Json, error),
+            expected,
+        );
+    }
+}
+
 #[test]
 fn pc_path_renderer_preserves_complete_source_count_and_member_page_evidence() {
     let witness = PcPathWitnessPayload::new("1", "1", "0", "trace", "trace", "0", None, vec![]);

@@ -1,9 +1,6 @@
 //! Join partial maxima by the original rank. For tied fields the canonical
 //! witness is the least field ID, with attack taken from its own first trace.
-use super::{
-    bag_split::{Split, ROWS, SECOND},
-    p7p4,
-};
+use super::p7p4;
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
     parallel_work::try_for_each_chunk,
@@ -11,6 +8,7 @@ use clearra_core_domain::{
         NormalizedTilingSolutionKey as Key, StandardBoard64TilingIdentity as Identity,
     },
 };
+use clearra_core_executor::bag_split::{Split, ROWS, SECOND};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -136,13 +134,7 @@ pub(super) fn export(path: &Path, ids: &[Identity]) -> Result<(), &'static str> 
         assert!(i < offsets[slot + 1]);
         winners[i].store(tag, Relaxed);
     });
-    let mut inverse = vec![usize::MAX; 5040];
-    for (a, pair) in split.first.iter().enumerate() {
-        for &rank in pair {
-            assert_eq!(inverse[rank], usize::MAX);
-            inverse[rank] = a;
-        }
-    }
+    let inverse = &split.first_index;
     let tags: Vec<_> = winners.into_iter().map(AtomicU32::into_inner).collect();
     let out = path.join("results");
     fs::create_dir(&out).map_err(|_| "results directory already exists")?;

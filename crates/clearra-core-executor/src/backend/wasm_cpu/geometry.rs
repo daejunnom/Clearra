@@ -1794,7 +1794,7 @@ impl FamilyCompiler {
             .finish(&mut self.family)
     }
 
-    fn prepare_fixed_parallel_cache(&mut self) {
+    fn prepare_fixed_parallel_cache(&mut self, extra_slots: usize) {
         // In a parallel plan no explicit step budget or cooperative cursor
         // is active. Keep the family interner even on cache hits: a direct
         // slot can be evicted and the family may then be rediscovered.
@@ -1807,9 +1807,12 @@ impl FamilyCompiler {
                 slots /= 2;
             }
         }
-        self.residual_memo.enable_direct(slots);
+        // The score inventory can pre-admit a larger fixed table. It
+        // replaces the small direct table and dies before worker dispatch.
+        self.residual_memo.enable_direct(slots.max(extra_slots));
         debug_assert!(
-            self.residual_memo.retained_bytes() + self.next_piece_masks.capacity() <= bytes
+            self.residual_memo.retained_bytes() + self.next_piece_masks.capacity()
+                <= bytes + extra_slots * core::mem::size_of::<ResidualEntry>()
         );
     }
 
@@ -4835,7 +4838,10 @@ impl GeometrySearch {
                 && parallel_counts.is_some()
                 && internal_limit.is_none()
             {
-                compiler.prepare_fixed_parallel_cache();
+                if compiler.residual_memo.direct.is_empty() && compiler.next_piece_masks.is_empty()
+                {
+                    compiler.prepare_fixed_parallel_cache(0);
+                }
             }
             if internal_limit.is_some_and(|limit| !compiler.set_retained_limit_bytes(limit)) {
                 return GeometryAdvance::ResourceIncomplete(
@@ -5323,6 +5329,28 @@ impl GeometrySearch {
             {
                 compiler.family.disable_interning();
             }
+        }
+    }
+
+    /// Only a fresh, index-free native inventory reaches this point. The
+    /// parallel planner already computes the ordinal counts. Reuse those
+    /// counts and the inline order masks without changing bounded serial
+    /// enumeration, candidate digests or external geometry.
+    #[cfg(feature = "parallel")]
+    pub(super) fn prepare_parallel_score_inventory(&mut self, admitted_cache_bytes: usize) {
+        let Some(compiler) = self.compiler.as_mut() else {
+            return;
+        };
+        if !self.resource_authoritative
+            || compiler.expanded_nodes != 0
+            || compiler.target_depth != 10
+        {
+            return;
+        }
+        self.prefix.mode = PhysicalPrefixMode::SkipSubtrees;
+        let slots = admitted_cache_bytes / core::mem::size_of::<ResidualEntry>();
+        if slots.is_power_of_two() {
+            compiler.prepare_fixed_parallel_cache(slots);
         }
     }
 

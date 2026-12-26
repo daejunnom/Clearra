@@ -53,6 +53,13 @@ const SCORE_SUMMARY_FIELDS: [&str; 9] = [
     "finesse_height",
 ];
 
+// These single-piece fixtures call the executor directly without a host.
+// The native coordinator tests cover explicit and automatic parallel workers.
+#[cfg(test)]
+fn direct_build_fixture_policy() -> clearra_pc_graph::request::PcExecutionPolicy {
+    clearra_pc_graph::request::PcExecutionPolicy::mvp_default().with_workers(1)
+}
+
 #[cfg(test)]
 pub(crate) fn build_probability_resource_test_guard() -> std::sync::MutexGuard<'static, ()> {
     crate::execution_resource_test_support::execution_resource_test_guard()
@@ -1700,7 +1707,8 @@ mod tests {
             PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
             PieceWindow::new(1),
         )
-        .with_exact_pieces(Some(1));
+        .with_exact_pieces(Some(1))
+        .with_execution_policy(super::direct_build_fixture_policy());
         let query = BuildProbabilityQuery::new(
             core,
             BuildProbabilityField::from_words_preserving_height(
@@ -1911,7 +1919,8 @@ mod tests {
             PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
             PieceWindow::new(1),
         )
-        .with_exact_pieces(Some(1));
+        .with_exact_pieces(Some(1))
+        .with_execution_policy(super::direct_build_fixture_policy());
         let query = BuildProbabilityQuery::new(core, build_field())
             .with_finesse(FinesseMetric::Inputs, knowledge)
             .with_finesse_score(
@@ -1950,7 +1959,8 @@ mod tests {
             PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
             PieceWindow::new(1),
         )
-        .with_exact_pieces(Some(1));
+        .with_exact_pieces(Some(1))
+        .with_execution_policy(super::direct_build_fixture_policy());
         let input_field = BuildProbabilityField::from_words_preserving_height(
             4,
             [completed_row, 0, 0, 0],
@@ -1995,7 +2005,8 @@ mod tests {
             PieceWindow::new(1),
         )
         .with_allow_hold(false)
-        .with_exact_pieces(Some(1));
+        .with_exact_pieces(Some(1))
+        .with_execution_policy(super::direct_build_fixture_policy());
         let field = BuildProbabilityField::from_words_preserving_height(4, [0; 4], [0; 4])
             .expect("empty score field");
         let query = BuildProbabilityQuery::new(core, field)

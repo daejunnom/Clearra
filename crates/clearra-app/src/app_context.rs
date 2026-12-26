@@ -202,6 +202,18 @@ impl AppContext {
         control: &ExecutionControl,
         compute: impl FnOnce() -> AppResponse + Send,
     ) -> AppResponse {
+        self.run_native_task(command_kind, control, compute)
+            .unwrap_or_else(|error| error)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn run_native_task<T: Send>(
+        &self,
+        command_kind: AppCommandKind,
+        control: &ExecutionControl,
+        compute: impl FnOnce() -> T + Send,
+    ) -> Result<T, AppResponse> {
         use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
         use std::sync::Mutex;
 
@@ -231,7 +243,7 @@ impl AppContext {
                     .into_inner()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                 {
-                    return completed;
+                    return Ok(completed);
                 }
                 "product_compute_response_missing"
             }
@@ -240,11 +252,11 @@ impl AppContext {
             Err(ParallelWorkError::WorkerPanicked) => "product_compute_worker_panicked",
             Err(ParallelWorkError::Worker(())) => "product_compute_input_missing",
         };
-        AppResponse::failed(
+        Err(AppResponse::failed(
             AppStatus::ExecutionFailed,
             AppError::new(AppErrorCode::ExecutionFailed, component),
         )
-        .with_contract_context(command_kind)
+        .with_contract_context(command_kind))
     }
 
     fn run_bound_execution_parts(

@@ -1,9 +1,6 @@
 //! Differential check of the SRS+ 7+4 split on real, complete inventory rows.
 //! The first argument is the output of p7p4_inventory.
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
-#[path = "support/bag_split.rs"]
-mod bag_split;
-#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 #[path = "support/p7p4.rs"]
 mod p7p4;
 
@@ -19,14 +16,12 @@ fn main() {
 
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 mod check {
-    use super::{
-        bag_split::{Board, Split, Value, COLS, ROWS, SECOND},
-        p7p4,
-    };
+    use super::p7p4;
     use clearra_core_domain::{
         board::board_size::BoardSize, execution_cancellation::ExecutionControl,
         solution::normalized_tiling_solution::StandardBoard64TilingIdentity as Identity,
     };
+    use clearra_core_executor::bag_split::{Board, Split, Value, COLS, ROWS, SECOND};
     use clearra_core_executor::WasmCpuSearchBackend;
     use clearra_geometry::layout::board64_layout::Board64Layout;
     use clearra_objectives::policy::score_objective_policy::ScoreObjectivePolicy;

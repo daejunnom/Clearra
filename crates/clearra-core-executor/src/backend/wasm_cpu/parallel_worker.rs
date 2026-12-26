@@ -1123,12 +1123,23 @@ fn run_branch(
     };
     #[cfg(feature = "placement-dependency-pc")]
     let publish_shared = shared_saturation_scope || coverage_only_count.is_some();
-    // No Kick spends a long time collecting complementary queue evidence.
-    // Other profiles can saturate locally before periodic flushes pay off.
+    // Partial final bags can need complementary queue evidence from several
+    // workers. With a shared cache allowance, waiting for one worker to
+    // saturate locally also repeats symbolic work across recycling epochs.
     #[cfg(feature = "placement-dependency-pc")]
     let publish_partial = shared_saturation_scope
-        && problem.kick_profile().profile_id() == clearra_rules::kicks::KickTableProfileId::NoKick
-        && super::supports_digest_free_p7p4(problem);
+        && (super::supports_digest_free_p7p4(problem)
+            // The root-receipt gate above only accepts explicit bag resets.
+            // The continuous 7-bag source has the same partial final bag.
+            || (!problem.retains_candidate_digest()
+                && problem.exact_pieces() == Some(10)
+                && problem.initial_hold().hold_empty()
+                && problem.supply().hold_enabled()
+                && problem
+                    .piece_source()
+                    .materialized_universe()
+                    .and_then(|u| u.canonical_bag_permutations())
+                    == Some((11, 0))));
     #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
     let mut geometry_advance_calls = 0_usize;
     loop {

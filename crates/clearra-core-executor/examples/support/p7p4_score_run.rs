@@ -1,9 +1,8 @@
-mod bag_split;
 mod finish;
 mod p7p4;
 
-use bag_split::{Board, Split, ROWS, SECOND};
 use clearra_core_domain::execution_cancellation::ExecutionControl;
+use clearra_core_executor::bag_split::{Board, Split, ROWS, SECOND};
 use clearra_core_executor::WasmCpuSearchBackend;
 use clearra_objectives::policy::score_objective_policy::ScoreObjectivePolicy;
 use clearra_postprocess::score_profile_with_memory_guard;

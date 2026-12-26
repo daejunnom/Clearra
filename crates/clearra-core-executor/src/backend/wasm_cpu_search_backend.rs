@@ -926,6 +926,51 @@ impl WasmCpuSearchBackend {
         )
     }
 
+    /// Inventory stage of streamed native PC score. The
+    /// caller retains the score request under its terminal authority and
+    /// charges its coexisting owners in `external_bytes`. Core additionally
+    /// charges the separate unique-summary problem passed here. The compute
+    /// child is released before returning the checked, pageable inventory.
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+    pub fn execute_score_inventory_under_authority(
+        problem: Arc<SearchProblem>,
+        external_bytes: u128,
+        authority: &WasmCpuTerminalResourceAuthority,
+        control: &ExecutionControl,
+    ) -> Result<CoreExecutionResult, WasmCpuSearchError> {
+        if control.is_cancelled() {
+            return Err(WasmCpuSearchError::Cancelled);
+        }
+        let workers = runtime_worker_count(problem.backend_policy().workers());
+        if control.partition().count() != 1
+            || (control.has_parallelism_binding() && control.parallelism() != workers)
+        {
+            return Err(WasmCpuSearchError::InvalidProblem {
+                reason: "wasm_score_inventory_execution_scope_mismatch",
+            });
+        }
+        let exact = WasmExactSearchSession::new_score_inventory_under_authority(
+            problem,
+            external_bytes,
+            authority,
+        )
+        .map_err(map_error)?;
+        let mut session = WasmCpuSearchSession {
+            inner: WasmSearchSessionInner::Cpu(exact),
+        };
+        let result = Self::run_authorized_session(&mut session, workers, true, control)?;
+        if control.is_cancelled() {
+            return Err(WasmCpuSearchError::Cancelled);
+        }
+        session.validate_public_result_memory(&result)?;
+        if result.field("objective_search_complete") != Some("true") {
+            return Err(WasmCpuSearchError::InvalidProblem {
+                reason: "wasm_score_inventory_incomplete",
+            });
+        }
+        Ok(result)
+    }
+
     /// Direct typed score execution under a parent acquired before request
     /// compilation. The borrow guarantees that the public terminal callback
     /// runs before the caller can release that parent owner.
@@ -959,41 +1004,44 @@ impl WasmCpuSearchBackend {
             Ok(session) => session,
             Err(error) => return terminal(Err(error), None),
         };
+        let result = Self::run_authorized_session(
+            &mut session,
+            worker_count,
+            native_shared_parallel_authorized,
+            control,
+        );
+        terminal(
+            result,
+            Some(WasmCpuSearchTerminalAuthority { session: &session }),
+        )
+    }
+
+    fn run_authorized_session(
+        session: &mut WasmCpuSearchSession,
+        worker_count: usize,
+        native_shared_parallel_authorized: bool,
+        control: &ExecutionControl,
+    ) -> Result<CoreExecutionResult, WasmCpuSearchError> {
         // Native typed Score and Tiling reuse the exact-family workers and
         // canonical reduction. The parent and child both admit the same N
         // compute slots, while the calling product thread only coordinates.
         // A nested compute owner reuses its existing slot; WASM shared sessions
         // retain their separate one-slot browser authority.
+        #[cfg(not(feature = "parallel"))]
+        let _ = (worker_count, native_shared_parallel_authorized);
         #[cfg(feature = "parallel")]
         if native_shared_parallel_authorized && worker_count > 1 {
-            match session.execute_parallel_if_worthwhile(worker_count, control) {
-                Ok(Some(result)) => {
-                    return terminal(
-                        Ok(result),
-                        Some(WasmCpuSearchTerminalAuthority { session: &session }),
-                    )
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return terminal(
-                        Err(error),
-                        Some(WasmCpuSearchTerminalAuthority { session: &session }),
-                    )
-                }
+            if let Some(result) = session.execute_parallel_if_worthwhile(worker_count, control)? {
+                return Ok(result);
             }
         }
-        let result = loop {
-            match session.advance(4096, control) {
-                Err(error) => break Err(error),
-                Ok(WasmCpuSearchAdvance::Pending) => {}
-                Ok(WasmCpuSearchAdvance::Completed(result)) => break Ok(result),
-                Ok(WasmCpuSearchAdvance::Cancelled) => break Err(WasmCpuSearchError::Cancelled),
+        loop {
+            match session.advance(4096, control)? {
+                WasmCpuSearchAdvance::Pending => {}
+                WasmCpuSearchAdvance::Completed(result) => break Ok(result),
+                WasmCpuSearchAdvance::Cancelled => break Err(WasmCpuSearchError::Cancelled),
             }
-        };
-        terminal(
-            result,
-            Some(WasmCpuSearchTerminalAuthority { session: &session }),
-        )
+        }
     }
 }
 
@@ -1903,6 +1951,66 @@ mod coverage_summary_tests {
             authority.try_acquire_compute_child(2).is_err(),
             "a child cannot silently overcommit the compute width held by its parent"
         );
+    }
+
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+    #[test]
+    fn score_inventory_charges_separate_problem_and_returns_compute_to_parent() {
+        let _resource_guard = score_resource_test_guard();
+        let authority = WasmCpuTerminalResourceAuthority::try_acquire_full_capacity().unwrap();
+        let problem = Arc::new(
+            ProblemCompiler::compile_scenario_pc(
+                &PcScenarioQuery::new(
+                    PcScenarioBoard::standard_10(1, 0x3f0),
+                    PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
+                    PieceWindow::new(1),
+                )
+                .with_count_policy(PcCountPolicy::CountUnique)
+                .with_objective(ObjectivePolicy::unique())
+                .with_allow_hold(false)
+                .with_exact_pieces(Some(1))
+                .with_execution_policy(
+                    PcExecutionPolicy::mvp_default()
+                        .with_requested_backend(RequestedSearchBackend::Cpu)
+                        .with_tablebase_requested(false)
+                        .with_workers(1),
+                ),
+            )
+            .unwrap()
+            .with_output_policy(clearra_problem::SearchOutputPolicy::Summary)
+            .without_candidate_digest(),
+        );
+        let execute = |input, external, control: &ExecutionControl| {
+            WasmCpuSearchBackend::execute_score_inventory_under_authority(
+                input, external, &authority, control,
+            )
+        };
+        let control = ExecutionControl::default();
+        assert!(WasmCpuSearchSession::new_shared_under_authority(
+            Arc::clone(&problem),
+            0,
+            &authority,
+        )
+        .is_err());
+        assert!(matches!(
+            execute(Arc::new(one_piece_exact_problem(true)), 0, &control),
+            Err(WasmCpuSearchError::InvalidProblem { .. })
+        ));
+        assert!(matches!(
+            execute(Arc::clone(&problem), u128::MAX, &control),
+            Err(WasmCpuSearchError::ResourceAdmission { .. })
+        ));
+        let cancelled = ExecutionControl::default();
+        cancelled.cancellation.handle().cancel();
+        assert!(matches!(
+            execute(Arc::clone(&problem), 0, &cancelled),
+            Err(WasmCpuSearchError::Cancelled)
+        ));
+        let result = execute(problem, 0, &control).unwrap();
+        assert_eq!(result.normalized_identity_count(), 1);
+        assert_eq!(result.field("objective_search_complete"), Some("true"));
+        assert!(result.exact_scoring_execution_batch().is_none());
+        assert!(authority.try_acquire_compute_child(1).is_ok());
     }
 
     #[test]

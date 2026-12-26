@@ -168,10 +168,9 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
                 if tokens.get(1).is_some_and(|root| root == "pc")
                     && tokens.get(2).is_some_and(|mode| mode == "tiling")
         );
-        #[cfg(feature = "online-pc4-tablebase")]
         let online_tablebase = command_requests_tablebase(&command);
         #[cfg(not(feature = "online-pc4-tablebase"))]
-        if command_requests_tablebase(&command) {
+        if online_tablebase {
             return CliOutput::error(
                 CliErrorCode::TablebaseLookupFailed,
                 tablebase_lookup_failure_message("pc4_online_unavailable", language),
@@ -193,6 +192,34 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
         let context = product_app_context()
             .with_language(language)
             .with_file_policy(AppFilePolicy::new(verbose_paths));
+        // Only ordinary field summaries can release the private winner
+        // family. Export, tie and tablebase routes need their own owners.
+        #[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
+        if !online_tablebase
+            && typed_document_plan.is_none()
+            && solution_artifact_output.is_none()
+            && solution_stdout_format.is_none()
+            && !include_solution_data
+            && !explicit_ties.active()
+            && render_format != crate::output::RenderFormat::FumenLike
+            && ordinary_pc_score(&request)
+        {
+            if let Some(result) = context.try_pc_score_field_payload(
+                &request,
+                &clearra_core_domain::execution_cancellation::ExecutionControl::default(),
+            ) {
+                return match result {
+                    Ok(payload) => AppResponseRenderer::render_pc_score_field_payload(
+                        &payload,
+                        render_format,
+                        default_error,
+                    ),
+                    Err(response) => {
+                        AppResponseRenderer::render(response, render_format, default_error)
+                    }
+                };
+            }
+        }
         #[cfg(feature = "online-pc4-tablebase")]
         let response = if online_tablebase {
             match crate::tablebase_download::execute(context, request) {
@@ -308,6 +335,18 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
     }
 }
 
+#[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
+fn ordinary_pc_score(request: &AppRequest) -> bool {
+    let projection = match request.command() {
+        clearra_app::AppCommand::Pc(command) => command.result_projection(),
+        clearra_app::AppCommand::Scenario(command) => command.result_projection(),
+        _ => return false,
+    };
+    projection
+        .score_origin()
+        .is_some_and(|origin| !origin.is_score_finder())
+}
+
 fn run_local_product_request(context: &AppContext, request: AppRequest) -> AppResponse {
     #[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
     {
@@ -388,6 +427,36 @@ mod tests {
     use crate::args::CliParser;
     use crate::exit::ExitCode;
     use clearra_app::decode_ctk3_exact;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn ordinary_pc_score_matches_opening_and_scenario_only() {
+        for (source, ordinary) in [
+            ("pc score --lines 4 --patterns P7P4", true),
+            (
+                "pc score --height 4 --board-mask 0 --pieces 10 --lines 4 --patterns P7P4",
+                true,
+            ),
+            (
+                "pc score-finder --board-mask 0x3f0 --height 1 --pieces 1 --lines 1 --queue I",
+                false,
+            ),
+            ("pc score-minimals --lines 2 --queue IOTJL", false),
+        ] {
+            let args = std::iter::once("clearra").chain(source.split_whitespace());
+            let invocation = CliParser::parse(args).expect("canonical score command");
+            let assembly = super::CliAppRequestAssembler::assemble(
+                invocation.into_command(),
+                crate::output::RenderFormat::Json,
+            )
+            .expect("typed score request");
+            assert_eq!(
+                super::ordinary_pc_score(&assembly.request()),
+                ordinary,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn actual_pc_score_cli_pipeline_emits_v2_for_every_named_product() {

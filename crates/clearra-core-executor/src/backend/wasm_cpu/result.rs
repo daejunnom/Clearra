@@ -899,6 +899,23 @@ fn native_candidate_window_accounting(problem: &SearchProblem) -> bool {
             || problem.backend_request().max_memory_mib().is_some())
 }
 
+// This child returns only the complete canonical inventory. The regular
+// shared session constructors keep their original typed-score/tiling gates.
+fn score_inventory_problem(problem: &SearchProblem) -> bool {
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    cfg!(all(feature = "parallel", not(target_family = "wasm")))
+        && problem.output_policy() == SearchOutputPolicy::Summary
+        && problem.objective() == ObjectivePolicy::unique()
+        && problem.pc_placement_dependency_eligible()
+        && !problem.retains_candidate_digest()
+        && !problem.solution_probability_policy().requested()
+        && problem.rule_profile().verified_kick_profile().is_none()
+        && problem
+            .piece_source()
+            .materialized_universe()
+            .is_some_and(|u| u.complete())
+}
+
 fn checked_compact_problem_nested_retained_bytes(problem: &SearchProblem) -> Option<u128> {
     problem
         .checked_compact_exact_pointee_retained_bytes()?
@@ -1338,6 +1355,41 @@ impl WasmExactSearchSession {
                 "wasm_terminal_authority_requires_typed_score_or_tiling",
             ));
         }
+        Self::new_admitted_shared_problem(
+            problem,
+            checked_external_retained_upper_bound_bytes,
+            authority,
+        )
+    }
+
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+    pub(crate) fn new_score_inventory_under_authority(
+        problem: Arc<SearchProblem>,
+        external_bytes: u128,
+        authority: &WasmCpuTerminalResourceAuthority,
+    ) -> Result<Self, WasmExactSearchError> {
+        Self::validate_tiling_session_problem(&problem)?;
+        if !score_inventory_problem(&problem) {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_score_inventory_requires_unique_summary",
+            ));
+        }
+        // The caller owns a separate score request. Include this additional
+        // compiled problem and Arc header before acquiring the compute child.
+        // On overflow the ordinary finite-cap admission reports exhaustion.
+        let retained = problem
+            .checked_compact_exact_pointee_retained_bytes()
+            .and_then(|bytes| bytes.checked_add(2 * core::mem::size_of::<usize>() as u128))
+            .and_then(|bytes| bytes.checked_add(external_bytes))
+            .unwrap_or(u128::MAX);
+        Self::new_admitted_shared_problem(problem, retained, authority)
+    }
+
+    fn new_admitted_shared_problem(
+        problem: Arc<SearchProblem>,
+        checked_external_retained_upper_bound_bytes: u128,
+        authority: &WasmCpuTerminalResourceAuthority,
+    ) -> Result<Self, WasmExactSearchError> {
         let execution_admission = admit_budget_bound_search_execution_under_terminal_authority(
             problem.as_ref(),
             checked_external_retained_upper_bound_bytes,
@@ -2252,6 +2304,21 @@ impl WasmExactSearchSession {
                 "visible-seven-policy-requires-global-language-finalizer";
             return Ok(None);
         }
+        if self.checked_external_retained_upper_bound_bytes().is_some()
+            && score_inventory_problem(&self.problem)
+            && physical_pc_prefix_mode(&self.problem, &self.catalog)
+                == PhysicalPrefixMode::SkipSubtrees
+        {
+            // This table is optional. A tight budget retains the existing
+            // fixed cache and still uses the exact parallel path counts.
+            const CACHE: usize = 16 << 20;
+            let admitted = if self.ensure_session_memory_bound(CACHE as u128).is_ok() {
+                CACHE
+            } else {
+                0
+            };
+            self.geometry.prepare_parallel_score_inventory(admitted);
+        }
         let geometry = std::mem::replace(&mut self.geometry, GeometrySearch::placeholder());
         match parallel_search::execute_if_worthwhile(
             Arc::clone(&self.problem),
@@ -2321,6 +2388,36 @@ impl WasmExactSearchSession {
             && outcome.buildable_identities.is_empty()
             && saved_slots > catalog_cost
         {
+            if self.checked_external_retained_upper_bound_bytes().is_some() {
+                // The worker runs still coexist with the destination catalog
+                // and remapped rows until the final canonicalization pass.
+                let row_bytes = core::mem::size_of::<PackedTilingRows>() as u128;
+                let assembly =
+                    TilingSolutionPageStore::checked_canonical_construction_peak_upper_bound(
+                        self.catalog.skeleton_count(),
+                        total,
+                        runs.capacity(),
+                    )
+                    .and_then(|peak| {
+                        runs.iter().try_fold(peak, |bytes, run| {
+                            bytes.checked_add((run.capacity() as u128).checked_mul(row_bytes)?)
+                        })
+                    })
+                    .and_then(|bytes| bytes.checked_add(outcome.geometry.retained_bytes() as u128))
+                    .and_then(|bytes| {
+                        bytes.checked_add(outcome.covered_patterns.retained_bytes() as u128)
+                    })
+                    .and_then(|bytes| {
+                        bytes.checked_add(
+                            (outcome.representative_path.capacity() as u128)
+                                .checked_mul(core::mem::size_of::<CorePathStep>() as u128)?,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        self.memory_projection_unavailable("score inventory projection overflow")
+                    })?;
+                self.ensure_session_memory_bound(assembly)?;
+            }
             #[cfg(all(test, feature = "local-search-ab"))]
             if outcome.single_inventory
                 && std::env::var("CLEARRA_PROBE_ASSEMBLY").as_deref() == Ok("1")
@@ -2523,9 +2620,8 @@ impl WasmExactSearchSession {
 
     #[cfg(feature = "parallel")]
     fn can_move_terminal_parallel_identities(&self, outcome: &ParallelSearchOutcome) -> bool {
-        // This preserves all existing serial, partial, minimum, typed
-        // execution-evidence and parent-authorized memory paths. The
-        // ordinary Summary/Trace representative is already owned by outcome.
+        // Only the validated inventory child can move identities across a
+        // parent-authorized boundary. It consumes no per-field evidence.
         !self.finished
             && self.packing_candidate_count == 0
             && self.execution_control.partition().count() == 1
@@ -2533,10 +2629,8 @@ impl WasmExactSearchSession {
             && outcome.count_complete
             && self.truncated_reason.is_none()
             && outcome.truncated_reason.is_none()
-            && !matches!(
-                self.problem_retention,
-                SearchProblemRetention::ParentAuthorizedSharedInput { .. }
-            )
+            && (self.checked_external_retained_upper_bound_bytes().is_none()
+                || score_inventory_problem(&self.problem))
             && self.problem.backend_request().max_memory_mib().is_none()
             && self.problem.objective().kind() == ObjectiveKind::Unique
             && self.problem.count_policy() == clearra_pc_graph::request::PcCountPolicy::CountUnique
@@ -5106,6 +5200,7 @@ impl WasmExactSearchSession {
     fn checked_terminal_result_build_peak_upper_bound(
         &self,
         scoring_batch: Option<&ExactScoringExecutionBatch>,
+        terminal: Option<&TerminalIdentities>,
     ) -> Option<u128> {
         const FIELD_COUNT_UPPER_BOUND: u128 = 256;
         const FIELD_BACKING_BYTES_UPPER_BOUND: u128 = 192;
@@ -5114,7 +5209,12 @@ impl WasmExactSearchSession {
 
         let universe = self.problem.piece_source().materialized_universe()?;
         let pattern_count = universe.pattern_count() as u128;
-        let identity_count_usize = self.solution_identity_count();
+        let inventory = score_inventory_problem(&self.problem);
+        let identity_count_usize =
+            terminal.map_or_else(|| self.solution_identity_count(), TerminalIdentities::len);
+        let packed_bytes = terminal
+            .and_then(|t| t.packed.as_ref())
+            .map_or(Some(0), |store| store.checked_retained_capacity_bytes())?;
         let identity_count = identity_count_usize as u128;
         let coverage_count = self
             .solution_coverage
@@ -5144,9 +5244,12 @@ impl WasmExactSearchSession {
             (core::mem::size_of::<SolutionCoverage>()
                 + core::mem::size_of::<NormalizedSolutionCoverage>()) as u128,
         )?;
+        // The unique inventory has no per-field coverage rows. Its slice
+        // of canonical IDs may have moved out of the session into the
+        // terminal store, so include that backing and all normalized keys.
         let coverage_clone_count = coverage_count
             .checked_mul(3)?
-            .checked_add(identity_count)?
+            .checked_add(if inventory { 0 } else { identity_count })?
             .checked_add(2)?;
         let coverage_bytes = coverage_clone_count.checked_mul(bitset_peak)?;
         let probability_bytes =
@@ -5191,6 +5294,7 @@ impl WasmExactSearchSession {
 
         (core::mem::size_of::<CoreExecutionResult>() as u128)
             .checked_add(field_copy_bytes)?
+            .checked_add(packed_bytes)?
             .checked_add(identity_bytes.checked_mul(2)?)?
             .checked_add(normalized_key_bytes)?
             .checked_add(coverage_outer_bytes)?
@@ -5229,7 +5333,10 @@ impl WasmExactSearchSession {
             SearchProblemRetention::ParentAuthorizedSharedInput { .. }
         ) {
             let future = self
-                .checked_terminal_result_build_peak_upper_bound(scoring_batch.as_ref())
+                .checked_terminal_result_build_peak_upper_bound(
+                    scoring_batch.as_ref(),
+                    terminal_identities.as_ref(),
+                )
                 .ok_or_else(|| {
                     self.memory_projection_unavailable(
                         "terminal result build memory projection is unavailable",

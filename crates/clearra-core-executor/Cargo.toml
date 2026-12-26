@@ -43,6 +43,7 @@ clearra-postprocess = { path = "../clearra-postprocess" }
 clearra-problem = { path = "../clearra-problem" }
 clearra-replay = { path = "../clearra-replay" }
 clearra-rules = { path = "../clearra-rules" }
+clearra-scoring = { path = "../clearra-scoring" }
 clearra-supply = { path = "../clearra-supply" }
 serde_json.workspace = true
 sha2 = "0.10.9"
@@ -54,7 +55,6 @@ wasm-bindgen = { version = "0.2.126" }
 clearra-accelerator-product-host = { path = "../clearra-accelerator-product-host" }
 clearra-core-ffi = { path = "../clearra-core-ffi", features = ["test-support"] }
 clearra-fumen = { path = "../clearra-fumen" }
-clearra-scoring = { path = "../clearra-scoring" }
 ed25519-dalek.workspace = true
 
 [lints]

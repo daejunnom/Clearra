@@ -9,9 +9,9 @@ use clearra_host_contract::{
     PcBestSavePayload, PcBestSaveWinnerPayload, PcPathFamilyPayload, PcPathStepPayload,
     PcPathWitnessPayload, PcSaveCompletenessPayload, PcSaveGroupPayload, PcSaveGroupsPayload,
     PcSavePieceMultisetPayload, PcSaveRunMetadataPayload, PcSaveWitnessPayload,
-    PcScoreFieldPayload, PcScoreFieldSummaryPayload, ProductCandidateMemberPayload,
-    ProductResultPayload, ProductResultPayloadContent, QueryEnvelope,
-    ScorePatternWinnerFamilyPayload, ScorePatternWinnerPayload,
+    PcScoreFieldPayload, ProductCandidateMemberPayload, ProductResultPayload,
+    ProductResultPayloadContent, QueryEnvelope, ScorePatternWinnerFamilyPayload,
+    ScorePatternWinnerPayload,
 };
 
 use crate::{
@@ -708,33 +708,18 @@ impl ProductCapabilityResult {
                         )
                     })
                     .collect::<Vec<_>>();
-                Some(ProductResultPayload::new(
-                    self.contract.as_str(),
-                    self.result_kind.as_str(),
-                    ProductResultPayloadContent::PcScoreFieldSummary(
-                        PcScoreFieldSummaryPayload::new(
-                            crate::PC_SCORE_SOLUTION_FIELD_CONTRACT,
-                            report.solution_field_ordering(),
-                            report.solution_field_average_basis(),
-                            report.score_evaluation_basis(),
-                            report.score_evaluation_scope(),
-                            report.overall_score_basis(),
-                            report.piece_source_id().to_string(),
-                            report.pattern_universe_id().to_string(),
-                            report.pattern_weight_model_id().to_string(),
-                            report.materialized_pattern_count().to_string(),
-                            report.solution_field_count().to_string(),
-                            report.pattern_optimal_count().to_string(),
-                            report.failed_pc_pattern_count().to_string(),
-                            report.covered_probability(),
-                            report.overall_score(),
-                            report
-                                .covered_pattern_conditional_average_score()
-                                .map(ToOwned::to_owned),
-                            report.completeness().complete(),
-                            fields,
-                        ),
-                    ),
+                Some(crate::pc_score_field_result::gallery_payload(
+                    report.piece_source_id(),
+                    report.pattern_universe_id(),
+                    report.pattern_weight_model_id(),
+                    report.materialized_pattern_count(),
+                    report.pattern_optimal_count(),
+                    report.covered_probability().to_owned(),
+                    report.overall_score().to_owned(),
+                    report
+                        .covered_pattern_conditional_average_score()
+                        .map(ToOwned::to_owned),
+                    fields,
                 ))
             }
             (

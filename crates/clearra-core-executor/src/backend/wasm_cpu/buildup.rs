@@ -1495,18 +1495,19 @@ impl BuildUpWorkspace {
                     problem.supply().projects_unplaced_lookahead(),
                 )?,
             };
-            // Independent permutations can keep large, disjoint decision
-            // graphs in every worker. Share the existing cache allowance
-            // across this request. Eviction flushes the exact union and
-            // never limits geometry expansion or candidate verification.
-            if !self
+            // A shared request owns the immutable cursor table, but each
+            // worker interns its own language and decision nodes, also for
+            // canonical bags with a partial last bag. Divide the logical
+            // reuse allowance once. Recycle only at a candidate boundary,
+            // after saving the exact union in the original rank space.
+            if self.shared_standard_bag_request.is_some() && self.standard_bag_coverage.is_some() {
+                self.shared_symbolic_workers = control.parallelism();
+            } else if !self
                 .standard_bag_coverage
                 .as_ref()
                 .is_some_and(StandardBagCoverage::independent_permutations)
             {
                 self.shared_symbolic_workers = 1;
-            } else if self.shared_standard_bag_request.is_some() {
-                self.shared_symbolic_workers = control.parallelism();
             }
             self.standard_bag_coverage_initialized = true;
         }

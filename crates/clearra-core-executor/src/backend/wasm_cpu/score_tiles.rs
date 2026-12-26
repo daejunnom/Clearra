@@ -1,5 +1,7 @@
 //! Bounded graph producer for exact compact PC score reductions. Each worker
 //! borrows one graph until its visitor finishes all queue tiles for that graph.
+pub mod bag_split;
+
 use super::{
     buildup::{exact_scoring_execution_graph_memory_projection, BuildCompletion, BuildUpWorkspace},
     catalog::GeometryCatalog,
@@ -8,8 +10,11 @@ use super::{
 use crate::{
     backend::wasm_cpu_search_backend::WasmCpuSearchBackend,
     resource::{
-        admit_budget_bound_search_execution, ExecutionMemoryOwner, SharedExecutionMemoryBudget,
+        admit_budget_bound_search_execution,
+        admit_budget_bound_search_execution_under_terminal_authority, ExecutionMemoryOwner,
+        SharedExecutionMemoryBudget, WasmCpuTerminalResourceAuthority,
     },
+    CoreExecutionResult,
 };
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -51,6 +56,72 @@ impl WasmCpuSearchBackend {
         init: impl Fn(usize) -> Result<T, &'static str> + Sync,
         visit: impl Fn(&mut T, usize, &ExactScoringExecutionGraph) -> Result<(), &'static str> + Sync,
     ) -> Result<u128, &'static str> {
+        let retained_bytes = retained_bytes
+            .checked_add(core::mem::size_of_val(identities) as u128)
+            .ok_or(OVERFLOW)?;
+        Self::visit_score_rows(
+            problem,
+            identities.len(),
+            |i| Ok(identities[i]),
+            control,
+            retained_bytes,
+            worker_bytes,
+            cap_bytes,
+            None,
+            init,
+            visit,
+        )
+    }
+
+    /// Read each identity directly from the packed result after the inventory
+    /// child returns its slots. The parent remains live through both phases.
+    /// The consumer owns validation of the source and its final projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_score_inventory_under_authority<T: Send>(
+        problem: &SearchProblem,
+        inventory: &CoreExecutionResult,
+        control: &ExecutionControl,
+        retained_bytes: u128,
+        worker_bytes: u128,
+        authority: &WasmCpuTerminalResourceAuthority,
+        init: impl Fn(usize) -> Result<T, &'static str> + Sync,
+        visit: impl Fn(&mut T, usize, &ExactScoringExecutionGraph) -> Result<(), &'static str> + Sync,
+    ) -> Result<u128, &'static str> {
+        let retained_bytes = inventory
+            .checked_resource_retained_bytes()
+            .and_then(|b| b.checked_add(retained_bytes))
+            .ok_or(OVERFLOW)?;
+        Self::visit_score_rows(
+            problem,
+            inventory.normalized_identity_count(),
+            |i| {
+                let mut id = None;
+                inventory.for_each_normalized_identity(i, 1, |v| id = Some(v))?;
+                id.ok_or("score_inventory_missing_identity")
+            },
+            control,
+            retained_bytes,
+            worker_bytes,
+            authority.memory_capacity_bytes(),
+            Some(authority),
+            init,
+            visit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_score_rows<T: Send>(
+        problem: &SearchProblem,
+        count: usize,
+        identity: impl Fn(usize) -> Result<StandardBoard64TilingIdentity, &'static str> + Sync,
+        control: &ExecutionControl,
+        retained_bytes: u128,
+        worker_bytes: u128,
+        cap_bytes: u128,
+        parent: Option<&WasmCpuTerminalResourceAuthority>,
+        init: impl Fn(usize) -> Result<T, &'static str> + Sync,
+        visit: impl Fn(&mut T, usize, &ExactScoringExecutionGraph) -> Result<(), &'static str> + Sync,
+    ) -> Result<u128, &'static str> {
         if control.is_cancelled() {
             return Err(CANCELLED);
         }
@@ -64,15 +135,22 @@ impl WasmCpuSearchBackend {
             .clone()
             .with_parallelism_if_unbound(problem.backend_policy().workers());
         let workers = control.parallelism();
-        let admission = admit_budget_bound_search_execution(problem, workers)
-            .map_err(|e| WasmExactSearchError::resource_admission(e).reason())?;
+        let admission = match parent {
+            Some(authority) => admit_budget_bound_search_execution_under_terminal_authority(
+                problem,
+                retained_bytes,
+                authority,
+                workers,
+            ),
+            None => admit_budget_bound_search_execution(problem, workers),
+        }
+        .map_err(|e| WasmExactSearchError::resource_admission(e).reason())?;
         let bound = admission
             .memory_bound()
             .with_cap(cap_bytes.min(admission.memory_cap_bytes()))
             .map_err(|_| MEMORY)?;
         let base = problem
             .checked_compact_exact_pointee_retained_bytes()
-            .and_then(|b| b.checked_add(core::mem::size_of_val(identities) as u128))
             .and_then(|b| {
                 b.checked_add(control.compute_budget().shared_allocation_retained_bytes())
             })
@@ -86,7 +164,7 @@ impl WasmCpuSearchBackend {
         let private = (core::mem::size_of::<Worker<T>>() as u128)
             .checked_add(worker_bytes)
             .and_then(|b| b.checked_add(2048))
-            .and_then(|b| b.checked_mul(workers.min(identities.len()) as u128))
+            .and_then(|b| b.checked_mul(workers.min(count) as u128))
             .ok_or(OVERFLOW)?;
         let fixed = base
             .checked_add(catalog.retained_bytes() as u128)
@@ -96,7 +174,7 @@ impl WasmCpuSearchBackend {
         let next_worker = AtomicUsize::new(0);
         try_for_each_chunk(
             &control,
-            identities.len(),
+            count,
             1,
             || {
                 let id = next_worker.fetch_add(1, Ordering::Relaxed);
@@ -114,7 +192,7 @@ impl WasmCpuSearchBackend {
                     let projection = exact_scoring_execution_graph_memory_projection(
                         problem,
                         &catalog,
-                        identities[ordinal],
+                        identity(ordinal)?,
                     )
                     .map_err(|e| e.reason())?;
                     let projected = projection

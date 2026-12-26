@@ -93,6 +93,49 @@ impl PcScoreSolutionFieldAverageV1 {
     }
 }
 
+/// Shared ordinary field-only contract for the typed witness report and
+/// the native direct projection. Both consume complete, rank-ordered data.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gallery_payload(
+    source: u64,
+    universe: u64,
+    weights: u64,
+    patterns: usize,
+    scored: usize,
+    probability: String,
+    score: String,
+    conditional: Option<String>,
+    fields: Vec<clearra_host_contract::PcScoreFieldPayload>,
+) -> clearra_host_contract::ProductResultPayload {
+    use clearra_host_contract::{
+        PcScoreFieldSummaryPayload, ProductResultPayload, ProductResultPayloadContent,
+    };
+    ProductResultPayload::new(
+        crate::ProductCapabilityContract::PcScore.as_str(),
+        crate::pc_score_summary_result::PC_SCORE_RESULT_CONTRACT,
+        ProductResultPayloadContent::PcScoreFieldSummary(PcScoreFieldSummaryPayload::new(
+            PC_SCORE_SOLUTION_FIELD_CONTRACT,
+            PC_SCORE_SOLUTION_FIELD_ORDERING,
+            PC_SCORE_SOLUTION_FIELD_AVERAGE_BASIS,
+            "all-traces",
+            "full",
+            PC_SCORE_OVERALL_SCORE_BASIS,
+            source.to_string(),
+            universe.to_string(),
+            weights.to_string(),
+            patterns.to_string(),
+            fields.len().to_string(),
+            scored.to_string(),
+            (patterns - scored).to_string(),
+            probability,
+            score,
+            conditional,
+            true,
+            fields,
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use clearra_core_domain::solution::normalized_tiling_solution::StandardBoard64TilingIdentity;

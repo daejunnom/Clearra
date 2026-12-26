@@ -78,6 +78,30 @@ impl SolutionDataStatus {
 }
 
 impl AppResponseRenderer {
+    #[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
+    pub(crate) fn render_pc_score_field_payload(
+        payload: &ProductResultPayload,
+        format: RenderFormat,
+        default_error: CliErrorCode,
+    ) -> CliOutput {
+        let invalid = || CliOutput::error(default_error, "invalid pc score field summary");
+        let ProductResultPayloadContent::PcScoreFieldSummary(summary) = payload.content() else {
+            return invalid();
+        };
+        if payload.contract() != ProductCapabilityContract::PcScore.as_str()
+            || !is_supported_score_field_summary(payload)
+        {
+            return invalid();
+        }
+        if format == RenderFormat::Json {
+            if let Some(output) = pc_score_field_json(payload, summary) {
+                return output;
+            }
+        }
+        render_public_build_result(payload, format, None, None, false, default_error)
+            .unwrap_or_else(invalid)
+    }
+
     pub fn render(
         response: AppResponse,
         format: RenderFormat,
@@ -1336,7 +1360,7 @@ fn render_public_build_result(
         ProductResultPayloadContent::PcScoreFieldSummary(summary)
             if is_supported_score_field_summary(payload) =>
         {
-            pc_score_field_summary_fields(payload, summary)
+            pc_score_field_summary_fields(payload, summary, summary.fields())
         }
         ProductResultPayloadContent::ScorePatternWinnerFamily(family)
             if is_supported_score_winner_family(payload, family) =>
@@ -1453,9 +1477,57 @@ fn append_pc_score_minimals_resource_report(
     Ok(())
 }
 
+/// Render the standard envelope once, then serialize the borrowed field
+/// slice into its single array slot. The usual RenderField → JsonValue →
+/// contract path otherwise clones every field and key several times. If
+/// the common envelope changes shape, use the ordinary renderer instead.
+#[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
+fn pc_score_field_json(
+    payload: &ProductResultPayload,
+    summary: &PcScoreFieldSummaryPayload,
+) -> Option<CliOutput> {
+    let envelope = CommandRenderer::render(
+        payload.result_kind(),
+        pc_score_field_summary_fields(payload, summary, &[]),
+        RenderFormat::Json,
+    )
+    .ok()?;
+    const KEY: &str = "\"score_solution_fields\":";
+    let (before, after) = envelope.split_once(KEY)?;
+    let after = after.strip_prefix("[]")?;
+    if after.contains(KEY) {
+        return None;
+    }
+    // The application owns valid normalized keys and decimal strings. Size
+    // the common case once, including the five field names per row.
+    let capacity = summary
+        .fields()
+        .iter()
+        .try_fold(envelope.len(), |size, row| {
+            size.checked_add(128)?
+                .checked_add(row.normalized_field_key().len())?
+                .checked_add(row.average_score().len())?
+                .checked_add(row.covered_pattern_count().len())?
+                .checked_add(row.pattern_count().len())
+        })?;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(capacity).is_err() {
+        return Some(CliOutput::error(
+            CliErrorCode::CliOutputLimitExceeded,
+            "pc score field output allocation failed",
+        ));
+    }
+    out.extend_from_slice(before.as_bytes());
+    out.extend_from_slice(KEY.as_bytes());
+    serde_json::to_writer(&mut out, summary.fields()).ok()?;
+    out.extend_from_slice(after.as_bytes());
+    Some(CliOutput::success(String::from_utf8(out).ok()?))
+}
+
 fn pc_score_field_summary_fields(
     payload: &ProductResultPayload,
     summary: &PcScoreFieldSummaryPayload,
+    rows: &[clearra_host_contract::PcScoreFieldPayload],
 ) -> Vec<RenderField> {
     vec![
         RenderField::new("capability_id", payload.contract()),
@@ -1495,7 +1567,7 @@ fn pc_score_field_summary_fields(
         RenderField::new("score_summary_complete", summary.complete()),
         RenderField::new(
             "score_solution_fields",
-            RenderFieldValue::array(summary.fields().iter().map(|field| {
+            RenderFieldValue::array(rows.iter().map(|field| {
                 RenderFieldValue::object([
                     (
                         "normalized_field_key",

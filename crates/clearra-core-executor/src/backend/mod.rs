@@ -22,6 +22,8 @@ pub mod search_backend_executor;
 pub mod search_backend_warmup;
 pub mod wasm_build_probability_backend;
 mod wasm_cpu;
+#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+pub use wasm_cpu::bag_split;
 pub(crate) use wasm_cpu::exact_entry_lock_anchors;
 pub(crate) use wasm_cpu::exact_local_relation;
 #[cfg(any(test, feature = "qualification-reference"))]
