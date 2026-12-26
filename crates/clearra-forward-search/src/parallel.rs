@@ -161,6 +161,7 @@ enum WireTask {
         id: u64,
         key: StateKey,
         damage: TetrioDamageState,
+        damage_floor: u8,
         fuse_terminal: bool,
     },
     Pattern {
@@ -181,6 +182,8 @@ enum WireResult {
     Expansion {
         id: u64,
         generated_locks: u64,
+        // Native workers can count empty fused tails without shipping a trace.
+        folded_terminal_states: u64,
         actions: Vec<ExpandedAction>,
     },
     Pattern {
@@ -219,6 +222,7 @@ pub struct ForwardParallelWorker {
     seen_lock_outcomes: SeenLockOutcomes,
     visited_states: u64,
     generated_locks: u64,
+    completed_tasks: u64,
 }
 
 impl ForwardParallelCoordinator {
@@ -422,6 +426,7 @@ impl ForwardParallelCoordinator {
                         id,
                         key,
                         damage,
+                        damage_floor: fixed.session.config.damage_floor,
                         fuse_terminal: fixed.session.should_fuse_terminal_children(),
                     });
                 }
@@ -575,11 +580,15 @@ impl ForwardParallelCoordinator {
                 WireResult::Expansion {
                     id: _,
                     generated_locks,
+                    folded_terminal_states,
                     actions,
                 },
             ) => {
                 let parents = fixed.session.current[index].traces;
-                fixed.session.visited_states = fixed.session.visited_states.saturating_add(1);
+                fixed.session.visited_states = fixed
+                    .session
+                    .visited_states
+                    .saturating_add(1 + folded_terminal_states);
                 fixed.session.generated_locks = fixed
                     .session
                     .generated_locks
@@ -595,6 +604,7 @@ impl ForwardParallelCoordinator {
                 WireResult::Expansion {
                     id: _,
                     generated_locks,
+                    folded_terminal_states,
                     actions,
                 },
             ) if pattern.layered => {
@@ -606,13 +616,24 @@ impl ForwardParallelCoordinator {
                             "forward_parallel_pattern_session_missing",
                         ))?;
                 let parents = session.current[index].traces;
-                session.visited_states = session.visited_states.saturating_add(1);
+                let before = (session.visited_states, session.generated_locks);
+                session.visited_states = session
+                    .visited_states
+                    .saturating_add(1 + folded_terminal_states);
                 session.generated_locks = session.generated_locks.saturating_add(generated_locks);
                 for action in actions {
                     session.absorb_action(parents, action);
                 }
-                self.progress.visited_states = session.visited_states;
-                self.progress.generated_locks = session.generated_locks;
+                // A new pattern starts a fresh session. Include fused tails
+                // without resetting the coordinator's cumulative progress.
+                self.progress.visited_states = self
+                    .progress
+                    .visited_states
+                    .saturating_add(session.visited_states - before.0);
+                self.progress.generated_locks = self
+                    .progress
+                    .generated_locks
+                    .saturating_add(session.generated_locks - before.1);
             }
             (CoordinatorState::Pattern(pattern), WireResult::Pattern { id: _, report }) => {
                 if pattern.layered {
@@ -743,16 +764,14 @@ impl ForwardParallelCoordinator {
         // Native packets can use up to half the per-worker reorder budget.
         // Keep two waves in flight and retain the smaller wire batch limit.
         let maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * 2);
-        let remaining = match &self.state {
-            CoordinatorState::Fixed(fixed) => fixed
-                .session
-                .current
-                .len()
-                .saturating_sub(fixed.session.current_cursor),
+        let counts = |session: &ForwardQueueSession| {
+            let size = session.current.len();
+            (size, size.saturating_sub(session.current_cursor))
+        };
+        let (layer, remaining) = match &self.state {
+            CoordinatorState::Fixed(fixed) => counts(&fixed.session),
             CoordinatorState::Pattern(pattern) if pattern.layered => {
-                pattern.active_session.as_ref().map_or(0, |session| {
-                    session.current.len().saturating_sub(session.current_cursor)
-                })
+                pattern.active_session.as_ref().map_or((0, 0), counts)
             }
             // Independent pattern searches are already the natural indivisible
             // unit. Combining them would recreate the coarse-tail problem.
@@ -762,7 +781,10 @@ impl ForwardParallelCoordinator {
             .parallel_workers
             .saturating_mul(TARGET_ADAPTIVE_BATCHES_PER_WORKER)
             .max(1);
-        adaptive_batch_capacity(remaining, target_batches, maximum)
+        // Keep packets stable across the layer, then shrink only for
+        // the last two waves to limit both queue traffic and stragglers.
+        let steady = adaptive_batch_capacity(layer, target_batches, maximum);
+        adaptive_batch_capacity(remaining, self.parallel_workers.saturating_mul(2), steady)
     }
 }
 
@@ -803,6 +825,7 @@ impl ForwardParallelWorker {
             seen_lock_outcomes: SeenLockOutcomes::default(),
             visited_states: 0,
             generated_locks: 0,
+            completed_tasks: 0,
         })
     }
 
@@ -812,7 +835,7 @@ impl ForwardParallelWorker {
         control: &ExecutionControl,
     ) -> Result<(usize, Vec<u8>), ForwardParallelError> {
         let (count, ForwardParallelResult(results)) =
-            self.consume_batch(ForwardParallelBatch(decode_tasks(input)?), control)?;
+            self.consume_inner(ForwardParallelBatch(decode_tasks(input)?), control, false)?;
         let output = encode_results(&results);
         for result in results {
             if let WireResult::Expansion { mut actions, .. } = result {
@@ -827,23 +850,36 @@ impl ForwardParallelWorker {
 
     pub fn consume_batch(
         &mut self,
-        ForwardParallelBatch(tasks): ForwardParallelBatch,
+        batch: ForwardParallelBatch,
         control: &ExecutionControl,
     ) -> Result<(usize, ForwardParallelResult), ForwardParallelError> {
+        self.consume_inner(batch, control, true)
+    }
+
+    fn consume_inner(
+        &mut self,
+        ForwardParallelBatch(tasks): ForwardParallelBatch,
+        control: &ExecutionControl,
+        native: bool,
+    ) -> Result<(usize, ForwardParallelResult), ForwardParallelError> {
         let config = self.initialization.config;
+        let mut packet_best = 0;
         let count = tasks.len();
         let mut results = Vec::with_capacity(count);
         for task in tasks {
             if control.is_cancelled() {
                 return Err(ForwardParallelError::Search(ForwardSearchError::Cancelled));
             }
+            let mut config = config;
             let (id, queue, key, damage, fuse_terminal) = match task {
                 WireTask::Expand {
                     id,
                     key,
                     damage,
                     fuse_terminal,
+                    damage_floor,
                 } => {
+                    config.damage_floor = damage_floor;
                     let queue = self.initialization.fixed_queue.as_deref().ok_or(
                         ForwardParallelError::InvalidState(
                             "forward_parallel_fixed_queue_not_initialized",
@@ -920,12 +956,31 @@ impl ForwardParallelWorker {
                 .generated_locks
                 .saturating_add(generated_locks)
                 .saturating_add(terminal_locks);
+            let mut generated_locks = generated_locks;
+            let mut folded_terminal_states = 0;
+            if native
+                && (terminal_states != 0 || matches!(config.mode, ForwardSearchMode::MaximumDamage))
+            {
+                folded_terminal_states = fold_native_terminals(
+                    &mut self.actions,
+                    config.mode,
+                    key,
+                    &mut packet_best,
+                    &mut generated_locks,
+                );
+            }
             results.push(WireResult::Expansion {
                 id,
                 generated_locks,
-                actions: std::mem::take(&mut self.actions),
+                folded_terminal_states,
+                actions: if self.actions.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut self.actions)
+                },
             });
         }
+        self.completed_tasks = self.completed_tasks.saturating_add(count as u64);
         Ok((count, ForwardParallelResult(results)))
     }
 
@@ -934,7 +989,7 @@ impl ForwardParallelWorker {
             visited_states: self.visited_states,
             generated_locks: self.generated_locks,
             tasks_dispatched: 0,
-            tasks_completed: self.visited_states,
+            tasks_completed: self.completed_tasks,
             outstanding_tasks: 0,
             layer_index: 0,
             layer_count: self
@@ -948,6 +1003,54 @@ impl ForwardParallelWorker {
             pattern_count: self.initialization.pattern_queues.len(),
         }
     }
+}
+
+// Each packet belongs to one frontier. A larger achieved damage in this
+// packet rules out only strictly smaller final candidates, never continuations
+// or ties. Prefixes can score at the root or when the lock adds damage.
+// Empty fused actions then carry only the two counters used by the reducer.
+fn fold_native_terminals(
+    actions: &mut Vec<ExpandedAction>,
+    mode: ForwardSearchMode,
+    parent: StateKey,
+    packet_best: &mut u32,
+    generated_locks: &mut u64,
+) -> u64 {
+    let maximize = matches!(mode, ForwardSearchMode::MaximumDamage);
+    let mut folded = 0;
+    let mut keep = |action: &ExpandedAction| {
+        if let ExpandedAction::DamageTerminal { total_damage, .. } = action {
+            if maximize {
+                *packet_best = (*packet_best).max(*total_damage);
+                return *total_damage == *packet_best;
+            }
+        }
+        true
+    };
+    actions.retain_mut(|action| {
+        let ExpandedAction::TerminalExpansion {
+            step,
+            actions,
+            generated_locks: locks,
+            ..
+        } = action
+        else {
+            return keep(action);
+        };
+        if maximize {
+            actions.retain(&mut keep);
+        }
+        if !actions.is_empty()
+            || matches!(mode, ForwardSearchMode::MaximumRen)
+            || maximize && (step.damage() > 0 || parent.cursor == 1 && parent.hold.is_none())
+        {
+            return true;
+        }
+        folded += 1;
+        *generated_locks = generated_locks.saturating_add(*locks);
+        false
+    });
+    folded
 }
 
 fn expand_terminal_actions(
@@ -1018,7 +1121,7 @@ fn apply_session_progress(
 fn seal_fixed_layer(fixed: &mut FixedCoordinator) {
     while fixed.session.current_cursor >= fixed.session.current.len() && fixed.pending.is_empty() {
         if fixed.session.next.is_empty() {
-            fixed.session.completed = true;
+            fixed.session.finish_pass();
             return;
         }
         std::mem::swap(&mut fixed.session.current, &mut fixed.session.next);
@@ -1173,11 +1276,17 @@ fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
                 key,
                 damage,
                 fuse_terminal,
+                damage_floor,
             } => {
-                output.push(0);
+                // Keep ordinary tasks byte-for-byte compatible. Tag 3 is
+                // a bounded maximum pass with an additional floor byte.
+                output.push(if *damage_floor == 0 { 0 } else { 3 });
                 put_u64(&mut output, *id);
                 encode_state(&mut output, *key, *damage);
                 output.push(u8::from(*fuse_terminal));
+                if *damage_floor != 0 {
+                    output.push(*damage_floor);
+                }
             }
             WireTask::Pattern {
                 id,
@@ -1216,13 +1325,25 @@ fn decode_tasks(input: &[u8]) -> Result<Vec<WireTask>, ForwardParallelError> {
         let tag = reader.u8()?;
         let id = reader.u64()?;
         tasks.push(match tag {
-            0 => {
+            0 | 3 => {
                 let (key, damage) = decode_state(&mut reader)?;
                 WireTask::Expand {
                     id,
                     key,
                     damage,
                     fuse_terminal: reader.bool()?,
+                    damage_floor: if tag == 3 {
+                        match reader.u8()? {
+                            n @ 2..=4 => n,
+                            _ => {
+                                return Err(ForwardParallelError::InvalidWire(
+                                    "forward_damage_floor_invalid",
+                                ))
+                            }
+                        }
+                    } else {
+                        0
+                    },
                 }
             }
             1 => WireTask::Pattern {
@@ -1261,8 +1382,10 @@ fn encode_results(results: &[WireResult]) -> Vec<u8> {
             WireResult::Expansion {
                 id,
                 generated_locks,
+                folded_terminal_states,
                 actions,
             } => {
+                debug_assert_eq!(*folded_terminal_states, 0);
                 output.push(0);
                 put_u64(&mut output, *id);
                 put_u64(&mut output, *generated_locks);
@@ -1300,6 +1423,7 @@ fn decode_results(input: &[u8]) -> Result<Vec<WireResult>, ForwardParallelError>
                 WireResult::Expansion {
                     id,
                     generated_locks,
+                    folded_terminal_states: 0,
                     actions,
                 }
             }
@@ -1409,6 +1533,7 @@ fn decode_config(reader: &mut Reader<'_>) -> Result<ForwardSearchConfig, Forward
         initial_back_to_back,
         line_clear_policy,
         mode,
+        damage_floor: 0,
     })
 }
 
@@ -2198,6 +2323,7 @@ mod tests {
                         id: 1,
                         key,
                         damage,
+                        damage_floor: 0,
                         fuse_terminal: true,
                     }]),
                     &control,
@@ -2222,10 +2348,39 @@ mod tests {
             for action in actions {
                 parallel.absorb_action(parents, action);
             }
-            assert_eq!(
-                parallel.build_report(&control).unwrap(),
-                serial.build_report(&control).unwrap()
-            );
+            let oracle = serial.build_report(&control).unwrap();
+            assert_eq!(parallel.build_report(&control).unwrap(), oracle);
+
+            // The move-only transport may omit empty terminal expansions.
+            // Reconcile the folded counters against the same serial oracle.
+            let mut native = ForwardQueueSession::new(config, queue, 0);
+            let (_, mut result) = worker
+                .consume_batch(
+                    ForwardParallelBatch(vec![WireTask::Expand {
+                        id: 1,
+                        key,
+                        damage,
+                        damage_floor: 0,
+                        fuse_terminal: true,
+                    }]),
+                    &control,
+                )
+                .unwrap();
+            let WireResult::Expansion {
+                generated_locks,
+                folded_terminal_states,
+                actions,
+                ..
+            } = result.0.pop().unwrap()
+            else {
+                panic!("native expansion");
+            };
+            native.visited_states += folded_terminal_states;
+            native.generated_locks += generated_locks - generated;
+            for action in actions {
+                native.absorb_action(parents, action);
+            }
+            assert_eq!(native.build_report(&control).unwrap(), oracle);
         }
     }
 
@@ -2436,6 +2591,7 @@ mod tests {
             ForwardParallelResult(vec![WireResult::Expansion {
                 id,
                 generated_locks: 0,
+                folded_terminal_states: 0,
                 actions: Vec::new(),
             }])
         };
@@ -2509,6 +2665,43 @@ mod tests {
         }
         assert!(reversed);
         assert_eq!(coordinator.finish_with_control(4, &control).unwrap(), wire);
+    }
+
+    #[test]
+    fn bounded_passes_keep_all_optimal_paths_through_wire_and_retries() {
+        // First feasible pass, one failed pass, and a short queue for
+        // which neither positive threshold is possible.
+        for (name, expected) in [
+            ("OIZLSTJ", Some((4, 2))),
+            ("OIJZTSL", Some((3, 3))),
+            ("OISLTJZ", Some((2, 4))),
+            ("IOSZT", None),
+        ] {
+            let query = ForwardSearchQuery::new(
+                Board256Mask::from_words([0; 4]),
+                8,
+                name.chars()
+                    .map(|c| PieceKind::from_ascii(c).unwrap())
+                    .collect(),
+                false,
+                RuleProfileId::SrsPlus,
+                SpinProfileId::AllMiniPlus,
+                None,
+                None,
+                ForwardSearchMode::MaximumDamage,
+            );
+            let actual = run_serial(query.clone());
+            if let Some((score, count)) = expected {
+                assert_eq!(
+                    (actual.maximum_damage(), actual.outcomes().len()),
+                    (Some(score), count)
+                );
+            } else {
+                assert_eq!(actual.maximum_damage(), Some(0));
+                assert!(actual.outcomes().iter().all(|o| o.path().len() == 1));
+            }
+            assert_exact_equivalence(query);
+        }
     }
 
     #[test]

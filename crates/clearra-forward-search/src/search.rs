@@ -616,6 +616,8 @@ pub(crate) struct ForwardSearchConfig {
     pub(crate) initial_back_to_back: Option<u16>,
     pub(crate) line_clear_policy: ForwardLineClearPolicy,
     pub(crate) mode: ForwardSearchMode,
+    // Optional lower bound for one exact maximum-damage pass.
+    pub(crate) damage_floor: u8,
 }
 
 impl ForwardSearchConfig {
@@ -632,6 +634,7 @@ impl ForwardSearchConfig {
             initial_back_to_back: query.initial_back_to_back(),
             line_clear_policy: query.line_clear_policy(),
             mode: query.mode(),
+            damage_floor: 0,
         }
     }
 }
@@ -795,6 +798,48 @@ impl ForwardQueueSession {
         queue: Vec<PieceKind>,
         pattern_index: usize,
     ) -> Self {
+        let mut config = config;
+        if matches!(config.mode, ForwardSearchMode::MaximumDamage)
+            && bag::Bag::compile(config, &queue, 0).is_some()
+        {
+            // Start high only when the T has enough preparation. This is
+            // a scheduling choice, never an assumption of attainability.
+            config.damage_floor = match queue.iter().position(|&p| p == PieceKind::T) {
+                Some(5..) => 4,
+                Some(4) => 3,
+                _ => 0,
+            };
+        }
+        Self::start_pass(config, queue, pattern_index)
+    }
+
+    /// Called only after the whole frontier, including in-flight packets, drained.
+    /// A failed pass proves that no optimum was discarded above its floor.
+    /// The final unbounded pass also preserves zero-damage first-step ties.
+    pub(crate) fn finish_pass(&mut self) {
+        let floor = self.config.damage_floor;
+        if floor == 0 || self.maximum_damage.is_some_and(|n| n >= u32::from(floor)) {
+            self.completed = true;
+            return;
+        }
+        let mut config = self.config;
+        config.damage_floor = if floor > 2 { floor - 1 } else { 0 };
+        let mut next = Self::start_pass(
+            config,
+            std::mem::take(&mut self.queue),
+            self.source_pattern_index as usize,
+        );
+        next.visited_states = self.visited_states;
+        next.generated_locks = self.generated_locks;
+        next.peak_frontier = self.peak_frontier;
+        *self = next;
+    }
+
+    fn start_pass(
+        config: ForwardSearchConfig,
+        queue: Vec<PieceKind>,
+        pattern_index: usize,
+    ) -> Self {
         let active = queue[0];
         let initial_damage =
             TetrioDamageState::new(config.initial_combo, config.initial_back_to_back);
@@ -855,7 +900,10 @@ impl ForwardQueueSession {
             }
             if self.current_cursor >= self.current.len() {
                 if self.next.is_empty() {
-                    self.completed = true;
+                    self.finish_pass();
+                    if !self.completed {
+                        continue;
+                    }
                     return completed_report_advance(self.build_report(control));
                 }
                 std::mem::swap(&mut self.current, &mut self.next);
@@ -921,6 +969,9 @@ impl ForwardQueueSession {
 
     pub(crate) fn should_fuse_terminal_children(&self) -> bool {
         self.current.len() >= TERMINAL_FUSION_MIN_PARENT_STATES
+            || (matches!(self.config.mode, ForwardSearchMode::MaximumDamage)
+                && !self.config.hold_enabled
+                && self.current.len() >= 2048)
     }
 
     pub(crate) fn expand_terminal_child(
@@ -1600,7 +1651,12 @@ impl ForwardQueueSession {
     }
 }
 
+mod bag;
 mod demand;
+mod pair;
+#[cfg(test)]
+mod proof;
+mod spin_preimage;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_search_node(
@@ -1631,11 +1687,19 @@ pub(crate) fn expand_search_node(
         return Ok(0);
     }
     let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
+    if spin_search
+        && (key.cursor == 1 || config.hold_enabled)
+        && (key.hold.is_some() || usize::from(key.cursor) < queue.len())
+        && !spin_preimage::possible(config, queue, key)
+    {
+        return Ok(0);
+    }
     // Hold can mix remaining depths when the coordinator fuses layers.
     // Keep those frontier sizes (and representative order) stable by
     // testing a terminal spin on entry, before solving its movement.
     let defer_spin = spin_search && config.hold_enabled;
     if (defer_spin || queue.len() == 1 && spin_search)
+        && (key.cursor != 1 || !(0..config.height).any(|y| key.board.row_10(y) == 0x3ff))
         && demand::Demand::compile(config, queue, key.active, key.cursor, key.hold)
             .is_some_and(|goal| !goal.accepts(key.board, damage_state))
     {
@@ -1779,10 +1843,24 @@ pub(crate) fn expand_search_node(
             );
             // A threshold result must consume the whole queue. Maximum
             // damage instead accepts the first step and every scoring prefix.
+            let child_key = |active| StateKey {
+                board: board_after,
+                active,
+                cursor: next_cursor,
+                hold: next_hold,
+                combo: damage.state().combo(),
+                back_to_back: damage.state().back_to_back(),
+            };
             let extend = continuation_can_reach_target
                 && demand
                     .as_ref()
-                    .is_none_or(|d| d.accepts(board_after, damage.state()));
+                    .is_none_or(|d| d.accepts(board_after, damage.state()))
+                // With fixed supply, discard an impossible child on the
+                // producing worker, before trace allocation and transfer.
+                && (!spin_search
+                    || defer_spin
+                    || usize::from(next_cursor) >= queue.len()
+                    || spin_preimage::possible(config, queue, child_key(next_piece.expect("continuation"))));
             if !extend && matching_spin.is_none() {
                 match config.mode {
                     ForwardSearchMode::SpinFinder(_) => continue,
@@ -1792,7 +1870,8 @@ pub(crate) fn expand_search_node(
                         continue
                     }
                     ForwardSearchMode::MaximumDamage
-                        if damage.damage() == 0 && (key.cursor != 1 || key.hold.is_some()) =>
+                        if damage.state().total_damage() < u32::from(config.damage_floor)
+                            || damage.damage() == 0 && (key.cursor != 1 || key.hold.is_some()) =>
                     {
                         continue
                     }
@@ -1835,16 +1914,8 @@ pub(crate) fn expand_search_node(
             }
 
             if let Some(active) = next_piece.filter(|_| extend) {
-                let child_key = StateKey {
-                    board: board_after,
-                    active,
-                    cursor: next_cursor,
-                    hold: next_hold,
-                    combo: damage.state().combo(),
-                    back_to_back: damage.state().back_to_back(),
-                };
                 actions.push(ExpandedAction::Child {
-                    key: child_key,
+                    key: child_key(active),
                     damage_state: damage.state(),
                     step,
                 });

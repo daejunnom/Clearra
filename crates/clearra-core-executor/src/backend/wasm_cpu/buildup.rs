@@ -4919,12 +4919,13 @@ fn witness_transition(
             }
         };
         let child = subset | (1_usize << operation_index);
-        let (_, deleted) = projection.state(child);
+        let projected = projection.state(child);
+        let deleted = projected.1;
         #[cfg(debug_assertions)]
         {
             let (after, physical, _) =
                 place_and_clear(catalog.width(), catalog.height(), board | pose.lock_mask);
-            debug_assert_eq!(projection.state(child).0, after);
+            debug_assert_eq!(projected.0, after);
             debug_assert_eq!(
                 merge_deleted_rows(catalog.height(), deleted_rows, physical),
                 Some(deleted)

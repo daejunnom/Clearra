@@ -28,10 +28,10 @@ fn section_family(piece: PieceKind) -> usize {
 const WIDTHS: [&[u8]; 4] = [&[1, 4], &[2], &[1, 2], &[1, 2, 3]];
 
 #[derive(Clone, Copy, Default)]
-struct Gaps([u64; 16]);
+pub(super) struct Gaps([u64; 16]);
 
 impl Gaps {
-    fn contains(&self, gap: u16) -> bool {
+    pub(super) fn contains(&self, gap: u16) -> bool {
         (self.0[usize::from(gap >> 6)] >> (gap & 63)) & 1 != 0
     }
 
@@ -39,23 +39,42 @@ impl Gaps {
         self.0[usize::from(gap >> 6)] |= 1 << (gap & 63);
     }
 
-    // Base-four trie of zero to three pieces. An initialization can only
-    // depend on a shorter prefix. Unused families cost no construction.
-    fn for_supply(id: usize) -> &'static Self {
-        static TABLES: [OnceLock<Gaps>; 1 + 4 + 16 + 64] = [const { OnceLock::new() }; 85];
+    pub(super) fn from_pieces(pieces: impl Iterator<Item = PieceKind>) -> Option<&'static Self> {
+        let mut count = [0; 4];
+        for (index, piece) in pieces.enumerate() {
+            if index == 10 {
+                return None;
+            }
+            count[section_family(piece)] += 1;
+        }
+        Some(Self::for_supply(count))
+    }
+
+    // Rank a sorted multiset of 0..=10 sections by four separator
+    // positions among 14 slots (stars and bars). Removing a member
+    // strictly decreases the depth, including in concurrent initialization.
+    fn for_supply(mut count: [usize; 4]) -> &'static Self {
+        static TABLES: [OnceLock<Gaps>; 1001] = [const { OnceLock::new() }; 1001];
+        let [a, b, c, d] = count;
+        let b = a + b + 1;
+        let c = b + c + 1;
+        let d = c + d + 1;
+        let id =
+            a + b * (b - 1) / 2 + c * (c - 1) * (c - 2) / 6 + d * (d - 1) * (d - 2) * (d - 3) / 24;
         TABLES[id].get_or_init(|| {
-            if id == 0 {
+            let Some(family) = count.iter().rposition(|&n| n != 0) else {
                 let mut empty = Self::default();
                 empty.insert(0);
                 return empty;
-            }
-            let prefix = Self::for_supply((id - 1) / 4);
+            };
+            count[family] -= 1;
+            let prefix = Self::for_supply(count);
             let mut union = *prefix; // The piece can miss this row entirely.
             for gap in 0..=FULL {
                 if !prefix.contains(gap) {
                     continue;
                 }
-                for &width in WIDTHS[(id - 1) % 4] {
+                for &width in WIDTHS[family] {
                     for x in 0..=10 - width {
                         let section = ((1 << width) - 1) << x;
                         if gap & section == 0 {
@@ -71,7 +90,7 @@ impl Gaps {
     // A surviving row can move down but never changes x. Until its first
     // clear each piece contributes at most one disjoint section. Allow an
     // unbounded number of fresh rows if a blank row can be filled.
-    fn clearable(&self, board: ForwardBoard, limit: u8) -> u8 {
+    pub(super) fn clearable(&self, board: ForwardBoard, limit: u8) -> u8 {
         if self.contains(FULL) {
             return limit;
         }
@@ -91,6 +110,8 @@ impl Gaps {
 pub(super) struct Demand {
     config: ForwardSearchConfig,
     gaps: &'static Gaps,
+    bag: Option<super::bag::Bag>,
+    distinct: Option<u8>,
     landing: Option<&'static ClearIndex>,
     count: u8,
     can_t: bool,
@@ -107,35 +128,43 @@ impl Demand {
     ) -> Option<Self> {
         let tail = &queue[usize::from(cursor)..];
         let count = 1 + usize::from(hold.is_some()) + tail.len();
-        // A spin frontier's size selects whether the last layer is fused.
-        // Preserve its first-parent convention by pruning only terminal
-        // children. With hold, test on entry instead (see expand_search_node).
-        if count > 3
+        // The multi-piece spin preimage reserves the target itself.
+        // Come here for its final lock or for a damage suffix.
+        if count > 10
             || config.mode.is_ren()
             || (matches!(config.mode, ForwardSearchMode::SpinFinder(_)) && count != 1)
         {
             return None;
         }
-        let mut families = [0; 3];
+        let mut families = [0; 4];
+        let mut distinct = 0_u8;
         let mut has_t = false;
         let mut other = false;
-        for (i, p) in std::iter::once(active)
+        for p in std::iter::once(active)
             .chain(hold)
             .chain(tail.iter().copied())
-            .enumerate()
         {
-            families[i] = section_family(p);
+            families[section_family(p)] += 1;
+            distinct |= 1 << piece_index(p);
             has_t |= p == PieceKind::T;
             other |= p != PieceKind::T;
         }
-        families[..count].sort_unstable();
-        let id = families[..count]
-            .iter()
-            .fold(0, |id, family| 4 * id + family + 1);
         Some(Self {
             config,
-            gaps: Gaps::for_supply(id),
-            landing: (count == 1 && !matches!(config.mode, ForwardSearchMode::SpinFinder(target) if target.lines().unwrap_or(0) == 0)).then(|| ClearIndex::get(active)),
+            gaps: Gaps::for_supply(families),
+            bag: if count > 1 && !config.hold_enabled && config.mode.is_damage() {
+                queue
+                    .len()
+                    .checked_sub(count)
+                    .and_then(|start| super::bag::Bag::compile(config, queue, start))
+            } else {
+                None
+            },
+            distinct: (distinct.count_ones() as usize == count).then_some(distinct),
+            landing: (count == 1
+                && !matches!(config.mode, ForwardSearchMode::SpinFinder(target)
+                    if target.lines().unwrap_or(0) == 0))
+            .then(|| ClearIndex::get(active)),
             count: count as u8,
             can_t: has_t && config.spin_profile != SpinProfileId::Disabled,
             can_other: other && config.spin_profile.recognizes_non_t_immobile_spins(),
@@ -170,14 +199,26 @@ impl Demand {
                     target.category() != ForwardSpinCategory::T,
                 );
             }
-            ForwardSearchMode::MaximumDamage => state.total_damage().saturating_add(1),
+            ForwardSearchMode::MaximumDamage => state
+                .total_damage()
+                .saturating_add(1)
+                .max(u32::from(self.config.damage_floor)),
             ForwardSearchMode::DamageAtLeast(goal) => goal,
             ForwardSearchMode::MaximumRen => return true,
         };
+        if let Some(bag) = self.bag {
+            return bag.possible(board, state, minimum, self.gaps, self.config);
+        }
         match self.gaps.clearable(board, 2) {
             0 => return false,
             1 => {}
-            _ => return true,
+            _ if self
+                .distinct
+                .is_none_or(|supply| super::pair::fits(board, self.config.height, supply)) =>
+            {
+                return true
+            }
+            _ => {}
         }
 
         // At most one future clear, so there is no earlier clear which
@@ -258,21 +299,21 @@ fn has_t_center(board: ForwardBoard, height: u8) -> bool {
 // Invert "this lock completes a row". A gap fixes x for each possible
 // horizontal section, and the row's y fixes the vertical translation.
 // No final field or enumeration of all empty poses is needed.
-struct ClearIndex {
+pub(super) struct ClearIndex {
     piece: PieceKind,
-    by_gap: Box<[Vec<Section>]>,
+    pub(super) by_gap: Box<[Vec<Section>]>,
 }
 
-struct Section {
-    rows: [u16; 4],
-    span: u8,
-    offset: u8,
-    rotation: RotationState,
-    x: i8,
+pub(super) struct Section {
+    pub(super) rows: [u16; 4],
+    pub(super) span: u8,
+    pub(super) offset: u8,
+    pub(super) rotation: RotationState,
+    pub(super) x: i8,
 }
 
 impl ClearIndex {
-    fn get(piece: PieceKind) -> &'static Self {
+    pub(super) fn get(piece: PieceKind) -> &'static Self {
         static INDEX: [OnceLock<ClearIndex>; 7] = [const { OnceLock::new() }; 7];
         INDEX[piece_index(piece)].get_or_init(|| {
             let mut by_gap: Vec<Vec<Section>> = (0..=FULL).map(|_| Vec::new()).collect();
@@ -309,7 +350,7 @@ impl ClearIndex {
         })
     }
 
-    fn accepts(
+    pub(super) fn accepts(
         &self,
         config: ForwardSearchConfig,
         board: ForwardBoard,
@@ -352,7 +393,10 @@ impl ClearIndex {
                         ForwardSearchMode::DamageAtLeast(goal) => {
                             next.state().total_damage() >= goal
                         }
-                        _ => next.damage() > 0,
+                        _ => {
+                            next.damage() > 0
+                                && next.state().total_damage() >= u32::from(config.damage_floor)
+                        }
                     }
                 };
                 if meets(TetrioDamageAction::LineClear(lines)) {
@@ -446,7 +490,7 @@ mod tests {
     fn projected_sections_cover_all_standard_rotations() {
         for piece in PieceKind::STANDARD_TETROMINOES {
             let family = section_family(piece);
-            let table = Gaps::for_supply(1 + family);
+            let table = Gaps::from_pieces(std::iter::once(piece)).unwrap();
             for (gap, poses) in ClearIndex::get(piece).by_gap.iter().enumerate() {
                 if poses.is_empty() {
                     continue;
@@ -458,9 +502,8 @@ mod tests {
             }
         }
         // A new blank row can be filled by two horizontal I's and an O.
-        let two_i = 5; // prefix I (1), followed by another I (4 * 1 + 1)
-        assert!(Gaps::for_supply(two_i * 4 + 2).contains(FULL));
-        assert!(!Gaps::for_supply(two_i).contains(FULL));
+        assert!(Gaps::for_supply([2, 1, 0, 0]).contains(FULL));
+        assert!(!Gaps::for_supply([2, 0, 0, 0]).contains(FULL));
     }
 
     #[test]
@@ -496,6 +539,7 @@ mod tests {
                 initial_back_to_back: Some(0),
                 line_clear_policy: ForwardLineClearPolicy::Any,
                 mode: ForwardSearchMode::DamageAtLeast(0),
+                damage_floor: 0,
             };
             let mut session = ForwardQueueSession::new(config, queue, 0);
             let ForwardSearchAdvance::Completed(report) = session
