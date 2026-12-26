@@ -145,7 +145,8 @@ export function buildCommandModalResponse(interaction, locale = "en") {
       !["setup-queue", "setup-patterns"].some((name) => supplied.has(name)) ||
       !["solution-queue", "solution-patterns"].some((name) => supplied.has(name))
     : inputSchema.required.some((name) =>
-      !supplied.has(name) && !(name === "document" && typedDocumentAttachment)
+      !supplied.has(name) && !(name === "document" && typedDocumentAttachment) &&
+      !(name === "next" && supplied.has("guarantee") && command.input.startsWith("forward-"))
     );
   const richTextBoard = inputSchema.boards.some((name) =>
     supplied.has(name) && requiresDiscordFieldModal(supplied.get(name))
@@ -1098,7 +1099,7 @@ function maximumBoardRows(input) {
 }
 
 function isFixedQueueInput(input) {
-  return ["forward-damage-v2", "forward-ren-v1", "pc-score-finder-v2"].includes(input);
+  return input === "pc-score-finder-v2";
 }
 
 function emptyGrid(rows) {

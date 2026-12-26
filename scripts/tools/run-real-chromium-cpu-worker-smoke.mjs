@@ -104,7 +104,7 @@ const tests = [
       ' --pieces ' + pieces + ' --queue ' + queue + ' ' + PC_CPU, count: 1 },
   { label: 'build-mirrored-i', workers: 2, kind: 'build-probability', keyPrefix: 'ctk1|',
     command: 'clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold ' +
-      '--include-mirror --aggregate buildability --result-mode all-solutions --solution-probabilities ' +
+      '--aggregate buildability --result-mode all-solutions --solution-probabilities ' +
       '--backend cpu --rule srs-plus ' + ACCELERATORS_OFF,
     keys: ['ctk1|initial=0000000000000000|placements=I:000000000000000f',
       'ctk1|initial=0000000000000000|placements=I:00000000000003c0'] },

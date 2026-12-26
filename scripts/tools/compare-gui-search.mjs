@@ -14,7 +14,7 @@ console.log(JSON.stringify({ bytes: binaries.map(file => statSync(file).size), w
 const board = '--height 4 --board-mask 0 --lines 4 --pieces 10 --queue IIOOOIIOOO --no-tablebase';
 const six = '--lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 --patterns P7 --no-tablebase';
 const seven = '--lines 4 --board-mask 0xf03c0f --height 4 --pieces 7 --patterns P7 --no-tablebase';
-const target = 'build-probability --height 4 --base-mask 0 --target-mask 0xfc3f0fc3f --patterns P7 --no-mirror';
+const target = 'build-probability --height 4 --base-mask 0 --target-mask 0xfc3f0fc3f --patterns P7';
 const inputs = {
   fixed: 'pc ' + board + ' --count unique',
   score: 'pc score ' + board,

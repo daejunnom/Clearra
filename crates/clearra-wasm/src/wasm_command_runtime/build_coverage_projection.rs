@@ -162,7 +162,7 @@ mod tests {
         let source = runtime
             .run_command_text(
                 "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 \
-             --queue I --no-hold --include-mirror --backend cpu --workers 1",
+             --queue I --no-hold --backend cpu --workers 1",
             )
             .unwrap();
         let hash = &source.search_report().unwrap().normalized_solution_set_hash;

@@ -2462,6 +2462,15 @@ fn write_search_report(object: &mut JsonObject<'_>, report: &WasmSearchReport) {
         output.push(']');
     });
     object.optional_string("forward_search_kind", report.forward_search_kind.as_deref());
+    if let Some(guarantee) = report.forward_guarantee.as_ref() {
+        object.optional_object("forward_guarantee", Some(guarantee), |obj, g| {
+            obj.string("kind", g.kind);
+            obj.string("depth", g.depth);
+            obj.string("mirror", g.mirror);
+            obj.number("total_patterns", g.total_patterns);
+            obj.number("covered_fields", g.covered_fields);
+        });
+    }
     object.optional_string(
         "forward_initial_board_mask",
         report.forward_initial_board_mask.as_deref(),

@@ -48,8 +48,9 @@ fn reflected(mask: Mask, height: u8) -> Mask {
     result
 }
 fn orientations(q: &RecoveryBuildQuery) -> Vec<RecoveryBuildFields> {
-    // Independent fixed-field oracle: enumerate whole-target and final-only
-    // reflections, retaining actual inputs and re-running the old lock search.
+    // Independent small-language oracle. Compare enumerated multisets, including
+    // repeated draws, before running the fixed-field search on each orientation.
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
     let mut result = vec![q.fields.clone()];
     let (start, _, _) = place_and_clear(
         10,
@@ -57,14 +58,36 @@ fn orientations(q: &RecoveryBuildQuery) -> Vec<RecoveryBuildFields> {
         ForwardBoard::from_mask(q.fields.initial),
     );
     if reflected(Mask::from_words(start.words()), q.fields.height)
-        == Mask::from_words(start.words())
+        != Mask::from_words(start.words())
     {
-        let mut f = q.fields.clone();
-        f.middle = reflected(f.middle, f.height);
-        f.result = reflected(f.result, f.height);
-        if !result.contains(&f) {
-            result.push(f);
+        return result;
+    }
+    for supply in [&q.first_supply, &q.second_supply] {
+        let expr = QueuePatternExpression::parse(supply, 0).unwrap();
+        let mut original = (0..expr.pattern_count())
+            .map(|i| expr.sequence_at(i).into_owned())
+            .collect::<Vec<_>>();
+        let mut mirror = original.clone();
+        for piece in mirror.iter_mut().flatten() {
+            *piece = match *piece {
+                PieceKind::S => PieceKind::Z,
+                PieceKind::Z => PieceKind::S,
+                PieceKind::L => PieceKind::J,
+                PieceKind::J => PieceKind::L,
+                other => other,
+            };
         }
+        mirror.sort_unstable();
+        original.sort_unstable();
+        if mirror != original {
+            return result;
+        }
+    }
+    let mut f = q.fields.clone();
+    f.middle = reflected(f.middle, f.height);
+    f.result = reflected(f.result, f.height);
+    if !result.contains(&f) {
+        result.push(f);
     }
     for f in result.clone() {
         let (base, _, _) = place_and_clear(
@@ -118,7 +141,7 @@ fn compare(q: RecoveryBuildQuery) {
     let control = ExecutionControl::default();
     let p = PreparedPopulation::new(q.clone()).unwrap();
     assert!(p.first.pattern_count() <= 32);
-    let geometry = Geometry::new(&q, &control).unwrap();
+    let geometry = Geometry::new(&p, &control).unwrap();
     let mut block = Block::new(&p, geometry, 0, p.first.pattern_count(), 3, &control).unwrap();
     while !block.advance(&control).unwrap() {}
     let overlap = block
@@ -402,7 +425,7 @@ fn recovery_build_staged_fixture_benchmark() {
         q.allow_piece_exchange = exchange;
         let p = PreparedPopulation::new(q.clone()).unwrap();
         let now = std::time::Instant::now();
-        let geometry = Geometry::new(&q, &control).unwrap();
+        let geometry = Geometry::new(&p, &control).unwrap();
         let catalogs = geometry
             .stages
             .iter()
@@ -429,7 +452,7 @@ fn recovery_build_joint_inventory_does_not_spend_the_same_piece_twice() {
     // Two isolated horizontal I targets: each fits bounds {I:1,J:1}, but
     // both together cannot consume I:1,J:1. This is not a movement assertion.
     q.fields.result = mask(15 << 10);
-    let mut g = Geometry::new(&q, &control).unwrap();
+    let mut g = Geometry::new(&PreparedPopulation::new(q).unwrap(), &control).unwrap();
     let root = g.roots[0];
     let caps = [1, 1, 0, 0, 0, 0, 0];
     assert!(g.feasible(root, caps, caps, None, &control).unwrap());
@@ -504,24 +527,25 @@ fn recovery_build_early_limit_counts_second_source_placements_before_checkpoint(
 }
 
 #[test]
-fn recovery_build_mirrored_example_preserves_its_authorized_target() {
+fn recovery_build_symmetric_checkpoint_needs_full_mirror_authority() {
     let control = ExecutionControl::default();
     let mut q = query();
-    q.fields.initial = mask(0x3f0);
-    q.fields.middle = mask(15);
+    q.fields.initial = mask(0x387);
+    q.fields.middle = mask(0x078);
     q.fields.result = mask(7 | (1 << 10)); // J, whose mirror is L.
     q.first_supply = "I".into();
     q.second_supply = "L".into();
     q.hold_enabled = false;
     q.early_limit = CrossStageEarlyLimit::AtMost(0);
     let report = q.search(&control).unwrap();
-    assert_eq!(report.normal_count, 1);
-    let example = report.normal_example.unwrap();
-    assert_eq!(
-        example.path.result_target,
-        reflected(q.fields.result, q.fields.height).words()
-    );
-    assert_ne!(example.path.result_target, q.fields.result.words());
+    assert_eq!(report.no_path_count, 1);
+    assert!(report.normal_example.is_none());
+    compare(q.clone());
+
+    q.second_supply = "[JL]".into();
+    let report = q.search(&control).unwrap();
+    assert_eq!((report.possible, report.normal_count), (2, 2));
+    compare(q);
 }
 
 #[test]

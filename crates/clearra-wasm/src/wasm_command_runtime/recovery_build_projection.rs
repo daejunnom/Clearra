@@ -62,6 +62,7 @@ pub(super) fn copy_payload(
     ledger: &mut WasmFiniteMemoryLedger,
 ) -> Result<RecoveryBuildPayload, WasmCommandRuntimeError> {
     Ok(RecoveryBuildPayload {
+        mirror_eligible: source.mirror_eligible,
         stage_target_masks: try_owned_vec(&source.stage_target_masks, ledger, |s, l| {
             try_owned_string(s, l)
         })?,

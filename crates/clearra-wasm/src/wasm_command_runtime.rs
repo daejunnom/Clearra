@@ -391,6 +391,7 @@ pub struct WasmSearchReport {
     pub representative_path: Vec<WasmSearchPathStep>,
     pub summary_fields: Vec<(String, String)>,
     pub forward_search_kind: Option<String>,
+    pub forward_guarantee: Option<clearra_forward_search::ForwardGuaranteeReport>,
     pub forward_initial_board_mask: Option<String>,
     pub forward_canonical_selection: Option<String>,
     pub canonical_forward_outcome: Option<WasmForwardSearchOutcome>,
@@ -1291,6 +1292,7 @@ impl WasmSearchReport {
                 searched_nodes: usize::try_from(result.visited_states()).unwrap_or(usize::MAX),
                 peak_frontier_states: result.peak_frontier(),
                 forward_search_kind: Some(forward_kind.as_str().to_owned()),
+                forward_guarantee: result.guarantee(),
                 forward_initial_board_mask: Some(board_words_hex(result.initial_board())),
                 forward_canonical_selection: (forward_kind == clearra_app::AppResultKind::Ren)
                     .then(|| "smallest-canonical-candidate-id".to_owned()),
@@ -4408,10 +4410,10 @@ mod finite_memory_tests {
 
     const FINITE_BUILD_COMMAND: &str =
         "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror --workers 1 --max-memory-mib 64";
+         --queue I --no-hold --workers 1 --max-memory-mib 64";
     const UNBOUNDED_BUILD_COMMAND: &str =
         "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror --workers 1";
+         --queue I --no-hold --workers 1";
 
     fn finite_prepared_command(runtime: &WasmCommandRuntime) -> PreparedWasmCommand {
         runtime

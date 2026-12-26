@@ -37,6 +37,7 @@ export type RecoveryBuildSolutionPayload = {
   key: string; covered_count: string; probability: string; example: RecoveryBuildExamplePayload;
 };
 export type RecoveryBuildPayload = {
+  mirror_eligible?: boolean;
   stage_target_masks?: string[];
   stage_supplies?: string[];
   solutions_complete?: boolean;

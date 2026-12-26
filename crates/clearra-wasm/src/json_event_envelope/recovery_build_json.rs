@@ -74,6 +74,7 @@ pub(super) fn write_payload(object: &mut JsonObject<'_>, source: &RecoveryBuildP
         })
     });
     object.string("input_identity", &source.input_identity);
+    object.boolean("mirror_eligible", source.mirror_eligible);
     object.number("height", source.height);
     object.string("start_board_mask", &source.start_board_mask);
     object.string("middle_target_mask", &source.middle_target_mask);

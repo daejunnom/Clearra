@@ -97,10 +97,35 @@ fn recovery_build_initial_symmetry_verifies_both_middle_piece_handednesses() {
     );
     q.fields.initial = cells(&[9]);
     assert_eq!(
-        super::chain::orientations(&q, &control).unwrap().len(),
+        super::chain::orientations(
+            &super::population::PreparedPopulation::new(q).unwrap(),
+            &control
+        )
+        .unwrap()
+        .len(),
         1,
         "asymmetric start and middle do not add reflections"
     );
+}
+#[test]
+fn recovery_build_chain_checks_each_supply_before_admitting_any_reflection() {
+    let control = ExecutionControl::default();
+    let mut q = chain(3);
+    q.chain_stages[1].supply = "[OJ]".into();
+    // Both endpoint sources are self-mirrored. The middle one is missing L.
+    let original = q.search(&control).unwrap();
+    assert!(!original.mirror_eligible);
+    assert_eq!((original.possible, original.normal_count), (2, 1));
+    assert_eq!(original.solutions.len(), 1);
+    assert_eq!(
+        original.solutions[0].example.path.stage_targets[0],
+        q.chain_stages[0].target.words()
+    );
+    q.chain_stages[1].supply = "[OJL]".into();
+    let reflected = q.search(&control).unwrap();
+    assert!(reflected.mirror_eligible);
+    assert_eq!((reflected.possible, reflected.normal_count), (3, 1));
+    assert_eq!(reflected.solutions.len(), 2);
 }
 #[test]
 fn recovery_build_chain_counts_and_exact_parallel_catalog_agree() {
@@ -264,8 +289,8 @@ fn recovery_build_chain_row_ownership_survives_a_middle_line_clear() {
     );
     assert_eq!(
         report.solutions.len(),
-        2,
-        "the cleared first checkpoint enables both suffix directions"
+        1,
+        "an asymmetric initial field disallows reflection even after a line clear"
     );
     for solution in report.solutions {
         let path = solution.example.path;

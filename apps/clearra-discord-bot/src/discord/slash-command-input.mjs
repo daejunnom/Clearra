@@ -13,7 +13,7 @@ import {
   isStandardBagQueue,
   parseQueuePatternSource,
 } from "./queue-pattern-source.mjs";
-import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows, failedQueueSupportsB2b, mirrorMask } from "./field-limits.mjs";
+import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows, failedQueueSupportsB2b } from "./field-limits.mjs";
 export { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS } from "./field-limits.mjs";
 // SRP rationale: this module has one behavior-level change reason: decoding every
 // Discord search input surface into the canonical typed Clearra argv contract.
@@ -672,6 +672,43 @@ function nativePcScoreFinderArguments(command, values) {
   ];
 }
 
+function forwardSupply(values, tool) {
+  const guarantee = optionalText(values, "guarantee", 16);
+  const depth = optionalText(values, "guarantee-depth", 8);
+  if (guarantee && (tool === "ren" || !["build", tool].includes(guarantee))) {
+    throw new Error("Select build or the goal matching this forward search.");
+  }
+  if (depth && (!guarantee || !["within", "all"].includes(depth))) {
+    throw new Error("guarantee-depth requires guarantee and must be within or all.");
+  }
+
+  const raw = guarantee && !values.has("next") ? "P7" : requiredText(values, "next", 6000);
+  // The native forward grammar also permits a single wildcard draw.
+  const normalized = raw.replace(/\*(?![!pP\d])/g, "P1").replaceAll("[^]", "[IOTSZJL]");
+  const { source, kind } = parseQueuePatternSource(normalized, { maxLength: normalized.length });
+  const sourceArguments = [kind === "pattern" ? "--patterns" : "--queue", source];
+  const representative = onOffValue(values, "representative-per-queue",
+    !guarantee && kind === "pattern" && multipleForwardQueues(source));
+  if (representative && (guarantee || kind !== "pattern")) {
+    throw new Error("representative-per-queue requires a pattern without a guarantee.");
+  }
+  if (guarantee) {
+    sourceArguments.push("--guarantee", guarantee, "--guarantee-depth", depth ?? "within");
+  } else if (representative) {
+    sourceArguments.push("--representative-per-queue");
+  }
+  return { sourceArguments, guarantee };
+}
+
+function multipleForwardQueues(source) {
+  if (/[P;]/.test(source)) return true;
+  for (const [, complement, choices] of source.matchAll(/\[(\^?)([IOTSZJL]+)\]/g)) {
+    const size = new Set(choices).size;
+    if ((complement ? 7 - size : size) > 1) return true;
+  }
+  return false;
+}
+
 function forwardSearchArguments(command, values, spinFinder) {
   const field = normalizeSearchField(values.get("field"), {
     maxBits: 240,
@@ -688,10 +725,11 @@ function forwardSearchArguments(command, values, spinFinder) {
     throw new Error("height must include every occupied row in field.");
   }
 
-  const next = validatedNext(values, !spinFinder);
-  const sourceArguments = spinFinder && !/^[IOTSZJL]+$/i.test(next)
-    ? ["--patterns", next]
-    : ["--queue", next.toUpperCase()];
+  const { sourceArguments, guarantee } = forwardSupply(values, spinFinder ? "spin" : "damage");
+  if (guarantee === "build" && ["lines", "spin-category", "minimum-damage", "damage-mode"]
+      .some((name) => values.has(name))) {
+    throw new Error("To require a spin or damage on every queue, select guarantee=spin or guarantee=damage.");
+  }
   const hold = onOffValue(values, "hold", true);
 
   const requestedProfile = optionalText(values, "spin-profile", 32);
@@ -711,7 +749,7 @@ function forwardSearchArguments(command, values, spinFinder) {
   const initialCombo = optionalInteger(values, "initial-combo", 0, 65_535);
   const initialB2b = optionalInteger(values, "initial-b2b", 0, 65_535);
   const mode = normalizedChoice(
-    optionalText(values, "damage-mode", 16) ?? "maximum",
+    optionalText(values, "damage-mode", 16) ?? (guarantee === "damage" ? "at-least" : "maximum"),
   );
   if (!spinFinder && !new Set(["maximum", "at-least"]).has(mode)) {
     throw new Error("damage-mode must be maximum or at-least.");
@@ -722,6 +760,9 @@ function forwardSearchArguments(command, values, spinFinder) {
     0,
     4_294_967_295,
   );
+  if (guarantee === "damage" && (mode !== "at-least" || !(minimumDamage > 0))) {
+    throw new Error("guarantee=damage requires a positive minimum-damage in at-least mode.");
+  }
   if (!spinFinder && mode === "at-least" && minimumDamage === null) {
     throw new Error("damage-mode=at-least requires minimum-damage.");
   }
@@ -764,10 +805,7 @@ function forwardSearchArguments(command, values, spinFinder) {
     ...(spinFinder
       ? [
           ...(initialB2b !== null ? ["--initial-b2b", String(initialB2b)] : []),
-          "--lines",
-          lines,
-          "--spin-category",
-          category,
+          ...(guarantee === "build" ? [] : ["--lines", lines, "--spin-category", category]),
         ]
       : [
           "--initial-b2b",
@@ -794,7 +832,7 @@ function forwardRenArguments(command, values) {
   if (height < field.height) {
     throw new Error("height must include every occupied row in field.");
   }
-  const next = validatedNext(values, true).toUpperCase();
+  const { sourceArguments } = forwardSupply(values, "ren");
   const hold = onOffValue(values, "hold", true);
   return [
     ...command.argvPrefix,
@@ -802,8 +840,7 @@ function forwardRenArguments(command, values) {
     field.mask,
     "--height",
     String(height),
-    "--queue",
-    next,
+    ...sourceArguments,
     hold ? "--hold" : "--no-hold",
     ...nativeRuleArguments(values),
   ];
@@ -963,22 +1000,7 @@ function buildCoverArguments(command, values) {
     ? ["--queue", next.toUpperCase()]
     : ["--patterns", next];
 
-  const mirror = (optionalText(values, "mirror", 16) ?? "auto").toLowerCase();
-  if (!new Set(["auto", "include", "exclude"]).has(mirror)) {
-    throw new Error("mirror must be auto, include, or exclude.");
-  }
-  const mirrorArguments = mirror === "include"
-    ? ["--include-mirror"]
-    : mirror === "exclude"
-      ? ["--no-mirror"]
-      : mirrorMask(base.occupied, height) === base.occupied
-        ? ["--include-mirror"]
-        : ["--no-mirror"];
-
   if (resultMode === "minimum-solutions") {
-    if (values.has("mirror")) {
-      throw new Error("mirror is not available with result-mode=minimum-solutions.");
-    }
     // As in the GUI, minimum solutions is Build cover with a field input.
     const cover = findProductCapability("build.cover");
     const request = new Map(values);
@@ -1031,7 +1053,6 @@ function buildCoverArguments(command, values) {
     ...(resultMode === "failed-queues"
       ? ["--failed-count", String(failedCount ?? 100)]
       : []),
-    ...mirrorArguments,
     ...(aggregation === "tiling" ? [] : kicktableArguments(values)),
   ];
 }

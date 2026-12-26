@@ -1,5 +1,9 @@
 // SRP rationale: this module has one change reason: parsing and normalizing the queue-pattern expression language.
-use std::{borrow::Cow, collections::BTreeSet, fmt};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 
 use clearra_core_domain::piece::piece_kind::PieceKind;
 
@@ -88,7 +92,79 @@ impl<'a> FactorizedPatternAtomShape<'a> {
     }
 }
 
+fn mirror_piece(piece: PieceKind) -> PieceKind {
+    match piece {
+        PieceKind::J => PieceKind::L,
+        PieceKind::L => PieceKind::J,
+        PieceKind::S => PieceKind::Z,
+        PieceKind::Z => PieceKind::S,
+        other => other,
+    }
+}
+
+/// A reflection exchanges the chiral pieces without changing draw order.
+pub fn fixed_sequence_is_mirror_symmetric(sequence: &[PieceKind]) -> bool {
+    sequence.iter().all(|&piece| piece == mirror_piece(piece))
+}
+
 impl QueuePatternExpression {
+    /// Returns whether horizontal reflection preserves the entire weighted
+    /// language. Prefix projection can create duplicate sequences, so equal
+    /// support alone is insufficient for probability calculations.
+    pub fn try_is_mirror_closed(&self, mut cancelled: impl FnMut() -> bool) -> Option<bool> {
+        if cancelled() {
+            return None;
+        }
+        if let Some(shape) = self.factorized_shape() {
+            // Every position of a visible atom admits every one of its
+            // choices. Closure of each choice set is therefore necessary.
+            // It is sufficient too: reflection maps every without-replacement
+            // draw bijectively to another draw, including partial draws with
+            // the same number of hidden completions. No ranks are expanded.
+            let mut visible = shape.visible_sequence_len();
+            for atom in shape.atoms() {
+                if visible == 0 {
+                    break;
+                }
+                if cancelled() {
+                    return None;
+                }
+                let choices = atom.choices();
+                if !choices
+                    .iter()
+                    .all(|&piece| choices.contains(&mirror_piece(piece)))
+                {
+                    return Some(false);
+                }
+                visible = visible.saturating_sub(atom.draw_count());
+            }
+            return Some(true);
+        }
+        let sequences = self.explicit_sequences().expect("nonfactorized pattern");
+        if let [only] = sequences {
+            return Some(fixed_sequence_is_mirror_symmetric(only));
+        }
+        let mut counts = HashMap::with_capacity(sequences.len());
+        for sequence in sequences {
+            if cancelled() {
+                return None;
+            }
+            *counts.entry(sequence.as_slice()).or_insert(0usize) += 1;
+        }
+        let mut reflected = Vec::with_capacity(self.sequence_len());
+        for (&sequence, count) in &counts {
+            if cancelled() {
+                return None;
+            }
+            reflected.clear();
+            reflected.extend(sequence.iter().copied().map(mirror_piece));
+            if counts.get(reflected.as_slice()) != Some(count) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     pub fn factorized_shape(&self) -> Option<FactorizedQueuePatternShape<'_>> {
         match &self.sequences {
             QueuePatternSequenceStorage::Factorized(space) => {
@@ -941,6 +1017,45 @@ mod tests {
         FactorizedPatternAtom, FactorizedQueuePatternSpace, QueuePatternExpression,
         QueuePatternParseError, QueuePatternSequenceStorage,
     };
+
+    #[test]
+    fn mirror_closure_keeps_draw_order_and_weight() {
+        let closed = |text| {
+            QueuePatternExpression::parse(text, 0)
+                .unwrap()
+                .try_is_mirror_closed(|| false)
+                .unwrap()
+        };
+        assert!(closed("ITO"));
+        assert!(!closed("JL"));
+        assert!(closed("JL;LJ"));
+        assert!(closed("[SZ]!"));
+        assert!(!closed("[ST]!"));
+        let uneven = QueuePatternExpression::parse("JI;JO;LI", 0)
+            .unwrap()
+            .prefix(1);
+        assert_eq!(uneven.try_is_mirror_closed(|| false), Some(false));
+        assert_eq!(uneven.try_is_mirror_closed(|| true), None);
+    }
+
+    #[test]
+    fn mirror_closure_inspects_visible_atoms_without_enumerating_bags() {
+        let expression = QueuePatternExpression::parse("P7P7J", 0).unwrap();
+        assert_eq!(expression.try_is_mirror_closed(|| false), Some(false));
+        assert_eq!(
+            expression.prefix(14).try_is_mirror_closed(|| false),
+            Some(true)
+        );
+        assert_eq!(
+            expression.prefix(8).try_is_mirror_closed(|| false),
+            Some(true)
+        );
+        let asymmetric = QueuePatternExpression::parse("P7[IJ]!", 0).unwrap();
+        assert_eq!(
+            asymmetric.prefix(8).try_is_mirror_closed(|| false),
+            Some(false)
+        );
+    }
 
     #[test]
     fn factorized_shape_preserves_actual_order_and_prefix_multiplicity() {

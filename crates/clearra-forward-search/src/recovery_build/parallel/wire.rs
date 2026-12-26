@@ -6,7 +6,9 @@ use crate::CrossStageEarlyLimit;
 use clearra_core_domain::{board::standard_pc_board::Board256Mask, piece::piece_kind::PieceKind};
 use clearra_rules::profile::rule_profile::RuleProfileId;
 use clearra_scoring::profile::SpinProfileId;
-pub(super) const INIT: &[u8] = b"RBIN\x05";
+// Both range and catalog packets bind the complete initialization bytes.
+// V6 excludes peers that still expand reflections using the board alone.
+pub(super) const INIT: &[u8] = b"RBIN\x06";
 const TASK: &[u8] = b"RBTK\x05";
 const RESULT: &[u8] = b"RBRS\x05";
 type Error = RecoveryBuildParallelError;

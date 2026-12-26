@@ -38,12 +38,12 @@ impl TSpinAcceleration {
         self,
         queue: &[PieceKind],
         active: PieceKind,
-        cursor: u16,
+        cursor: u32,
         hold: Option<PieceKind>,
     ) -> bool {
         active == PieceKind::T
             || hold == Some(PieceKind::T)
-            || queue[usize::from(cursor).min(queue.len())..].contains(&PieceKind::T)
+            || queue[(cursor as usize).min(queue.len())..].contains(&PieceKind::T)
     }
 
     pub(crate) fn needs_corner_counts(self, piece: PieceKind, evidence: LockEvidence) -> bool {

@@ -11,13 +11,14 @@ const request = {
   targetMask: 0xfn, queue: 'I', holdEnabled: false, workers: 1
 };
 
-test('default Build mirror is selected by the existing field, not the asymmetric target', () => {
-  for (const [existingMask, targetMask, include] of [[0n, 0xfn, true], [0n, 0x78n, true], [0x10n, 0xfn, false]]) {
-    const draft = { ...request, existingMask, targetMask };
+test('Build sends the field and queues for automatic reflection in the engine', () => {
+  for (const [existingMask, targetMask, queue] of [[0n, 0xfn, 'I'], [0n, 0x78n, 'J'], [0x10n, 0xfn, 'P7']]) {
+    const draft = { ...request, existingMask, targetMask, queue };
     assert.deepEqual(buildProbabilityValidationCodes(draft), []);
     const args = buildProbabilityCommandArguments(draft);
-    assert.equal(args.includes('--include-mirror'), include);
-    assert.equal(args.includes('--no-mirror'), !include);
+    assert.ok(!args.includes('--include-mirror'));
+    assert.ok(!args.includes('--no-mirror'));
+    assert.equal(args[args.indexOf(queue === 'P7' ? '--patterns' : '--queue') + 1], queue);
     assert.equal(args[args.indexOf('--target-mask') + 1], `0x${targetMask.toString(16).padStart(16, '0')}`);
     assert.ok(args.includes('--no-hold'));
     assert.deepEqual(buildProbabilityRequestForDesktop(draft, 'en').arguments, args);

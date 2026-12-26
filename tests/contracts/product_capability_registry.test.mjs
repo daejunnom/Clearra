@@ -462,10 +462,25 @@ test('Discord projects only current GUI capabilities and excludes all retired ro
     .filter(({ status }) => status !== 'planned')
     .map(normalizeCapability)
     .sort(byStableId);
+  // Keep the pre-GUI fixtures immutable. Current forward inputs also support patterns.
+  const forwardInputs = {
+    'forward.damage': { schema: 'forward-damage', input: 'forward-damage-v2' },
+    'forward.ren': { schema: 'forward-ren', input: 'forward-ren-v1' },
+  };
   assert.deepEqual(
     activeAndHidden,
     [...projection.current_capabilities, candidate.runtime_capability]
-      .filter(({ id }) => !retiredDiscord.has(id)).sort(byStableId),
+      .filter(({ id }) => !retiredDiscord.has(id))
+      .map((capability) => {
+        const current = forwardInputs[capability.id];
+        if (!current) return capability;
+        return {
+          ...capability,
+          input_schema_id: current.schema,
+          modal_schema_id: current.schema,
+          engine: { ...capability.engine, input: current.input },
+        };
+      }).sort(byStableId),
     'active/hidden runtime projection drifted fieldwise',
   );
 

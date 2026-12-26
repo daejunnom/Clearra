@@ -1,5 +1,6 @@
 use super::super::{
     RecoveryBuildFields, RecoveryBuildParallelCoordinator, RecoveryBuildParallelWorker,
+    RecoveryBuildQuery,
 };
 use super::*;
 use crate::CrossStageEarlyLimit;
@@ -39,6 +40,7 @@ fn compare(q: RecoveryBuildQuery) -> RecoveryBuildPopulation {
     plain.all_solutions = false;
     let expected = plain.search(&control).unwrap();
     let actual = q.search(&control).unwrap();
+    assert_eq!(actual.mirror_eligible, expected.mirror_eligible);
     assert_eq!(
         [
             actual.normal_count,
@@ -101,20 +103,36 @@ fn recovery_build_catalog_complements_and_hold_match_complete_source_union() {
     );
 }
 #[test]
-fn recovery_build_catalog_mirrored_target_is_actually_verified() {
+fn recovery_build_catalog_mirror_requires_initial_board_and_entire_queue_closure() {
     let mut q = query();
     q.fields.initial = mask(0x3f0);
     q.fields.result = mask(0x1007);
     q.first_supply = "I".into();
-    q.second_supply = "J".into();
+    q.second_supply = "[JL]".into();
     q.hold_enabled = false;
-    let actual = compare(q);
-    assert_eq!(actual.normal_count, 1);
-    assert!(!actual.solutions.is_empty());
+    let asymmetric = compare(q.clone());
+    assert!(!asymmetric.mirror_eligible);
+    // The middle clears the initial row. That alone cannot authorize a mirror.
+    assert_eq!((asymmetric.normal_count, asymmetric.no_path_count), (1, 1));
+    assert!(asymmetric
+        .solutions
+        .iter()
+        .all(|s| s.key.starts_with("recovery-tiling.v1:0|")));
+
+    q.fields.initial = mask(0x387);
+    q.fields.middle = mask(0x078);
+    let actual = compare(q.clone());
+    assert!(actual.mirror_eligible);
+    assert_eq!((actual.possible, actual.normal_count), (2, 2));
     assert!(actual
         .solutions
         .iter()
         .any(|s| s.key.starts_with("recovery-tiling.v1:1|")));
+    q.second_supply = "J".into();
+    let asymmetric = compare(q);
+    assert!(!asymmetric.mirror_eligible);
+    assert_eq!(asymmetric.no_path_count, 1);
+    assert!(asymmetric.solutions.is_empty());
 }
 #[test]
 fn recovery_build_catalog_first_and_second_p7_are_compact_and_distinct() {

@@ -3700,10 +3700,10 @@ mod tests {
     use super::*;
 
     const FINITE_BUILD_COMMAND: &str = "clearra build-probability --base-mask 0x0 \
-        --target-mask 0xf --height 4 --queue I --no-hold --no-mirror \
+        --target-mask 0xf --height 4 --queue I --no-hold \
         --workers 1 --max-memory-mib 64";
     const FINITE_GENERIC_TILING_COMMAND: &str = "clearra build-probability --base-mask 0x0 \
-        --target-mask 0xf --height 4 --queue I --no-hold --no-mirror \
+        --target-mask 0xf --height 4 --queue I --no-hold \
         --aggregate tiling --workers 1 --max-memory-mib 64";
     const TYPED_PC_TILING_COMMAND: &str = "clearra pc tiling --board-mask 0xf83e0f83e0 \
         --height 4 --pieces 5 --lines 4 --patterns P5 --no-hold --backend cpu --workers 1";
@@ -5906,7 +5906,7 @@ mod tests {
         ABI_STATE.with(|state| {
             state.borrow_mut().input = b"clearra build-probability --base-mask 0x0 \
                 --target-mask 0xffffffffff --height 4 \
-                --no-hold --no-mirror --workers 2 --max-memory-mib 1"
+                --no-hold --workers 2 --max-memory-mib 1"
                 .to_vec();
         });
 

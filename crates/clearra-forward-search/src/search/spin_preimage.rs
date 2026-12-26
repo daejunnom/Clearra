@@ -43,7 +43,7 @@ pub(super) fn possible(config: ForwardSearchConfig, queue: &[PieceKind], key: St
         }
     };
 
-    let mut tail = &queue[usize::from(key.cursor)..];
+    let mut tail = &queue[key.cursor as usize..];
     if !config.hold_enabled {
         // The suffix after the last eligible piece cannot contribute cells.
         tail = &tail[..tail.iter().rposition(|&p| eligible(p)).map_or(0, |i| i + 1)];
@@ -375,6 +375,7 @@ mod tests {
             line_clear_policy: ForwardLineClearPolicy::Any,
             mode: ForwardSearchMode::DamageAtLeast(0),
             damage_floor: 0,
+            representative_per_queue: false,
         }
     }
 

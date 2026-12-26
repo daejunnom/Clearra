@@ -16,7 +16,7 @@ use super::{
     },
     RecoveryBuildError as Error, RecoveryBuildExample, RecoveryBuildParallelError as ParallelError,
     RecoveryBuildParallelProduce as Produce, RecoveryBuildParallelProgress as Progress,
-    RecoveryBuildPopulation, RecoveryBuildQuery, RecoveryBuildStatus as Status,
+    RecoveryBuildPopulation, RecoveryBuildStatus as Status,
 };
 use clearra_core_domain::execution_cancellation::ExecutionControl;
 pub(in crate::recovery_build) use plan::Plan;
@@ -83,7 +83,7 @@ impl Coordinator {
         let mut diagram = Diagram::default();
         let source = Source::for_population(&mut diagram, &prepared, control)?;
         cancelled(control)?;
-        let producer = plan::Producer::new(&prepared.query, &source, control)?;
+        let producer = plan::Producer::new(&prepared, &source, control)?;
         cancelled(control)?;
         Ok(Self {
             prepared,
@@ -488,7 +488,7 @@ impl Coordinator {
                 language,
                 control,
             )?;
-            let geometry = Geometry::new(&self.prepared.query, control)?;
+            let geometry = Geometry::new(&self.prepared, control)?;
             let mut solver = Solver::new(
                 self.prepared.query.clone(),
                 self.source.clone(),
@@ -510,6 +510,7 @@ impl Coordinator {
             });
         }
         Ok(RecoveryBuildPopulation {
+            mirror_eligible: self.prepared.mirror_closed,
             possible: self.prepared.possible,
             evaluated: self.prepared.possible,
             normal_count: measures[0].0,
@@ -712,7 +713,7 @@ impl Worker {
         }
         let geometry = match self.geometry.take() {
             Some(g) => g,
-            None => Geometry::new(&self.prepared.query, control)?,
+            None => Geometry::new(&self.prepared, control)?,
         };
         task.plan.validate(&geometry)?;
         let (source, diagram) = self

@@ -1,4 +1,4 @@
-//! An exact upper envelope for a sparse, empty, no-hold first bag.
+//! An exact upper envelope for a sparse, empty first bag.
 //! At most two rows disappear. A perfect clear requires the first five
 //! pieces to cover a rectangle of two rows, which no five distinct pieces
 //! can do (exhaustive projection test below). Even if the rows disappear
@@ -32,14 +32,16 @@ impl Bag {
         queue: &[PieceKind],
         start: usize,
     ) -> Option<Self> {
-        if config.hold_enabled
-            || !config.board.is_empty()
+        if !config.board.is_empty()
             || queue.len() > 7
             || config.initial_back_to_back.is_some()
             || config.initial_combo.is_some()
             || !matches!(
                 config.spin_profile,
-                SpinProfileId::AllMiniPlus | SpinProfileId::AllMini
+                SpinProfileId::AllMiniPlus
+                    | SpinProfileId::AllMini
+                    | SpinProfileId::TSpins
+                    | SpinProfileId::TSpinsPlus
             )
         {
             return None;
@@ -74,6 +76,32 @@ impl Bag {
             used: start as u8,
             height: config.height,
         })
+    }
+
+    // A held piece can come from before the cursor. Rebuild the remaining
+    // inventory from the live sources, reserving T as late as possible.
+    // Giving the setup all other pieces also covers earlier T locks.
+    pub(super) fn live(
+        mut self,
+        active: PieceKind,
+        hold: Option<PieceKind>,
+        tail: &[PieceKind],
+    ) -> Self {
+        let pieces = || {
+            std::iter::once(active)
+                .chain(hold)
+                .chain(tail.iter().copied())
+        };
+        self.remaining = pieces().fold(0, |bits, p| bits | (1 << piece_index(p)));
+        let t = 1 << piece_index(PieceKind::T);
+        self.through_t = if self.remaining & t != 0 {
+            self.before_t = self.remaining & !t;
+            self.next = pieces().find(|&p| p != PieceKind::T).unwrap_or(active);
+            Gaps::from_pieces(pieces())
+        } else {
+            None
+        };
+        self
     }
 
     fn double(&self, board: ForwardBoard) -> bool {

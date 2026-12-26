@@ -52,8 +52,8 @@ test("forward REN registry authority is active, bounded, and isolated from score
     {
       status: "active",
       problemContractId: "ordered-forward-ren-search",
-      inputSchemaId: "forward-ren-exact-queue",
-      modalSchemaId: "forward-ren-exact-queue",
+      inputSchemaId: "forward-ren",
+      modalSchemaId: "forward-ren",
       resultContractId: "forward-ren",
       algorithmFamily: "forward_state_expansion",
       timeoutClass: "forward_long",
@@ -81,10 +81,10 @@ test("forward REN canonical slash and text ingress share one typed lowering rout
       slash: true,
       text: true,
       input: "forward-ren-v1",
-      inputSchemaId: "forward-ren-exact-queue",
-      modalSchemaId: "forward-ren-exact-queue",
+      inputSchemaId: "forward-ren",
+      modalSchemaId: "forward-ren",
       argvPrefix: ["ren"],
-      options: ["next", "field", "height", "hold", "kicktable"],
+      options: ["next", "representative-per-queue", "field", "height", "hold", "kicktable"],
     },
   );
   assert.equal(catalog.loweringAuthority, CLI_COMMAND_LOWERING_AUTHORITY);
@@ -321,4 +321,48 @@ test("pc.minimals lowers only through the typed v2 minimum-cover authority", () 
   assert.equal(publicContract.problemContractId, "pc-clear-to-empty.v2");
   assert.equal(publicContract.resultContractId, "pc-minimum-cover.v2");
   assert.deepEqual(publicContract.engineKinds, ["pc-minimum-cover.v2"]);
+});
+
+test("forward pattern and common-field choices share slash and text lowering", () => {
+  const options = { workers: 9, logicalProcessors: 9, outputFormat: "json", includeSolutionData: true };
+  function argumentsFor(tool, values) {
+    const flags = { field: "__________", ...values };
+    const slash = buildSlashCommandArguments(
+      findSlashCommand("forward").subcommands[tool],
+      Object.entries(flags).map(([name, value]) => ({ name, value })),
+    );
+    const text = "$forward " + tool + " " + Object.entries(flags)
+      .map(([name, value]) => "--" + name + " " + value).join(" ");
+    const lowered = parseClearraTextRequest(text, "$", options).argumentSets[0];
+    assert.deepEqual(lowered.slice(0, slash.length), slash);
+    return slash;
+  }
+  for (const tool of ["ren", "damage", "spin"]) {
+    const args = argumentsFor(tool, { next: "P7" });
+    assert.equal(args[args.indexOf("--patterns") + 1], "P7");
+    assert.ok(args.includes("--representative-per-queue"));
+    assert.ok(argumentsFor(tool, { next: "*" }).includes("--patterns"));
+    assert.ok(!argumentsFor(tool, { next: "P7", "representative-per-queue": "off" })
+      .includes("--representative-per-queue"));
+    assert.ok(!argumentsFor(tool, { next: "[I]" }).includes("--representative-per-queue"));
+    assert.doesNotThrow(() => argumentsFor(tool, { next: "I".repeat(2050) }));
+    if (tool === "ren") continue;
+    const common = argumentsFor(tool, { guarantee: "build" });
+    assert.equal(common[common.indexOf("--patterns") + 1], "P7");
+    assert.equal(common[common.indexOf("--guarantee") + 1], "build");
+    assert.equal(common[common.indexOf("--guarantee-depth") + 1], "within");
+    for (const flag of ["--representative-per-queue", "--lines", "--minimum-damage"]) {
+      assert.ok(!common.includes(flag));
+    }
+    const target = argumentsFor(tool, {
+      next: "[TI]!", guarantee: tool, "guarantee-depth": "all",
+      ...(tool === "spin" ? { lines: "2+" } : { "minimum-damage": 2 }),
+    });
+    assert.equal(target[target.indexOf("--guarantee") + 1], tool);
+    assert.equal(target[target.indexOf("--guarantee-depth") + 1], "all");
+    assert.ok(target.includes(tool === "spin" ? "--lines" : "--minimum-damage"));
+    assert.throws(() => argumentsFor(tool, { next: "P7", "guarantee-depth": "all" }));
+    assert.throws(() => argumentsFor(tool, { guarantee: "build", "representative-per-queue": "on" }));
+  }
+  assert.throws(() => argumentsFor("damage", { guarantee: "damage", "minimum-damage": 0 }));
 });

@@ -36,6 +36,7 @@
     forwardSourcePieceCount,
     forwardSearchRequestForDesktop,
     forwardSearchValidationCodes,
+    useForwardRepresentative,
     trimForwardBoardMask,
     type ForwardDamageAggregation,
     type ForwardSearchRequest,
@@ -67,6 +68,7 @@
   let resultInitialBoardMask = request.boardMask;
   let resultDamageAggregation: ForwardDamageAggregation = request.damageAggregation;
   let resultMinimumDamage = request.minimumDamage;
+  let resultRepresentative = false;
   let workerCount = 1;
   let disposed = false;
 
@@ -195,8 +197,9 @@
     if (active || validationCodes.length) return;
     resultHeight = request.height;
     resultInitialBoardMask = request.boardMask;
-    resultDamageAggregation = request.damageAggregation;
+    resultDamageAggregation = request.guarantee === 'damage' ? 'at-least' : request.damageAggregation;
     resultMinimumDamage = request.minimumDamage;
+    resultRepresentative = useForwardRepresentative(request);
     if (runtime === 'web') {
       updateWasmCommandText(buildForwardSearchCommand(request, workerCount));
       if (workerController.run()) elapsedTimer.start();
@@ -276,6 +279,7 @@
     initialBoardMask={resultInitialBoardMask}
     damageAggregation={resultDamageAggregation}
     minimumDamage={resultMinimumDamage}
+    representativePerQueue={resultRepresentative}
     {tool}
   />
 </WorkspaceShell>

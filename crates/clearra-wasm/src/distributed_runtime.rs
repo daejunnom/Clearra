@@ -5772,11 +5772,11 @@ mod build_probability_partial_ingress_tests {
 
     const FINITE_DISTRIBUTED_BUILD: &str = "clearra build-probability \
         --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 \
-        --queue OOOOOOO --no-hold --no-mirror --workers 2 \
+        --queue OOOOOOO --no-hold --workers 2 \
         --max-memory-mib 256";
     const FINITE_SERIAL_BUILD: &str = "clearra build-probability \
         --base-mask 0x0 --target-mask 0xf --height 4 --queue I \
-        --no-hold --no-mirror --workers 1 --max-memory-mib 64";
+        --no-hold --workers 1 --max-memory-mib 64";
 
     #[test]
     fn public_raw_distributed_finite_entries_fail_before_parser_authority() {
@@ -6405,7 +6405,7 @@ mod build_probability_partial_ingress_tests {
                 "clearra build-probability --base-mask 0x3c0f03c0f \
                 --target-mask 0xfc3f0fc3f0 --height 4 --hold empty --patterns P7 \
                 --aggregate buildability --rule srs-plus \
-                --result-mode {mode} {score_options} --no-mirror --backend cpu --no-backend-fallback --workers 11"
+                --result-mode {mode} {score_options} --backend cpu --no-backend-fallback --workers 11"
             );
             let request = runtime.compile_command_text(&command).unwrap();
             let AppCommand::BuildProbability(build) = request.command() else {
@@ -6458,7 +6458,7 @@ mod build_probability_partial_ingress_tests {
             "clearra build-probability --base-mask 0x3c0f03c0f --target-mask 0xfc3f0fc3f0 \
                 --height 4 --hold empty --patterns P7 --aggregate buildability \
                 --result-mode highest-score-minimum-set --score-profile guideline \
-                --initial-b2b 0 --no-mirror --workers 11",
+                --initial-b2b 0 --workers 11",
         ] {
             let request = runtime
                 .prepare_command_text(command)
@@ -6520,7 +6520,7 @@ mod build_probability_partial_ingress_tests {
         let command = "clearra build-probability --base-mask 0x00000003c0f03c0f \
             --target-mask 0x000000fc3f0fc3f0 --height 4 --hold empty --patterns P7 \
             --aggregate buildability --rule srs-plus \
-            --result-mode all-solutions --no-mirror --backend cpu --no-backend-fallback --workers 11";
+            --result-mode all-solutions --backend cpu --no-backend-fallback --workers 11";
         let preparation = WasmDistributedCoordinator::prepare(&runtime, command).unwrap();
         let expected_workers = admitted_workers_for_host(11, 12);
         if expected_workers < 2 {
@@ -6550,7 +6550,7 @@ mod build_probability_partial_ingress_tests {
             .with_host_capabilities(crate::WasmHostCapabilities::new(4, false, false));
         let command = "clearra build-probability --base-mask 0x0 \
             --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-            --no-hold --no-mirror --aggregate tiling --workers 2";
+            --no-hold --aggregate tiling --workers 2";
         let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
             .expect("distributed Build tiling preparation");
         let coordinator = match preparation {

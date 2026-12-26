@@ -83,6 +83,10 @@ impl ForwardPathStep {
     pub const fn y(&self) -> i8 {
         self.y
     }
+    pub(crate) fn store_active(&mut self) {
+        debug_assert_eq!(self.hold_decision, "none");
+        self.hold_decision = "store";
+    }
     pub const fn hold_decision(&self) -> &'static str {
         self.hold_decision
     }
@@ -213,6 +217,9 @@ impl ForwardSearchOutcome {
         self
     }
 
+    pub(crate) fn mark_representative(&mut self) {
+        self.evidence_complete = false;
+    }
     pub(crate) fn assign_id(&mut self, id: u64) {
         self.id = id;
     }
@@ -244,6 +251,15 @@ pub(crate) fn compare_canonical_outcomes(
         .then_with(|| left.path().cmp(right.path()))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardGuaranteeReport {
+    pub kind: &'static str,
+    pub depth: &'static str,
+    pub mirror: &'static str,
+    pub total_patterns: usize,
+    pub covered_fields: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForwardSearchReport {
     complete: bool,
@@ -253,6 +269,7 @@ pub struct ForwardSearchReport {
     generated_locks: u64,
     peak_frontier: usize,
     outcomes: Vec<ForwardSearchOutcome>,
+    pub(crate) guarantee: Option<ForwardGuaranteeReport>,
 }
 
 impl ForwardSearchReport {
@@ -273,9 +290,25 @@ impl ForwardSearchReport {
             generated_locks,
             peak_frontier,
             outcomes,
+            guarantee: None,
         }
     }
 
+    pub const fn guarantee(&self) -> Option<ForwardGuaranteeReport> {
+        self.guarantee
+    }
+    pub(crate) fn keep_representative(&mut self) {
+        if let Some((i, _)) = self.outcomes.iter().enumerate().min_by(|(_, a), (_, b)| {
+            b.ren_count()
+                .cmp(&a.ren_count())
+                .then_with(|| b.total_damage().cmp(&a.total_damage()))
+                .then_with(|| compare_canonical_outcomes(a, b))
+        }) {
+            self.outcomes.swap(0, i);
+            self.outcomes.truncate(1);
+            self.outcomes[0].assign_id(1);
+        }
+    }
     pub const fn complete(&self) -> bool {
         self.complete
     }

@@ -444,7 +444,6 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         "--queue",
         "I",
         "--no-hold",
-        "--no-mirror",
         "--result-mode",
         "all-solutions",
         "--solution-probabilities",

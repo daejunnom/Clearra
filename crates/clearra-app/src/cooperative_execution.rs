@@ -4969,15 +4969,6 @@ fn forward_error_as_wasm(error: ForwardSearchError) -> WasmCpuSearchError {
         ForwardSearchError::BoardOutsideField => WasmCpuSearchError::InvalidProblem {
             reason: "forward_search_board_outside_field",
         },
-        ForwardSearchError::PatternRequiresSpinFinder => WasmCpuSearchError::InvalidProblem {
-            reason: "forward_search_pattern_requires_spin_finder",
-        },
-        ForwardSearchError::RenRequiresFixedQueue => WasmCpuSearchError::InvalidProblem {
-            reason: "forward_ren_requires_fixed_queue",
-        },
-        ForwardSearchError::RenQueueTooLong => WasmCpuSearchError::InvalidProblem {
-            reason: "forward_ren_queue_too_long",
-        },
         ForwardSearchError::RenInitialComboUnsupported => WasmCpuSearchError::InvalidProblem {
             reason: "forward_ren_initial_combo_unsupported",
         },

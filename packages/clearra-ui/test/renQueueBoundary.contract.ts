@@ -4,10 +4,9 @@ import {
   MAX_REN_QUEUE_PIECES
 } from '../src/lib/workspace/forwardSearchModel.ts';
 
-assert.equal(MAX_REN_QUEUE_PIECES, 65_535);
+assert.equal(MAX_REN_QUEUE_PIECES, 0xffff_ffff);
 const request = createDefaultForwardSearchRequest('ren');
-for (const count of [23, MAX_REN_QUEUE_PIECES]) {
+for (const count of [23, 65_536]) {
   assert.deepEqual(forwardSearchValidationCodes({ ...request, queue: 'I'.repeat(count) }), []);
 }
-assert.deepEqual(forwardSearchValidationCodes({ ...request, queue: 'I'.repeat(MAX_REN_QUEUE_PIECES + 1) }),
-  ['ren_queue_too_long']);
+assert.deepEqual(forwardSearchValidationCodes({ ...request, queue: 'P8' }), ['forward_queue_invalid']);

@@ -99,7 +99,7 @@ const cases = [
     smallTimeout,
     workers,
     `clearra build-probability --base-mask 0 --target-mask 0xffffffffff --height 4 ` +
-      `--queue OTSZJLIOTI --no-hold --aggregate buildability --rule srs-plus --no-mirror ` +
+      `--queue OTSZJLIOTI --no-hold --aggregate buildability --rule srs-plus ` +
       `--max-candidates 100000000 --workers ${workers} --cpu-warmup`
   ),
   benchmarkCase(
@@ -110,7 +110,7 @@ const cases = [
     smallTimeout,
     workers,
     `clearra build-probability --base-mask 0 --target-mask 0xffffffffff --height 4 ` +
-      `--queue OOOOOOOOOO --no-hold --aggregate buildability --rule srs-plus --no-mirror ` +
+      `--queue OOOOOOOOOO --no-hold --aggregate buildability --rule srs-plus ` +
       `--max-candidates 100000000 --finesse inputs --pattern-knowledge both ` +
       `--workers ${workers} --cpu-warmup`
   ),
@@ -123,7 +123,7 @@ const cases = [
     workers,
     `clearra build-probability --base-mask 0 --target-mask 0xe81a06fffbf ` +
       `--height 8 --hold empty --patterns P7P3 --aggregate buildability ` +
-      `--rule srs-plus --no-mirror --max-patterns 128 --max-candidates 100000000 ` +
+      `--rule srs-plus --max-patterns 128 --max-candidates 100000000 ` +
       `--finesse inputs --pattern-knowledge both --workers ${workers} --cpu-warmup`
   ),
   benchmarkCase(
@@ -135,7 +135,7 @@ const cases = [
     workers,
     `clearra build-probability --base-mask 0 --target-mask 0x000318e3fdffffff ` +
       `--height 5 --hold empty --patterns P7P3 --aggregate buildability ` +
-      `--rule srs-plus --no-mirror --max-patterns 2000000 --max-candidates 100000000 ` +
+      `--rule srs-plus --max-patterns 2000000 --max-candidates 100000000 ` +
       `--workers ${workers} --cpu-warmup`
   ),
   benchmarkCase(
@@ -147,7 +147,7 @@ const cases = [
     workers,
     `clearra build-probability --base-mask 0 --target-mask 0xffffffffff ` +
       `--height 4 --queue OTSZJLIOTI --no-hold --aggregate buildability ` +
-      `--rule srs-plus --no-mirror --max-candidates 100000000 ` +
+      `--rule srs-plus --max-candidates 100000000 ` +
       `--finesse inputs --pattern-knowledge both --workers ${workers} --cpu-warmup`
   ),
   benchmarkCase(
@@ -399,7 +399,7 @@ async function verifyWorkerInvariance(entries) {
           workers,
           `clearra build-probability --base-mask 0 --target-mask 0xfc3f3fcff ` +
             `--height 4 --queue OOOOOOO --no-hold --aggregate buildability ` +
-            `--rule srs-plus --no-mirror --finesse inputs --pattern-knowledge both ` +
+            `--rule srs-plus --finesse inputs --pattern-knowledge both ` +
             `--workers ${workers} --cpu-warmup`
         );
     if (!entry || entry.mode !== 'inputs') {

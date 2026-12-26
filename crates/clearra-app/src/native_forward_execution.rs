@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         mpsc::{self, Receiver, SyncSender},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -22,8 +22,9 @@ use clearra_core_domain::{
 };
 use clearra_forward_search::{
     ForwardParallelBatch, ForwardParallelCoordinator, ForwardParallelError, ForwardParallelProduce,
-    ForwardParallelProgress, ForwardParallelResult, ForwardParallelWorker, ForwardSearchError,
-    ForwardSearchQuery, ForwardSearchReport, ForwardSearchSession,
+    ForwardParallelProgress, ForwardParallelResult, ForwardParallelWorker,
+    ForwardParallelWorkerInitialization, ForwardSearchError, ForwardSearchQuery,
+    ForwardSearchReport, ForwardSearchSession,
 };
 
 const FORWARD_BATCH_CAPACITY: usize = 256;
@@ -40,7 +41,7 @@ pub(crate) enum NativeForwardExecutionPlan {
 impl NativeForwardExecutionPlan {
     fn for_query(query: &ForwardSearchQuery, requested_workers: usize) -> Self {
         let total_workers = requested_workers.max(1);
-        if !ForwardParallelCoordinator::is_worthwhile(query, total_workers) {
+        if total_workers == 1 || query.guarantee().is_some() {
             return Self::Serial;
         }
         Self::Parallel {
@@ -99,13 +100,6 @@ impl NativeForwardExecutionError {
             Self::Search(ForwardSearchError::BoardOutsideField) => {
                 "forward_search_board_outside_field"
             }
-            Self::Search(ForwardSearchError::PatternRequiresSpinFinder) => {
-                "forward_search_pattern_requires_spin_finder"
-            }
-            Self::Search(ForwardSearchError::RenRequiresFixedQueue) => {
-                "forward_ren_requires_fixed_queue"
-            }
-            Self::Search(ForwardSearchError::RenQueueTooLong) => "forward_ren_queue_too_long",
             Self::Search(ForwardSearchError::RenInitialComboUnsupported) => {
                 "forward_ren_initial_combo_unsupported"
             }
@@ -156,7 +150,7 @@ enum WorkerRequest {
 
 enum WorkerCompletion {
     Progress,
-    Completed(Box<ForwardParallelCoordinator>, ForwardParallelProgress),
+    Completed(ForwardSearchReport, ForwardParallelProgress),
     Failed(NativeForwardExecutionError),
 }
 
@@ -171,6 +165,7 @@ struct ProducedForwardWork {
 // packets. The lock protects only the handoff. Other workers can continue
 // taking prepared packets while the owner reduces a previous wave.
 struct FrontierExchange {
+    initialization: OnceLock<ForwardParallelWorkerInitialization>,
     state: Mutex<FrontierState>,
     ready: Condvar,
     workers: usize,
@@ -189,12 +184,20 @@ struct FrontierState {
 }
 
 impl FrontierExchange {
+    #[cfg(test)]
     fn new(coordinator: ForwardParallelCoordinator, workers: usize, report_progress: bool) -> Self {
+        let mut exchange = Self::starting(workers, report_progress);
+        exchange.state.get_mut().unwrap().owner = Some(Box::new(coordinator));
+        exchange
+    }
+
+    fn starting(workers: usize, report_progress: bool) -> Self {
         Self {
+            initialization: OnceLock::new(),
             workers,
             report_progress,
             state: Mutex::new(FrontierState {
-                owner: Some(Box::new(coordinator)),
+                owner: None,
                 queue: VecDeque::with_capacity(workers),
                 completed: Vec::with_capacity(workers),
                 consuming: 0,
@@ -289,6 +292,7 @@ impl FrontierExchange {
         work: ProducedForwardWork,
         requested: usize,
         events: &SyncSender<WorkerCompletion>,
+        control: &ExecutionControl,
     ) -> Result<bool, NativeForwardExecutionError> {
         let mut state = self
             .state
@@ -312,8 +316,14 @@ impl FrontierExchange {
                 state.stopped = true;
                 drop(state);
                 self.ready.notify_all();
+                // Release peers before reconstruction so the final producer
+                // can reuse spare compute permits during a large projection.
+                // Management never waits for joins before projection starts.
+                let report = work
+                    .coordinator
+                    .finish_with_control(self.workers, control)?;
                 events
-                    .send(WorkerCompletion::Completed(work.coordinator, work.progress))
+                    .send(WorkerCompletion::Completed(report, work.progress))
                     .map_err(|_| NativeForwardExecutionError::WorkerChannelClosed)?;
                 return Ok(false);
             }
@@ -401,20 +411,21 @@ pub(crate) fn run_native_forward_search(
             ForwardSearchError::Cancelled,
         ));
     }
-    // This owner covers initialization and terminal projection too, including
-    // direct callers and the one-worker path. Pool management suspends it only
-    // while the N persistent workers own the request's compute permits.
-    on_forward_compute_worker(&control, || {
-        match NativeForwardExecutionPlan::for_query(&query, control.parallelism()) {
-            NativeForwardExecutionPlan::Serial => ForwardSearchSession::new(query)?
+    if query.guarantee().is_some() {
+        return clearra_forward_search::discover_guaranteed_fields(query, &control)
+            .map_err(Into::into);
+    }
+    match NativeForwardExecutionPlan::for_query(&query, control.parallelism()) {
+        NativeForwardExecutionPlan::Serial => on_forward_compute_worker(&control, || {
+            ForwardSearchSession::new(query)?
                 .run_to_completion(&control)
-                .map_err(NativeForwardExecutionError::from),
-            NativeForwardExecutionPlan::Parallel {
-                total_workers,
-                worker_threads,
-            } => run_parallel_forward_search(query, total_workers, worker_threads, &control),
-        }
-    })
+                .map_err(NativeForwardExecutionError::from)
+        }),
+        NativeForwardExecutionPlan::Parallel {
+            total_workers,
+            worker_threads,
+        } => run_parallel_forward_search(query, total_workers, worker_threads, &control),
+    }
 }
 
 fn run_parallel_forward_search(
@@ -426,15 +437,14 @@ fn run_parallel_forward_search(
     debug_assert!(worker_threads > 0);
     debug_assert_eq!(total_workers, worker_threads);
 
-    let coordinator = ForwardParallelCoordinator::new(query, total_workers)?;
-    let initialization = coordinator.worker_setup();
-    // A single worker can start the root while the remaining pool starts.
-    let exchange = Arc::new(FrontierExchange::new(
-        coordinator,
+    // The caller only admits, observes and drains workers. If it already
+    // owns a slot, lend that slot to the same pool for the whole call.
+    let exchange = Arc::new(FrontierExchange::starting(
         worker_threads,
         control.progress_sink.is_some(),
     ));
-    let coordinator = with_compute_coordinator(control, || {
+    with_compute_coordinator(control, || {
+        let mut initial = Some(query);
         let (events, receiver) = exchange.event_channel();
         let mut handles = Vec::with_capacity(worker_threads);
         for worker_index in 0..worker_threads {
@@ -443,7 +453,9 @@ fn run_parallel_forward_search(
             // Only the manager publishes cumulative request-level counters.
             let mut worker_control = control.clone();
             worker_control.progress_sink = None;
-            let initialization = initialization.clone();
+            // The first worker prepares the query as soon as it starts.
+            // Subsequent workers attach to the same immutable setup lazily.
+            let bootstrap = initial.take();
             let pool = Arc::clone(&exchange);
             let Some(permit) = control
                 .compute_budget()
@@ -459,11 +471,21 @@ fn run_parallel_forward_search(
                 .spawn(move || {
                     with_compute_worker(permit, || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let worker = ForwardParallelWorker::from_setup(initialization)?;
+                            let worker = if let Some(query) = bootstrap {
+                                let Some(worker) =
+                                    start_frontier(query, &pool, &sender, &worker_control)?
+                                else {
+                                    return Ok(());
+                                };
+                                Some(worker)
+                            } else {
+                                None
+                            };
                             forward_worker_main(worker, &pool, &sender, &worker_control)
                         }))
                         .unwrap_or(Err(NativeForwardExecutionError::WorkerPanicked));
                         if let Err(error) = result {
+                            pool.stop();
                             let _ = sender.send(WorkerCompletion::Failed(error));
                         }
                     });
@@ -484,26 +506,26 @@ fn run_parallel_forward_search(
             drive_parallel_coordinator(&exchange, &receiver, control)
         }))
         .unwrap_or(Err(NativeForwardExecutionError::WorkerPanicked));
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.is_request_error())
+        {
             control.cancellation.handle().cancel();
         }
         exchange.stop();
         drop(receiver);
         let joined = join_workers(handles);
-        let owner = result?;
+        let report = result?;
         joined?;
-        Ok(owner)
-    })?;
-    coordinator
-        .finish_with_control(total_workers, control)
-        .map_err(NativeForwardExecutionError::from)
+        Ok(report)
+    })
 }
 
 fn drive_parallel_coordinator(
     exchange: &FrontierExchange,
     receiver: &Receiver<WorkerCompletion>,
     control: &ExecutionControl,
-) -> Result<Box<ForwardParallelCoordinator>, NativeForwardExecutionError> {
+) -> Result<ForwardSearchReport, NativeForwardExecutionError> {
     let mut previous = ForwardParallelProgress::default();
     loop {
         if control.is_cancelled() {
@@ -513,12 +535,12 @@ fn drive_parallel_coordinator(
             Ok(WorkerCompletion::Progress) => {
                 report_progress(control, exchange.take_progress()?, &mut previous)
             }
-            Ok(WorkerCompletion::Completed(owner, p)) => {
+            Ok(WorkerCompletion::Completed(report, p)) => {
                 report_progress(control, p, &mut previous);
                 if control.is_cancelled() {
                     return Err(ForwardSearchError::Cancelled.into());
                 }
-                return Ok(owner);
+                return Ok(report);
             }
             Ok(WorkerCompletion::Failed(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -568,8 +590,37 @@ fn produce_forward_work(
     })
 }
 
+// The only ready root can be consumed on the initiating worker without
+// sending an empty wave through the exchange. Publish at the first fan-out.
+// A query that finishes here never constructs a second movement workspace.
+fn start_frontier(
+    query: ForwardSearchQuery,
+    exchange: &FrontierExchange,
+    events: &SyncSender<WorkerCompletion>,
+    control: &ExecutionControl,
+) -> Result<Option<ForwardParallelWorker>, NativeForwardExecutionError> {
+    let coordinator = Box::new(ForwardParallelCoordinator::new(query, exchange.workers)?);
+    let setup = coordinator.worker_setup();
+    let mut worker = ForwardParallelWorker::from_setup(setup.clone())?;
+    exchange
+        .initialization
+        .set(setup)
+        .map_err(|_| NativeForwardExecutionError::WorkerResultCountMismatch)?;
+    let mut work = produce_forward_work(coordinator, Vec::new(), exchange.workers, control)?;
+    while work.status == ForwardParallelProduce::Batch && work.batches.len() == 1 {
+        let root = work.batches.pop().expect("one ready batch");
+        let completed = worker.consume_batch(root, control)?;
+        work = produce_forward_work(work.coordinator, vec![completed], exchange.workers, control)?;
+    }
+    if exchange.publish(work, exchange.workers, events, control)? {
+        Ok(Some(worker))
+    } else {
+        Ok(None)
+    }
+}
+
 fn forward_worker_main(
-    mut worker: ForwardParallelWorker,
+    mut worker: Option<ForwardParallelWorker>,
     exchange: &FrontierExchange,
     events: &SyncSender<WorkerCompletion>,
     control: &ExecutionControl,
@@ -577,7 +628,17 @@ fn forward_worker_main(
     let mut result = None;
     while let Some(job) = exchange.claim(result.take(), control)? {
         match job {
-            WorkerRequest::Consume(batch) => result = Some(worker.consume_batch(batch, control)?),
+            WorkerRequest::Consume(batch) => {
+                if worker.is_none() {
+                    let setup = exchange
+                        .initialization
+                        .get()
+                        .ok_or(NativeForwardExecutionError::CoordinatorStalled)?;
+                    worker = Some(ForwardParallelWorker::from_setup(setup.clone())?);
+                }
+                let active = worker.as_mut().expect("worker ready");
+                result = Some(active.consume_batch(batch, control)?)
+            }
             WorkerRequest::Produce {
                 coordinator,
                 completed,
@@ -585,7 +646,7 @@ fn forward_worker_main(
             } => {
                 let produced =
                     produce_forward_work(coordinator, completed, available_packets, control)?;
-                if !exchange.publish(produced, available_packets, events)? {
+                if !exchange.publish(produced, available_packets, events, control)? {
                     break;
                 }
             }
@@ -840,7 +901,7 @@ mod tests {
         let (events, receiver) = exchange.event_channel();
 
         // One worker finishes during startup, before management can poll.
-        forward_worker_main(worker, &exchange, &events, &control).unwrap();
+        forward_worker_main(Some(worker), &exchange, &events, &control).unwrap();
         assert!(events
             .try_send(WorkerCompletion::Failed(
                 NativeForwardExecutionError::WorkerPanicked
@@ -892,6 +953,59 @@ mod tests {
     }
 
     #[test]
+    fn a_single_lock_finishes_before_peer_preparation_and_late_workers_exit() {
+        let query = ForwardSearchQuery::new(
+            Board256Mask::EMPTY,
+            4,
+            vec![PieceKind::O],
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        );
+        let single = run_native_forward_search(query.clone(), 1, &control()).unwrap();
+        let pool = FrontierExchange::starting(9, true);
+        let (events, rx) = pool.event_channel();
+        let control = control().with_parallelism(9);
+        // No peer has entered the exchange. Even the last projection
+        // completes on the first compute worker.
+        on_forward_compute_worker(&control, || {
+            assert!(start_frontier(query, &pool, &events, &control)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+        let report = drive_parallel_coordinator(&pool, &rx, &control).unwrap();
+        assert_eq!(report.workers_used(), 9);
+        assert_exact_search_semantics(&single, &report);
+        assert!(pool.claim(None, &control).unwrap().is_none());
+    }
+
+    #[test]
+    fn boot_failure_wakes_idle_peers_without_cancelling_the_parent() {
+        let query = ForwardSearchQuery::new(
+            Board256Mask::EMPTY,
+            4,
+            Vec::new(),
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        );
+        let control = control().with_parallelism(3);
+        let error = run_native_forward_search(query, 3, &control).unwrap_err();
+        assert_eq!(error.request_error(), Some(ForwardSearchError::EmptyQueue));
+        assert!(!control.is_cancelled());
+        let permits: Vec<_> = (0..3)
+            .map(|_| control.compute_budget().try_acquire_worker().unwrap())
+            .collect();
+        assert_eq!(permits.len(), 3);
+    }
+
+    #[test]
     fn first_worker_can_expand_alone_then_fill_idle_slots_in_one_request() {
         let query = ForwardSearchQuery::new(
             Board256Mask::EMPTY,
@@ -920,7 +1034,9 @@ mod tests {
         let root =
             produce_forward_work(coordinator, completed, available_packets, &control).unwrap();
         assert_eq!(root.progress.tasks_dispatched, 1);
-        assert!(exchange.publish(root, available_packets, &events).unwrap());
+        assert!(exchange
+            .publish(root, available_packets, &events, &control)
+            .unwrap());
         let Some(WorkerRequest::Consume(batch)) = exchange.claim(None, &control).unwrap() else {
             panic!("missing root packet")
         };
@@ -1024,7 +1140,10 @@ mod tests {
         );
         assert_eq!(
             NativeForwardExecutionPlan::for_query(&short_query, 8),
-            NativeForwardExecutionPlan::Serial
+            NativeForwardExecutionPlan::Parallel {
+                total_workers: 8,
+                worker_threads: 8
+            }
         );
     }
 

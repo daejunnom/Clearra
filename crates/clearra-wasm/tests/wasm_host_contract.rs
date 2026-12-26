@@ -141,13 +141,13 @@ fn build_mirror_source_and_pins_preserve_exact_sets_and_union_probability() {
 fn assert_build_mirror_and_pins() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(1, false, false));
-    for (target, mirror, expected) in [
-        ("0xf", "--include-mirror", vec![LEFT_I, RIGHT_I]),
-        ("0xf", "--no-mirror", vec![LEFT_I]),
-        ("0x78", "--include-mirror", vec![CENTER_I]),
+    for (target, hold, expected) in [
+        ("0xf", "--no-hold", vec![LEFT_I, RIGHT_I]),
+        ("0xf", "--hold J", vec![LEFT_I]),
+        ("0x78", "--no-hold", vec![CENTER_I]),
     ] {
-        let digest = assert_build_source(&runtime, target, mirror, expected);
-        if target != "0xf" || mirror != "--include-mirror" {
+        let digest = assert_build_source(&runtime, target, hold, expected);
+        if target != "0xf" || hold != "--no-hold" {
             continue;
         }
         // Keep the same runtime for sequential jobs, but retain only the source
@@ -173,14 +173,14 @@ fn assert_build_mirror_and_pins() {
 fn assert_build_source(
     runtime: &WasmCommandRuntime,
     target: &str,
-    mirror: &str,
+    hold: &str,
     mut expected: Vec<&str>,
 ) -> String {
     let source = runtime
         .run_command_text(&format!(
             "clearra build-probability --base-mask 0 --target-mask {target} --height 4 \
-             --queue I --no-hold --aggregate buildability --result-mode all-solutions \
-             {mirror} --backend cpu --no-backend-fallback --workers 1"
+             --queue I {hold} --aggregate buildability --result-mode all-solutions \
+             --backend cpu --no-backend-fallback --workers 1"
         ))
         .expect("complete Build source execution");
     assert_eq!(source.app_response().status(), AppStatus::Success);

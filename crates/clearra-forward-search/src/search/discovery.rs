@@ -1,0 +1,941 @@
+//! Discover common post-clear fields. Every universal field has a witness
+//! in any chosen seed sequence. Stream those witnesses and try to refute each
+//! one; never reject the descendants of a refuted intermediate board.
+use super::*;
+use crate::{
+    ForwardGuarantee, ForwardGuaranteeKind as Kind, ForwardGuaranteeReport, ForwardPieceSource,
+};
+use clearra_core_domain::{
+    board::standard_pc_board::Board256Mask,
+    parallel_work::{try_for_each_chunk, ParallelWorkError},
+};
+use std::sync::Mutex;
+
+fn closed(
+    source: &ForwardPieceSource,
+    control: &ExecutionControl,
+) -> Result<bool, ForwardSearchError> {
+    match source {
+        ForwardPieceSource::FixedQueue(q) => Ok(
+            clearra_supply::queue::queue_pattern_expression::fixed_sequence_is_mirror_symmetric(q),
+        ),
+        ForwardPieceSource::Pattern(expr) => expr
+            .try_is_mirror_closed(|| control.is_cancelled())
+            .ok_or(ForwardSearchError::Cancelled),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    config: ForwardSearchConfig,
+    condition: ForwardGuarantee,
+    mirror: bool,
+    total: usize,
+    seed_index: usize,
+}
+impl Plan {
+    fn new(
+        query: &ForwardSearchQuery,
+        control: &ExecutionControl,
+    ) -> Result<Self, ForwardSearchError> {
+        validate_query(query)?;
+        let mut config = ForwardSearchConfig::from_query(query);
+        config.representative_per_queue = false;
+        let Some(condition) = query.guarantee() else {
+            return Err(ForwardSearchError::UnsupportedRuleProfile(
+                "missing field guarantee",
+            ));
+        };
+        if !matches!(
+            (condition.kind, config.mode),
+            (
+                Kind::Build,
+                ForwardSearchMode::MaximumDamage
+                    | ForwardSearchMode::DamageAtLeast(_)
+                    | ForwardSearchMode::SpinFinder(_)
+            ) | (Kind::Damage, ForwardSearchMode::DamageAtLeast(1..))
+                | (Kind::Spin, ForwardSearchMode::SpinFinder(_))
+        ) {
+            return Err(ForwardSearchError::UnsupportedRuleProfile(
+                "incompatible field guarantee",
+            ));
+        }
+        let mut plan = Self {
+            config,
+            condition,
+            mirror: false,
+            total: query.piece_source().pattern_count(),
+            seed_index: 0,
+        };
+        plan.mirror =
+            plan.reverse(config.board) == config.board && closed(query.piece_source(), control)?;
+        // For first-bag doubles, an early T forces the holder to
+        // reserve it. Start from the most constrained prefix and try
+        // adjacent queues first. This only permutes the proof order.
+        let source = query.piece_source();
+        if plan.total == 5040
+            && source.sequence_len() == 7
+            && matches!(
+                (condition.kind, config.mode),
+                (Kind::Spin, ForwardSearchMode::SpinFinder(_))
+                    | (Kind::Damage, ForwardSearchMode::DamageAtLeast(4..))
+            )
+            && bag::Bag::compile(config, &source.sequence_at(0), 0).is_some()
+        {
+            for i in (0..plan.total).rev() {
+                if control.is_cancelled() {
+                    return Err(ForwardSearchError::Cancelled);
+                }
+                if source.sequence_at(i).first() == Some(&PieceKind::T) {
+                    plan.seed_index = i;
+                    break;
+                }
+            }
+        }
+        Ok(plan)
+    }
+    fn reverse(self, board: ForwardBoard) -> ForwardBoard {
+        ForwardBoard::from_mask(
+            Board256Mask::from_words(board.words())
+                .mirrored_horizontally(10, self.config.height.into())
+                .expect("validated field"),
+        )
+    }
+    fn orientations(self, board: ForwardBoard) -> [ForwardBoard; 2] {
+        let other = if self.mirror {
+            self.reverse(board)
+        } else {
+            board
+        };
+        [board.min(other), board.max(other)]
+    }
+    fn accepts(self, s: &ForwardPathStep, done: bool) -> bool {
+        if self.condition.all_locks && !done {
+            return false;
+        }
+        match (self.condition.kind, self.config.mode) {
+            (Kind::Build, _) => true,
+            (Kind::Damage, ForwardSearchMode::DamageAtLeast(goal)) => s.total_damage() >= goal,
+            (Kind::Spin, ForwardSearchMode::SpinFinder(target)) => {
+                s.spin().is_some_and(|(piece, mini)| {
+                    spin_matches(target, SpinEvent::new(piece, mini, s.cleared_lines()))
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn cells(b: ForwardBoard) -> usize {
+    b.words().iter().map(|w| w.count_ones() as usize).sum()
+}
+
+// After t locks, exactly d=(|B|+4t-|F|)/10 rows were deleted.
+// Each old row is either removed or survives intact inside a target row.
+// Bit k says that exactly k of the rows already scanned were removed.
+fn embeds(board: ForwardBoard, target: ForwardBoard, remaining: usize, all: bool) -> bool {
+    let b = cells(board);
+    let f = cells(target);
+    if b + 4 * remaining < f || (b + 4 * remaining - f) % 2 != 0 {
+        return false;
+    }
+    let mut t = remaining;
+    // All feasible depths differ by five. More deletions only relax
+    // this subsequence condition; freshly added rows can also disappear.
+    while (b + 4 * t - f) % 10 != 0 {
+        if all || t <= 1 || b + 4 * (t - 1) < f {
+            return false;
+        }
+        t -= 1;
+    }
+    let d = (b + 4 * t - f) / 10;
+    if d == 0 {
+        return board
+            .words()
+            .into_iter()
+            .zip(target.words())
+            .all(|(x, y)| x & !y == 0);
+    }
+    let height = board.occupied_height_10();
+    if d >= usize::from(height) {
+        return true;
+    }
+    let mask = (1u32 << (d + 1)) - 1;
+    let mut states = 1u32;
+    for y in 0..height {
+        let r = board.row_10(y);
+        let mut next = (states << 1) & mask;
+        while states != 0 {
+            let bit = states.isolate_lowest_one();
+            states ^= bit;
+            if r & !target.row_10(y - bit.trailing_zeros() as u8) == 0 {
+                next |= bit;
+            }
+        }
+        if next == 0 {
+            return false;
+        }
+        states = next;
+    }
+    true
+}
+
+#[derive(Default)]
+struct Metrics {
+    visited: u64,
+    locks: u64,
+    peak: usize,
+}
+impl Metrics {
+    fn merge(&mut self, m: Self) {
+        self.visited += m.visited;
+        self.locks += m.locks;
+        self.peak = self.peak.max(m.peak);
+    }
+}
+struct Engine {
+    reach: ReachabilityWorkspace,
+    locks: SeenLockOutcomes,
+    metrics: Metrics,
+}
+impl Engine {
+    fn new(plan: Plan) -> Result<Self, ForwardSearchError> {
+        Ok(Self {
+            reach: ReachabilityWorkspace::new(plan.config.height, plan.config.rule_profile)
+                .map_err(ForwardSearchError::UnsupportedRuleProfile)?,
+            locks: Default::default(),
+            metrics: Default::default(),
+        })
+    }
+    fn expand(
+        &mut self,
+        plan: Plan,
+        q: &[PieceKind],
+        key: StateKey,
+        state: TetrioDamageState,
+        control: &ExecutionControl,
+        actions: &mut Vec<ExpandedAction>,
+    ) -> Result<(), ForwardSearchError> {
+        self.metrics.visited += 1;
+        actions.clear();
+        let mut config = plan.config;
+        // A zero threshold keeps *every* legal lock, including no-clear
+        // moves. Test the event before folding equal child states.
+        if plan.condition.kind == Kind::Build {
+            config.mode = ForwardSearchMode::DamageAtLeast(0);
+        }
+        self.metrics.locks += expand_locks::<true>(
+            config,
+            q,
+            key,
+            state,
+            control,
+            &mut self.reach,
+            actions,
+            &mut self.locks,
+        )?;
+        actions.reverse();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Walk {
+    queue: Vec<PieceKind>,
+    stack: Vec<Vec<ExpandedAction>>,
+    free: Vec<Vec<ExpandedAction>>,
+    path: Vec<ForwardPathStep>,
+    seen: HashSet<(StateKey, u32)>,
+    pending: usize,
+}
+enum Step {
+    Pending,
+    Found(ForwardBoard),
+    End,
+}
+impl Walk {
+    fn start(
+        &mut self,
+        q: Vec<PieceKind>,
+        plan: Plan,
+        engine: &mut Engine,
+        control: &ExecutionControl,
+    ) -> Result<(), ForwardSearchError> {
+        self.free.append(&mut self.stack);
+        self.seen.clear();
+        self.path.clear();
+        self.queue = q;
+        let c = plan.config;
+        let state = TetrioDamageState::new(c.initial_combo, c.initial_back_to_back);
+        let key = StateKey {
+            board: c.board,
+            active: self.queue[0],
+            cursor: 1,
+            hold: None,
+            combo: state.combo(),
+            back_to_back: state.back_to_back(),
+        };
+        let mut a = self.free.pop().unwrap_or_default();
+        engine.expand(plan, &self.queue, key, state, control, &mut a)?;
+        self.pending = a.len();
+        self.stack.push(a);
+        Ok(())
+    }
+    fn step(
+        &mut self,
+        plan: Plan,
+        target: Option<[ForwardBoard; 2]>,
+        engine: &mut Engine,
+        control: &ExecutionControl,
+    ) -> Result<Step, ForwardSearchError> {
+        engine.metrics.peak = engine.metrics.peak.max(self.pending);
+        let Some(top) = self.stack.last_mut() else {
+            return Ok(Step::End);
+        };
+        let Some(action) = top.pop() else {
+            self.free.push(self.stack.pop().unwrap());
+            return Ok(Step::Pending);
+        };
+        self.pending -= 1;
+        self.path.truncate(self.stack.len() - 1);
+        let (board, step, child) = match action {
+            ExpandedAction::Child {
+                key,
+                damage_state,
+                step,
+            } => (key.board, step, Some((key, damage_state))),
+            ExpandedAction::DamageTerminal { board, step, .. }
+            | ExpandedAction::Spin { board, step, .. } => (board, step, None),
+            _ => unreachable!("discovery consumes raw legal locks"),
+        };
+        let hit = plan.accepts(&step, self.path.len() + 1 == self.queue.len())
+            && target.is_none_or(|t| t.contains(&board));
+        self.path.push(step);
+        if hit && (target.is_some() || plan.config.representative_per_queue) {
+            return Ok(Step::Found(board));
+        }
+        if let Some((key, state)) = child {
+            let left = self.queue.len() - self.path.len();
+            let plausible = target.is_none_or(|[a, b]| {
+                embeds(board, a, left, plan.condition.all_locks)
+                    || (a != b && embeds(board, b, left, plan.condition.all_locks))
+            });
+            // Eviction only causes recomputation. No later event can
+            // distinguish histories with this same state and cumulative damage.
+            if self.seen.len() >= 65536 {
+                self.seen.clear();
+            }
+            let score = if plan.condition.kind == Kind::Damage {
+                state.total_damage()
+            } else {
+                0
+            };
+            if plausible && self.seen.insert((key, score)) {
+                let mut a = self.free.pop().unwrap_or_default();
+                engine.expand(plan, &self.queue, key, state, control, &mut a)?;
+                self.pending += a.len();
+                self.stack.push(a);
+            }
+        }
+        Ok(if hit {
+            Step::Found(board)
+        } else {
+            Step::Pending
+        })
+    }
+}
+
+type Fields = BTreeMap<ForwardBoard, ForwardSearchOutcome>;
+struct Check {
+    pair: [ForwardBoard; 2],
+    next: usize,
+}
+pub(super) struct Discovery {
+    plan: Plan,
+    engine: Engine,
+    seed: Walk,
+    probe: Walk,
+    check: Option<Check>,
+    failed: HashSet<ForwardBoard>,
+    fields: Fields,
+}
+impl Discovery {
+    pub(super) fn new(
+        query: &ForwardSearchQuery,
+        control: &ExecutionControl,
+    ) -> Result<Self, ForwardSearchError> {
+        let plan = Plan::new(query, control)?;
+        let mut d = Self::empty(plan)?;
+        d.seed.start(
+            query.piece_source().sequence_at(plan.seed_index),
+            plan,
+            &mut d.engine,
+            control,
+        )?;
+        Ok(d)
+    }
+    fn empty(plan: Plan) -> Result<Self, ForwardSearchError> {
+        Ok(Self {
+            plan,
+            engine: Engine::new(plan)?,
+            seed: Walk::default(),
+            probe: Walk::default(),
+            check: None,
+            failed: HashSet::new(),
+            fields: Fields::new(),
+        })
+    }
+    fn tick(
+        &mut self,
+        query: &ForwardSearchQuery,
+        control: &ExecutionControl,
+    ) -> Result<bool, ForwardSearchError> {
+        if control.is_cancelled() {
+            return Err(ForwardSearchError::Cancelled);
+        }
+        if let Some(check) = &mut self.check {
+            let key = check.pair[0];
+            match self
+                .probe
+                .step(self.plan, Some(check.pair), &mut self.engine, control)?
+            {
+                Step::Pending => return Ok(false),
+                Step::End => {
+                    if self.failed.len() >= 65536 {
+                        self.failed.clear();
+                    }
+                    self.failed.insert(key);
+                    self.check = None;
+                    return Ok(false);
+                }
+                Step::Found(_) => check.next += 1,
+            }
+        } else {
+            match self.seed.step(self.plan, None, &mut self.engine, control)? {
+                Step::End => return Ok(true),
+                Step::Pending => return Ok(false),
+                Step::Found(b) => {
+                    let pair = self.plan.orientations(b);
+                    if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
+                        return Ok(false);
+                    }
+                    self.check = Some(Check { pair, next: 1 });
+                }
+            }
+        }
+        let check = self.check.as_ref().unwrap();
+        if check.next < self.plan.total {
+            // Walk backwards from the seed modulo the size of the universe.
+            let idx = self
+                .plan
+                .seed_index
+                .checked_sub(check.next)
+                .unwrap_or_else(|| self.plan.total - (check.next - self.plan.seed_index));
+            self.probe.start(
+                query.piece_source().sequence_at(idx),
+                self.plan,
+                &mut self.engine,
+                control,
+            )?;
+        } else {
+            let step = self.seed.path.last().unwrap();
+            let spin = step.spin();
+            let group =
+                spin.map(|_| spin_group(self.plan.config.spin_profile, step.piece().as_ascii()));
+            let mut out = ForwardSearchOutcome::new(
+                0,
+                self.plan.seed_index as u32,
+                self.seed.queue.clone(),
+                group,
+                step.board_after(),
+                spin.map(|_| step.piece()),
+                spin.is_some_and(|(_, mini)| mini),
+                if spin.is_some() {
+                    step.cleared_lines()
+                } else {
+                    0
+                },
+                None,
+                step.total_damage(),
+                self.seed.path.clone(),
+            );
+            out.mark_representative();
+            self.fields.insert(check.pair[0], out);
+            self.check = None;
+        }
+        Ok(false)
+    }
+    fn report(&self, workers: usize) -> ForwardSearchReport {
+        let mut outcomes = Vec::with_capacity(self.fields.len());
+        for (i, o) in self.fields.values().enumerate() {
+            let mut o = o.clone();
+            o.assign_id(i as u64 + 1);
+            outcomes.push(o);
+        }
+        let m = &self.engine.metrics;
+        let mut r = ForwardSearchReport::new(
+            true,
+            self.plan.config.board.words(),
+            workers,
+            m.visited,
+            m.locks,
+            m.peak,
+            outcomes,
+        );
+        r.guarantee = Some(ForwardGuaranteeReport {
+            kind: self.plan.condition.kind.as_str(),
+            depth: if self.plan.condition.all_locks {
+                "all"
+            } else {
+                "within"
+            },
+            mirror: if self.plan.mirror { "either" } else { "fixed" },
+            total_patterns: self.plan.total,
+            covered_fields: self.fields.len(),
+        });
+        r
+    }
+    pub(super) fn advance(
+        &mut self,
+        query: &ForwardSearchQuery,
+        budget: usize,
+        control: &ExecutionControl,
+    ) -> Result<ForwardSearchAdvance, ForwardSearchError> {
+        for _ in 0..budget.max(1) {
+            match self.tick(query, control) {
+                Ok(true) => return Ok(ForwardSearchAdvance::Completed(self.report(1))),
+                Ok(false) => {}
+                Err(ForwardSearchError::Cancelled) => return Ok(ForwardSearchAdvance::Cancelled),
+                Err(e) => return Err(e),
+            }
+        }
+        control.report_progress("forward-search", self.engine.metrics.visited, None);
+        Ok(ForwardSearchAdvance::Pending)
+    }
+}
+
+fn parallel_error(e: ParallelWorkError<ForwardSearchError>) -> ForwardSearchError {
+    match e {
+        ParallelWorkError::Worker(err) => err,
+        ParallelWorkError::Cancelled => ForwardSearchError::Cancelled,
+        ParallelWorkError::ThreadSpawnFailed => {
+            ForwardSearchError::UnsupportedRuleProfile("field worker spawn failed")
+        }
+        ParallelWorkError::WorkerPanicked => {
+            ForwardSearchError::UnsupportedRuleProfile("field worker panicked")
+        }
+    }
+}
+
+/// Each task owns one seed lock. The first worker prepares the plan and
+/// reduces completed partitions. The caller never performs search work.
+pub fn discover_guaranteed_fields(
+    query: ForwardSearchQuery,
+    control: &ExecutionControl,
+) -> Result<ForwardSearchReport, ForwardSearchError> {
+    let result = Mutex::new(None);
+    try_for_each_chunk(
+        control,
+        1,
+        1,
+        || Ok(()),
+        |_, _| {
+            let mut d = Discovery::new(&query, control)?;
+            let roots: Vec<_> = d
+                .seed
+                .stack
+                .pop()
+                .unwrap()
+                .into_iter()
+                .rev()
+                .map(|a| Mutex::new(Some(a)))
+                .collect();
+            let gathered = Mutex::new((
+                Metrics::default(),
+                BTreeMap::<ForwardBoard, (usize, ForwardSearchOutcome)>::new(),
+            ));
+            let workers = control.parallelism().min(roots.len()).max(1);
+            try_for_each_chunk(
+                control,
+                roots.len(),
+                1,
+                || Discovery::empty(d.plan),
+                |job, range| {
+                    for i in range {
+                        let a = roots[i].lock().unwrap().take().unwrap();
+                        job.seed.queue.clone_from(&d.seed.queue);
+                        job.seed.pending = 1;
+                        job.seed.stack.push(vec![a]);
+                        job.seed.seen.clear();
+                        while !job.tick(&query, control)? {}
+                        let mut g = gathered.lock().unwrap();
+                        g.0.merge(std::mem::take(&mut job.engine.metrics));
+                        for (k, v) in std::mem::take(&mut job.fields) {
+                            use std::collections::btree_map::Entry;
+                            match g.1.entry(k) {
+                                Entry::Vacant(e) => {
+                                    e.insert((i, v));
+                                }
+                                Entry::Occupied(mut e) if i < e.get().0 => {
+                                    e.insert((i, v));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let visited = g.0.visited;
+                        drop(g);
+                        control.report_progress("forward-search", visited, None);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(parallel_error)?;
+            let (m, fields) = gathered.into_inner().unwrap();
+            d.engine.metrics.merge(m);
+            d.fields = fields.into_iter().map(|(k, (_, v))| (k, v)).collect();
+            result.lock().unwrap().replace(d.report(workers));
+            Ok(())
+        },
+    )
+    .map_err(parallel_error)?;
+    Ok(result.into_inner().unwrap().unwrap())
+}
+
+// At most 6! entries, scoped to a single request. Only proven four-point
+// witnesses are shared. Never share misses or a queue's hold transcript.
+pub(crate) type BagCache = std::sync::Arc<Mutex<BTreeMap<Vec<PieceKind>, Vec<ForwardPathStep>>>>;
+pub(crate) fn bag_cache(c: ForwardSearchConfig) -> Option<BagCache> {
+    (c.hold_enabled && c.representative_per_queue && c.board.is_empty() && !c.mode.is_ren())
+        .then(BagCache::default)
+}
+
+// A representative request can stop as soon as a witness reaches a
+// proved upper bound. Use the same resumable walk as field membership.
+// Failure of the four-point probe never discards mini or non-T spins.
+pub(super) struct Probe {
+    walk: Walk,
+    engine: Engine,
+    plan: Plan,
+    mode: ForwardSearchMode,
+    goal: u32,
+    deferred: Option<BagCache>,
+    reused: bool,
+}
+impl Probe {
+    pub(super) fn new(
+        config: ForwardSearchConfig,
+        queue: &[PieceKind],
+        cache: Option<BagCache>,
+        control: &ExecutionControl,
+    ) -> Result<Option<Box<Self>>, ForwardSearchError> {
+        if queue.len() != 7 || bag::Bag::compile(config, queue, 0).is_none() {
+            return Ok(None);
+        }
+        let mode = config.mode;
+        let pos = queue
+            .iter()
+            .position(|&p| p == PieceKind::T)
+            .expect("distinct full bag");
+        let cap = if config.hold_enabled || pos >= 5 {
+            4
+        } else if pos >= 3 {
+            3
+        } else {
+            1
+        };
+        let (goal, all_locks) = match mode {
+            ForwardSearchMode::MaximumDamage => (cap, false),
+            ForwardSearchMode::DamageAtLeast(n) if n <= 4 => (cap.max(n), true),
+            ForwardSearchMode::SpinFinder(s)
+                if cap == 4 && s.matches_lines(2) && s.category() != ForwardSpinCategory::Other =>
+            {
+                (4, false)
+            }
+            _ => return Ok(None),
+        };
+        // Moving T to the end preserves the other six draws. It is a
+        // legal subset of hold play, with at most one store and no swaps.
+        let mut ordered = queue.to_vec();
+        if cache.is_some() {
+            ordered[pos..].rotate_left(1);
+        }
+        let plan = Plan {
+            config: ForwardSearchConfig {
+                hold_enabled: config.hold_enabled && cache.is_none(),
+                mode: ForwardSearchMode::DamageAtLeast(goal),
+                damage_floor: 0,
+                ..config
+            },
+            condition: ForwardGuarantee {
+                kind: Kind::Damage,
+                all_locks,
+            },
+            mirror: false,
+            total: 1,
+            seed_index: 0,
+        };
+        let mut probe = Box::new(Self {
+            walk: Walk::default(),
+            engine: Engine::new(plan)?,
+            plan,
+            mode,
+            goal,
+            deferred: cache,
+            reused: false,
+        });
+        if let Some(path) = probe
+            .deferred
+            .as_ref()
+            .and_then(|cache| cache.lock().unwrap().get(&ordered).cloned())
+        {
+            probe.walk.path = path;
+            probe.walk.queue = ordered;
+            probe.reused = true;
+        } else {
+            probe
+                .walk
+                .start(ordered, plan, &mut probe.engine, control)?;
+        }
+        Ok(Some(probe))
+    }
+    pub(super) fn advance(
+        &mut self,
+        budget: usize,
+        index: u32,
+        source: &[PieceKind],
+        control: &ExecutionControl,
+    ) -> Result<Option<ForwardSearchAdvance>, ForwardSearchError> {
+        for _ in 0..budget.max(1) {
+            if control.is_cancelled() {
+                return Ok(Some(ForwardSearchAdvance::Cancelled));
+            }
+            let step = if self.reused {
+                Step::Found(ForwardBoard::from_words(
+                    self.walk.path.last().unwrap().board_after(),
+                ))
+            } else {
+                self.walk.step(self.plan, None, &mut self.engine, control)?
+            };
+            match step {
+                Step::Pending => continue,
+                Step::End => {
+                    if self.deferred.take().is_some() {
+                        // Failure in the subset proves nothing for general hold.
+                        self.plan.config.hold_enabled = true;
+                        self.walk
+                            .start(source.to_vec(), self.plan, &mut self.engine, control)?;
+                        continue;
+                    }
+                    let floor = match self.mode {
+                        ForwardSearchMode::MaximumDamage => 1,
+                        ForwardSearchMode::DamageAtLeast(n) => n,
+                        _ => return Ok(None),
+                    };
+                    if self.goal <= floor {
+                        return Ok(None);
+                    }
+                    self.goal -= 1;
+                    self.plan.config.mode = ForwardSearchMode::DamageAtLeast(self.goal);
+                    let queue = std::mem::take(&mut self.walk.queue);
+                    self.walk
+                        .start(queue, self.plan, &mut self.engine, control)?;
+                }
+                Step::Found(b) => {
+                    if let Some(cache) = &self.deferred {
+                        if !self.reused {
+                            cache
+                                .lock()
+                                .unwrap()
+                                .entry(self.walk.queue.clone())
+                                .or_insert_with(|| self.walk.path.clone());
+                        }
+                        let pos = source.iter().position(|&p| p == PieceKind::T).unwrap();
+                        if pos < 6 {
+                            self.walk.path[pos].store_active();
+                        }
+                    }
+                    let step = self.walk.path.last().unwrap();
+                    let spin = matches!(self.mode, ForwardSearchMode::SpinFinder(_));
+                    if spin && (step.spin() != Some(('T', false)) || step.cleared_lines() != 2) {
+                        return Ok(None);
+                    }
+                    let mut out = ForwardSearchOutcome::new(
+                        1,
+                        index,
+                        source.to_vec(),
+                        spin.then(|| spin_group(self.plan.config.spin_profile, 'T')),
+                        b.words(),
+                        spin.then_some(PieceKind::T),
+                        false,
+                        if spin { 2 } else { 0 },
+                        None,
+                        step.total_damage(),
+                        self.walk.path.clone(),
+                    );
+                    out.mark_representative();
+                    let m = &self.engine.metrics;
+                    return Ok(Some(ForwardSearchAdvance::Completed(
+                        ForwardSearchReport::new(
+                            true,
+                            self.plan.config.board.words(),
+                            1,
+                            m.visited,
+                            m.locks,
+                            m.peak,
+                            vec![out],
+                        ),
+                    )));
+                }
+            }
+        }
+        Ok(Some(ForwardSearchAdvance::Pending))
+    }
+    pub(super) fn work(&self) -> (u64, u64, usize) {
+        let m = &self.engine.metrics;
+        (m.visited, m.locks, m.peak)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    fn request(
+        pattern: &str,
+        board: u64,
+        mode: ForwardSearchMode,
+        kind: Kind,
+        all_locks: bool,
+    ) -> ForwardSearchQuery {
+        ForwardSearchQuery::new_with_source(
+            Board256Mask::from_words([board, 0, 0, 0]),
+            4,
+            ForwardPieceSource::pattern(QueuePatternExpression::parse(pattern, 5040).unwrap()),
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            mode,
+        )
+        .with_guarantee(ForwardGuarantee { kind, all_locks })
+    }
+    fn compare(q: ForwardSearchQuery) -> ForwardSearchReport {
+        let control = ExecutionControl::default().with_parallelism(9);
+        let mut session = ForwardSearchSession::new(q.clone()).unwrap();
+        let serial = loop {
+            match session.advance(1, &control).unwrap() {
+                ForwardSearchAdvance::Pending => continue,
+                ForwardSearchAdvance::Completed(r) => break r,
+                _ => panic!("unexpected cancellation"),
+            }
+        };
+        let parallel = discover_guaranteed_fields(q, &control).unwrap();
+        assert_eq!(serial.guarantee(), parallel.guarantee());
+        assert_eq!(serial.outcomes(), parallel.outcomes());
+        serial
+    }
+    #[test]
+    fn symmetry_requires_both_field_and_entire_queue_universe() {
+        for (pattern, b, mirror, found) in [
+            ("[JL]", 0, "either", true),
+            ("J", 0, "fixed", true),
+            ("[JO]", 0, "fixed", false),
+            ("[JL]", 1, "fixed", false),
+            ("[IO]", 0, "either", false),
+        ] {
+            let r = compare(request(
+                pattern,
+                b,
+                ForwardSearchMode::MaximumDamage,
+                Kind::Build,
+                true,
+            ));
+            assert_eq!(r.guarantee().unwrap().mirror, mirror);
+            assert_eq!(!r.outcomes().is_empty(), found, "{pattern} {b}");
+        }
+    }
+    #[test]
+    fn all_queues_must_hit_the_same_post_clear_board_on_a_qualifying_path() {
+        let q = request(
+            "[IO]!",
+            1,
+            ForwardSearchMode::MaximumDamage,
+            Kind::Build,
+            true,
+        );
+        let fields = compare(q.clone());
+        let mut expected = None;
+        for i in 0..2 {
+            let plain = ForwardSearchQuery::new(
+                q.board(),
+                4,
+                q.piece_source().sequence_at(i),
+                false,
+                q.rule_profile(),
+                q.spin_profile(),
+                None,
+                None,
+                ForwardSearchMode::DamageAtLeast(0),
+            );
+            let r = ForwardSearchSession::new(plain)
+                .unwrap()
+                .run_to_completion(&ExecutionControl::default())
+                .unwrap();
+            let set: HashSet<_> = r.outcomes().iter().map(|o| o.final_board()).collect();
+            expected = Some(match expected {
+                None => set,
+                Some(prev) => &prev & &set,
+            });
+        }
+        assert!(!fields.outcomes().is_empty());
+        assert_eq!(
+            fields
+                .outcomes()
+                .iter()
+                .map(|o| o.final_board())
+                .collect::<HashSet<_>>(),
+            expected.unwrap()
+        );
+        assert!(compare(request(
+            "[IO]!",
+            1,
+            ForwardSearchMode::DamageAtLeast(1),
+            Kind::Damage,
+            true
+        ))
+        .outcomes()
+        .is_empty());
+        let spin = compare(request(
+            "T",
+            5 | (1 << 20),
+            ForwardSearchMode::SpinFinder(ForwardSpinTarget::default()),
+            Kind::Spin,
+            false,
+        ));
+        assert!(!spin.outcomes().is_empty());
+        assert!(spin
+            .outcomes()
+            .iter()
+            .all(|o| o.path().last().unwrap().spin().is_some()));
+    }
+    #[test]
+    fn partial_stops_are_distinct_and_real_double_counts() {
+        let mode = ForwardSearchMode::MaximumDamage;
+        let within = compare(request("OI;OT", 1, mode, Kind::Build, false));
+        assert!(within.outcomes().iter().any(|o| o.path().len() == 1));
+        assert!(compare(request("OI;OT", 1, mode, Kind::Build, true))
+            .outcomes()
+            .iter()
+            .all(|o| o.path().len() == 2));
+        let full = 0b1111111100u64;
+        let fields = compare(request(
+            "O",
+            full | (full << 10),
+            ForwardSearchMode::DamageAtLeast(1),
+            Kind::Damage,
+            true,
+        ));
+        assert!(fields.outcomes().iter().any(|o| o.final_board() == [0; 4]));
+    }
+}

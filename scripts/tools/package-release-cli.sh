@@ -199,7 +199,7 @@ run_json_smoke build-probability \
     '{"actual_backend":"wasm-cpu-build-probability","probability_calculated":true,"solution_found":true}' \
     --format json build-probability \
     --base-mask 0x0 --target-mask 0xf --height 4 \
-    --queue I --no-hold --no-mirror --backend cpu --workers 1
+    --queue I --no-hold --backend cpu --workers 1
 run_json_smoke pc-srs-x \
     '{"rule_profile":"srs-x","effective_kick_model":"srs-x","solution_found":true}' \
     --format json pc --lines 2 --queue IIOOO --no-hold \

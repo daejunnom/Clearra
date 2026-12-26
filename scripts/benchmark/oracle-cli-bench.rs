@@ -187,7 +187,6 @@ fn cli_args(workers: usize) -> Vec<String> {
         "all-solutions",
         "--rule",
         "srs-plus",
-        "--no-mirror",
         "--backend",
         "cpu",
         "--workers",

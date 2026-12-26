@@ -780,6 +780,7 @@ export class Clearrabot {
               deadlineUnixMs, signal: controller.signal, diagnostics,
               maxArtifactBytes: this.config.maxGifBytes,
               locale,
+              forwardPatterns: arguments_[0] === "ren" && arguments_.includes("--patterns"),
               resultKind: requestedResultKind ??
                 interactionPublicResultKind(interaction, arguments_),
             }),
@@ -841,6 +842,7 @@ export class Clearrabot {
               deadlineUnixMs, signal: controller.signal, diagnostics,
           maxArtifactBytes: this.config.maxGifBytes,
           locale,
+          forwardPatterns: arguments_[0] === "ren" && arguments_.includes("--patterns"),
           resultKind: requestedResultKind ??
             interactionPublicResultKind(interaction, arguments_),
         }),
@@ -1533,6 +1535,7 @@ export class Clearrabot {
               deadlineUnixMs, signal: controller.signal, diagnostics,
             maxArtifactBytes: this.config.maxGifBytes,
             locale,
+            forwardPatterns: arguments_[0] === "ren" && arguments_.includes("--patterns"),
             resultKind: requestedResultKind ?? publicResultKind(arguments_),
           }),
           error: null,
@@ -1616,6 +1619,7 @@ export class Clearrabot {
               deadlineUnixMs, signal: controller.signal, diagnostics,
               maxArtifactBytes: this.config.maxGifBytes,
               locale,
+              forwardPatterns: arguments_[0] === "ren" && arguments_.includes("--patterns"),
               resultKind: requestedResultKind ?? publicResultKind(arguments_),
             }),
             t(locale, "search.auto_target", {
@@ -2041,7 +2045,7 @@ function resultMessage(result, tilingOnly = false, options = {}) {
         }, tilingOnly, options);
       }
       const ctk3 = coverageSummaryDisposition(structured.summary) === "non-coverage"
-        ? buildCtk3Result(parsed)
+        ? buildCtk3Result(parsed, { forwardPatterns: options.forwardPatterns })
         : null;
       if (ctk3) return ctk3ResultMessage(structured, ctk3, tilingOnly, options);
       const empty = structuredCompleteness(structured.summary, structured.finesse_report);
@@ -2246,6 +2250,21 @@ function structuredResultSummary(
         }
       }
     }
+    const guarantee = ["damage", "spin"].includes(structured.kind)
+      ? summary.guarantee : null;
+    if (isPlainObject(guarantee) && ["build", "damage", "spin"].includes(guarantee.kind) &&
+        ["within", "all"].includes(guarantee.depth) &&
+        ["fixed", "either"].includes(guarantee.mirror) &&
+        Number.isSafeInteger(guarantee.covered_fields) && guarantee.covered_fields >= 0 &&
+        Number.isSafeInteger(guarantee.total_patterns) && guarantee.total_patterns > 0) {
+      lines.push(t(locale, `summary.guarantee_${guarantee.kind}`, {
+        fields: guarantee.covered_fields, queues: guarantee.total_patterns,
+      }));
+      lines.push([
+        t(locale, `summary.guarantee_${guarantee.depth}`),
+        t(locale, `summary.guarantee_${guarantee.mirror}`),
+      ].join(" · "));
+    }
     const solutionCountCalculated =
       coverageSummaryDisposition(summary) === "non-coverage" &&
       summary.solution_count_calculated !== false &&
@@ -2256,6 +2275,7 @@ function structuredResultSummary(
       lines.push(t(locale, "summary.solution_count_not_calculated"));
     }
     for (const key of RESULT_SUMMARY_FIELDS) {
+      if (guarantee && ["maximum_damage", "result_count"].includes(key)) continue;
       if (!solutionCountCalculated && SOLUTION_COUNT_SUMMARY_FIELDS.has(key)) {
         continue;
       }

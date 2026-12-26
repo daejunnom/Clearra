@@ -5270,6 +5270,12 @@ fn checked_finesse_report_build_future_upper_bound(
     checked_finesse_report_build_future_with_workers(materials, pattern_knowledge, 1)
 }
 
+/// A known exact queue or a fully visible queue class can choose the cheapest
+/// solution before the first lock. Only hidden suffixes require a joint policy.
+fn finesse_queue_is_known(fixed_queue: bool, classes: &QueueClassSet) -> bool {
+    fixed_queue || classes.fully_revealed_by_visible_seven()
+}
+
 fn checked_finesse_report_build_future_with_workers(
     materials: &[FinesseSearchMaterial],
     pattern_knowledge: FinessePatternKnowledge,
@@ -5360,14 +5366,14 @@ fn checked_finesse_report_build_future_with_workers(
             .checked_add(core::mem::size_of::<Vec<CostedGeometryLanguage>>() as u128)?
             .checked_add(TREE_ENTRY_OVERHEAD_UPPER_BOUND)?,
     )?;
-    // Oracle combines the already evaluated per-queue minima, so it needs
-    // only same-key alternative unions. Visible-7 still needs the distinct
-    // solutions' joint language: choosing a solution before observing the
-    // unknown suffix would change its online policy.
+    // Account for exactly the two union stages used in build_finesse_report
+    // and evaluate_finesse_policy. Distinct visible solutions can share the
+    // Oracle reduction only if the full queue is known from the start.
     let solution_union_required =
         language_count > 1 && !finesse_materials_have_unique_solution_keys(materials);
-    let overall_union_required =
-        language_count > 1 && !matches!(pattern_knowledge, FinessePatternKnowledge::Oracle);
+    let joint_policy = !matches!(pattern_knowledge, FinessePatternKnowledge::Oracle)
+        && !finesse_queue_is_known(first.fixed_queue, &first.classes);
+    let overall_union_required = language_count > 1 && joint_policy;
     let language_union_required = solution_union_required || overall_union_required;
     let (effective_node_count, union_peak) = if !language_union_required {
         (node_count, 0_u128)
@@ -5425,10 +5431,7 @@ fn checked_finesse_report_build_future_with_workers(
             64_u128.checked_mul(core::mem::size_of::<Option<u32>>() as u128)?;
         let oracle = scalar_state_count
             .checked_mul(PRODUCT_STATE_BYTES_UPPER_BOUND.checked_add(oracle_vector_bytes)?)?;
-        let visible = if first.fixed_queue
-            || first.classes.fully_revealed_by_visible_seven()
-            || matches!(pattern_knowledge, FinessePatternKnowledge::Oracle)
-        {
+        let visible = if !joint_policy {
             0
         } else {
             // Members only refine by observations. Every draw advances at
@@ -6232,8 +6235,9 @@ fn evaluate_finesse_policy(
     control: &ExecutionControl,
 ) -> Result<EvaluatedFinessePolicy, WasmExactSearchError> {
     let product_span = SearchStageSpan::begin(ExecutorSearchStage::FinesseProductDp);
+    let per_queue_minimum = policy == "oracle" || finesse_queue_is_known(fixed_queue, classes);
     #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
-    let (solutions, oracle_overall_costs) = {
+    let (solutions, combined_costs) = {
         let solutions = finesse_parallel::solution_costs(
             policy,
             languages,
@@ -6245,7 +6249,7 @@ fn evaluate_finesse_policy(
             spawn_profile,
             control,
         )?;
-        let overall = (policy == "oracle")
+        let overall = per_queue_minimum
             .then(|| {
                 finesse_parallel::oracle_union_costs(&solutions, classes.classes().len(), control)
             })
@@ -6253,8 +6257,8 @@ fn evaluate_finesse_policy(
         (solutions, overall)
     };
     #[cfg(not(all(feature = "parallel", not(target_family = "wasm"))))]
-    let (solutions, oracle_overall_costs) = {
-        let mut oracle_overall_costs = (policy == "oracle")
+    let (solutions, combined_costs) = {
+        let mut combined_costs = per_queue_minimum
             .then(|| QueueCostTable::unreachable(classes.classes().len()))
             .transpose()
             .map_err(|_| {
@@ -6281,7 +6285,7 @@ fn evaluate_finesse_policy(
                 control,
                 "wasm_finesse_policy_evaluation_failed",
             )?;
-            if let Some(overall) = &mut oracle_overall_costs {
+            if let Some(overall) = &mut combined_costs {
                 // With the entire queue known, min over the union of accepted
                 // routes equals min of the already evaluated solution costs.
                 // Fold per queue before aggregation; min of solution averages
@@ -6302,9 +6306,9 @@ fn evaluate_finesse_policy(
             }
             solutions.push((solution_key.clone(), costs));
         }
-        (solutions, oracle_overall_costs)
+        (solutions, combined_costs)
     };
-    let overall_costs = if let Some(costs) = oracle_overall_costs {
+    let overall_costs = if let Some(costs) = combined_costs {
         costs
     } else if languages.is_empty() {
         QueueCostTable::unreachable(classes.classes().len()).map_err(|_| {
@@ -6341,7 +6345,7 @@ fn evaluate_finesse_policy(
     };
     let policy_evaluations = languages
         .len()
-        .saturating_add(usize::from(policy != "oracle" && !languages.is_empty()));
+        .saturating_add(usize::from(!per_queue_minimum && !languages.is_empty()));
     product_span.finish(policy_evaluations.saturating_mul(classes.classes().len()) as u64);
 
     let aggregation_span = SearchStageSpan::begin(ExecutorSearchStage::FinesseAggregation);
@@ -8880,6 +8884,20 @@ mod finesse_integration_tests {
                         .oracle(&classes, initial_hold)
                         .unwrap();
                     assert_eq!(evaluated.overall_costs, reference.costs);
+                    let visible = evaluate_finesse_policy(
+                        "visible-7",
+                        &languages,
+                        &classes,
+                        false,
+                        initial_hold,
+                        hold_enabled,
+                        terminal_hold_release,
+                        SpawnProfile::STANDARD_10,
+                        &ExecutionControl::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(visible.overall_costs, reference.costs);
+                    assert_eq!(visible.representative, evaluated.representative);
                     assert_eq!(evaluated.overall_costs.to_vec(), [Some(2), Some(3), None]);
                     // The established mean is over unique successful queues;
                     // source weights remain in success probability mass.

@@ -13,7 +13,7 @@ const COMMANDS: &[&str] = &[
     "clearra setup --remaining IOTSZJL",
     "clearra setup pc --remaining IOTSZJL",
     "clearra build cover --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold",
 ];
 
 #[test]

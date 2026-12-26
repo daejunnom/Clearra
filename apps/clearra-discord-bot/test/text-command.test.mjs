@@ -172,7 +172,31 @@ test("damage text command keeps the native 24-row forward-search prefix", () => 
   ]);
 });
 
-test("REN text command lowers only the exact fixed-queue geometry contract", () => {
+test("forward guarantees show the shared field count and distinguish each goal", async () => {
+  const bot = new Clearrabot({}, {}, { executor: {}, gifRenderer: { stop() {} } });
+  for (const [kind, resultKind, goal, label] of [
+    ["spin-finder", "spin", "spin", "스핀"],
+    ["damage", "damage", "damage", "데미지"],
+    ["spin-finder", "spin", "build", "구축"],
+  ]) {
+    const stdout = JSON.stringify({
+      kind,
+      summary: {
+        guarantee: { kind: goal, depth: "all", mirror: "either", total_patterns: 5040, covered_fields: 0 },
+        maximum_damage: 0,
+      },
+    });
+    const result = await bot.buildResultMessage(
+      { exitCode: 0, stdout }, false, { resultKind, locale: "ko" },
+    );
+    assert.ok(result.payload.content.includes(label + " 100%"));
+    assert.match(result.payload.content, /5040.*공통 필드 0개/u);
+    assert.match(result.payload.content, /마지막 배치 직후.*좌우 반전 포함/u);
+    assert.doesNotMatch(result.payload.content, /최대 대미지/u);
+  }
+});
+
+test("REN text command preserves fixed queue geometry", () => {
   const request = parseClearraTextRequest(
     "$forward ren --field ______XXXX --next TI --height 4 --no-hold --kicktable srs-plus",
     "$",
@@ -203,7 +227,7 @@ test("greater-than cover text commands reuse the two-field slash contract", () =
     ">",
     { ...remoteExecution, workers: 4, logicalProcessors: 4 },
   );
-  assert.deepEqual(arguments_.slice(0, 14), [
+  assert.deepEqual(arguments_.slice(0, 13), [
     "build-probability",
     "--base-mask",
     "0".repeat(60),
@@ -215,11 +239,10 @@ test("greater-than cover text commands reuse the two-field slash contract", () =
     "I",
     "--hold",
     "empty",
-    "--include-mirror",
     "--rule",
     "srs-plus",
   ]);
-  assert.deepEqual(arguments_.slice(14), [
+  assert.deepEqual(arguments_.slice(13), [
     "--auto-workers",
     "4",
     "--format",
@@ -303,7 +326,7 @@ test("greater-than cover accepts two positional multiline field code blocks", ()
     { name: "target", value: "__________\n####______" },
     { name: "next", value: "I" },
   ]);
-  assert.deepEqual(request.argumentSets[0].slice(0, 12), [
+  assert.deepEqual(request.argumentSets[0].slice(0, 11), [
     "build-probability",
     "--base-mask",
     "0".repeat(60),
@@ -315,7 +338,6 @@ test("greater-than cover accepts two positional multiline field code blocks", ()
     "I",
     "--hold",
     "empty",
-    "--include-mirror",
   ]);
 });
 
@@ -357,7 +379,7 @@ test("dollar and greater-than cover commands preserve both positional and option
       { name: "target", value: target },
       { name: "next", value: "I" },
     ]);
-    assert.deepEqual(request.argumentSets[0].slice(0, 12), [
+    assert.deepEqual(request.argumentSets[0].slice(0, 11), [
       "build-probability",
       "--base-mask",
       `${"0".repeat(59)}3`,
@@ -369,7 +391,6 @@ test("dollar and greater-than cover commands preserve both positional and option
       "I",
       "--hold",
       "empty",
-      "--no-mirror",
     ]);
 
     const preview = buildSearchPreviewDocument(request.command, request.rawOptions);

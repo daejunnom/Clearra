@@ -158,7 +158,7 @@ impl RecoveryBuildParallelCoordinator {
         if control.is_cancelled() {
             return Err(RecoveryBuildError::Cancelled.into());
         }
-        let source = Arc::new(PreparedPopulation::new(query)?);
+        let source = Arc::new(PreparedPopulation::new_with_control(query, control)?);
         if control.is_cancelled() {
             return Err(RecoveryBuildError::Cancelled.into());
         }
@@ -171,7 +171,7 @@ impl RecoveryBuildParallelCoordinator {
         } else {
             MAX_BATCH
         };
-        let accumulator = PopulationAccumulator::new(source.possible);
+        let accumulator = PopulationAccumulator::new(&source);
         let catalog = if source.query.all_solutions {
             Some(super::catalog::Coordinator::new(
                 Arc::clone(&source),
@@ -529,7 +529,7 @@ impl RecoveryBuildParallelWorker {
         }
         let geometry = match self.geometry.take() {
             Some(value) => value,
-            None => Geometry::new(&self.source.query, control)?,
+            None => Geometry::new(&self.source, control)?,
         };
         let block = Block::new(
             &self.source,

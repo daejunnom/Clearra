@@ -1,4 +1,4 @@
-//! Exact forward search for fixed-queue damage/REN and fixed/pattern spin outcomes.
+//! Exact forward search for damage, REN and spin outcomes on queues and patterns.
 
 mod board;
 mod boundary_recovery;
@@ -39,15 +39,19 @@ pub use parallel::{
     ForwardParallelWorker, ForwardParallelWorkerInitialization,
 };
 pub use query::{
-    ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode, ForwardSearchQuery,
-    ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
+    ForwardGuarantee, ForwardGuaranteeKind, ForwardLineClearPolicy, ForwardPieceSource,
+    ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement,
+    ForwardSpinTarget,
 };
-pub use result::{ForwardPathStep, ForwardSearchOutcome, ForwardSearchReport, ForwardSpinGroup};
-pub use search::{ForwardSearchAdvance, ForwardSearchError, ForwardSearchSession};
+pub use result::{
+    ForwardGuaranteeReport, ForwardPathStep, ForwardSearchOutcome, ForwardSearchReport,
+    ForwardSpinGroup,
+};
+pub use search::{
+    discover_guaranteed_fields, ForwardSearchAdvance, ForwardSearchError, ForwardSearchSession,
+};
 
-/// REN uses the same finite queue identity as the other forward modes. The
-/// former 22-piece product policy is not a bound on the exact search.
-pub const MAX_REN_QUEUE_PIECES: usize = u16::MAX as usize;
+mod guarantee_options;
 
 pub use recovery_build::{
     RecoveryBuildError, RecoveryBuildExample, RecoveryBuildFields, RecoveryBuildFixedQuery,

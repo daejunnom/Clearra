@@ -155,7 +155,8 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
 セットアップと継続の検索に、独立した2種類の高速化設定を適用します。データが未インストール、無効、または対象外の場合は標準の正確な検索を使用します。CPU専用であり、バックエンドのフォールバックやGPU設定は利用できません。"#
         }
         ProductHelpTopic::BuildProbability => {
-            r#"使い方: clearra build-probability --base-mask HEX --target-mask HEX --height 1..24 (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--source-pieces N] [--aggregate buildability|tiling|spin] [--result-mode all-solutions|complete-replay-paths|field-average-score|fixed-queue-maximum-score|highest-score-minimum-set|failed-queues] [--score-profile tetrio|guideline|jstris-ultra] [--initial-b2b N] [--failed-count N] [--solution-probabilities] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--build-dependency-dag|--no-build-dependency-dag] [--finesse off|inputs] [--pattern-knowledge both|oracle|visible-7] [--include-mirror|--no-mirror] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--max-patterns N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
+            r#"使い方: clearra build-probability --base-mask HEX --target-mask HEX --height 1..24 (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--source-pieces N] [--aggregate buildability|tiling|spin] [--result-mode all-solutions|complete-replay-paths|field-average-score|fixed-queue-maximum-score|highest-score-minimum-set|failed-queues] [--score-profile tetrio|guideline|jstris-ultra] [--initial-b2b N] [--failed-count N] [--solution-probabilities] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--build-dependency-dag|--no-build-dependency-dag] [--finesse off|inputs] [--pattern-knowledge both|oracle|visible-7] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--max-patterns N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
+開始盤面、ミノ順の集合、ホールドがすべて左右対称の場合だけ、自動的に左右反転した目標も検索します。
 エンジン側の集約と結果の集約は別の概念であり、組み合わせの可否が明示されています。現在、all以外の結果モードには構築可能性の集約が必要で、互換性のないtiling/spinとの組み合わせは拒否されます。完全リプレイ経路は操作、固定、ライン消去を網羅する手順です。リプレイとスコアの結果モードでは、既存セルと目標セルが下6行以内に収まる必要があります。その上の空の表示行は使用できます。より高い位置にセルがある構築にはall-solutions、failed-queues、build coverの最小集合を使用できます。盤面平均スコアは成功したすべての正規化盤面と、失敗パターンを0点として含めた入力全体のスコアを返します。固定ミノ順の最高スコアには正確なミノ順1件が必要で、スコアが同率の候補をすべて保持します。最高スコア最小集合は、成功する各パターンの最高スコアに並ぶすべての候補から正確な最小集合を求めます。攻撃力は参考値としてのみ扱います。失敗するミノ順は構築成功集合の正確な補集合です。--failed-countは表示例の数だけを制限します。最小構築集合には`clearra build cover --objective min-cover`を使用します。主指標は引き続き全未来を既知とするoracleの構築確率です。--solution-probabilitiesは正確な解法別確率を追加します。--spin-profileには--aggregate spinまたは--preserve-b2bが必要です。--pattern-knowledgeには--finesse inputsが必要です。tiling集約ではルール、スピン、B2B、依存DAG、解法別確率、finesseのオプションは拒否されます。"#
         }
         #[cfg(feature = "native-tools")]
@@ -165,16 +166,21 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
 配置済みの操作の採点は既定で1ワーカーを使用します。ネイティブ版では並列採点は未対応です。"#
         }
         ProductHelpTopic::Damage => {
-            r#"使い方: clearra damage --board-mask HEX --height 1..24 --queue QUEUE [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
-既定のスピンプロファイルはall-mini-plusです。--minimum-damageを指定すると指定値以上を検索し、省略すると最大攻撃力の結果を返します。"#
+            r#"使い方: clearra damage --board-mask HEX --height 1..24 [--queue QUEUE | --patterns PATTERN] [--guarantee build|damage] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
+既定のスピンプロファイルはall-mini-plusです。--minimum-damageを指定すると指定値以上を検索し、省略すると最大攻撃力の結果を返します。
+--guarantee buildはすべてのミノ順で構築できる共通の盤面を探します。--guarantee damageでは、さらに各ミノ順で正の--minimum-damageを満たす必要があります。--guaranteeの既定入力はP7です。深さwithinでは途中の達成を許可し、allではすべてのミノを固定します。
+通常の--patterns検索で--representative-per-queueを指定すると、成功したミノ順ごとに代表手順を1つ残します。"#
         }
         ProductHelpTopic::SpinFinder => {
-            r#"使い方: clearra spin-finder --board-mask HEX --height 1..24 (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
-既定のスピンプロファイルはt-spinsです。--spin-category otherにはall-spinまたはall-miniのプロファイルが必要です。"#
+            r#"使い方: clearra spin-finder --board-mask HEX --height 1..24 [--queue QUEUE | --patterns PATTERN] [--guarantee build|spin] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
+既定のスピンプロファイルはt-spinsです。--spin-category otherにはall-spinまたはall-miniのプロファイルが必要です。
+--guarantee buildはすべてのミノ順で構築できる共通の盤面を探します。--guarantee spinでは、さらに各ミノ順で指定したスピンを達成する必要があります。--guaranteeの既定入力はP7です。深さwithinでは途中の達成を許可し、allではすべてのミノを固定します。
+通常の--patterns検索で--representative-per-queueを指定すると、成功したミノ順ごとに代表手順を1つ残します。"#
         }
         ProductHelpTopic::Ren => {
-            r#"使い方: clearra ren --board-mask HEX --height 1..24 --queue QUEUE [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
-最大22個の固定ミノ順について、厳密に最大のRENを持つ正規化された手順をすべて探します。初期盤面で埋まっている行は正規化時に消去し、RENには数えません。採用する各固定で1行以上を消去する必要があり、最初の固定でラインを消去できなければ解法はありません。ホールドは空で開始し、既定で有効です。スピンと攻撃力のスコア設定は利用できません。"#
+            r#"使い方: clearra ren --board-mask HEX --height 1..24 (--queue QUEUE | --patterns PATTERN) [--representative-per-queue] [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
+各ミノ順で最大のRENを達成する正規化された手順をすべて探します。初期盤面で埋まっている行はRENに数えません。各固定で1行以上を消去する必要があります。最初の固定でラインを消去できなければ解法はありません。ホールドは空で開始し、既定で有効です。
+通常の--patterns検索で--representative-per-queueを指定すると、成功したミノ順ごとに代表手順を1つ残します。"#
         }
         ProductHelpTopic::Utility => {
             "使い方: clearra utility <sequence|sequence-dependencies|parity|render|to-gray|mirror|fumen> [オプション]\n操作に応じてCTK3またはFumenの文書を指定します。"

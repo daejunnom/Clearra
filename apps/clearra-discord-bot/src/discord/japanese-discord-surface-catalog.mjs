@@ -1,5 +1,8 @@
 // Translation-only review catalogs. Missing source text must fail review rather than fall back.
 export const JAPANESE_DESCRIPTIONS = Object.freeze({
+  "Find a field all queues can build, optionally requiring the goal on every queue. P7 by default.": "すべてのミノ順で作れる盤面を探します。各順での目標達成も指定できます。既定の入力はP7です。",
+  "Match common fields after any lock or only after the last lock": "任意の配置直後または最後の配置直後に共通盤面を探します",
+  "Keep one result per queue by default for ordinary multi-queue patterns": "通常検索で複数のミノ順がある場合、既定では各順の代表結果を1件残します",
   "Show the exact syntax and limits for a Clearra command": "Clearraコマンドの正確な入力方法と制限を表示します",
   "Command to explain; omit it to list every command group": "説明するコマンド。省略すると全コマンドグループを表示します",
   "Download an original GIF from a recent Clearra field preview": "最近のClearra盤面プレビューから元のGIFを取得します",
@@ -70,7 +73,6 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
   "Result aggregation; non-all modes use exact Buildability evidence": "結果の集計方法。全解法以外のモードは正確な構築可能性を使います",
   "Evaluate the minimum input count for each build": "各構築の最小操作数を計算します",
   "Information policy for finesse=inputs; otherwise unavailable": "finesse=inputsでの情報公開範囲。それ以外では指定できません",
-  "Mirror policy for the selected target field": "目標フィールドの左右反転の扱い",
   "Initial back-to-back chain used by score result modes": "スコア集計に使う初期B2B状態",
   "Maximum failed Build patterns returned": "返す構築失敗パターンの最大数",
   "Calculate minimum inputs for a fixed placement document": "固定された配置ドキュメントの最小操作数を計算します",
@@ -124,11 +126,11 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
   "Initial combo chain; zero means no active combo": "初期コンボ数。0はコンボなしを表します",
   "Initial back-to-back chain": "初期B2B状態",
   "Require the selected result to preserve back-to-back": "B2Bを維持する結果のみを選びます",
-  "Find damage outcomes for one exact ordered queue": "1つの固定キューから火力を検索します",
+  "Find damage routes or fields all queues can build": "火力ルートや全ミノ順で作れる共通盤面を探します",
   "Whether hold is available during damage search": "火力検索でホールドを使用するか",
   "Select the maximum result or require at least minimum-damage": "最大火力を探すか、minimum-damage以上を条件にするかを選びます",
   "Required damage in at-least mode": "最低火力モードで必要な火力",
-  "Find maximum exact REN witnesses for one ordered queue": "1つの順序付きキューから正確な最大RENの解法を探します",
+  "Find maximum REN routes for a queue or pattern": "ミノ順またはパターンから最大RENの手順を探します",
   "Whether hold is available during exact REN search": "正確なREN検索でホールドを使用するか",
   "Search unordered no-hold structural spin objectives": "順序のないミノで、ホールドを使わずにスピン構造を検索します",
   "Find subset-minimal spin structures from unordered pieces": "順序のないミノから部分集合として最小のスピン構造を探します",
@@ -184,6 +186,9 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
 });
 
 export const JAPANESE_NAMES = Object.freeze({
+  "guarantee": "共通盤面",
+  "guarantee-depth": "共通盤面タイミング",
+  "representative-per-queue": "ミノ順ごとの代表",
   "solutions": "解法",
   "help": "ヘルプ",
   "arguments": "コマンド",
@@ -317,6 +322,11 @@ export const JAPANESE_NAMES = Object.freeze({
 });
 
 export const JAPANESE_CHOICES = Object.freeze({
+  "100% build": "構築100%",
+  "100% damage": "火力100%",
+  "100% spin": "スピン100%",
+  "Any lock (default)": "任意の配置直後（既定値）",
+  "Last lock": "最後の配置直後",
   "English": "英語",
   "Korean": "韓国語",
   "Japanese": "日本語",
@@ -370,9 +380,6 @@ export const JAPANESE_CHOICES = Object.freeze({
   "Minimum inputs": "最小操作数",
   "Full queue and visible 7 (default)": "全キューと7ミノ公開（既定値）",
   "Full future queue": "将来の全キュー",
-  "Automatic (default)": "自動（既定値）",
-  "Include": "含める",
-  "Exclude": "除外する",
   "Both queue classes (default)": "両方のキュー公開範囲（既定値）",
   "Full queue oracle": "全キュー公開",
   "CTK3": "CTK3",
@@ -449,7 +456,6 @@ export const JAPANESE_HELP_DESCRIPTIONS = Object.freeze({
   "Score the supplied solutions": "指定した解法のスコアを計算します",
   "Check B2B coverage of the supplied solutions": "指定した解法のB2Bカバー率を確認します",
   "Score setup-document candidates against an explicit continuation supply": "後続ミノを指定し、セットアップドキュメント候補のスコアを計算します",
-  "Find maximum exact REN solutions for one ordered queue": "1つの順序付きキューから正確な最大RENの解法を探します",
   "Find a minimum solution set that covers the requested unordered spin patterns": "指定した順序なしスピンパターンをカバーする最小解法集合を探します",
   "Run stateless field and document utilities": "盤面とドキュメントのツールを実行します",
   "Report coordinate parity observations for every document page": "ドキュメントの各ページについて座標のパリティを確認します",
@@ -460,6 +466,11 @@ export const JAPANESE_HELP_DESCRIPTIONS = Object.freeze({
 });
 
 export const JAPANESE_HELP_TEXT = Object.freeze({
+  "Each lock must clear a line. The first clear is REN 0. Initial complete lines do not count. For a fixed queue, Discord returns the first tied route.": "各配置で1ライン以上を消す必要があります。最初の消去はREN 0で、開始時点の完成行は数えません。固定順では同点の最初の結果だけを返します。",
+  "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.": "通常の複数ミノ順検索は各順の代表結果を1件残します。同点の全結果を残すには`representative-per-queue=off`を指定してください。",
+  "`guarantee=build` finds fields reachable for every queue (default P7) after any lock, or only the last with `guarantee-depth=all`. Reflections count only if both the field and queue set are symmetric.": "`guarantee=build`は全順（既定P7）で任意の配置直後に作れる共通盤面を探します。`guarantee-depth=all`は最後の配置直後に限ります。開始盤面とミノ順の集合がともに対称の場合のみ左右反転を認めます。",
+  "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.": "`guarantee=damage`は共通盤面到達時にすべてのミノ順で正の`minimum-damage`以上の火力を要求します。",
+  "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.": "`guarantee=spin`は全順で共通盤面を作る配置が指定したスピン条件を満たす必要があります。",
   "Calculates success probability across the full queue pattern. `preserve-b2b=on` requires B2B preservation; `spin-profile` selects its spin rules and requires preservation to be on.": "キューパターン全体の成功確率を計算します。`preserve-b2b=on`はB2B維持を条件にし、`spin-profile`でそのスピン判定ルールを選びます。スピンルールを選ぶ場合はB2B維持を有効にしてください。",
   "Finds distinct executable solutions under the selected movement, hold, and queue rules. Results are colored solution fields; use `/pc path` for complete replay paths.": "選択した移動・ホールド・キューのルールで実行可能な重複のない解法を探し、色付きの解法盤面を出力します。全リプレイ経路は`/pc path`で検索します。",
   "**Clearra slash commands**": "**Clearraのスラッシュコマンド**",
@@ -513,7 +524,7 @@ export const JAPANESE_HELP_TEXT = Object.freeze({
   "`base` is the existing field and `target` contains only cells to add. They must not overlap, and target must be non-empty with a block count divisible by four.": "`base`は既存の盤面で、`target`には追加するマスだけを指定します。両者は重複できません。目標は空でなく、ブロック数が4の倍数である必要があります。",
   "Both fields accept 1–24 top-first grid rows or one static CTK3/v115 Fumen/URL.": "両方の盤面に、上の行から書いた1〜24行の格子か、静的なCTK3/v115 Fumen/URLを指定できます。",
   "`solution-probabilities=on` includes exact per-solution probabilities. It is unavailable with geometry-only tiling.": "`solution-probabilities=on`で各解法の正確な確率を含めます。幾何学的な敷き詰めのみのモードでは使えません。",
-  "`finesse=inputs` enables minimum-input evaluation; only then may `finesse-knowledge` be set. `mirror` controls reflected solutions.": "`finesse=inputs`で最小操作数を計算します。`finesse-knowledge`はこの場合のみ指定できます。`mirror`は反転解法の扱いを指定します。",
+  "`finesse=inputs` enables minimum-input evaluation; only then may `finesse-knowledge` be set. Reflections count only when both the starting field and queue set are symmetric.": "`finesse=inputs`で最小操作数を計算します。`finesse-knowledge`はこの場合のみ指定できます。開始盤面とミノ順の集合がともに対称の場合のみ左右反転を認めます。",
   "`document` must be CTK3 or v115 Fumen, and every page must contain one placement operation in sequence. This fixed-placement score form is not a Build search alias.": "`document`はCTK3またはv115 Fumenで、各ページに順番どおりの配置操作が1つ必要です。この固定配置の計算は構築検索の別名ではありません。",
   "`next` accepts one exact queue or the supported pattern grammar. `hold`, queue `knowledge`, and `source-pieces` are separate named options.": "`next`には固定キューまたは対応するパターンを指定できます。`hold`、キューの`knowledge`、`source-pieces`は個別のオプションです。",
   "`target-document` is a nominal colored target in exactly the declared CTK3 or v115 Fumen format. Plain grids, URLs, gray-only targets, and supplied-solution substitution are rejected.": "`target-document`は宣言したCTK3またはv115 Fumen形式の色付き目標です。通常の格子、URL、灰色のみの目標、解法ドキュメントによる代用はできません。",
@@ -527,10 +538,8 @@ export const JAPANESE_HELP_TEXT = Object.freeze({
   "`field` accepts 1–24 rows or one static document; `next` accepts one queue or the supported pattern grammar. `height` defaults to at least 8 and cannot exclude supplied rows.": "`field`には1〜24行の盤面または静的なドキュメントを、`next`にはキューまたは対応するパターンを指定できます。`height`の既定値は8以上で、指定した行をすべて含む必要があります。",
   "`hold`, `spin-profile`, terminal `lines`, `spin-category`, initial combo/B2B, and B2B preservation are independent named options. `other` is valid with every All-Spin(+) and All-Mini(+) profile.": "`hold`、`spin-profile`、最後の`lines`、`spin-category`、初期コンボ・B2B、B2B維持は個別のオプションです。`other`はすべてのAll-Spin(+)およびAll-Mini(+)で使えます。",
   "Note: Legacy spin aliases are distinct from unordered structural spin search.": "補足: 従来のスピン別名コマンドは、順序なしのスピン構造検索とは異なります。",
-  "`field` accepts 1–24 rows or one static document; `next` must be one exact queue. `height` defaults to at least 8 and cannot exclude supplied rows.": "`field`には1〜24行の盤面または静的なドキュメントを指定できます。`next`は固定キューが必須です。`height`の既定値は8以上で、指定した行をすべて含む必要があります。",
   "Damage defaults to `spin-profile=all-mini-plus`, `hold=on`, and maximum mode. `damage-mode=at-least` requires `minimum-damage`; maximum mode rejects it.": "火力検索の既定値は`spin-profile=all-mini-plus`、`hold=on`、最大火力モードです。`damage-mode=at-least`では`minimum-damage`が必須で、最大火力モードでは指定できません。",
   "Initial combo/B2B and B2B preservation are named, result-affecting options.": "初期コンボ・B2BとB2B維持は、結果に影響する個別のオプションです。",
-  "`field` accepts 1–24 rows or one static document; `next` must be one exact queue. `height` defaults to at least 8 and cannot exclude supplied rows.": "`field`には1〜24行の盤面または静的なドキュメントを指定できます。`next`には固定キューが必要です。`height`の既定値は8以上で、指定した行をすべて含む必要があります。",
   "`pieces` is an unordered IOTSZJL inventory; repeated letters preserve multiplicity and hold is not used.": "`pieces`は順序のないIOTSZJLの一覧です。同じ文字の繰り返しは個数を表し、ホールドは使いません。",
   "`field` accepts 1–24 rows or a static document. Height, terminal lines, spin profile, fill bounds, maximum placements, and minimality are independent named options.": "`field`には1〜24行の盤面または静的なドキュメントを指定できます。高さ、最後のライン数、スピン判定、充填範囲、最大配置数、最小化基準は個別のオプションです。",
   "`spin-profile` selects T-Spins, T-Spins+, All-Mini(+), or All-Spin(+). Regular and Mini results are always reported separately; `+` also checks immobile T-spins.": "`spin-profile`はT-Spins、T-Spins+、All-Mini(+)またはAll-Spin(+)を指定します。通常スピンとミニは常に分けて表示します。`+`では移動不能なTスピンも判定します。",

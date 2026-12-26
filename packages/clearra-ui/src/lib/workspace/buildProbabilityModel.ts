@@ -1,7 +1,6 @@
 import {
   boardMaskHex,
   defaultWorkerCount,
-  mirrorBoardMask,
   normalizeQueueInput,
   occupiedCellCount,
   parseBrowserQueueInput,
@@ -316,7 +315,6 @@ export function buildProbabilityCommandArguments(request: BuildProbabilityReques
   } else if (request.resultMode === 'failed-queues') {
     tokens.push('--failed-count', String(request.failedPatternLimit));
   }
-  tokens.push(mirrorBoardMask(existing, request.height) === existing ? '--include-mirror' : '--no-mirror');
   tokens.push(...cpuCommandArguments(request));
   tokens.push(...buildProbabilityFinesseCommandArguments(request.finesse, request.patternKnowledge));
   return tokens;

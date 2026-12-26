@@ -357,7 +357,7 @@ async function browserAcceptance() {
               'field-average-score', 'fixed-queue-maximum-score', 'highest-score-minimum-set'
             ].includes(resultMode) ? '--score-profile tetrio --initial-b2b 0 ' : '';
             commandText = 'clearra build-probability --base-mask 0 --target-mask 0xf --height 4 ' +
-              '--queue I --no-hold --include-mirror --aggregate buildability ' +
+              '--queue I --no-hold --aggregate buildability ' +
               `--result-mode ${resultMode} --solution-probabilities ${scoreOptions}` +
               `--backend cpu --workers ${workers} --rule ${profile} ${acceleratorFlags}`;
           } else {

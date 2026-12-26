@@ -43,6 +43,20 @@ fn complete(
 }
 
 #[test]
+fn recovery_build_rejects_workers_using_board_only_reflections() {
+    let coordinator = RecoveryBuildParallelCoordinator::new(query(), 2).unwrap();
+    let mut initialization = coordinator.worker_initialization();
+    assert!(RecoveryBuildParallelWorker::is_initialization(
+        &initialization
+    ));
+    initialization[4] = 5;
+    assert!(!RecoveryBuildParallelWorker::is_initialization(
+        &initialization
+    ));
+    assert!(RecoveryBuildParallelWorker::new(&initialization).is_err());
+}
+
+#[test]
 fn recovery_build_shared_input_preserves_wire_results_and_request_binding() {
     for all_solutions in [false, true] {
         let mut q = query();

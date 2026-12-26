@@ -33,8 +33,7 @@ build	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all
 build	preserve-b2b	boolean	off|on	invalid	off	off	named	/build cover	preserve-b2b	--preserve-b2b	direct-objective-filter	unavailable-with-tiling
 build	finesse	enum	off|inputs	invalid	off	off	named	/build cover	finesse	--finesse	direct-finesse-projection	unavailable-with-tiling
 build	pattern-knowledge	enum	both|oracle|visible-7	full-queue	both	both	named	/build cover	finesse-knowledge	--pattern-knowledge	direct-finesse-knowledge	requires-finesse=inputs
-build	mirror	enum	auto|include|exclude	invalid	auto	include	named	/build cover	mirror	--include-mirror|--no-mirror	auto-derives-from-base-symmetry	none
-build	legacy-cover-preset	enum	direct-build	sfinder-supplied-solution	direct-build	-	preset	/cover	subcommand	--no-mirror	historical-clearra-base-target-cover-directly-lowers-to-build	height-derived-from-fields;hold-use-maps-to-empty
+build	mirror	derived	auto	include|exclude	auto	auto	excluded	-	-	none	automatic-when-base-queue-and-hold-are-symmetric	none
 build	backend	enum	auto|cpu|gpu|hybrid	invalid	cpu	cpu	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
 build	fallback	enum	default|allow|deny	allow+deny	deny	default	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
 build	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
@@ -54,7 +53,10 @@ setup	tablebase	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-
 setup	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 setup	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--height	direct-typed-slash-option	must-include-field
-forward-damage	source	enum	fixed	pattern|empty	-	-	named	/forward damage	next	--queue	exact-queue-only	exactly-one-source
+forward-damage	source	enum	fixed|pattern	both|empty	-	-	named	/forward damage	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
+forward-damage	guarantee	enum	build|damage	spin	-	-	named	/forward damage	guarantee	--guarantee	common-post-clear-field	damage-requires-positive-minimum
+forward-damage	guarantee-depth	enum	within|all	invalid	within	within	named	/forward damage	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
+forward-damage	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward damage	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-damage	hold	boolean	off|on	invalid	on	on	named	/forward damage	hold	--hold|--no-hold	direct-hold-policy	none
 forward-damage	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward damage	kicktable	--rule	direct-built-in-profile	none
 forward-damage	spin-profile	enum	disabled|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	invalid	all-mini-plus	all-mini-plus	named	/forward damage	spin-profile	--spin-profile	gui-native-and-discord-default-aligned	none
@@ -66,7 +68,10 @@ forward-damage	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward damage
 forward-damage	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-damage	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	direct-typed-slash-option	must-include-field
-forward-spin	source	enum	fixed|pattern	both|empty	standard-bag	standard-bag	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
+forward-spin	source	enum	fixed|pattern	both|empty	-	-	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
+forward-spin	guarantee	enum	build|spin	damage	-	-	named	/forward spin	guarantee	--guarantee	common-post-clear-field	spin-requires-terminal-event
+forward-spin	guarantee-depth	enum	within|all	invalid	within	within	named	/forward spin	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
+forward-spin	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward spin	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-spin	hold	boolean	off|on	invalid	on	on	named	/forward spin	hold	--hold|--no-hold	direct-hold-policy	none
 forward-spin	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward spin	kicktable	--rule	direct-built-in-profile	none
 forward-spin	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/forward spin	spin-profile	--spin-profile	direct-spin-recognition-profile	none

@@ -756,8 +756,8 @@ mod legacy_form_parser {
         piece::piece_kind::PieceKind,
     };
     use clearra_forward_search::{
-        ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode, ForwardSearchQuery,
-        ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
+        ForwardGuarantee, ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode,
+        ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
     };
     use clearra_i18n::LanguageId;
     use clearra_objectives::policy::{
@@ -2017,13 +2017,14 @@ mod legacy_form_parser {
                 "desktop build probability cannot combine disabled hold with an occupied hold slot",
             ));
         }
+        if optional_value(value, &["include_mirror", "include_horizontal_mirror"])?.is_some() {
+            return Err(DesktopTauriCommandError::invalid_request(
+                "desktop build probability determines reflection from the starting field and queues",
+            ));
+        }
         let mut input = WebBuildProbabilityInput::from_words(base_words, target_words, height)
             .with_hold_piece(hold_piece)
             .with_allow_hold(hold_enabled)
-            .with_horizontal_mirror_included(
-                optional_bool(value, &["include_mirror", "include_horizontal_mirror"])?
-                    .unwrap_or(true),
-            )
             .with_aggregation(aggregation)
             .with_finesse(finesse_metric, pattern_knowledge);
         if let Some(source_piece_count) =
@@ -2487,12 +2488,11 @@ mod legacy_form_parser {
         };
         ensure_words_fit_height(board_words, height, "board_mask")?;
 
-        let piece_source = parse_forward_piece_source(value, command == "spin-finder")?;
         let rule = parse_desktop_rule(value)?;
-        let default_spin_profile = if command == "ren" {
-            "disabled"
-        } else {
-            "t-spins"
+        let default_spin_profile = match command {
+            "ren" => "disabled",
+            "damage" => "all-mini-plus",
+            _ => "t-spins",
         };
         let spin_profile_text = text_or_default(value, &["spin_profile"], default_spin_profile)?;
         let spin_profile = SpinProfileId::parse(spin_profile_text).ok_or_else(|| {
@@ -2554,6 +2554,13 @@ mod legacy_form_parser {
         } else {
             ForwardLineClearPolicy::Any
         };
+        let guarantee = ForwardGuarantee::parse_options(
+            mode,
+            optional_text(value, &["guarantee"])?,
+            optional_text(value, &["guarantee_depth"])?,
+        )
+        .map_err(DesktopTauriCommandError::invalid_request)?;
+        let piece_source = parse_forward_piece_source(value, guarantee.is_some())?;
         let query = ForwardSearchQuery::new_with_source(
             Board256Mask::from_words(board_words),
             height,
@@ -2565,7 +2572,12 @@ mod legacy_form_parser {
             initial_back_to_back,
             mode,
         )
-        .with_line_clear_policy(line_clear_policy);
+        .with_line_clear_policy(line_clear_policy)
+        .with_forward_options(
+            guarantee,
+            bool_or_default(value, &["representative_per_queue"], false)?,
+        )
+        .map_err(DesktopTauriCommandError::invalid_request)?;
         let request = apply_worker_policy(CliCommandRequest::forward(command, query), value)?;
         typed_cli_request_to_app_request(command, request)
     }
@@ -2744,7 +2756,7 @@ mod legacy_form_parser {
 
     fn parse_forward_piece_source(
         value: &Value,
-        allow_patterns: bool,
+        default_bag: bool,
     ) -> Result<ForwardPieceSource, DesktopTauriCommandError> {
         let queue = optional_nonempty_text(value, &["queue"])?;
         let patterns = optional_nonempty_text(value, &["patterns"])?;
@@ -2756,20 +2768,15 @@ mod legacy_form_parser {
                 queue,
                 "forward queue",
             )?)),
-            (None, Some(_)) if !allow_patterns => Err(DesktopTauriCommandError::invalid_request(
-                "desktop damage search accepts only an exact queue",
-            )),
-            (None, Some(patterns)) => {
-                parse_queue_pattern(patterns, 5_764_801, "desktop spin-finder pattern")
-                    .map(ForwardPieceSource::pattern)
-                    .map_err(|error| DesktopTauriCommandError::invalid_request(error.to_string()))
-            }
-            (None, None) => Err(DesktopTauriCommandError::invalid_request(
-                if allow_patterns {
-                    "desktop spin-finder requires queue or patterns"
-                } else {
-                    "desktop damage search requires queue"
-                },
+            (None, patterns) if default_bag || patterns.is_some() => parse_queue_pattern(
+                patterns.unwrap_or("P7"),
+                u32::MAX as usize,
+                "desktop forward pattern",
+            )
+            .map(ForwardPieceSource::pattern)
+            .map_err(|error| DesktopTauriCommandError::invalid_request(error.to_string())),
+            (None, _) => Err(DesktopTauriCommandError::invalid_request(
+                "desktop forward search requires queue or patterns",
             )),
         }
     }
@@ -3446,11 +3453,6 @@ mod legacy_form_parser {
         InactiveFieldRule {
             key: "build_aggregation",
             canonical: CanonicalInactiveValue::Text("buildability"),
-            active_commands: BUILD_COMMAND,
-        },
-        InactiveFieldRule {
-            key: "include_horizontal_mirror",
-            canonical: CanonicalInactiveValue::Bool(true),
             active_commands: BUILD_COMMAND,
         },
         InactiveFieldRule {
@@ -5484,8 +5486,7 @@ mod tests {
                 "setup_max_pieces": 9,
                 "base_mask": "0x0",
                 "target_mask": "0x0",
-                "build_aggregation": "buildability",
-                "include_horizontal_mirror": true
+                "build_aggregation": "buildability"
             }"#,
         )
         .expect("canonical desktop request JSON");
@@ -7030,7 +7031,6 @@ mod tests {
                     "hold_piece": "empty",
                     "backend": "cpu",
                     "workers": 1,
-                    "include_horizontal_mirror": false,
                     "build_aggregation": "{aggregation}",
                     "source_piece_count": {source_piece_count}
                 }}"#
@@ -7247,7 +7247,6 @@ mod tests {
                 "spin_profile": "t-spins",
                 "preserve_b2b": false,
                 "precompute_build_dependencies": false,
-                "include_horizontal_mirror": true,
                 "workers": 2
             }"#,
         )

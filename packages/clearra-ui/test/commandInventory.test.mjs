@@ -235,7 +235,7 @@ function optionCases(check, field, target, finder) {
     }
   }
   has(buildOptions({ ...minimum, resultMode: 'failed-queues', failedPatternLimit: 1000 }), '--failed-count', 1000);
-  has(buildOptions({ ...minimum, resultMode: 'complete-replay-paths', existingMask: 16n }), '--no-mirror');
+  has(buildOptions({ ...minimum, resultMode: 'complete-replay-paths', existingMask: 16n }), '--no-mirror', false);
 
   for (const capability of build.BUILD_V2_CAPABILITIES) {
     for (const objective of build.buildV2AllowedObjectives(capability)) {

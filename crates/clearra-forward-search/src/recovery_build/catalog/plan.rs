@@ -229,11 +229,12 @@ pub(super) struct Producer {
 }
 impl Producer {
     pub fn new(
-        query: &RecoveryBuildQuery,
+        prepared: &PreparedPopulation,
         source: &Source,
         control: &ExecutionControl,
     ) -> Result<Self, Error> {
-        let geometry = Geometry::new(query, control)?;
+        let geometry = Geometry::new(prepared, control)?;
+        let query = &prepared.query;
         let stage = &geometry.stages[0];
         let n = stage.prepared.middle_pieces;
         let m = stage.prepared.result_pieces;

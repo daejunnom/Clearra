@@ -1671,7 +1671,7 @@ fn occupied_initial_hold_plus_p7_solves_eight_piece_scenario() {
 fn finite_pattern_releases_terminal_hold_for_complete_build_coverage() {
     let result = WasmCommandRuntime::default()
         .run_command_text(
-            "clearra build-probability --base-mask 0x0 --target-mask 0xe0380e0380 --height 4 --patterns [LOJ]! --hold empty --no-mirror --workers 1",
+            "clearra build-probability --base-mask 0x0 --target-mask 0xe0380e0380 --height 4 --patterns [LOJ]! --hold empty --workers 1",
         )
         .expect("finite-pattern build probability result");
     let report = result
@@ -1683,9 +1683,11 @@ fn finite_pattern_releases_terminal_hold_for_complete_build_coverage() {
     assert!(report.projects_unplaced_lookahead);
     assert_eq!(report.source_sequence_length, 3);
     assert_eq!(report.covered_pattern_count, 6);
-    assert_eq!(report.unique_solution_count, 2);
+    // The J/L swap permutes this six-queue universe. Each 3×4 rectangle
+    // admits two O/J/L tilings, with the same coverage on either edge.
+    assert_eq!(report.unique_solution_count, 4);
     assert_eq!(report.packing_candidate_set_digest, "not-calculated");
-    assert_eq!(report.normalized_solution_set_hash, "cts1:2770e9c1ff9a940e");
+    assert_eq!(report.normalized_solution_set_hash, "cts1:28a5487d35dcc2bb");
     assert!(
         (report
             .coverage_probability
@@ -1700,7 +1702,7 @@ fn finite_pattern_releases_terminal_hold_for_complete_build_coverage() {
 #[test]
 fn build_probability_finesse_fixed_queue_witness_reaches_the_typed_wasm_json_contract() {
     const COMMAND: &str = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror --finesse inputs --pattern-knowledge oracle --rule srs-plus --workers 1";
+         --queue I --no-hold --finesse inputs --pattern-knowledge oracle --rule srs-plus --workers 1";
     let result = WasmCommandRuntime::default()
         .run_command_text(COMMAND)
         .expect("fixed-queue finesse search");
@@ -1833,12 +1835,12 @@ fn build_probability_tiling_only_returns_geometry_without_buildup_or_coverage() 
     let result = WasmCommandRuntime::default()
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --aggregate tiling --workers 1",
+             --queue I --hold empty --aggregate tiling --workers 1",
         )
         .expect("build-probability tiling-only result");
     let report = result.search_report().expect("tiling-only report");
 
-    assert_eq!(report.unique_solution_count, 1);
+    assert_eq!(report.unique_solution_count, 2);
     assert!(!report.buildability_verified);
     assert!(!report.coverage_calculated);
     assert!(!report.probability_calculated);
@@ -1855,7 +1857,7 @@ fn build_probability_explicit_gpu_fallback_is_reported_as_an_unsupported_kernel(
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --aggregate tiling --backend gpu \
+             --queue I --hold empty --aggregate tiling --backend gpu \
              --allow-backend-fallback --workers 1",
         )
         .expect("build-probability CPU fallback result");
@@ -1891,7 +1893,7 @@ fn build_probability_explicit_gpu_without_fallback_is_unsupported() {
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --aggregate tiling --backend gpu \
+             --queue I --hold empty --aggregate tiling --backend gpu \
              --no-backend-fallback --workers 1",
         )
         .expect("unsupported build-probability response");
@@ -1920,7 +1922,7 @@ fn build_complete_replay_accepts_original_and_mirrored_target_witnesses() {
         )
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --include-mirror --workers 1 \
+             --queue I --hold empty --workers 1 \
              --result-mode complete-replay-paths",
         )
         .expect("tiny mirrored Build replay command");
@@ -1956,7 +1958,7 @@ fn build_product_retention_budget_does_not_rewrite_search_memory_authority() {
     let mut runtime = WasmCommandRuntime::default();
     runtime.set_product_retention_budget(ProductRetentionBudget::new(1));
     let command = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-                   --queue I --hold empty --no-mirror --workers 1 --result-mode field-average-score";
+                   --queue I --hold empty --workers 1 --result-mode field-average-score";
     let request = runtime
         .compile_command_text(command)
         .expect("product budget is not a finite parser route");
@@ -1987,7 +1989,7 @@ fn build_probability_hybrid_unavailable_selects_cpu_without_fallback() {
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --no-mirror --aggregate tiling --backend hybrid \
+             --queue I --hold empty --aggregate tiling --backend hybrid \
              --no-backend-fallback --workers 1",
         )
         .expect("hybrid build-probability CPU result");
@@ -2020,7 +2022,7 @@ fn build_probability_hybrid_unavailable_selects_cpu_without_fallback() {
 fn inverse_b2b_constraint_removes_a_normal_non_pc_line_clear() {
     let request = WasmCommandRuntime::default()
         .compile_command_text(
-            "clearra build-probability --base-mask 0x803f0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --preserve-b2b --spin-profile t-spins",
+            "clearra build-probability --base-mask 0x803f0 --target-mask 0xf --height 4 --queue I --no-hold --preserve-b2b --spin-profile t-spins",
         )
         .expect("constrained request");
     let response = AppContext::new(
@@ -2079,7 +2081,7 @@ fn all_piece_spin_profiles_do_not_promote_an_upward_mobile_o_clear() {
 fn all_mini_plus_b2b_build_probability_matches_the_93_percent_reference() {
     let result = WasmCommandRuntime::default()
         .run_command_text(
-            "clearra build-probability --base-mask 0x0 --target-mask 0xe81a06fffbf --height 8 --patterns P7 --hold empty --aggregate build --rule srs-plus --spin-profile all-mini-plus --preserve-b2b --include-mirror --workers 1",
+            "clearra build-probability --base-mask 0x0 --target-mask 0xe81a06fffbf --height 8 --patterns P7 --hold empty --aggregate build --rule srs-plus --spin-profile all-mini-plus --preserve-b2b --workers 1",
         )
         .expect("All-Mini+ B2B build probability");
     let report = result
@@ -2409,7 +2411,7 @@ fn distributed_build_admission_remains_typed_below_inactive_raw_wasm_boundaries(
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let command = "clearra build-probability --base-mask 0x0 \
         --target-mask 0xffffffffff --height 4 \
-        --no-hold --no-mirror --finesse inputs --pattern-knowledge both \
+        --no-hold --finesse inputs --pattern-knowledge both \
         --workers 2 --max-memory-mib 1";
     // Test-only lower-layer admission oracle; this preparation is not public
     // finite-ingress evidence.
@@ -2487,7 +2489,7 @@ fn distributed_build_aggregate_admission_remains_typed_below_the_raw_boundary() 
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let command = "clearra build-probability --base-mask 0x0 \
         --target-mask 0xffffffffff --height 4 \
-        --no-hold --no-mirror --finesse inputs --pattern-knowledge both \
+        --no-hold --finesse inputs --pattern-knowledge both \
         --workers 2 --max-memory-mib 20";
     // Test-only lower-layer admission oracle; the production raw boundary is
     // checked after the producer-plus-verifier accounting assertions.
@@ -2641,8 +2643,8 @@ fn distributed_b2b_constraint_matches_serial_exact_result() {
 fn distributed_build_probability_b2b_constraint_matches_serial_exact_result() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --workers 1 --preserve-b2b --spin-profile t-spins";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --workers 2 --preserve-b2b --spin-profile t-spins";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --workers 1 --preserve-b2b --spin-profile t-spins";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --workers 2 --preserve-b2b --spin-profile t-spins";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial build probability result");
@@ -2674,7 +2676,7 @@ fn release_regression_distributed_extended_build_probability_reconstructs_b2b_ex
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 7 \
-        --queue I --no-hold --no-mirror --preserve-b2b --spin-profile t-spins";
+        --queue I --no-hold --preserve-b2b --spin-profile t-spins";
     let serial = runtime
         .run_command_text(&format!("{base} --workers 1"))
         .expect("serial extended B2B Build result");
@@ -2684,7 +2686,8 @@ fn release_regression_distributed_extended_build_probability_reconstructs_b2b_ex
         .search_report()
         .expect("distributed extended report");
 
-    assert_eq!(serial_report.unique_solution_count, 1);
+    // Either edge is valid for the symmetric empty board and single I queue.
+    assert_eq!(serial_report.unique_solution_count, 2);
     assert_eq!(serial_report.covered_pattern_count, 1);
     assert_eq!(
         distributed_report.unique_solution_count,
@@ -2722,7 +2725,7 @@ fn distributed_extended_build_probability_keeps_high_rows_and_exact_worker_resul
         let command = format!(
             "clearra build-probability --base-mask 0x{base_mask:x} \
              --target-mask 0x{target_mask:x} --height {height} --queue I \
-             --source-pieces 1 --no-hold --no-mirror --queue-knowledge oracle \
+             --source-pieces 1 --no-hold --queue-knowledge oracle \
              --aggregate buildability --result-mode all-solutions --rule srs-plus \
              --backend cpu --no-backend-fallback"
         );
@@ -2798,7 +2801,7 @@ fn distributed_extended_build_tiling_keeps_high_rows_without_claiming_coverage()
         let command = format!(
             "clearra build-probability --base-mask 0x{base_mask:x} \
              --target-mask 0x{target_mask:x} --height {height} --queue I \
-             --source-pieces 1 --no-hold --no-mirror --queue-knowledge oracle \
+             --source-pieces 1 --no-hold --queue-knowledge oracle \
              --aggregate tiling --result-mode all-solutions \
              --backend cpu --no-backend-fallback"
         );
@@ -2856,7 +2859,7 @@ fn original_p7p7_extended_build_prepares_distributed_without_running_search() {
         --target-mask 0xc120fc1fcfe3fff3fc7c0c038 --height 10 --patterns P7P7 \
         --source-pieces 14 --hold empty --queue-knowledge oracle \
         --aggregate buildability --result-mode all-solutions --rule srs-plus \
-        --no-mirror --backend cpu --workers 2 --no-backend-fallback \
+        --backend cpu --workers 2 --no-backend-fallback \
         --no-legal-board --no-conditioned-reachability";
     let request = runtime
         .compile_command_text(command)
@@ -2948,16 +2951,13 @@ fn extended_build_b2b_option_combinations_match_bounded_compact_reference() {
             "all-mini-plus",
         ] {
             for (hold, extra) in [
-                ("--no-hold", "--no-mirror"),
-                ("--hold empty", "--include-mirror"),
-                ("--no-hold", "--no-mirror --solution-probabilities"),
+                ("--no-hold", ""),
+                ("--hold empty", ""),
+                ("--no-hold", "--solution-probabilities"),
+                ("--hold empty", "--finesse inputs --pattern-knowledge both"),
                 (
                     "--hold empty",
-                    "--include-mirror --finesse inputs --pattern-knowledge both",
-                ),
-                (
-                    "--hold empty",
-                    "--include-mirror --finesse inputs --pattern-knowledge both --solution-probabilities",
+                    "--finesse inputs --pattern-knowledge both --solution-probabilities",
                 ),
             ] {
                 let command = format!(
@@ -2996,17 +2996,22 @@ fn extended_build_b2b_option_combinations_match_bounded_compact_reference() {
                     );
                     let report = result.search_report().expect("bounded extended B2B report");
                     assert_eq!(
-                        report.backend_selected,
-                        "wasm-cpu-build-probability-extended",
+                        report.backend_selected, "wasm-cpu-build-probability-extended",
                         "{command}"
                     );
                     for (name, expected) in [
                         ("board_storage", "board256-canonical"),
                         ("execution_constraint_materialized", "true"),
-                        ("b2b_preservation_evaluation_basis", "filtered-build-order-language"),
+                        (
+                            "b2b_preservation_evaluation_basis",
+                            "filtered-build-order-language",
+                        ),
                     ] {
                         assert!(
-                            report.summary_fields.iter().any(|(key, value)| key == name && value == expected),
+                            report
+                                .summary_fields
+                                .iter()
+                                .any(|(key, value)| key == name && value == expected),
                             "{command}: missing {name}={expected}"
                         );
                     }
@@ -3058,7 +3063,7 @@ fn gui_build_probability_b2b_argv_runs_through_serial_and_distributed_wasm() {
     let combined = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 1 \
-             --queue I --no-hold --no-mirror --workers 1 --preserve-b2b \
+             --queue I --no-hold --workers 1 --preserve-b2b \
              --spin-profile t-spins --finesse inputs --pattern-knowledge both",
         )
         .expect("GUI B2B plus finesse Build command");
@@ -3159,7 +3164,7 @@ fn distributed_build_solution_probabilities_match_serial_complete_canonical_repo
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     const COMMAND: &str = "clearra build-probability --base-mask 0x0 \
         --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-        --no-hold --no-mirror --preserve-b2b --spin-profile t-spins \
+        --no-hold --preserve-b2b --spin-profile t-spins \
         --solution-probabilities";
     let serial = runtime
         .run_command_text(&format!("{COMMAND} --workers 1"))
@@ -3219,8 +3224,8 @@ fn distributed_build_probability_finesse_matches_serial_report_and_witness() {
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     // Seven O pieces keep the distributed eligibility threshold while making the
     // exact geometry catalog deliberately small and deterministic.
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 --queue OOOOOOO --no-hold --no-mirror --workers 1 --finesse inputs --pattern-knowledge both";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 --queue OOOOOOO --no-hold --no-mirror --workers 2 --finesse inputs --pattern-knowledge both";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 --queue OOOOOOO --no-hold --workers 1 --finesse inputs --pattern-knowledge both";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 --queue OOOOOOO --no-hold --workers 2 --finesse inputs --pattern-knowledge both";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial finesse build probability result");
@@ -3259,7 +3264,7 @@ fn ctk3_spawn_blocked_finesse_matches_serial_instead_of_failing_distribution() {
     const COMMAND: &str = "clearra build-probability \
         --base-mask 0x3effbfeffbfeffbfeffbfeffbfeffbfeffbfeffbfeffbfef \
         --target-mask 0xa07e1fffe3c00000000000000000000000000000000000000000000000 \
-        --height 24 --patterns P7 --hold empty --no-mirror \
+        --height 24 --patterns P7 --hold empty \
         --finesse inputs --pattern-knowledge both";
     let serial = runtime
         .run_command_text(&format!("{COMMAND} --workers 1"))
@@ -3285,7 +3290,7 @@ fn initial_hold_cannot_bypass_a_blocked_current_piece_in_serial_or_distributed_f
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     const COMMAND: &str = "clearra build-probability \
         --base-mask 0x400000000000000000000000000000000000000000000000000000 \
-        --target-mask 0xf --height 24 --queue OI --hold empty --no-mirror \
+        --target-mask 0xf --height 24 --queue OI --hold empty \
         --finesse inputs --pattern-knowledge both";
     let serial = runtime
         .run_command_text(&format!("{COMMAND} --workers 1"))
@@ -3314,7 +3319,7 @@ fn distributed_finesse_finalizer_records_every_coordinator_profile_stage() {
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let command = "clearra build-probability --base-mask 0x0 \
         --target-mask 0xfc3f3fcff --height 4 --queue OOOOOOO --no-hold \
-        --no-mirror --workers 2 --finesse inputs --pattern-knowledge both";
+        --workers 2 --finesse inputs --pattern-knowledge both";
     let preparation =
         WasmDistributedCoordinator::prepare(&runtime, command).expect("distributed preparation");
     let mut coordinator = match preparation {
@@ -3387,8 +3392,8 @@ fn distributed_finesse_finalizer_records_every_coordinator_profile_stage() {
 fn distributed_build_probability_tiling_matches_serial_without_buildup() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --aggregate tiling --workers 1";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --no-mirror --aggregate tiling --workers 2";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --aggregate tiling --workers 1";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI --no-hold --aggregate tiling --workers 2";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial build-probability tiling result");
@@ -3425,8 +3430,8 @@ fn distributed_build_probability_tiling_matches_serial_without_buildup() {
 fn distributed_build_probability_tiling_unions_distinct_mirror_passes() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --aggregate tiling --workers 1";
-    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --include-mirror --aggregate tiling --workers 2";
+    let serial_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --aggregate tiling --workers 1";
+    let distributed_command = "clearra build-probability --base-mask 0x0 --target-mask 0xcc33fffff --height 4 --queue OOOOOOO --no-hold --aggregate tiling --workers 2";
     let serial = runtime
         .run_command_text(serial_command)
         .expect("serial mirrored build-probability tiling result");
@@ -4027,7 +4032,7 @@ fn four_piece_high_work_build_score_minimum_uses_distributed_workers_with_serial
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     let base = "clearra build-probability --base-mask 0xfc3f0fc3f0 \
-                --target-mask 0x3c0f03c0f --height 4 --queue IIII --no-hold --no-mirror \
+                --target-mask 0x3c0f03c0f --height 4 --queue IIII --no-hold \
                 --aggregate buildability --result-mode highest-score-minimum-set \
                 --score-profile tetrio --initial-b2b 0";
     let serial = runtime
@@ -5097,7 +5102,7 @@ fn tiling_only_finesse_search_is_rejected_before_distribution() {
     let error = match WasmDistributedCoordinator::prepare(
         &runtime,
         "clearra build-probability --base-mask 0 --target-mask 0xfc3f3fcff \
-         --height 4 --queue OOOOOOO --no-hold --no-mirror --aggregate tiling \
+         --height 4 --queue OOOOOOO --no-hold --aggregate tiling \
          --finesse inputs --pattern-knowledge both --workers 2",
     ) {
         Err(error) => error,
@@ -5191,7 +5196,7 @@ fn build_probability_gpu_distributed_preparation_uses_kernel_fallback() {
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --aggregate tiling --backend gpu \
+                   --no-hold --aggregate tiling --backend gpu \
                    --allow-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("build-probability GPU fallback preparation");
@@ -5218,7 +5223,7 @@ fn build_probability_gpu_distributed_preparation_defers_denied_fallback_to_seria
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --aggregate tiling --backend gpu \
+                   --no-hold --aggregate tiling --backend gpu \
                    --no-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("serial unsupported contract preparation");
@@ -5232,7 +5237,7 @@ fn build_probability_hybrid_distributed_preparation_selects_cpu_without_fallback
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --no-mirror --aggregate tiling --backend hybrid \
+                   --no-hold --aggregate tiling --backend hybrid \
                    --no-backend-fallback --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("hybrid build-probability preparation");

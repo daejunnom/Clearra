@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::VecDeque, sync::Arc};
 
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -30,7 +27,9 @@ use crate::{
 const INIT_MAGIC: u32 = u32::from_le_bytes(*b"FWIN");
 const TASK_MAGIC: u32 = u32::from_le_bytes(*b"FWTK");
 const RESULT_MAGIC: u32 = u32::from_le_bytes(*b"FWRS");
-const WIRE_VERSION: u32 = 11;
+// v12 widens all expansion cursors and carries the active score pass
+// identically for fixed and layered pattern tasks.
+const WIRE_VERSION: u32 = 12;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
@@ -85,13 +84,6 @@ impl ForwardParallelError {
             Self::Search(ForwardSearchError::BoardOutsideField) => {
                 "forward_search_board_outside_field"
             }
-            Self::Search(ForwardSearchError::PatternRequiresSpinFinder) => {
-                "forward_search_pattern_requires_spin_finder"
-            }
-            Self::Search(ForwardSearchError::RenRequiresFixedQueue) => {
-                "forward_ren_requires_fixed_queue"
-            }
-            Self::Search(ForwardSearchError::RenQueueTooLong) => "forward_ren_queue_too_long",
             Self::Search(ForwardSearchError::RenInitialComboUnsupported) => {
                 "forward_ren_initial_combo_unsupported"
             }
@@ -153,7 +145,47 @@ struct PatternCoordinator {
     active_pattern: Option<usize>,
     active_session: Option<ForwardQueueSession>,
     pending: PendingTasks,
-    reports: BTreeMap<usize, ForwardSearchReport>,
+    completed: usize,
+    peak_frontier: usize,
+    outcomes: Vec<ForwardSearchOutcome>,
+}
+
+impl PatternCoordinator {
+    // Pending tasks retire in increasing source ordinal. The source ordinal
+    // is the first canonical comparison key, so different runs can never
+    // interleave or deduplicate one another. Merge as each becomes ready.
+    fn commit_report(
+        &mut self,
+        index: usize,
+        mut report: ForwardSearchReport,
+        control: &ExecutionControl,
+    ) -> Result<(), ForwardParallelError> {
+        if index != self.completed {
+            return Err(ForwardParallelError::InvalidState(
+                "forward_parallel_pattern_out_of_order",
+            ));
+        }
+        let base = self.outcomes.len() as u64;
+        for (i, outcome) in report.outcomes_mut().iter_mut().enumerate() {
+            if control.is_cancelled() {
+                return Err(ForwardSearchError::Cancelled.into());
+            }
+            if outcome.source_pattern_index() as usize != index {
+                return Err(ForwardParallelError::InvalidWire(
+                    "forward_parallel_pattern_identity_mismatch",
+                ));
+            }
+            outcome.assign_id(base + i as u64 + 1);
+        }
+        self.peak_frontier = self.peak_frontier.max(report.peak_frontier());
+        if self.outcomes.is_empty() && report.outcomes().len() > 1 {
+            self.outcomes = std::mem::take(report.outcomes_mut());
+        } else {
+            self.outcomes.append(report.outcomes_mut());
+        }
+        self.completed += 1;
+        Ok(())
+    }
 }
 
 enum WireTask {
@@ -174,6 +206,7 @@ enum WireTask {
         pattern_index: usize,
         key: StateKey,
         damage: TetrioDamageState,
+        damage_floor: u8,
         fuse_terminal: bool,
     },
 }
@@ -213,6 +246,7 @@ pub struct ForwardParallelWorkerInitialization {
     config: ForwardSearchConfig,
     fixed_queue: Option<Arc<[PieceKind]>>,
     pattern_queues: Arc<[Vec<PieceKind>]>,
+    bag_cache: Option<crate::search::discovery::BagCache>,
 }
 
 pub struct ForwardParallelWorker {
@@ -227,7 +261,7 @@ pub struct ForwardParallelWorker {
 
 impl ForwardParallelCoordinator {
     pub fn is_worthwhile(query: &ForwardSearchQuery, workers: usize) -> bool {
-        if workers < 2 {
+        if workers < 2 || query.guarantee().is_some() {
             return false;
         }
         if query.piece_source().is_pattern() {
@@ -256,11 +290,13 @@ impl ForwardParallelCoordinator {
         validate_query(&query)?;
         let config = ForwardSearchConfig::from_query(&query);
         let state = if query.piece_source().is_pattern() {
-            let layered = should_layer_pattern_search(
-                query.piece_source().sequence_len(),
-                query.piece_source().pattern_count(),
-                worker_count,
-            );
+            let layered = !(config.representative_per_queue
+                && query.piece_source().sequence_len() == 7)
+                && should_layer_pattern_search(
+                    query.piece_source().sequence_len(),
+                    query.piece_source().pattern_count(),
+                    worker_count,
+                );
             let active_session = layered
                 .then(|| ForwardQueueSession::new(config, query.piece_source().sequence_at(0), 0));
             CoordinatorState::Pattern(PatternCoordinator {
@@ -270,7 +306,9 @@ impl ForwardParallelCoordinator {
                 active_pattern: layered.then_some(0),
                 active_session,
                 pending: PendingTasks::new(),
-                reports: BTreeMap::new(),
+                completed: 0,
+                peak_frontier: 0,
+                outcomes: Vec::new(),
             })
         } else {
             let queue = query.piece_source().sequence_at(0);
@@ -316,6 +354,7 @@ impl ForwardParallelCoordinator {
         let (fixed_queue, pattern_queues) = self.worker_queues();
         ForwardParallelWorkerInitialization {
             config: self.config,
+            bag_cache: crate::search::discovery::bag_cache(self.config),
             fixed_queue: fixed_queue.map(Arc::from),
             pattern_queues: pattern_queues.into(),
         }
@@ -340,20 +379,20 @@ impl ForwardParallelCoordinator {
             }
             CoordinatorState::Pattern(pattern) if pattern.layered => {
                 let pattern_count = pattern.query.piece_source().pattern_count();
-                progress.patterns_completed = pattern.reports.len();
+                progress.patterns_completed = pattern.completed;
                 progress.pattern_count = pattern_count;
                 if let Some(session) = pattern.active_session.as_ref() {
                     apply_session_progress(
                         &mut progress,
                         session,
                         pattern.pending.len(),
-                        pattern.reports.len(),
+                        pattern.completed,
                         pattern_count,
                     );
                 }
             }
             CoordinatorState::Pattern(pattern) => {
-                progress.patterns_completed = pattern.reports.len();
+                progress.patterns_completed = pattern.completed;
                 progress.pattern_count = pattern.query.piece_source().pattern_count();
                 progress.layer_count = pattern.query.piece_source().sequence_len();
             }
@@ -396,13 +435,30 @@ impl ForwardParallelCoordinator {
                 ForwardParallelBatch::default(),
             ));
         }
+        // Seal before sizing the first packet of a layer. Sizing on a
+        // drained frontier would issue one item even for a wide next layer.
+        match &mut self.state {
+            CoordinatorState::Fixed(fixed) => seal_fixed_layer(fixed),
+            CoordinatorState::Pattern(pattern) if pattern.layered => {
+                match seal_layered_pattern(pattern, self.config, control) {
+                    Ok(()) => {}
+                    Err(ForwardParallelError::Search(ForwardSearchError::Cancelled)) => {
+                        return Ok((
+                            ForwardParallelProduce::Cancelled,
+                            ForwardParallelBatch::default(),
+                        ))
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            CoordinatorState::Pattern(_) => {}
+        }
         let capacity = self
             .selected_batch_capacity(capacity)
             .min(available_capacity);
         let mut tasks = Vec::with_capacity(capacity);
         match &mut self.state {
             CoordinatorState::Fixed(fixed) => {
-                seal_fixed_layer(fixed);
                 if fixed.session.completed {
                     return Ok((
                         ForwardParallelProduce::Completed,
@@ -433,16 +489,6 @@ impl ForwardParallelCoordinator {
             }
             CoordinatorState::Pattern(pattern) => {
                 if pattern.layered {
-                    match seal_layered_pattern(pattern, self.config, control) {
-                        Ok(()) => {}
-                        Err(ForwardSearchError::Cancelled) => {
-                            return Ok((
-                                ForwardParallelProduce::Cancelled,
-                                ForwardParallelBatch::default(),
-                            ));
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
                     let Some(session) = pattern.active_session.as_mut() else {
                         return Ok((
                             ForwardParallelProduce::Completed,
@@ -471,6 +517,7 @@ impl ForwardParallelCoordinator {
                             pattern_index,
                             key,
                             damage,
+                            damage_floor: session.config.damage_floor,
                             fuse_terminal: session.should_fuse_terminal_children(),
                         });
                     }
@@ -519,7 +566,10 @@ impl ForwardParallelCoordinator {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled.into());
         }
-        self.absorb_batch(ForwardParallelResult(decode_results(input)?), control)
+        self.absorb_batch(
+            ForwardParallelResult(decode_results(input, self.config.representative_per_queue)?),
+            control,
+        )
     }
 
     pub fn absorb_batch(
@@ -554,7 +604,7 @@ impl ForwardParallelCoordinator {
                 return Err(ForwardSearchError::Cancelled.into());
             }
             let (index, result) = self.pending_mut().pop_front().expect("ready task");
-            self.absorb_ready_result(index, result.expect("ready result"))?;
+            self.absorb_ready_result(index, result.expect("ready result"), control)?;
             self.next_absorb_task_id = self.next_absorb_task_id.saturating_add(1);
             self.progress.tasks_completed = self.progress.tasks_completed.saturating_add(1);
         }
@@ -573,6 +623,7 @@ impl ForwardParallelCoordinator {
         &mut self,
         index: usize,
         result: WireResult,
+        control: &ExecutionControl,
     ) -> Result<(), ForwardParallelError> {
         match (&mut self.state, result) {
             (
@@ -641,16 +692,6 @@ impl ForwardParallelCoordinator {
                         "forward_parallel_layered_pattern_result_kind_mismatch",
                     ));
                 }
-                let pattern_index = index;
-                if report
-                    .outcomes()
-                    .iter()
-                    .any(|outcome| outcome.source_pattern_index() as usize != pattern_index)
-                {
-                    return Err(ForwardParallelError::InvalidWire(
-                        "forward_parallel_pattern_identity_mismatch",
-                    ));
-                }
                 self.progress.visited_states = self
                     .progress
                     .visited_states
@@ -659,11 +700,7 @@ impl ForwardParallelCoordinator {
                     .progress
                     .generated_locks
                     .saturating_add(report.generated_locks());
-                if pattern.reports.insert(pattern_index, report).is_some() {
-                    return Err(ForwardParallelError::InvalidState(
-                        "forward_parallel_pattern_duplicate",
-                    ));
-                }
+                pattern.commit_report(index, report, control)?;
             }
             _ => {
                 return Err(ForwardParallelError::InvalidWire(
@@ -701,7 +738,11 @@ impl ForwardParallelCoordinator {
                     ));
                 }
                 let mut report = fixed.session.build_report(control)?;
-                canonicalize_outcomes(report.outcomes_mut(), control)?;
+                if self.config.representative_per_queue {
+                    report.keep_representative();
+                } else if !self.config.mode.is_ren() {
+                    canonicalize_outcomes(report.outcomes_mut(), control)?;
+                }
                 Ok(report.with_workers_used(workers_used))
             }
             CoordinatorState::Pattern(pattern) => {
@@ -713,38 +754,21 @@ impl ForwardParallelCoordinator {
                         ));
                     }
                 }
-                if pattern.next_pattern != pattern.query.piece_source().pattern_count() {
+                if pattern.next_pattern != pattern.query.piece_source().pattern_count()
+                    || pattern.completed != pattern.next_pattern
+                {
                     return Err(ForwardParallelError::InvalidState(
                         "forward_parallel_pattern_search_incomplete",
                     ));
                 }
-                let mut outcomes = Vec::new();
-                let mut visited_states = 0_u64;
-                let mut generated_locks = 0_u64;
-                let mut peak_frontier = 0_usize;
-                for report in pattern.reports.values_mut() {
-                    if control.is_cancelled() {
-                        return Err(ForwardSearchError::Cancelled.into());
-                    }
-                    visited_states = visited_states.saturating_add(report.visited_states());
-                    generated_locks = generated_locks.saturating_add(report.generated_locks());
-                    peak_frontier = peak_frontier.max(report.peak_frontier());
-                    for outcome in report.outcomes_mut().drain(..) {
-                        if control.is_cancelled() {
-                            return Err(ForwardSearchError::Cancelled.into());
-                        }
-                        outcomes.push(outcome);
-                    }
-                }
-                canonicalize_outcomes(&mut outcomes, control)?;
                 Ok(ForwardSearchReport::new(
                     true,
                     self.config.board.words(),
                     workers_used,
-                    visited_states,
-                    generated_locks,
-                    peak_frontier,
-                    outcomes,
+                    self.progress.visited_states,
+                    self.progress.generated_locks,
+                    pattern.peak_frontier,
+                    std::mem::take(&mut pattern.outcomes),
                 ))
             }
         }
@@ -805,6 +829,7 @@ impl ForwardParallelWorker {
         let (config, fixed_queue, pattern_queues) = decode_worker_initialization(input)?;
         Self::from_setup(ForwardParallelWorkerInitialization {
             config,
+            bag_cache: crate::search::discovery::bag_cache(config),
             fixed_queue: fixed_queue.map(Arc::from),
             pattern_queues: pattern_queues.into(),
         })
@@ -893,7 +918,8 @@ impl ForwardParallelWorker {
                     queue,
                 } => {
                     let mut session = ForwardQueueSession::new(config, queue, pattern_index);
-                    let report = loop {
+                    session.bag_cache.clone_from(&self.initialization.bag_cache);
+                    let mut report = loop {
                         match session.advance(256, control, &mut self.reachability)? {
                             crate::search::ForwardSearchAdvance::Pending => {}
                             crate::search::ForwardSearchAdvance::Completed(report) => break report,
@@ -909,6 +935,9 @@ impl ForwardParallelWorker {
                     self.generated_locks = self
                         .generated_locks
                         .saturating_add(report.generated_locks());
+                    // Sort/deduplicate per queue concurrently on its owning
+                    // worker. Global IDs are assigned at ordered retirement.
+                    prepare_pattern_report(config, &mut report, control)?;
                     results.push(WireResult::Pattern { id, report });
                     continue;
                 }
@@ -918,7 +947,9 @@ impl ForwardParallelWorker {
                     key,
                     damage,
                     fuse_terminal,
+                    damage_floor,
                 } => {
+                    config.damage_floor = damage_floor;
                     let queue = self
                         .initialization
                         .pattern_queues
@@ -1072,7 +1103,7 @@ fn expand_terminal_actions(
         else {
             continue;
         };
-        if usize::from(key.cursor) < queue.len() {
+        if (key.cursor as usize) < queue.len() {
             continue;
         }
         let mut terminal = Vec::new();
@@ -1119,17 +1150,26 @@ fn apply_session_progress(
 }
 
 fn seal_fixed_layer(fixed: &mut FixedCoordinator) {
-    while fixed.session.current_cursor >= fixed.session.current.len() && fixed.pending.is_empty() {
-        if fixed.session.next.is_empty() {
-            fixed.session.finish_pass();
+    seal_session_layer(&mut fixed.session, &fixed.pending);
+}
+
+// Fixed and layered pattern queues share exactly the same pass boundary,
+// including retrying an unachievable maximum-damage floor.
+fn seal_session_layer(session: &mut ForwardQueueSession, pending: &PendingTasks) {
+    while !session.completed
+        && session.current_cursor >= session.current.len()
+        && pending.is_empty()
+    {
+        if session.next.is_empty() {
+            session.finish_pass();
             return;
         }
-        std::mem::swap(&mut fixed.session.current, &mut fixed.session.next);
-        fixed.session.next.clear();
-        fixed.session.current_cursor = 0;
-        fixed.session.layer_index = fixed.session.layer_index.saturating_add(1);
-        fixed.session.next_index.clear();
-        fixed.session.peak_frontier = fixed.session.peak_frontier.max(fixed.session.current.len());
+        std::mem::swap(&mut session.current, &mut session.next);
+        session.next.clear();
+        session.current_cursor = 0;
+        session.layer_index = session.layer_index.saturating_add(1);
+        session.next_index.clear();
+        session.peak_frontier = session.peak_frontier.max(session.current.len());
     }
 }
 
@@ -1137,10 +1177,10 @@ fn seal_layered_pattern(
     pattern: &mut PatternCoordinator,
     config: ForwardSearchConfig,
     control: &ExecutionControl,
-) -> Result<(), ForwardSearchError> {
+) -> Result<(), ForwardParallelError> {
     loop {
         if control.is_cancelled() {
-            return Err(ForwardSearchError::Cancelled);
+            return Err(ForwardSearchError::Cancelled.into());
         }
         if pattern.active_session.is_none() {
             let pattern_count = pattern.query.piece_source().pattern_count();
@@ -1161,18 +1201,7 @@ fn seal_layered_pattern(
             .active_session
             .as_mut()
             .expect("layered pattern session exists");
-        while session.current_cursor >= session.current.len() && pattern.pending.is_empty() {
-            if session.next.is_empty() {
-                session.completed = true;
-                break;
-            }
-            std::mem::swap(&mut session.current, &mut session.next);
-            session.next.clear();
-            session.current_cursor = 0;
-            session.layer_index = session.layer_index.saturating_add(1);
-            session.next_index.clear();
-            session.peak_frontier = session.peak_frontier.max(session.current.len());
-        }
+        seal_session_layer(session, &pattern.pending);
         if !session.completed || !pattern.pending.is_empty() {
             return Ok(());
         }
@@ -1181,43 +1210,58 @@ fn seal_layered_pattern(
             .active_pattern
             .take()
             .expect("layered pattern identity exists");
-        let report = pattern
+        let mut report = pattern
             .active_session
             .take()
             .expect("completed layered pattern session")
             .build_report(control)?;
-        pattern.reports.insert(pattern_index, report);
+        prepare_pattern_report(config, &mut report, control)?;
+        pattern.commit_report(pattern_index, report, control)?;
     }
 }
 
-fn canonicalize_outcomes(
+fn prepare_pattern_report(
+    config: ForwardSearchConfig,
+    report: &mut ForwardSearchReport,
+    control: &ExecutionControl,
+) -> Result<(), ForwardSearchError> {
+    if config.representative_per_queue {
+        // Selection already compares score and the full canonical key.
+        // Avoid sorting every tie before retaining just the winner.
+        report.keep_representative();
+    } else if !config.mode.is_ren() {
+        // REN is already deduplicated and canonically sorted by build_report.
+        order_outcomes(report.outcomes_mut(), control)?;
+    }
+    Ok(())
+}
+
+fn order_outcomes(
     outcomes: &mut Vec<ForwardSearchOutcome>,
     control: &ExecutionControl,
 ) -> Result<(), ForwardSearchError> {
     if control.is_cancelled() {
         return Err(ForwardSearchError::Cancelled);
     }
-    outcomes.sort_by(compare_canonical_outcomes);
+    // Every visible field other than its derived ID participates in this
+    // comparator. No auxiliary full-report sort buffer is needed.
+    if !outcomes.is_sorted_by(|left, right| compare_canonical_outcomes(left, right).is_le()) {
+        outcomes.sort_unstable_by(compare_canonical_outcomes);
+    }
     if control.is_cancelled() {
         return Err(ForwardSearchError::Cancelled);
     }
-    outcomes.dedup_by(|left, right| {
-        left.source_pattern_index() == right.source_pattern_index()
-            && left.source_queue() == right.source_queue()
-            && left.group() == right.group()
-            && left.final_board() == right.final_board()
-            && left.spin_piece() == right.spin_piece()
-            && left.spin_mini() == right.spin_mini()
-            && left.spin_lines() == right.spin_lines()
-            && left.ren_count() == right.ren_count()
-            && left.total_damage() == right.total_damage()
-            && left.evidence_path_count() == right.evidence_path_count()
-            && left.evidence_complete() == right.evidence_complete()
-            && left.path() == right.path()
-    });
+    outcomes.dedup_by(|left, right| compare_canonical_outcomes(left, right).is_eq());
     if control.is_cancelled() {
         return Err(ForwardSearchError::Cancelled);
     }
+    Ok(())
+}
+fn canonicalize_outcomes(
+    outcomes: &mut Vec<ForwardSearchOutcome>,
+    control: &ExecutionControl,
+) -> Result<(), ForwardSearchError> {
+    order_outcomes(outcomes, control)?;
     for (index, outcome) in outcomes.iter_mut().enumerate() {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
@@ -1278,15 +1322,11 @@ fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
                 fuse_terminal,
                 damage_floor,
             } => {
-                // Keep ordinary tasks byte-for-byte compatible. Tag 3 is
-                // a bounded maximum pass with an additional floor byte.
-                output.push(if *damage_floor == 0 { 0 } else { 3 });
+                output.push(0);
                 put_u64(&mut output, *id);
                 encode_state(&mut output, *key, *damage);
                 output.push(u8::from(*fuse_terminal));
-                if *damage_floor != 0 {
-                    output.push(*damage_floor);
-                }
+                output.push(*damage_floor);
             }
             WireTask::Pattern {
                 id,
@@ -1304,12 +1344,14 @@ fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
                 key,
                 damage,
                 fuse_terminal,
+                damage_floor,
             } => {
                 output.push(2);
                 put_u64(&mut output, *id);
                 put_u32(&mut output, *pattern_index as u32);
                 encode_state(&mut output, *key, *damage);
                 output.push(u8::from(*fuse_terminal));
+                output.push(*damage_floor);
             }
         }
     }
@@ -1325,41 +1367,43 @@ fn decode_tasks(input: &[u8]) -> Result<Vec<WireTask>, ForwardParallelError> {
         let tag = reader.u8()?;
         let id = reader.u64()?;
         tasks.push(match tag {
-            0 | 3 => {
-                let (key, damage) = decode_state(&mut reader)?;
-                WireTask::Expand {
-                    id,
-                    key,
-                    damage,
-                    fuse_terminal: reader.bool()?,
-                    damage_floor: if tag == 3 {
-                        match reader.u8()? {
-                            n @ 2..=4 => n,
-                            _ => {
-                                return Err(ForwardParallelError::InvalidWire(
-                                    "forward_damage_floor_invalid",
-                                ))
-                            }
-                        }
-                    } else {
-                        0
-                    },
-                }
-            }
             1 => WireTask::Pattern {
                 id,
                 pattern_index: reader.count()?,
                 queue: decode_piece_vec(&mut reader)?,
             },
-            2 => {
-                let pattern_index = reader.count()?;
+            0 | 2 => {
+                let pattern = if tag == 2 {
+                    Some(reader.count()?)
+                } else {
+                    None
+                };
                 let (key, damage) = decode_state(&mut reader)?;
-                WireTask::ExpandPattern {
-                    id,
-                    pattern_index,
-                    key,
-                    damage,
-                    fuse_terminal: reader.bool()?,
+                let fuse_terminal = reader.bool()?;
+                let damage_floor = match reader.u8()? {
+                    n @ (0 | 2..=4) => n,
+                    _ => {
+                        return Err(ForwardParallelError::InvalidWire(
+                            "forward_damage_floor_invalid",
+                        ))
+                    }
+                };
+                match pattern {
+                    Some(pattern_index) => WireTask::ExpandPattern {
+                        id,
+                        pattern_index,
+                        key,
+                        damage,
+                        damage_floor,
+                        fuse_terminal,
+                    },
+                    None => WireTask::Expand {
+                        id,
+                        key,
+                        damage,
+                        damage_floor,
+                        fuse_terminal,
+                    },
                 }
             }
             _ => {
@@ -1404,7 +1448,10 @@ fn encode_results(results: &[WireResult]) -> Vec<u8> {
     output
 }
 
-fn decode_results(input: &[u8]) -> Result<Vec<WireResult>, ForwardParallelError> {
+fn decode_results(
+    input: &[u8],
+    representative: bool,
+) -> Result<Vec<WireResult>, ForwardParallelError> {
     let mut reader = Reader::new(input);
     reader.require_header(RESULT_MAGIC)?;
     let count = reader.collection_count(21)?;
@@ -1429,7 +1476,7 @@ fn decode_results(input: &[u8]) -> Result<Vec<WireResult>, ForwardParallelError>
             }
             1 => WireResult::Pattern {
                 id,
-                report: decode_report(&mut reader)?,
+                report: decode_report(&mut reader, representative)?,
             },
             _ => {
                 return Err(ForwardParallelError::InvalidWire(
@@ -1446,6 +1493,7 @@ fn encode_config(output: &mut Vec<u8>, config: ForwardSearchConfig) {
     encode_board(output, config.board);
     output.push(config.height);
     output.push(u8::from(config.hold_enabled));
+    output.push(u8::from(config.representative_per_queue));
     output.push(rule_code(config.rule_profile));
     output.push(spin_profile_code(config.spin_profile));
     output.push(match config.line_clear_policy {
@@ -1481,6 +1529,7 @@ fn decode_config(reader: &mut Reader<'_>) -> Result<ForwardSearchConfig, Forward
     let board = decode_board(reader)?;
     let height = reader.u8()?;
     let hold_enabled = reader.bool()?;
+    let representative_per_queue = reader.bool()?;
     let rule_profile = rule_from_code(reader.u8()?)?;
     let spin_profile = spin_profile_from_code(reader.u8()?)?;
     let line_clear_policy = match reader.u8()? {
@@ -1534,13 +1583,14 @@ fn decode_config(reader: &mut Reader<'_>) -> Result<ForwardSearchConfig, Forward
         line_clear_policy,
         mode,
         damage_floor: 0,
+        representative_per_queue,
     })
 }
 
 fn encode_state(output: &mut Vec<u8>, key: StateKey, damage: TetrioDamageState) {
     encode_board(output, key.board);
     output.push(piece_code(key.active));
-    put_u16(output, key.cursor);
+    put_u32(output, key.cursor);
     output.push(key.hold.map_or(u8::MAX, piece_code));
     encode_option_u16(output, damage.combo());
     encode_option_u16(output, damage.back_to_back());
@@ -1552,7 +1602,7 @@ fn decode_state(
 ) -> Result<(StateKey, TetrioDamageState), ForwardParallelError> {
     let board = decode_board(reader)?;
     let active = piece_from_code(reader.u8()?)?;
-    let cursor = reader.u16()?;
+    let cursor = reader.u32()?;
     let hold = match reader.u8()? {
         u8::MAX => None,
         code => Some(piece_from_code(code)?),
@@ -1742,7 +1792,10 @@ fn encode_report(output: &mut Vec<u8>, report: &ForwardSearchReport) {
     }
 }
 
-fn decode_report(reader: &mut Reader<'_>) -> Result<ForwardSearchReport, ForwardParallelError> {
+fn decode_report(
+    reader: &mut Reader<'_>,
+    representative: bool,
+) -> Result<ForwardSearchReport, ForwardParallelError> {
     let mut initial_board = [0_u64; 4];
     for word in &mut initial_board {
         *word = reader.u64()?;
@@ -1783,7 +1836,9 @@ fn decode_report(reader: &mut Reader<'_>) -> Result<ForwardSearchReport, Forward
         let total_damage = reader.u32()?;
         let evidence_path_count = reader.decimal_string()?;
         let evidence_complete = reader.bool()?;
-        if !evidence_complete {
+        if !evidence_complete
+            && !(representative && outcome_count == 1 && evidence_path_count == "1")
+        {
             return Err(ForwardParallelError::InvalidWire(
                 "forward_evidence_incomplete",
             ));
@@ -1793,22 +1848,24 @@ fn decode_report(reader: &mut Reader<'_>) -> Result<ForwardSearchReport, Forward
         for _ in 0..path_count {
             path.push(decode_step(reader)?);
         }
-        outcomes.push(
-            ForwardSearchOutcome::new(
-                0,
-                source_pattern_index,
-                source_queue,
-                group,
-                final_board,
-                spin_piece,
-                spin_mini,
-                spin_lines,
-                ren_count,
-                total_damage,
-                path,
-            )
-            .with_evidence_path_count(evidence_path_count),
-        );
+        let mut outcome = ForwardSearchOutcome::new(
+            0,
+            source_pattern_index,
+            source_queue,
+            group,
+            final_board,
+            spin_piece,
+            spin_mini,
+            spin_lines,
+            ren_count,
+            total_damage,
+            path,
+        )
+        .with_evidence_path_count(evidence_path_count);
+        if !evidence_complete {
+            outcome.mark_representative();
+        }
+        outcomes.push(outcome);
     }
     Ok(ForwardSearchReport::new(
         true,
@@ -2291,7 +2348,7 @@ mod tests {
                 .iter()
                 .filter(|action| {
                     matches!(action,
-                ExpandedAction::Child { key, .. } if usize::from(key.cursor) >= queue.len())
+                ExpandedAction::Child { key, .. } if (key.cursor as usize) >= queue.len())
                 })
                 .count();
             assert!(expected_fused > 0);
@@ -2301,7 +2358,7 @@ mod tests {
                         key,
                         damage_state,
                         step,
-                    } if usize::from(key.cursor) >= queue.len() => serial
+                    } if (key.cursor as usize) >= queue.len() => serial
                         .expand_terminal_child(
                             parents,
                             key,
@@ -2333,7 +2390,7 @@ mod tests {
                 generated_locks,
                 actions,
                 ..
-            } = decode_results(&bytes).unwrap().pop().unwrap()
+            } = decode_results(&bytes, false).unwrap().pop().unwrap()
             else {
                 panic!("expansion");
             };
@@ -2491,7 +2548,7 @@ mod tests {
         let mut bytes = Vec::new();
         encode_report(&mut bytes, &report);
         let mut reader = Reader::new(&bytes);
-        let decoded = decode_report(&mut reader).expect("decode report");
+        let decoded = decode_report(&mut reader, false).expect("decode report");
         reader.finish().expect("consume report bytes");
 
         assert_eq!(decoded.outcomes()[0].evidence_path_count(), expected);
@@ -2796,6 +2853,101 @@ mod tests {
             None,
             ForwardSearchMode::SpinFinder(ForwardSpinTarget::default()),
         ));
+    }
+
+    #[test]
+    fn expanded_cursor_and_phase_round_trip_without_narrowing() {
+        let key = StateKey {
+            board: ForwardBoard::EMPTY,
+            active: PieceKind::T,
+            cursor: 65537,
+            hold: None,
+            combo: None,
+            back_to_back: None,
+        };
+        let mut bytes = encode_tasks(&[WireTask::ExpandPattern {
+            id: 1,
+            pattern_index: 5,
+            key,
+            damage: TetrioDamageState::default(),
+            damage_floor: 3,
+            fuse_terminal: false,
+        }]);
+        let task = decode_tasks(&bytes).unwrap().pop().unwrap();
+        let WireTask::ExpandPattern {
+            key: round_trip,
+            damage_floor,
+            ..
+        } = task
+        else {
+            panic!("pattern task")
+        };
+        assert_eq!(round_trip, key);
+        assert_eq!(damage_floor, 3);
+        *bytes.last_mut().unwrap() = 5;
+        assert!(matches!(
+            decode_tasks(&bytes),
+            Err(ForwardParallelError::InvalidWire(
+                "forward_damage_floor_invalid"
+            ))
+        ));
+    }
+
+    #[test]
+    fn layered_damage_retries_and_independent_patterns_keep_each_queue() {
+        for (pattern, mode, profile, board) in [
+            (
+                "OISLTJZ",
+                ForwardSearchMode::MaximumDamage,
+                SpinProfileId::AllMiniPlus,
+                0,
+            ),
+            (
+                "[IO]T",
+                ForwardSearchMode::MaximumDamage,
+                SpinProfileId::AllMiniPlus,
+                0,
+            ),
+            (
+                "[TI]III",
+                ForwardSearchMode::MaximumRen,
+                SpinProfileId::Disabled,
+                0x3fd,
+            ),
+        ] {
+            for one in [false, true] {
+                let query = ForwardSearchQuery::new_with_source(
+                    Board256Mask::from_words([board, 0, 0, 0]),
+                    8,
+                    ForwardPieceSource::pattern(QueuePatternExpression::parse(pattern, 8).unwrap()),
+                    false,
+                    RuleProfileId::SrsPlus,
+                    profile,
+                    None,
+                    None,
+                    mode,
+                )
+                .with_representative_per_queue(one);
+                let report = run_parallel(query.clone(), 4);
+                if pattern == "OISLTJZ" {
+                    assert_eq!(report.maximum_damage(), Some(2));
+                    assert_eq!(report.outcomes().len(), if one { 1 } else { 4 });
+                }
+                // Specialized summary solvers may visit fewer states than
+                // layered traversal, but each canonical result must match.
+                if one {
+                    let serial = run_serial(query);
+                    assert_eq!(serial.maximum_damage(), report.maximum_damage());
+                    assert_eq!(serial.maximum_ren(), report.maximum_ren());
+                    assert_eq!(serial.outcomes().len(), report.outcomes().len());
+                    assert!(report.outcomes().windows(2).all(|pair| pair[0]
+                        .source_pattern_index()
+                        < pair[1].source_pattern_index()));
+                } else {
+                    assert_exact_equivalence(query);
+                }
+            }
+        }
     }
 
     #[test]

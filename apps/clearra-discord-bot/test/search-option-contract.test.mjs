@@ -58,11 +58,12 @@ test("every live v2 named option is a typed slash field on every declared route"
   }
 
   const archivedBuildRows = contractRows().filter(({ family }) => family === "build");
-  assert.equal(archivedBuildRows.length, 18);
+  assert.equal(archivedBuildRows.length, 17);
+  assert.equal(archivedBuildRows.find(({ option }) => option === "mirror")?.disposition, "excluded");
   const retiredTypedBuildRows = archivedBuildRows.filter(
     ({ disposition }) => disposition === "named",
   );
-  assert.equal(retiredTypedBuildRows.length, 12);
+  assert.equal(retiredTypedBuildRows.length, 11);
   assert.ok(retiredTypedBuildRows.every(
     ({ discordPath }) => discordPath === "/build cover",
   ));
@@ -317,8 +318,14 @@ function loweringSamples() {
   return new Map([
     ["pc", [pcPath, pcScore, pcScoreMinimals, pcTiling, pcFailed]],
     ["setup", [setup, setupBuild, setupPc]],
-    ["forward-damage", [slashArguments("/forward damage", forwardDamageOptions())]],
-    ["forward-spin", [slashArguments("/forward spin", forwardSpinOptions())]],
+    ["forward-damage", [
+      slashArguments("/forward damage", forwardDamageOptions([{ name: "next", value: "P7" }])),
+      slashArguments("/forward damage", forwardDamageOptions([{ name: "guarantee", value: "damage" }])),
+    ]],
+    ["forward-spin", [
+      slashArguments("/forward spin", forwardSpinOptions([{ name: "next", value: "P7" }])),
+      slashArguments("/forward spin", forwardSpinOptions([{ name: "guarantee", value: "spin" }])),
+    ]],
     ["spin-structure", [slashArguments("/spin-structure search", spinStructureOptions())]],
     ["sequence-dependencies", [
       slashArguments("/utility sequence-dependencies", sequenceDependenciesOptions()),

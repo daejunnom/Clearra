@@ -892,7 +892,7 @@ test("setup replay rejects a final board mask mismatch", () => {
 });
 
 test("forward exact masks preserve cleared history colors and validate the final board", () => {
-  const result = buildCtk3Result({
+  const artifacts = {
     schema_version: ARTIFACT_SCHEMA,
     forward: {
       initial_board: words(0x3fn),
@@ -900,6 +900,7 @@ test("forward exact masks preserve cleared history colors and validate the final
         {
           id: 7,
           source_queue: "IO",
+          ren_count: null,
           total_damage: 4,
           spin_piece: "T",
           spin_mini: false,
@@ -922,8 +923,16 @@ test("forward exact masks preserve cleared history colors and validate the final
         },
       ],
     },
+  };
+  const result = buildCtk3Result(artifacts);
+  const common = buildCtk3Result({
+    kind: "damage", artifacts,
+    summary: { guarantee: { kind: "damage", depth: "all", mirror: "fixed", covered_fields: 1, total_patterns: 1 } },
   });
-
+  const field = decodeCtk3(common.source).pages[0];
+  assert.equal(field.height, 2);
+  assert.deepEqual(field.cells.slice(0, 3), ["G", "G", null]);
+  assert.deepEqual(field.cells.slice(10, 13), ["G", "G", null]);
   assert.ok(result);
   assert.equal(result.pageCount, 1);
   const page = decodeCtk3(result.source).pages[0];
@@ -936,7 +945,7 @@ test("forward exact masks preserve cleared history colors and validate the final
   assert.equal(page.comment, "#1 | Q=IO | D=4 | T-spin 2L");
 });
 
-test("REN Discord projection keeps only the core-supplied canonical candidate", () => {
+test("REN projection keeps canonical fixed witnesses and all requested pattern outcomes", () => {
   const outcome = (id, sourceQueue) => ({
     id,
     source_queue: sourceQueue,
@@ -971,6 +980,7 @@ test("REN Discord projection keeps only the core-supplied canonical candidate", 
 
   assert.ok(result);
   assert.equal(result.pageCount, 1);
+  assert.equal(buildCtk3Result(input, { forwardPatterns: true }).pageCount, 2);
   assert.match(decodeCtk3(result.source).pages[0].comment, /^#1\b/);
   assert.doesNotMatch(decodeCtk3(result.source).pages[0].comment, /#(?:3|9)\b/u);
 

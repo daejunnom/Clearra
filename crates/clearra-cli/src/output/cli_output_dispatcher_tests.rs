@@ -100,27 +100,13 @@ fn build_probability_exports_the_same_compact_and_extended_keys_as_ctk3_pages() 
     crate::execution_resource_test_support::register_build_test_host();
     // The first 8-row view contracts to Board64. The second has a support in
     // row 7 and the I in row 8, crossing the low word of the board.
-    for (base, target, mirror, key_prefix, source_prefix, offsets) in [
-        (
-            0,
-            15,
-            "--include-mirror",
-            "ctk1|",
-            "cts1:",
-            &[0_usize, 6][..],
-        ),
-        (
-            1_u128 << 60,
-            15_u128 << 70,
-            "--no-mirror",
-            "ctk2|",
-            "ctks1:",
-            &[70][..],
-        ),
+    for (base, target, key_prefix, source_prefix, offsets) in [
+        (0, 15, "ctk1|", "cts1:", &[0_usize, 6][..]),
+        (1_u128 << 60, 15_u128 << 70, "ctk2|", "ctks1:", &[70][..]),
     ] {
         let command = format!(
             "clearra build-probability --base-mask {base:060x} --target-mask {target:060x} \
-             --height 8 --queue I --hold empty {mirror} --workers 1 --format json \
+             --height 8 --queue I --hold empty --workers 1 --format json \
              --include-solution-data --solution-output build.ctk3 --solution-artifact-format ctk3"
         );
         let output = crate::run_with_args(command.split_whitespace());

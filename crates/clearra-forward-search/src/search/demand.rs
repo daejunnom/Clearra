@@ -123,10 +123,10 @@ impl Demand {
         config: ForwardSearchConfig,
         queue: &[PieceKind],
         active: PieceKind,
-        cursor: u16,
+        cursor: u32,
         hold: Option<PieceKind>,
     ) -> Option<Self> {
-        let tail = &queue[usize::from(cursor)..];
+        let tail = &queue[cursor as usize..];
         let count = 1 + usize::from(hold.is_some()) + tail.len();
         // The multi-piece spin preimage reserves the target itself.
         // Come here for its final lock or for a damage suffix.
@@ -152,11 +152,18 @@ impl Demand {
         Some(Self {
             config,
             gaps: Gaps::for_supply(families),
-            bag: if count > 1 && !config.hold_enabled && config.mode.is_damage() {
+            bag: if count > 1 && config.mode.is_damage() {
                 queue
                     .len()
                     .checked_sub(count)
                     .and_then(|start| super::bag::Bag::compile(config, queue, start))
+                    .map(|bag| {
+                        if config.hold_enabled {
+                            bag.live(active, hold, tail)
+                        } else {
+                            bag
+                        }
+                    })
             } else {
                 None
             },
@@ -540,6 +547,7 @@ mod tests {
                 line_clear_policy: ForwardLineClearPolicy::Any,
                 mode: ForwardSearchMode::DamageAtLeast(0),
                 damage_floor: 0,
+                representative_per_queue: false,
             };
             let mut session = ForwardQueueSession::new(config, queue, 0);
             let ForwardSearchAdvance::Completed(report) = session
@@ -558,7 +566,7 @@ mod tests {
                     if result.total_damage() > state.total_damage() {
                         config.mode = ForwardSearchMode::DamageAtLeast(result.total_damage());
                         assert!(
-                            Demand::compile(config, &pieces, step.piece(), i as u16 + 1, None)
+                            Demand::compile(config, &pieces, step.piece(), i as u32 + 1, None)
                                 .unwrap()
                                 .accepts(board, state)
                         );

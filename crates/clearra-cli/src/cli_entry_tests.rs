@@ -292,7 +292,6 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             "--queue",
             "I",
             "--no-hold",
-            "--no-mirror",
             "--aggregate",
             "tiling",
             "--backend",
@@ -323,7 +322,6 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
                 "--queue",
                 "I",
                 "--no-hold",
-                "--no-mirror",
                 "--backend",
                 "cpu",
                 "--workers",
@@ -357,7 +355,7 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             included["summary"]["solution_probabilities_requested"],
             true
         );
-        assert_eq!(included["summary"]["solution_probability_count"], 1);
+        assert_eq!(included["summary"]["solution_probability_count"], 2);
         assert_eq!(included["summary"]["solution_probability_complete"], true);
         assert_eq!(
             included["summary"]["solution_probability_basis"],
@@ -370,14 +368,16 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
         let reports = included["summary"]["solution_probabilities"]
             .as_array()
             .expect("summary solution probability reports");
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["probability"], 1);
-        assert_eq!(reports[0]["covered_pattern_count"], 1);
-        assert_eq!(reports[0]["pattern_count"], 1);
-        assert_eq!(reports[0]["probability_complete"], true);
-        assert!(reports[0]["solution_key"]
-            .as_str()
-            .is_some_and(|key| !key.is_empty()));
+        assert_eq!(reports.len(), 2);
+        for report in reports {
+            assert_eq!(report["probability"], 1);
+            assert_eq!(report["covered_pattern_count"], 1);
+            assert_eq!(report["pattern_count"], 1);
+            assert_eq!(report["probability_complete"], true);
+            assert!(report["solution_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty()));
+        }
 
         let artifact = run(true, true);
         assert!(artifact["summary"]["solution_probabilities"].is_null());
@@ -387,10 +387,12 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
         let solution_keys = artifact["contract"]["artifacts"]["solution_keys"]
             .as_array()
             .expect("artifact solution keys");
-        assert_eq!(artifact_reports.len(), 1);
-        assert_eq!(solution_keys.len(), 1);
-        assert_eq!(artifact_reports[0]["solution_key"], solution_keys[0]);
-        assert_eq!(artifact_reports[0]["probability"], 1);
+        assert_eq!(artifact_reports.len(), 2);
+        assert_eq!(solution_keys.len(), 2);
+        for (report, key) in artifact_reports.iter().zip(solution_keys) {
+            assert_eq!(&report["solution_key"], key);
+            assert_eq!(report["probability"], 1);
+        }
     }
 
     #[cfg(feature = "wasm-cpu-runtime")]
@@ -439,7 +441,6 @@ mod case_failed_queue_json_quotes_not_calculated_solution_metadata {
             "--queue",
             "I",
             "--no-hold",
-            "--no-mirror",
             "--aggregate",
             "tiling",
             "--backend",
@@ -523,7 +524,7 @@ mod case_build_probability_help_matches_the_runnable_parser_surface {
             "--hold empty|PIECE|--no-hold",
             "--aggregate buildability|tiling|spin",
             "--solution-probabilities",
-            "--include-mirror|--no-mirror",
+            "Reflection is automatic",
             "--source-pieces N",
             "--max-patterns N",
             "--max-candidates N",

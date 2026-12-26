@@ -46,6 +46,9 @@ pub struct RecoveryBuildSolution {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveryBuildPopulation {
+    /// Request-wide reflection eligibility. Individual stage boundaries
+    /// still require a symmetric board before a suffix can be reflected.
+    pub mirror_eligible: bool,
     pub solutions: Vec<RecoveryBuildSolution>,
     pub solutions_complete: bool,
     /// Each class is a distinct nonempty set of solutions accepting an input.
@@ -123,6 +126,9 @@ impl RecoveryBuildQuery {
 /// never an allocated list of pairs. Serial and parallel use this same kernel.
 pub(super) struct PreparedPopulation {
     pub query: RecoveryBuildQuery,
+    /// All stage languages and the initial field must admit reflection.
+    /// Checked once before slicing the language into worker ranges.
+    pub mirror_closed: bool,
     pub stages: Vec<clearra_supply::pattern_universe::MaterializedPatternUniverse>,
     pub first: clearra_supply::pattern_universe::MaterializedPatternUniverse,
     pub second: clearra_supply::pattern_universe::MaterializedPatternUniverse,
@@ -130,10 +136,29 @@ pub(super) struct PreparedPopulation {
 }
 impl PreparedPopulation {
     pub fn new(query: RecoveryBuildQuery) -> Result<Self, RecoveryBuildError> {
+        Self::new_with_control(query, &ExecutionControl::default())
+    }
+    pub fn new_with_control(
+        query: RecoveryBuildQuery,
+        control: &ExecutionControl,
+    ) -> Result<Self, RecoveryBuildError> {
         query.validate()?;
-        let parse = |source: &str| {
+        // Stage lengths are fixed and the source is their Cartesian product.
+        // Projection onto each stage makes its closure necessary. Their product
+        // is then closed too. Holds and exchanges cross the stage boundaries,
+        // so testing just a suffix or an individual worker shard is unsound.
+        let mut mirror_closed = super::chain::symmetric(query.fields.initial, query.fields.height);
+        let mut parse = |source: &str| {
+            if control.is_cancelled() {
+                return Err(RecoveryBuildError::Cancelled);
+            }
             let expression = QueuePatternExpression::parse(source, 0)
                 .map_err(|_| RecoveryBuildError::InvalidSupplyPattern)?;
+            if mirror_closed {
+                mirror_closed = expression
+                    .try_is_mirror_closed(|| control.is_cancelled())
+                    .ok_or(RecoveryBuildError::Cancelled)?;
+            }
             PatternUniverseMaterializer::queue_pattern_expression(&expression, 0)
                 .map_err(|_| RecoveryBuildError::PatternDomainUnavailable)
         };
@@ -142,12 +167,10 @@ impl PreparedPopulation {
             .iter()
             .map(|s| parse(&s.supply))
             .collect::<Result<Vec<_>, _>>()?;
-        let first = parse(stages.first().map_or(query.first_supply.as_str(), |_| {
-            query.chain_stages[0].supply.as_str()
-        }))?;
-        let second = parse(stages.last().map_or(query.second_supply.as_str(), |_| {
-            query.chain_stages.last().unwrap().supply.as_str()
-        }))?;
+        let (first, second) = match (stages.first(), stages.last()) {
+            (Some(first), Some(last)) => (first.clone(), last.clone()),
+            _ => (parse(&query.first_supply)?, parse(&query.second_supply)?),
+        };
         let possible = if stages.is_empty() {
             (first.pattern_count() as u128).checked_mul(second.pattern_count() as u128)
         } else {
@@ -158,6 +181,7 @@ impl PreparedPopulation {
         .ok_or(RecoveryBuildError::CounterOverflow)?;
         Ok(Self {
             query,
+            mirror_closed,
             stages,
             first,
             second,
@@ -181,13 +205,14 @@ pub(super) struct PopulationAccumulator {
     probabilities: [Sum; 3],
 }
 impl PopulationAccumulator {
-    pub fn new(possible: u128) -> Self {
+    pub fn new(source: &PreparedPopulation) -> Self {
         Self {
             report: RecoveryBuildPopulation {
+                mirror_eligible: source.mirror_closed,
                 solutions: Vec::new(),
                 solutions_complete: false,
                 coverage_classes: None,
-                possible,
+                possible: source.possible,
                 evaluated: 0,
                 normal_count: 0,
                 recovery_count: 0,

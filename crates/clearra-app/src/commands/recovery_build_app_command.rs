@@ -89,12 +89,10 @@ pub(crate) fn recovery_build_response(
     identity_query.minimum_solutions = false;
     identity_query.required_solution_keys.clear();
     identity_query.minimum_source_identity = None;
-    let digest: [u8; 32] =
-        Sha256::digest(format!("recovery-build.v3:{identity_query:?}").as_bytes()).into();
-    let identity = format!(
-        "{:x}",
-        Sha256::digest(format!("recovery-build.v3:{identity_query:?}").as_bytes())
-    );
+    // Pinned solutions from the old board-only symmetry policy may refer
+    // to a different catalog, even for otherwise identical query fields.
+    let digest = Sha256::digest(format!("recovery-build.v4:{identity_query:?}").as_bytes());
+    let identity = format!("{digest:x}");
     let selected = if query.minimum_solutions {
         if query
             .minimum_source_identity
@@ -110,7 +108,10 @@ pub(crate) fn recovery_build_response(
             );
         }
         match crate::recovery_solution_cover::select_recovery_minimum(
-            query, &report, digest, control,
+            query,
+            &report,
+            digest.into(),
+            control,
         ) {
             Ok(keys) => keys,
             Err(error) => {
@@ -127,6 +128,7 @@ pub(crate) fn recovery_build_response(
         Vec::new()
     };
     let public = RecoveryBuildPayload {
+        mirror_eligible: report.mirror_eligible,
         stage_target_masks: query
             .chain_stages
             .iter()

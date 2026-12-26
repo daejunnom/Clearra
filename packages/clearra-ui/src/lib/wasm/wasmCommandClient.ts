@@ -1099,6 +1099,13 @@ export type ClearraWasmSearchReport = {
   representative_pattern_id: number | null;
   representative_path: ClearraWasmSearchPathStep[];
   summary_fields: Array<[string, string]>;
+  forward_guarantee?: {
+    kind: 'build' | 'damage' | 'spin';
+    depth: 'within' | 'all';
+    mirror: 'fixed' | 'either';
+    total_patterns: number;
+    covered_fields: number;
+  } | null;
   forward_search_kind: 'damage' | 'spin-finder' | 'ren' | null;
   forward_initial_board_mask: string | null;
   maximum_damage: number | null;

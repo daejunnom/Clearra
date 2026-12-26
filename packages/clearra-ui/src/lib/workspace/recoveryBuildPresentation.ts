@@ -25,10 +25,11 @@ function liftResult(target: bigint, prefix: bigint, height: number): bigint {
   }
   return output;
 }
-/** Linear-size witness check for permitted suffix reflections. This does not
- * infer queue coverage from symmetry: every returned path is replayed below. */
-function validOrientation(original: bigint[], candidate: bigint[], start: bigint, height: number): boolean {
+/** The core checks the complete supply. A single witness need not itself be
+ * symmetric. Older payloads without that decision authorize only the original. */
+function validOrientation(original: bigint[], candidate: bigint[], start: bigint, height: number, mirrorEligible: boolean): boolean {
   if(original.length!==candidate.length) return false;
+  if(!mirrorEligible) return original.every((target,i)=>target===candidate[i]);
   let possible=new Set([false]), prefix=start;
   const logicalHeight=Math.max(height,...original.map(mask=>Math.ceil(mask.toString(2).length/10)));
   for(let stage=0;stage<original.length;stage++) {
@@ -65,6 +66,11 @@ export function validateRecoveryBuildPayload(value: unknown): value is RecoveryB
     const bound = 1n << BigInt(p.height * 10);
     require([p.start_board_mask, p.middle_target_mask, p.result_target_mask].every(x => hex(x) && BigInt(x) < bound));
     const start = BigInt(p.start_board_mask), middle = BigInt(p.middle_target_mask), result = BigInt(p.result_target_mask);
+    require(p.mirror_eligible === undefined || flag(p.mirror_eligible));
+    if (p.mirror_eligible) {
+      const initial = compactRecoveryBoard(start,p.height);
+      require(initial === mirror(initial,p.height));
+    }
     const n = countRecoveryCells(middle) / 4, m = countRecoveryCells(result) / 4;
     require(Number.isInteger(n) && n > 0 && Number.isInteger(m) && m > 0 && !(start & middle));
     const base = compactRecoveryBoard(start | middle, p.height);
@@ -121,7 +127,7 @@ export function validateRecoveryBuildPayload(value: unknown): value is RecoveryB
       require(hex(middleHex) && BigInt(middleHex)<bound);
       const targetMiddle=BigInt(middleHex), targetBase=compactRecoveryBoard(start|targetMiddle,p.height);
       const targets=isChain ? (e.stage_target_masks ?? []).map(mask=>{require(hex(mask));return BigInt(mask);}) : [targetMiddle,liftResult(targetResult,start|targetMiddle,p.height)];
-      require(validOrientation(original,targets,start,p.height));
+      require(validOrientation(original,targets,start,p.height,p.mirror_eligible === true));
       require(targets.slice(0,-1).reduce((a,b)=>a|b,0n)===targetMiddle && targets.at(-1)===liftResult(targetResult,start|targetMiddle,p.height));
       require(!(start&targetMiddle) && !(targetBase&targetResult));
       const lengths=isChain ? (e.stage_source_lengths ?? []).map(value=>{require(decimal(value));return Number(value);}) : [e.first_queue.length,e.second_queue.length];

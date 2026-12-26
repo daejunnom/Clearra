@@ -5,6 +5,10 @@
   import {
     MAX_FORWARD_CHAIN,
     spinCategoryOptions,
+    multipleForwardQueues,
+    withForwardGuarantee,
+    type ForwardGuarantee,
+    type ForwardGuaranteeDepth,
     type ForwardDamageAggregation,
     type ForwardSearchRequest,
     type ForwardSpinCategory,
@@ -44,18 +48,55 @@
   <section class="workspace-control-section">
     <h2 class="workspace-control-heading"><Database size={16} strokeWidth={1.8} />{label('source')}</h2>
     <div class="workspace-field queue-field">
-    <label class="workspace-field-label" for="forward-queue-input">{label(request.tool === 'spin-finder' ? 'queuePattern' : 'fixedQueue')}</label>
-    <QueueTextInput
-      class="workspace-queue-input"
-      id="forward-queue-input"
-      value={request.queue}
-      placeholder={request.tool === 'spin-finder' ? 'P4 / [^T]4' : 'TZOISLJ'}
-      spellcheck="false"
-      aria-invalid={validationCodes.includes('forward_queue_invalid')}
-      on:value={(event) => update({ queue: event.detail })}
-    />
-  </div>
-  {#if request.tool === 'spin-finder'}<QueuePatternHelp {language} />{/if}
+      <label class="workspace-field-label" for="forward-queue-input">{label('queuePattern')}</label>
+      <QueueTextInput
+        class="workspace-queue-input"
+        id="forward-queue-input"
+        value={request.queue}
+        placeholder="P7 / [^T]4 / TZOISLJ"
+        spellcheck="false"
+        aria-invalid={validationCodes.includes('forward_queue_invalid')}
+        on:value={(event) => update({ queue: event.detail })}
+      />
+    </div>
+    <QueuePatternHelp {language} />
+    {#if request.tool !== 'ren'}
+      <label class="workspace-field wide guarantee">
+        <span>{label('forwardGuarantee')}</span>
+        <select value={request.guarantee} on:change={(event) =>
+          update(withForwardGuarantee(request, (event.currentTarget as HTMLSelectElement).value as ForwardGuarantee))}>
+          <option value="off">{label('forwardOrdinary')}</option>
+          <option value="build">{label('forwardBuildAll')}</option>
+          {#if request.tool === 'damage'}
+            <option value="damage">{label('forwardDamageAll')}</option>
+          {:else}
+            <option value="spin">{label('forwardSpinAll')}</option>
+          {/if}
+        </select>
+      </label>
+      {#if request.guarantee !== 'off'}
+        <p class="guarantee-help">{label(request.guarantee === 'build' ? 'forwardBuildHelp' : request.guarantee === 'damage' ? 'forwardDamageHelp' : 'forwardSpinHelp')}</p>
+        <label class="workspace-field wide guarantee">
+          <span>{label('forwardDepth')}</span>
+          <select value={request.guaranteeDepth} on:change={(event) =>
+            update({ guaranteeDepth: (event.currentTarget as HTMLSelectElement).value as ForwardGuaranteeDepth })}>
+            <option value="within">{label('forwardWithin')}</option>
+            <option value="all">{label('forwardLast')}</option>
+          </select>
+        </label>
+        <p class="guarantee-help">{label('forwardMirrorAuto')}</p>
+      {/if}
+    {/if}
+    {#if request.guarantee === 'off' && multipleForwardQueues(request.queue)}
+      <div class="workspace-switch-row">
+        <label class="workspace-switch-label">
+          <input type="checkbox" checked={request.representativePerQueue}
+            on:change={(event) => update({ representativePerQueue: (event.currentTarget as HTMLInputElement).checked })} />
+          <span class="workspace-switch" aria-hidden="true"></span>
+          <span>{label('forwardRepresentative')}</span>
+        </label>
+      </div>
+    {/if}
 
     <div class="workspace-switch-row">
       <label class="workspace-switch-label">
@@ -111,24 +152,26 @@
     </div>
 
   {#if request.tool === 'damage'}
-    <label class="workspace-field wide damage-mode">
-      <span>{label('damageResultMode')}</span>
-      <div class="workspace-segmented two" role="group" aria-label={label('damageResultMode')}>
-        {#each ['maximum', 'at-least'] as mode}
-          <button
-            type="button"
-            class:active={request.damageAggregation === mode}
-            on:click={() => update({ damageAggregation: mode as ForwardDamageAggregation })}
-          >{label(mode === 'maximum' ? 'maximumDamageOnly' : 'damageAtLeast')}</button>
-        {/each}
-      </div>
-    </label>
-    {#if request.damageAggregation === 'at-least'}
+    {#if request.guarantee === 'off'}
+      <label class="workspace-field wide damage-mode">
+        <span>{label('damageResultMode')}</span>
+        <div class="workspace-segmented two" role="group" aria-label={label('damageResultMode')}>
+          {#each ['maximum', 'at-least'] as mode}
+            <button
+              type="button"
+              class:active={request.damageAggregation === mode}
+              on:click={() => update({ damageAggregation: mode as ForwardDamageAggregation })}
+            >{label(mode === 'maximum' ? 'maximumDamageOnly' : 'damageAtLeast')}</button>
+          {/each}
+        </div>
+      </label>
+    {/if}
+    {#if request.guarantee === 'damage' || (request.guarantee === 'off' && request.damageAggregation === 'at-least')}
       <label class="workspace-field wide">
         <span>{label('minimumDamage')}</span>
         <input
           type="number"
-          min="0"
+          min={request.guarantee === 'damage' ? 1 : 0}
           max="4294967295"
           step="1"
           value={request.minimumDamage}
@@ -146,7 +189,7 @@
         <input type="number" min="0" max={MAX_FORWARD_CHAIN} step="1" value={request.initialB2B} on:input={(event) => update({ initialB2B: Number((event.currentTarget as HTMLInputElement).value) })} />
       </label>
     </div>
-  {:else if request.tool === 'spin-finder'}
+  {:else if request.tool === 'spin-finder' && request.guarantee !== 'build'}
     <div class="workspace-field-grid">
       <label class="workspace-field">
         <span>{label('spinLines')}</span>
@@ -173,7 +216,7 @@
         </label>
       {/if}
     </div>
-  {:else}
+  {:else if request.tool === 'ren'}
     <p class="ren-semantics">{label('renExactSemantics')}</p>
   {/if}
   </section>
@@ -186,9 +229,9 @@
 </WorkspaceControlPanel>
 
 <style>
-  .damage-mode { margin-top: 12px; }
+  .damage-mode, .guarantee { margin-top: 12px; }
   .b2b-preservation-control { display: grid; gap: 5px; margin-top: 14px; }
   .worker-policy-control { display: grid; gap: 5px; margin-top: 14px; }
   .queue-field :global(input[aria-invalid='true']) { border-color: #bd5a3d; }
-  .ren-semantics { color: #60706a; font-size: 11px; line-height: 1.5; margin: 12px 0 0; }
+  .ren-semantics, .guarantee-help { color: #60706a; font-size: 11px; line-height: 1.5; margin: 12px 0 0; }
 </style>

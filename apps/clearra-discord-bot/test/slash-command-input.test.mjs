@@ -318,7 +318,6 @@ test("Build probability exposes and lowers all seven CLI-owned result aggregatio
       "solution-probabilities",
       "finesse",
       "finesse-knowledge",
-      "mirror",
       "score-profile",
       "initial-b2b",
       "failed-count",

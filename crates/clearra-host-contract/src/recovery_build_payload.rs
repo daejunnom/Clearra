@@ -114,6 +114,9 @@ impl RecoveryBuildSolutionPayload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RecoveryBuildPayload {
+    /// Computed on the complete supply before dispatch, never a user option.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mirror_eligible: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub stage_target_masks: Vec<String>,
     #[cfg_attr(feature = "serde", serde(default))]

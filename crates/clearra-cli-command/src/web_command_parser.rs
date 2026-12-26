@@ -13,8 +13,8 @@ use clearra_app::{
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_core_domain::piece::piece_kind::PieceKind;
 use clearra_forward_search::{
-    ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode, ForwardSearchQuery,
-    ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
+    ForwardGuarantee, ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode,
+    ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
 };
 use clearra_fumen::SourceFumenColoredFieldSet;
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
@@ -1120,11 +1120,7 @@ fn parse_finesse_command(
     match mode.as_str() {
         "search" => {
             let mut forwarded = arguments.to_vec();
-            forwarded.extend([
-                "--finesse".to_owned(),
-                "inputs".to_owned(),
-                "--no-mirror".to_owned(),
-            ]);
+            forwarded.extend(["--finesse".to_owned(), "inputs".to_owned()]);
             parse_build_probability_command(&forwarded, worker_hardware_limit)
         }
         "score" => {
@@ -1185,7 +1181,6 @@ fn parse_finesse_command(
                 "0".to_owned(),
                 "--finesse".to_owned(),
                 "inputs".to_owned(),
-                "--no-mirror".to_owned(),
             ]);
             parse_build_probability_command(&forwarded, worker_hardware_limit)
                 .map(|request| request.with_finesse_score(placements))
@@ -2802,6 +2797,9 @@ fn parse_forward_command(
     let mut height_was_explicit = false;
     let mut canonical_minimum_height = None;
     let mut piece_source: Option<ForwardPieceSource> = None;
+    let mut guarantee_kind = None;
+    let mut guarantee_depth = None;
+    let mut representative = false;
     let mut hold_enabled = true;
     let mut rule = RuleProfileId::SrsPlus;
     let mut spin_profile = if ren {
@@ -2848,18 +2846,24 @@ fn parse_forward_command(
                             format!("invalid forward queue: {error:?}"),
                         )
                     })?;
+                if pieces.is_empty() {
+                    return Err(WebCommandError::new(
+                        WebCommandErrorCode::InvalidValue,
+                        "forward search requires a nonempty queue",
+                    ));
+                }
                 set_forward_piece_source(
                     &mut piece_source,
                     ForwardPieceSource::fixed_queue(pieces),
                 )?;
             }
-            "--patterns" if spin_finder => {
+            "--patterns" => {
                 let value = next_value(tokens, &mut cursor, "--patterns")?;
                 let expression =
-                    QueuePatternExpression::parse(value, 5_764_801).map_err(|error| {
+                    QueuePatternExpression::parse(value, u32::MAX as usize).map_err(|error| {
                         WebCommandError::new(
                             WebCommandErrorCode::InvalidValue,
-                            format!("invalid spin-finder pattern: {error}"),
+                            format!("invalid forward search pattern: {error}"),
                         )
                     })?;
                 set_forward_piece_source(
@@ -2867,15 +2871,30 @@ fn parse_forward_command(
                     ForwardPieceSource::pattern(expression),
                 )?;
             }
-            "--patterns" => {
-                return Err(WebCommandError::new(
-                    WebCommandErrorCode::UnsupportedCommand,
-                    if ren {
-                        "REN search accepts only an exact --queue"
-                    } else {
-                        "damage search accepts only an exact --queue"
-                    },
-                ));
+            option @ ("--guarantee" | "--guarantee-depth") if !ren => {
+                let slot = match option {
+                    "--guarantee" => &mut guarantee_kind,
+                    _ => &mut guarantee_depth,
+                };
+                if slot
+                    .replace(next_value(tokens, &mut cursor, option)?)
+                    .is_some()
+                {
+                    return Err(WebCommandError::new(
+                        WebCommandErrorCode::InvalidValue,
+                        format!("duplicate forward option '{option}'"),
+                    ));
+                }
+            }
+            "--representative-per-queue" => {
+                if representative {
+                    return Err(WebCommandError::new(
+                        WebCommandErrorCode::InvalidValue,
+                        "duplicate --representative-per-queue",
+                    ));
+                }
+                representative = true;
+                cursor += 1;
             }
             "--hold" => {
                 hold_enabled = true;
@@ -3024,27 +3043,6 @@ fn parse_forward_command(
             "forward-search --height must be between 1 and 24",
         ));
     }
-    let piece_source = piece_source.ok_or_else(|| {
-        WebCommandError::new(
-            WebCommandErrorCode::MissingValue,
-            if spin_finder {
-                "spin-finder requires --queue or --patterns"
-            } else if ren {
-                "REN search requires --queue"
-            } else {
-                "damage search requires --queue"
-            },
-        )
-    })?;
-    if ren && piece_source.sequence_len() > clearra_forward_search::MAX_REN_QUEUE_PIECES {
-        return Err(WebCommandError::new(
-            WebCommandErrorCode::InvalidValue,
-            format!(
-                "REN search accepts at most {} queue pieces",
-                clearra_forward_search::MAX_REN_QUEUE_PIECES
-            ),
-        ));
-    }
     if spin_finder && spin_profile == SpinProfileId::Disabled {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
@@ -3072,6 +3070,22 @@ fn parse_forward_command(
     } else {
         ForwardSearchMode::MaximumDamage
     };
+    let invalid = |reason| WebCommandError::new(WebCommandErrorCode::InvalidValue, reason);
+    let guarantee =
+        ForwardGuarantee::parse_options(mode, guarantee_kind, guarantee_depth).map_err(invalid)?;
+    let piece_source = match piece_source {
+        Some(source) => source,
+        None if guarantee.is_some() => ForwardPieceSource::pattern(
+            QueuePatternExpression::parse("P7", u32::MAX as usize)
+                .expect("the standard bag is valid"),
+        ),
+        None => {
+            return Err(WebCommandError::new(
+                WebCommandErrorCode::MissingValue,
+                "forward search requires --queue or --patterns",
+            ))
+        }
+    };
     let query = ForwardSearchQuery::new_with_source(
         board,
         height,
@@ -3083,7 +3097,9 @@ fn parse_forward_command(
         initial_back_to_back,
         mode,
     )
-    .with_line_clear_policy(line_clear_policy);
+    .with_line_clear_policy(line_clear_policy)
+    .with_forward_options(guarantee, representative)
+    .map_err(invalid)?;
     validate_worker_options(
         workers,
         automatic_worker_limit,
@@ -3769,7 +3785,6 @@ fn parse_build_probability_command(
     let mut cpu_warmup = false;
     let mut backend = RequestedSearchBackend::Cpu;
     let mut backend_fallback = BackendFallbackOverride::default();
-    let mut include_horizontal_mirror = true;
     let mut aggregation = BuildAggregationOverride::default();
     let mut result_mode: Option<BuildProbabilityResultMode> = None;
     let mut score_profile = ScoreProfileSelection::Tetrio;
@@ -3887,14 +3902,6 @@ fn parse_build_probability_command(
             }
             "--no-backend-fallback" => {
                 backend_fallback.record(false)?;
-                cursor += 1;
-            }
-            "--include-mirror" => {
-                include_horizontal_mirror = true;
-                cursor += 1;
-            }
-            "--no-mirror" => {
-                include_horizontal_mirror = false;
                 cursor += 1;
             }
             "--aggregate" => {
@@ -4207,7 +4214,6 @@ fn parse_build_probability_command(
     )
     .with_hold_piece(hold_piece.unwrap_or(None))
     .with_allow_hold(hold_enabled)
-    .with_horizontal_mirror_included(include_horizontal_mirror)
     .with_aggregation(aggregation)
     .with_result_mode(result_mode)
     .with_failed_pattern_limit(failed_pattern_limit)

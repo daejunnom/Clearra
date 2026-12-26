@@ -2,8 +2,8 @@
 //! verifier only at the moving boundary. Geometry cache keys never contain a
 //! queue. Conversely, no isolated reachability or spin failure removes repair.
 use super::super::{
-    field::PreparedFields, RecoveryBuildError as Error, RecoveryBuildFields, RecoveryBuildQuery,
-    RecoveryBuildStep,
+    field::PreparedFields, population::PreparedPopulation, RecoveryBuildError as Error,
+    RecoveryBuildFields, RecoveryBuildStep,
 };
 use super::source::{cancelled, PIECES};
 use crate::{
@@ -154,10 +154,10 @@ pub(in crate::recovery_build) struct Geometry {
     pub cache_hits: u128,
 }
 impl Geometry {
-    pub fn new(query: &RecoveryBuildQuery, control: &ExecutionControl) -> Result<Self, Error> {
+    pub fn new(population: &PreparedPopulation, control: &ExecutionControl) -> Result<Self, Error> {
         cancelled(control)?;
-        query.validate()?;
-        let variants = super::super::chain::orientations(query, control)?;
+        let query = &population.query;
+        let variants = super::super::chain::orientations(population, control)?;
         let stages = variants
             .into_iter()
             .map(|(f, targets)| {

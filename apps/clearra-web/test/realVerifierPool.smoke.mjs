@@ -450,7 +450,7 @@ async function extendedBuildProductWithoutAccelerators() {
     assert.ok(BigInt(`0x${targetHex}`) > 0xffffffffffffffffn);
     const base = `clearra build-probability --base-mask 0x${baseHex} ` +
       `--target-mask 0x${targetHex} --height ${height} --queue I --source-pieces 1 ` +
-      '--no-hold --no-mirror --queue-knowledge oracle --aggregate buildability ' +
+      '--no-hold --queue-knowledge oracle --aggregate buildability ' +
       '--result-mode all-solutions --rule srs-plus --backend cpu --no-backend-fallback';
     const projectBuild = (terminal, workers) => {
       const projection = result(terminal);
@@ -510,7 +510,7 @@ async function extendedBuildTilingWithoutAccelerators() {
     assert.ok(BigInt(`0x${targetHex}`) > 0xffffffffffffffffn);
     const base = `clearra build-probability --base-mask 0x${baseHex} ` +
       `--target-mask 0x${targetHex} --height ${height} --queue I --source-pieces 1 ` +
-      '--no-hold --no-mirror --queue-knowledge oracle --aggregate tiling ' +
+      '--no-hold --queue-knowledge oracle --aggregate tiling ' +
       '--result-mode all-solutions --backend cpu --no-backend-fallback';
     const baseline = projectTiling(await new WasmJobRunner(wasm).run(
       `${base} --workers 1`, () => {}), 1);

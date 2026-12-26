@@ -53,7 +53,7 @@ const cases = [
       `clearra build-probability --base-mask 0x0000000000000000 ` +
       `--target-mask 0x000318e3fdffffff --height 5 --hold empty ` +
       `--patterns P7[^T]4 --aggregate buildability --rule srs-plus ` +
-      `--include-mirror --workers ${workers} --cpu-warmup`
+      `--workers ${workers} --cpu-warmup`
   }
 ].filter((entry) => selectedCases.has(entry.id) || selectedCases.has(entry.size));
 

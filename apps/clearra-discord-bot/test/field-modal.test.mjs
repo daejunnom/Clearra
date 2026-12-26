@@ -58,7 +58,7 @@ test("render-file stays direct and removed render Modal routes stay inactive", (
   );
 });
 
-test("forward REN uses the bounded exact-queue guided form", () => {
+test("forward REN accepts queues and patterns in the guided form", () => {
   const response = buildMissingBoardModalResponse(
     slashInteraction("forward", [{ type: 1, name: "ren", options: [] }]),
     "en",
@@ -68,6 +68,19 @@ test("forward REN uses the bounded exact-queue guided form", () => {
   assert.deepEqual(componentNames(response), ["field", "next", "height", "hold", "kicktable"]);
   const command = findFieldModalCommand(modalInteraction(response.data.custom_id, []));
   assert.equal(command?.capabilityId, "forward.ren");
+  assert.match(label(response, "next").label, /pattern/i);
+});
+
+test("a guaranteed search with a field and no queue uses P7 without opening a modal", () => {
+  for (const name of ["spin", "damage"]) {
+    const response = buildMissingBoardModalResponse(
+      slashInteraction("forward", [{ type: 1, name, options: [
+        { type: 3, name: "field", value: "__________" },
+        { type: 3, name: "guarantee", value: "build" },
+      ] }]), "en",
+    );
+    assert.equal(response, null);
+  }
 });
 
 test("pc score Modal discloses approximation accuracy in both locales", () => {

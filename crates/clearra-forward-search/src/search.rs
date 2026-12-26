@@ -29,7 +29,6 @@ use crate::{
         ForwardSpinGroup,
     },
     t_spin_acceleration::TSpinAcceleration,
-    MAX_REN_QUEUE_PIECES,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,9 +37,6 @@ pub enum ForwardSearchError {
     QueueTooLong,
     InvalidHeight,
     BoardOutsideField,
-    PatternRequiresSpinFinder,
-    RenRequiresFixedQueue,
-    RenQueueTooLong,
     RenInitialComboUnsupported,
     RenInitialBackToBackUnsupported,
     RenLineClearPolicyUnsupported,
@@ -61,7 +57,7 @@ pub enum ForwardSearchAdvance {
 pub(crate) struct StateKey {
     pub(crate) board: ForwardBoard,
     pub(crate) active: PieceKind,
-    pub(crate) cursor: u16,
+    pub(crate) cursor: u32,
     pub(crate) hold: Option<PieceKind>,
     pub(crate) combo: Option<u16>,
     pub(crate) back_to_back: Option<u16>,
@@ -77,7 +73,7 @@ pub(crate) struct StateIndexKey {
 pub(crate) struct StoredStateKey {
     board_id: u32,
     active: PieceKind,
-    cursor: u16,
+    cursor: u32,
     hold: Option<PieceKind>,
     combo: Option<u16>,
     back_to_back: Option<u16>,
@@ -237,7 +233,7 @@ fn state_index_hash(key: StateIndexKey) -> u64 {
         hash,
         u64::from(state.active.as_ascii() as u32)
             | (u64::from(state.cursor) << 8)
-            | (u64::from(state.hold.map_or(0, |piece| piece.as_ascii() as u32)) << 24),
+            | (u64::from(state.hold.map_or(0, |piece| piece.as_ascii() as u32)) << 40),
     );
     hash = mix_state_index_word(hash, option_u16_hash_word(state.combo));
     hash = mix_state_index_word(hash, option_u16_hash_word(state.back_to_back));
@@ -452,7 +448,7 @@ fn trace_placement(piece: PieceKind, rotation: RotationState, x: i8, y: i8) -> F
 #[derive(Clone, Copy)]
 struct PlacementSource {
     piece: PieceKind,
-    cursor_after_selection: u16,
+    cursor_after_selection: u32,
     hold_after_selection: Option<PieceKind>,
     hold_decision: &'static str,
 }
@@ -618,6 +614,7 @@ pub(crate) struct ForwardSearchConfig {
     pub(crate) mode: ForwardSearchMode,
     // Optional lower bound for one exact maximum-damage pass.
     pub(crate) damage_floor: u8,
+    pub(crate) representative_per_queue: bool,
 }
 
 impl ForwardSearchConfig {
@@ -635,6 +632,7 @@ impl ForwardSearchConfig {
             line_clear_policy: query.line_clear_policy(),
             mode: query.mode(),
             damage_floor: 0,
+            representative_per_queue: query.representative_per_queue(),
         }
     }
 }
@@ -645,6 +643,7 @@ pub struct ForwardSearchSession {
     reachability: ReachabilityWorkspace,
     pattern_index: usize,
     active: ForwardQueueSession,
+    discovery: Option<Box<discovery::Discovery>>,
     outcomes: Vec<ForwardSearchOutcome>,
     pub(crate) visited_states: u64,
     pub(crate) generated_locks: u64,
@@ -659,13 +658,15 @@ impl ForwardSearchSession {
             .map_err(ForwardSearchError::UnsupportedRuleProfile)?;
         let config = ForwardSearchConfig::from_query(&query);
         let queue = query.piece_source().sequence_at(0);
-        let active = ForwardQueueSession::new(config, queue, 0);
+        let mut active = ForwardQueueSession::new(config, queue, 0);
+        active.bag_cache = discovery::bag_cache(config);
         Ok(Self {
             query,
             config,
             reachability,
             pattern_index: 0,
             active,
+            discovery: None,
             outcomes: Vec::new(),
             visited_states: 0,
             generated_locks: 0,
@@ -679,6 +680,16 @@ impl ForwardSearchSession {
         work_budget: usize,
         control: &ExecutionControl,
     ) -> Result<ForwardSearchAdvance, ForwardSearchError> {
+        if self.query.guarantee().is_some() {
+            if self.discovery.is_none() {
+                self.discovery = Some(Box::new(discovery::Discovery::new(&self.query, control)?));
+            }
+            return self
+                .discovery
+                .as_mut()
+                .unwrap()
+                .advance(&self.query, work_budget, control);
+        }
         if self.completed {
             return completed_report_advance(self.build_report(control));
         }
@@ -694,6 +705,9 @@ impl ForwardSearchSession {
                     .generated_locks
                     .saturating_add(report.generated_locks());
                 self.peak_frontier = self.peak_frontier.max(report.peak_frontier());
+                if self.config.representative_per_queue {
+                    report.keep_representative();
+                }
                 for mut outcome in report.outcomes_mut().drain(..) {
                     if control.is_cancelled() {
                         return Ok(ForwardSearchAdvance::Cancelled);
@@ -714,7 +728,9 @@ impl ForwardSearchSession {
                     completed_report_advance(self.build_report(control))
                 } else {
                     let queue = self.query.piece_source().sequence_at(self.pattern_index);
+                    let cache = self.active.bag_cache.take();
                     self.active = ForwardQueueSession::new(self.config, queue, self.pattern_index);
+                    self.active.bag_cache = cache;
                     Ok(ForwardSearchAdvance::Pending)
                 }
             }
@@ -787,6 +803,8 @@ pub(crate) struct ForwardQueueSession {
     pub(crate) generated_locks: u64,
     pub(crate) peak_frontier: usize,
     pub(crate) completed: bool,
+    probe: Option<Box<discovery::Probe>>,
+    pub(crate) bag_cache: Option<discovery::BagCache>,
     expansion_actions: Vec<ExpandedAction>,
     terminal_actions: Vec<ExpandedAction>,
     seen_lock_outcomes: SeenLockOutcomes,
@@ -805,6 +823,7 @@ impl ForwardQueueSession {
             // Start high only when the T has enough preparation. This is
             // a scheduling choice, never an assumption of attainability.
             config.damage_floor = match queue.iter().position(|&p| p == PieceKind::T) {
+                Some(_) if config.hold_enabled && queue.len() >= 6 => 4,
                 Some(5..) => 4,
                 Some(4) => 3,
                 _ => 0,
@@ -877,6 +896,8 @@ impl ForwardQueueSession {
             generated_locks: 0,
             peak_frontier: 1,
             completed: false,
+            probe: None,
+            bag_cache: None,
             expansion_actions: Vec::new(),
             terminal_actions: Vec::new(),
             seen_lock_outcomes: SeenLockOutcomes::default(),
@@ -891,6 +912,29 @@ impl ForwardQueueSession {
     ) -> Result<ForwardSearchAdvance, ForwardSearchError> {
         if self.completed {
             return completed_report_advance(self.build_report(control));
+        }
+        if self.config.representative_per_queue && self.visited_states == 0 {
+            if self.probe.is_none() {
+                self.probe = discovery::Probe::new(
+                    self.config,
+                    &self.queue,
+                    self.bag_cache.clone(),
+                    control,
+                )?;
+            }
+            if let Some(probe) = self.probe.as_mut() {
+                if let Some(status) =
+                    probe.advance(work_budget, self.source_pattern_index, &self.queue, control)?
+                {
+                    return Ok(status);
+                }
+                (
+                    self.visited_states,
+                    self.generated_locks,
+                    self.peak_frontier,
+                ) = probe.work();
+                self.probe = None;
+            }
         }
         let budget = work_budget.max(1);
         let mut processed = 0_usize;
@@ -951,7 +995,7 @@ impl ForwardQueueSession {
                 damage_state,
                 step,
             } if self.should_fuse_terminal_children()
-                && usize::from(key.cursor) >= self.queue.len() =>
+                && key.cursor as usize >= self.queue.len() =>
             {
                 self.expand_terminal_child(
                     parents,
@@ -1652,6 +1696,8 @@ impl ForwardQueueSession {
 }
 
 mod bag;
+pub(crate) mod discovery;
+pub use discovery::discover_guaranteed_fields;
 mod demand;
 mod pair;
 #[cfg(test)]
@@ -1660,6 +1706,31 @@ mod spin_preimage;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_search_node(
+    config: ForwardSearchConfig,
+    queue: &[PieceKind],
+    key: StateKey,
+    damage_state: TetrioDamageState,
+    control: &ExecutionControl,
+    reachability: &mut ReachabilityWorkspace,
+    actions: &mut Vec<ExpandedAction>,
+    seen_lock_outcomes: &mut SeenLockOutcomes,
+) -> Result<u64, ForwardSearchError> {
+    expand_locks::<false>(
+        config,
+        queue,
+        key,
+        damage_state,
+        control,
+        reachability,
+        actions,
+        seen_lock_outcomes,
+    )
+}
+
+// A discovery walk must continue after a matching spin: a later event
+// may produce a different common field, including on the last lock.
+#[allow(clippy::too_many_arguments)]
+fn expand_locks<const DISCOVER: bool>(
     config: ForwardSearchConfig,
     queue: &[PieceKind],
     key: StateKey,
@@ -1689,7 +1760,7 @@ pub(crate) fn expand_search_node(
     let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
     if spin_search
         && (key.cursor == 1 || config.hold_enabled)
-        && (key.hold.is_some() || usize::from(key.cursor) < queue.len())
+        && (key.hold.is_some() || (key.cursor as usize) < queue.len())
         && !spin_preimage::possible(config, queue, key)
     {
         return Ok(0);
@@ -1859,7 +1930,7 @@ pub(crate) fn expand_search_node(
                 // producing worker, before trace allocation and transfer.
                 && (!spin_search
                     || defer_spin
-                    || usize::from(next_cursor) >= queue.len()
+                    || next_cursor as usize >= queue.len()
                     || spin_preimage::possible(config, queue, child_key(next_piece.expect("continuation"))));
             if !extend && matching_spin.is_none() {
                 match config.mode {
@@ -1893,7 +1964,7 @@ pub(crate) fn expand_search_node(
                 cleared_rows,
                 board_after.words(),
             );
-            if let Some(spin) = matching_spin {
+            if let Some(spin) = matching_spin.filter(|_| !DISCOVER || !extend) {
                 let spin_action = |step| ExpandedAction::Spin {
                     board: board_after,
                     rotation: lock.rotation,
@@ -1996,21 +2067,14 @@ pub(crate) fn validate_query(query: &ForwardSearchQuery) -> Result<(), ForwardSe
     if query.piece_source().sequence_len() == 0 {
         return Err(ForwardSearchError::EmptyQueue);
     }
-    if query.piece_source().sequence_len() > usize::from(u16::MAX) {
+    // Both the position and the source ordinal are sent as u32 values.
+    // Fail closed on unrepresentable identities before enumerating patterns.
+    if u32::try_from(query.piece_source().sequence_len()).is_err()
+        || u32::try_from(query.piece_source().pattern_count()).is_err()
+    {
         return Err(ForwardSearchError::QueueTooLong);
     }
-    if query.piece_source().is_pattern() {
-        if query.mode().is_ren() {
-            return Err(ForwardSearchError::RenRequiresFixedQueue);
-        }
-        if !matches!(query.mode(), ForwardSearchMode::SpinFinder(_)) {
-            return Err(ForwardSearchError::PatternRequiresSpinFinder);
-        }
-    }
     if query.mode().is_ren() {
-        if query.piece_source().sequence_len() > MAX_REN_QUEUE_PIECES {
-            return Err(ForwardSearchError::RenQueueTooLong);
-        }
         if query.initial_combo().is_some() {
             return Err(ForwardSearchError::RenInitialComboUnsupported);
         }
@@ -2065,8 +2129,8 @@ fn placement_sources(
                 hold_decision: "swap",
             }),
             Some(_) => None,
-            None if usize::from(key.cursor) < queue.len() => Some(PlacementSource {
-                piece: queue[usize::from(key.cursor)],
+            None if (key.cursor as usize) < queue.len() => Some(PlacementSource {
+                piece: queue[key.cursor as usize],
                 cursor_after_selection: key.cursor.saturating_add(1),
                 hold_after_selection: Some(key.active),
                 hold_decision: "store",
@@ -2079,10 +2143,10 @@ fn placement_sources(
 
 fn next_active(
     queue: &[PieceKind],
-    cursor: u16,
+    cursor: u32,
     hold: Option<PieceKind>,
-) -> (Option<PieceKind>, u16, Option<PieceKind>) {
-    if let Some(piece) = queue.get(usize::from(cursor)).copied() {
+) -> (Option<PieceKind>, u32, Option<PieceKind>) {
+    if let Some(piece) = queue.get(cursor as usize).copied() {
         return (Some(piece), cursor.saturating_add(1), hold);
     }
     hold.map_or((None, cursor, None), |piece| (Some(piece), cursor, None))
@@ -2520,25 +2584,17 @@ mod tests {
     }
 
     #[test]
-    fn fixed_queue_accepts_the_largest_cursor_representable_length() {
-        assert!(ForwardSearchSession::new(fixed_queue_query(usize::from(u16::MAX))).is_ok());
-    }
-
-    #[test]
-    fn fixed_queue_rejects_a_length_beyond_the_cursor_representation() {
-        assert!(matches!(
-            ForwardSearchSession::new(fixed_queue_query(usize::from(u16::MAX) + 1)),
-            Err(ForwardSearchError::QueueTooLong)
-        ));
-    }
-
-    #[test]
-    fn concrete_pattern_obeys_the_same_cursor_length_boundary() {
-        assert!(ForwardSearchSession::new(fixed_pattern_query(usize::from(u16::MAX))).is_ok());
-        assert!(matches!(
-            ForwardSearchSession::new(fixed_pattern_query(usize::from(u16::MAX) + 1)),
-            Err(ForwardSearchError::QueueTooLong)
-        ));
+    fn fixed_and_pattern_cursors_advance_past_a_short_word() {
+        let len = usize::from(u16::MAX) + 1;
+        assert!(ForwardSearchSession::new(fixed_queue_query(len)).is_ok());
+        assert!(ForwardSearchSession::new(fixed_pattern_query(len)).is_ok());
+        let queue = vec![PieceKind::I; len];
+        let next = next_active(&queue, u32::from(u16::MAX), Some(PieceKind::O));
+        assert_eq!(next, (Some(PieceKind::I), len as u32, Some(PieceKind::O)));
+        assert_eq!(
+            next_active(&queue, next.1, next.2),
+            (Some(PieceKind::O), len as u32, None)
+        );
     }
 
     #[test]
@@ -2815,7 +2871,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_source_accepts_more_than_the_gui_piece_limit_in_spin_finder_mode() {
+    fn spin_and_damage_accept_patterns_and_preserve_queue_identity() {
         let long_pattern = QueuePatternExpression::parse("IOTSZLJIO", 8).expect("pattern");
         let long_query = ForwardSearchQuery::new_with_source(
             Board256Mask::EMPTY,
@@ -2842,10 +2898,15 @@ mod tests {
             None,
             ForwardSearchMode::MaximumDamage,
         );
-        assert!(matches!(
-            ForwardSearchSession::new(damage_query),
-            Err(ForwardSearchError::PatternRequiresSpinFinder)
-        ));
+        let source = damage_query.piece_source().clone();
+        let damage = run(damage_query);
+        for i in 0..source.pattern_count() {
+            let sequence = source.sequence_at(i);
+            assert!(damage
+                .outcomes()
+                .iter()
+                .any(|o| o.source_pattern_index() == i as u32 && o.source_queue() == sequence));
+        }
     }
 
     #[test]
@@ -2898,25 +2959,18 @@ mod tests {
     }
 
     #[test]
-    fn ren_enforces_fixed_queue_and_the_twenty_two_piece_boundary() {
+    fn ren_accepts_long_queues_and_processes_each_pattern_independently() {
         assert!(ForwardSearchSession::new(ren_query(
             Board256Mask::EMPTY,
             4,
-            vec![PieceKind::I; 22],
-            true,
-        ))
-        .is_ok());
-        assert!(ForwardSearchSession::new(ren_query(
-            Board256Mask::EMPTY,
-            4,
-            vec![PieceKind::I; 23],
+            vec![PieceKind::I; usize::from(u16::MAX) + 1],
             true,
         ))
         .is_ok());
 
-        let expression = QueuePatternExpression::parse("I", 1).expect("pattern");
+        let expression = QueuePatternExpression::parse("[IO]!", 2).expect("pattern");
         let pattern_query = ForwardSearchQuery::new_with_source(
-            Board256Mask::EMPTY,
+            rows_missing_left_cell(4),
             4,
             ForwardPieceSource::pattern(expression),
             true,
@@ -2926,10 +2980,14 @@ mod tests {
             None,
             ForwardSearchMode::MaximumRen,
         );
-        assert!(matches!(
-            ForwardSearchSession::new(pattern_query),
-            Err(ForwardSearchError::RenRequiresFixedQueue)
-        ));
+        let report = run(pattern_query);
+        assert_eq!(report.maximum_ren(), Some(0));
+        for i in 0..2 {
+            assert!(report
+                .outcomes()
+                .iter()
+                .any(|o| o.source_pattern_index() == i));
+        }
     }
 }
 // SRP rationale: this module has one behavior-level change reason: exact forward lock-search state expansion and canonical output.

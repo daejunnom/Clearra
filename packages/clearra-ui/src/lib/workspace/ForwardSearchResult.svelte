@@ -39,6 +39,7 @@
   export let tool: ForwardTool;
   export let damageAggregation: ForwardDamageAggregation = 'maximum';
   export let minimumDamage = 0;
+  export let representativePerQueue = false;
 
   const RESULT_BATCH_SIZE = 100;
 
@@ -64,6 +65,7 @@
     : tool === 'spin-finder'
       ? 'spinFinder'
       : 'maximumRen';
+  $: guarantee = report?.forward_search_kind === tool ? report.forward_guarantee : null;
   $: outcomes = report?.forward_search_kind === tool ? report.forward_outcomes : [];
   $: resultInitialBoardMask = parseInitialBoard(report?.forward_initial_board_mask, initialBoardMask);
   $: if (
@@ -110,6 +112,22 @@
     );
   }
 
+  function outcomeBoard(
+    boardMask: bigint,
+    boardHeight: number,
+    outcome: ClearraForwardSearchOutcome
+  ) {
+    if (!report?.forward_guarantee) {
+      return replayForwardPlacementBoard(boardMask, boardHeight, outcome.path);
+    }
+    // Copy and display the same common field after clears, independent of the witness.
+    const finalMask = parseInitialBoard(outcome.final_board_mask, -1n);
+    if (finalMask < 0n) return null;
+    const board = replayForwardPlacementBoard(finalMask, boardHeight, []);
+    if (board) board.page.comment = outcome.source_queue;
+    return board;
+  }
+
   function prepareOutcomeRange(
     source: ClearraForwardSearchOutcome[],
     start: number,
@@ -119,7 +137,7 @@
   ): PreparedForwardOutcome[] {
     return source.slice(start, end).map((outcome) => ({
       outcome,
-      board: replayForwardPlacementBoard(boardMask, boardHeight, outcome.path)
+      board: outcomeBoard(boardMask, boardHeight, outcome)
     }));
   }
 
@@ -215,11 +233,7 @@
       throwIfAborted(signal);
       const end = Math.min(outcomes.length, offset + RESULT_BATCH_SIZE);
       for (let index = offset; index < end; index += 1) {
-        const board = replayForwardPlacementBoard(
-          resultInitialBoardMask,
-          height,
-          outcomes[index].path
-        );
+        const board = outcomeBoard(resultInitialBoardMask, height, outcomes[index]);
         if (board) pages.push(board.page);
       }
       if (end < outcomes.length) await nextPaint();
@@ -270,17 +284,26 @@
       <div class="empty"><SearchX size={20} strokeWidth={1.7} /><p>{label('noForwardResult')}</p></div>
     {:else}
       <header class="result-header">
-      <h2>{label(toolLabelKey)}</h2>
+      <h2>{label(guarantee ? (guarantee.kind === 'build' ? 'forwardBuildAll' : guarantee.kind === 'damage' ? 'forwardDamageAll' : 'forwardSpinAll') : toolLabelKey)}</h2>
       <dl>
-        {#if tool === 'damage'}
+        {#if guarantee}
+          <div><dt>{label('forwardPatterns')}</dt><dd>{guarantee.total_patterns.toLocaleString(language)}</dd></div>
+          <div><dt>{label('forwardCommonFields')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>
+          {#if guarantee.kind === 'damage'}<div><dt>{label('minimumDamage')}</dt><dd>{minimumDamage}</dd></div>{/if}
+        {:else if tool === 'damage'}
           <div><dt>{label('maximumDamage')}</dt><dd>{report.maximum_damage ?? '-'}</dd></div>
           {#if damageAggregation === 'at-least'}<div><dt>{label('minimumDamage')}</dt><dd>{minimumDamage}</dd></div>{/if}
         {:else if tool === 'ren'}
           <div><dt>{label('maximumRen')}</dt><dd>{report.maximum_ren ?? '-'}</dd></div>
         {/if}
-        <div><dt>{label(tool === 'damage' ? (damageAggregation === 'maximum' ? 'bestRoutes' : 'matchingDamageRoutes') : tool === 'spin-finder' ? 'spinResults' : 'renResults')}</dt><dd>{outcomes.length.toLocaleString(language)}</dd></div>
+        {#if !guarantee}<div><dt>{label(tool === 'damage' ? (damageAggregation === 'maximum' ? 'bestRoutes' : 'matchingDamageRoutes') : tool === 'spin-finder' ? 'spinResults' : 'renResults')}</dt><dd>{outcomes.length.toLocaleString(language)}</dd></div>{/if}
       </dl>
       </header>
+      {#if guarantee}
+        <p class="guarantee-summary">{label(guarantee.depth === 'all' ? 'forwardLast' : 'forwardWithin')} · {label(guarantee.mirror === 'either' ? 'forwardMirrorEither' : 'forwardMirrorFixed')}</p>
+      {:else if representativePerQueue}
+        <p class="guarantee-summary">{label('forwardRepresentative')}</p>
+      {/if}
       <div class="copy-format-row">
         <SolutionCopyFormatControl
           bind:value={copyFormat}
@@ -290,15 +313,15 @@
       </div>
 
       {#if outcomes.length === 0}
-        <div class="empty"><SearchX size={20} strokeWidth={1.7} /><p>{label('noForwardSolutions')}</p></div>
+        <div class="empty"><SearchX size={20} strokeWidth={1.7} /><p>{label(guarantee ? 'forwardNoCommon' : 'noForwardSolutions')}</p></div>
       {:else}
         <div class="outcome-grid">
           {#each preparedResults.slice(0, visibleCount) as result, index}
             <article>
               <div class="card-heading">
-                <strong>{tool === 'damage' ? label('damageRoute', { number: index + 1 }) : tool === 'spin-finder' ? label('spinResult', { number: index + 1 }) : label('renResult', { number: index + 1 })}</strong>
+                <strong>{guarantee ? label('forwardField', { number: index + 1 }) : tool === 'damage' ? label('damageRoute', { number: index + 1 }) : tool === 'spin-finder' ? label('spinResult', { number: index + 1 }) : label('renResult', { number: index + 1 })}</strong>
                 <div class="card-actions">
-                  {#if tool === 'damage'}<b>{result.outcome.total_damage} {label('damage')}</b>{:else if tool === 'spin-finder'}<b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>{:else}<b>{result.outcome.ren_count ?? 0} REN</b>{/if}
+                  {#if guarantee?.kind === 'build'}<b>100%</b>{:else if tool === 'damage'}<b>{result.outcome.total_damage} {label('damage')}</b>{:else if tool === 'spin-finder'}<b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>{:else}<b>{result.outcome.ren_count ?? 0} REN</b>{/if}
                   <SolutionCopyButton
                     page={result.board?.page ?? null}
                     format={copyFormat}
@@ -306,12 +329,12 @@
                   />
                 </div>
               </div>
-              {#if tool !== 'damage'}<p class="source-queue">{label('sourceQueue')}: <b>{result.outcome.source_queue}</b></p>{/if}
+              <p class="source-queue">{label(guarantee ? 'forwardWitness' : 'sourceQueue')} · <b>{result.outcome.source_queue}</b></p>
               {#if tool === 'spin-finder' && result.outcome.evidence_complete && result.outcome.evidence_path_count !== '1'}
                 <p class="evidence-count">{label('foldedEvidencePaths', { count: evidencePathCount(result.outcome) })}</p>
               {/if}
               {#if result.board}
-                <div class="board" style={`--rows:${result.board.height};aspect-ratio:${10 / result.board.height}`} aria-label={label('minoPlacement')}>
+                <div class="board" style={`--rows:${result.board.height};aspect-ratio:${10 / result.board.height}`} aria-label={label(guarantee ? 'forwardFinalBoard' : 'minoPlacement')}>
                   {#each result.board.cells as cell}
                     <i class:empty={cell === null} class:existing={cell === 'G'} class={`piece-${cell ?? 'empty'}`}></i>
                   {/each}
@@ -344,7 +367,7 @@
   .result-header h2 { color: #17211e; font-size: 15px; margin: 0; }
   dt { color: #697570; font-size: 10px; }
   .copy-format-row { margin-top: 16px; }
-  dl { display: flex; gap: 30px; margin: 0; }
+  dl { display: flex; flex-wrap: wrap; gap: 16px; margin: 0; }
   dl div { display: grid; gap: 3px; text-align: right; }
   dd { color: #123f3a; font-size: 17px; font-weight: 800; margin: 0; }
   .outcome-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); margin-top: 20px; }
@@ -353,7 +376,8 @@
   .card-heading b { color: #086c64; }
   .card-actions { align-items: center; display: flex; gap: 6px; }
   .source-queue { color: #697570; font: 10px ui-monospace, SFMono-Regular, Consolas, monospace; margin: -4px 0 9px; }
-  .source-queue b { color: #23433e; }
+  .source-queue b { color: #23433e; overflow-wrap: anywhere; }
+  .guarantee-summary { font-size: 12px; color: #52645e; }
   .evidence-count { color: #52645e; font-size: 10px; margin: -3px 0 9px; }
   .board { background: #111918; display: grid; gap: 0; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(var(--rows), minmax(0, 1fr)); margin: 0 auto; overflow: hidden; width: min(100%, 230px); }
   .board i { background: var(--cell-color); box-shadow: 0 0 0 .5px var(--cell-color); min-height: 0; min-width: 0; }

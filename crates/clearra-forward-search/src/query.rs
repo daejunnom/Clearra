@@ -182,6 +182,29 @@ pub enum ForwardLineClearPolicy {
     PreserveBackToBack,
 }
 
+/// Success is tested on the same path that reaches the post-clear field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardGuaranteeKind {
+    Build,
+    Damage,
+    Spin,
+}
+impl ForwardGuaranteeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Damage => "damage",
+            Self::Spin => "spin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardGuarantee {
+    pub kind: ForwardGuaranteeKind,
+    pub all_locks: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForwardSearchQuery {
     board: Board256Mask,
@@ -194,6 +217,8 @@ pub struct ForwardSearchQuery {
     initial_back_to_back: Option<u16>,
     line_clear_policy: ForwardLineClearPolicy,
     mode: ForwardSearchMode,
+    guarantee: Option<ForwardGuarantee>,
+    representative_per_queue: bool,
 }
 
 impl ForwardSearchQuery {
@@ -244,10 +269,26 @@ impl ForwardSearchQuery {
             initial_combo,
             initial_back_to_back,
             line_clear_policy: ForwardLineClearPolicy::Any,
+            guarantee: None,
+            representative_per_queue: false,
             mode,
         }
     }
 
+    pub const fn with_guarantee(mut self, guarantee: ForwardGuarantee) -> Self {
+        self.guarantee = Some(guarantee);
+        self
+    }
+    pub const fn guarantee(&self) -> Option<ForwardGuarantee> {
+        self.guarantee
+    }
+    pub const fn with_representative_per_queue(mut self, enabled: bool) -> Self {
+        self.representative_per_queue = enabled;
+        self
+    }
+    pub const fn representative_per_queue(&self) -> bool {
+        self.representative_per_queue
+    }
     pub const fn board(&self) -> Board256Mask {
         self.board
     }

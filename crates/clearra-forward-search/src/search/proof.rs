@@ -25,7 +25,7 @@ impl Certificate {
         state: TetrioDamageState,
         goal: u32,
     ) -> bool {
-        let i = usize::from(key.cursor) - 1;
+        let i = key.cursor as usize - 1;
         let id = (key, state.total_damage());
         if self.dead.contains(&id) {
             return false;
@@ -40,6 +40,7 @@ impl Certificate {
             initial_back_to_back: None,
             line_clear_policy: ForwardLineClearPolicy::Any,
             damage_floor: 0,
+            representative_per_queue: false,
             mode: ForwardSearchMode::DamageAtLeast(goal),
         };
         let mut actions = std::mem::take(&mut self.actions[i]);
@@ -148,13 +149,7 @@ impl Certificate {
     }
 
     fn certify(&mut self, control: &ExecutionControl, rank: usize, all_ties: bool) {
-        let mut alphabet = Vec::from(*b"IJLOSTZ");
-        let mut n = rank;
-        let queue = [720, 120, 24, 6, 2, 1, 1].map(|f| {
-            let d = n / f;
-            n %= f;
-            PieceKind::from_ascii(alphabet.remove(d) as char).unwrap()
-        });
+        let queue = bag_queue(rank);
         let start = StateKey {
             board: ForwardBoard::EMPTY,
             active: queue[0],
@@ -290,4 +285,250 @@ fn exhaustive(all_ties: bool) {
         counts[score.into_inner() as usize] += 1;
     }
     assert_eq!(counts, [0, 3080, 668, 262, 1030]);
+}
+
+fn bag_queue(rank: usize) -> [PieceKind; 7] {
+    let mut n = rank;
+    let mut alphabet = Vec::from(*b"IJLOSTZ");
+    [720, 120, 24, 6, 2, 1, 1].map(|f| {
+        let d = n / f;
+        n %= f;
+        PieceKind::from_ascii(alphabet.remove(d) as char).unwrap()
+    })
+}
+
+// A two-line T clear needs at least six locks. At depth six exactly
+// one piece remains, so extension to a complete *supply order* is unique.
+// Its last lock need not be physically played. No successful prefix is
+// counted once for every permutation of an unused suffix.
+#[test]
+#[ignore = "release-only, all 5040 empty hold-enabled bags"]
+fn hold_bag_proof() {
+    use std::sync::OnceLock;
+    let control = ExecutionControl::default()
+        .with_parallelism(std::thread::available_parallelism().unwrap().get());
+    let orders: BTreeMap<_, _> = (0..5040).map(|i| (bag_queue(i), OnceLock::new())).collect();
+    try_for_each_chunk(
+        &control,
+        5040,
+        1,
+        || Ok::<_, ()>(()),
+        |_, range| {
+            for i in range {
+                let queue = bag_queue(i * 197 % 5040);
+                let query = ForwardSearchQuery::new(
+                    Board256Mask::from_words([0; 4]),
+                    8,
+                    queue.to_vec(),
+                    false,
+                    RuleProfileId::SrsPlus,
+                    SpinProfileId::AllMiniPlus,
+                    None,
+                    None,
+                    ForwardSearchMode::SpinFinder(ForwardSpinTarget::new(
+                        Some(2),
+                        ForwardSpinCategory::T,
+                    )),
+                );
+                let report = ForwardSearchSession::new(query)
+                    .unwrap()
+                    .run_to_completion(&control)
+                    .unwrap();
+                assert!(report.complete());
+                let mut ways = [0u64; 2];
+                let mut witness = None;
+                for o in report.outcomes() {
+                    assert!(o.evidence_complete());
+                    ways[usize::from(o.spin_mini())] +=
+                        o.evidence_path_count().parse::<u64>().unwrap();
+                    if !o.spin_mini() && witness.is_none() {
+                        assert_eq!(o.total_damage(), 4);
+                        witness = Some(o.path().to_vec());
+                    }
+                }
+                orders[&queue].set((ways, witness)).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    try_for_each_chunk(
+        &control,
+        5040,
+        1,
+        || {
+            Ok::<_, ()>(Certificate {
+                reach: workspace(),
+                replay: workspace(),
+                actions: Default::default(),
+                seen: Default::default(),
+                dead: HashSet::new(),
+                trace: vec![],
+                expanded: [0; 5],
+            })
+        },
+        |solver, range| {
+            for rank in range {
+                let queue = bag_queue(rank);
+                let mut seen = HashSet::new();
+                let mut count = [0; 2];
+                let mut example = None;
+                for choices in 0..64 {
+                    let mut placed = queue;
+                    let mut decisions = ['N'; 7];
+                    let mut state = StateKey {
+                        board: ForwardBoard::EMPTY,
+                        active: queue[0],
+                        cursor: 1,
+                        hold: None,
+                        combo: None,
+                        back_to_back: None,
+                    };
+                    for i in 0..7 {
+                        let pick = (choices >> i) & 1;
+                        let source = placement_sources(true, &queue, state).nth(pick).unwrap();
+                        placed[i] = source.piece;
+                        decisions[i] = match source.hold_decision {
+                            "none" => 'N',
+                            "store" => 'H',
+                            "swap" => 'S',
+                            _ => unreachable!(),
+                        };
+                        let (next, cursor, hold) = next_active(
+                            &queue,
+                            source.cursor_after_selection,
+                            source.hold_after_selection,
+                        );
+                        if let Some(active) = next {
+                            state = StateKey {
+                                active,
+                                cursor,
+                                hold,
+                                ..state
+                            }
+                        } else {
+                            assert_eq!(i, 6);
+                        }
+                    }
+                    assert!(seen.insert(placed));
+                    let (ways, witness) = orders[&placed].get().unwrap();
+                    count[0] += ways[0];
+                    count[1] += ways[1];
+                    if example.is_none() {
+                        if let Some(path) = witness {
+                            solver.trace.clone_from(path);
+                            solver.verify(&placed, 4);
+                            let actions: String = decisions[..path.len()].iter().collect();
+                            let poses = path
+                                .iter()
+                                .map(|s| {
+                                    format!(
+                                        "{}{}{}{}",
+                                        s.piece().as_ascii(),
+                                        s.rotation().quarter_turns(),
+                                        s.x(),
+                                        s.y()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            example = Some((actions, poses));
+                        }
+                    }
+                }
+                let (actions, poses) = example.expect("at least the T-last order");
+                assert!(count[0] > 0);
+                let name: String = queue.iter().map(|p| p.as_ascii()).collect();
+                println!(
+                    "HOLD {rank} {name} 4 {} {} {actions} {poses}",
+                    count[0], count[1]
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+// Verify the product's summary path independently of the all-ties proof.
+// Sliding T across a fixed six-piece order must preserve the lock sequence
+// and regenerate exactly one store unless T already arrived last.
+#[test]
+fn deferred_t_cache_replays_original_hold_actions() {
+    let control = ExecutionControl::default();
+    let mut solver = Certificate {
+        reach: workspace(),
+        replay: workspace(),
+        actions: Default::default(),
+        seen: Default::default(),
+        dead: HashSet::new(),
+        trace: Vec::new(),
+        expanded: [0; 5],
+    };
+    let mut cache = None;
+    let mut order = bag_queue(0);
+    let t = order.iter().position(|&p| p == PieceKind::T).unwrap();
+    order[t..].rotate_left(1);
+    for pos in 0..7 {
+        let mut source = order;
+        source[pos..].rotate_right(1);
+        let query = ForwardSearchQuery::new(
+            Board256Mask::from_words([0; 4]),
+            8,
+            source.to_vec(),
+            true,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        )
+        .with_representative_per_queue(true);
+        let config = ForwardSearchConfig::from_query(&query);
+        let mut session = ForwardQueueSession::new(config, source.to_vec(), pos);
+        session.bag_cache = cache.take().or_else(|| discovery::bag_cache(config));
+        let report = loop {
+            match session.advance(1, &control, &mut solver.reach).unwrap() {
+                ForwardSearchAdvance::Pending => continue,
+                ForwardSearchAdvance::Completed(r) => break r,
+                ForwardSearchAdvance::Cancelled => panic!("unexpected cancellation"),
+            }
+        };
+        assert_eq!(report.visited_states() == 0, pos != 0);
+        cache = session.bag_cache.take();
+        let result = &report.outcomes()[0];
+        assert_eq!(result.source_queue(), source);
+        assert_eq!(result.source_pattern_index(), pos as u32);
+        assert!(!result.evidence_complete());
+        assert_eq!(result.path().len(), 7);
+        let mut active = source[0];
+        let mut cursor = 1;
+        let mut hold = None;
+        for step in result.path() {
+            let key = StateKey {
+                board: ForwardBoard::EMPTY,
+                active,
+                cursor,
+                hold,
+                combo: None,
+                back_to_back: None,
+            };
+            let selected = placement_sources(true, &source, key)
+                .find(|s| s.hold_decision == step.hold_decision())
+                .unwrap();
+            assert_eq!(selected.piece, step.piece());
+            let next = next_active(
+                &source,
+                selected.cursor_after_selection,
+                selected.hold_after_selection,
+            );
+            if let Some(p) = next.0 {
+                active = p;
+                cursor = next.1;
+                hold = next.2;
+            }
+        }
+        solver.trace = result.path().to_vec();
+        solver.verify(&order, 4);
+    }
 }

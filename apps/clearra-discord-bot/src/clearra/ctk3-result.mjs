@@ -125,7 +125,7 @@ export class Ctk3ResultError extends Error {
   }
 }
 
-export function buildCtk3Result(jsonOrObject) {
+export function buildCtk3Result(jsonOrObject, { forwardPatterns = false } = {}) {
   const located = locateArtifacts(jsonOrObject);
   if (!located) return null;
 
@@ -135,7 +135,7 @@ export function buildCtk3Result(jsonOrObject) {
   // synthetic solution artifacts. In particular, an initial-only key must not
   // turn the input field into a one-page "solution" document.
   if (summaryReportsZeroSolutions(summary)) return null;
-  const plan = buildPlan(artifacts, kind);
+  const plan = buildPlan(artifacts, kind, forwardPatterns);
 
   const warnings = [];
   const state = { complete: true, warnings };
@@ -205,6 +205,7 @@ export function buildCtk3Result(jsonOrObject) {
           plan.forward.outcomes[index],
           `artifacts.forward.outcomes[${index}]`,
           index + 1,
+          isRecord(summary?.guarantee),
         ),
       );
     }
@@ -306,7 +307,7 @@ function validateArtifactSchema(artifacts) {
   }
 }
 
-function buildPlan(artifacts, resultKind) {
+function buildPlan(artifacts, resultKind, forwardPatterns) {
   const solutionKeys = optionalArray(
     artifacts,
     "solution_keys",
@@ -345,7 +346,7 @@ function buildPlan(artifacts, resultKind) {
     const outcomes = requiredArray(value, "outcomes", "artifacts.forward.outcomes");
     forward = {
       value,
-      outcomes: resultKind === "ren" ? suppliedCanonicalForwardOutcome(value, outcomes) : outcomes,
+      outcomes: resultKind === "ren" ? suppliedCanonicalForwardOutcome(value, outcomes, forwardPatterns) : outcomes,
     };
   }
 
@@ -395,7 +396,7 @@ function optionalResultKind(value) {
     : null;
 }
 
-function suppliedCanonicalForwardOutcome(forward, outcomes) {
+function suppliedCanonicalForwardOutcome(forward, outcomes, forwardPatterns) {
   if (forward.canonical_selection !== "smallest-canonical-candidate-id") {
     fail(
       "invalid-forward-canonical-witness",
@@ -438,7 +439,7 @@ function suppliedCanonicalForwardOutcome(forward, outcomes) {
       );
     }
   }
-  return [supplied];
+  return forwardPatterns ? outcomes : [supplied];
 }
 
 function canonicalForwardOutcomeId(outcome, index) {
@@ -1428,7 +1429,7 @@ function setupCandidatePage(candidate, path) {
   return coloredPage(0n, placements, path);
 }
 
-function forwardOutcomePage(initialMask, outcome, path, displayIndex) {
+function forwardOutcomePage(initialMask, outcome, path, displayIndex, commonField) {
   const value = requireRecord(outcome, path);
   const finalMask = parseBoardWordsMask(
     requiredString(value, "final_board", `${path}.final_board`),
@@ -1526,12 +1527,11 @@ function forwardOutcomePage(initialMask, outcome, path, displayIndex) {
       "replayed path does not match final_board",
     );
   }
-  return coloredPage(
-    initialMask,
-    placements,
-    path,
-    forwardOutcomeComment(value, path, displayIndex),
-  );
+  const comment = forwardOutcomeComment(value, path, displayIndex);
+  // The guarantee refers to the shared post-clear field, not the witness history.
+  return commonField
+    ? coloredPage(finalMask, [], path, comment)
+    : coloredPage(initialMask, placements, path, comment);
 }
 
 function forwardOutcomeComment(outcome, path, displayIndex) {
@@ -1555,7 +1555,7 @@ function forwardOutcomeComment(outcome, path, displayIndex) {
       )}`,
     );
   }
-  if (hasOwn(outcome, "ren_count")) {
+  if (hasOwn(outcome, "ren_count") && outcome.ren_count !== null) {
     parts.push(
       `REN=${requiredInteger(outcome, "ren_count", `${path}.ren_count`, 0, 254)}`,
     );

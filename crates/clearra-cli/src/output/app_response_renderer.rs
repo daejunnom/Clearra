@@ -2925,6 +2925,24 @@ fn forward_fields(
         ),
         RenderField::new("outcomes", outcomes),
     ];
+    if let Some(g) = result.guarantee() {
+        fields.push(RenderField::new(
+            "guarantee",
+            RenderFieldValue::object([
+                ("kind", RenderFieldValue::string(g.kind)),
+                ("depth", RenderFieldValue::string(g.depth)),
+                ("mirror", RenderFieldValue::string(g.mirror)),
+                (
+                    "total_patterns",
+                    RenderFieldValue::number(g.total_patterns.to_string()),
+                ),
+                (
+                    "covered_fields",
+                    RenderFieldValue::number(g.covered_fields.to_string()),
+                ),
+            ]),
+        ));
+    }
 
     append_solution_data_contract(&mut fields, solution_data_status, format);
     if solution_data_status.exposes_artifacts() {

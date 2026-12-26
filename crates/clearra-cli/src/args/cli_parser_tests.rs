@@ -125,7 +125,7 @@ fn build_probability_help_uses_the_canonical_parser_option_names() {
         "--base-mask HEX",
         "--aggregate buildability|tiling|spin",
         "--solution-probabilities",
-        "--include-mirror|--no-mirror",
+        "Reflection is automatic",
         "--max-patterns N",
         "--max-candidates N",
         "--max-memory-mib N",
@@ -654,7 +654,7 @@ fn search_help_exposes_only_runnable_rule_and_profile_choices() {
     ));
     assert!(damage
         .stdout()
-        .contains("default spin profile: all-mini-plus"));
+        .contains("default spin profile is all-mini-plus"));
     assert!(damage
         .stdout()
         .contains("--minimum-damage selects at-least mode"));
@@ -667,6 +667,21 @@ fn search_help_exposes_only_runnable_rule_and_profile_choices() {
     assert!(spin
         .stdout()
         .contains("--spin-category other requires an all-spin or all-mini profile"));
+    assert!(damage.stdout().contains("--guarantee build|damage"));
+    assert!(spin.stdout().contains("--guarantee build|spin"));
+    for language in [LanguageId::En, LanguageId::Ja] {
+        for topic in [
+            ProductHelpTopic::Damage,
+            ProductHelpTopic::SpinFinder,
+            ProductHelpTopic::Ren,
+        ] {
+            let output = CliHelpTopic::Product(topic).into_output(language);
+            assert!(output
+                .stdout()
+                .contains("--queue QUEUE | --patterns PATTERN"));
+            assert!(output.stdout().contains("--representative-per-queue"));
+        }
+    }
 
     #[cfg(feature = "native-tools")]
     {

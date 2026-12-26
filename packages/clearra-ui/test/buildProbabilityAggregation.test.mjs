@@ -61,7 +61,7 @@ test('CTK3 P7 build benchmark preserves the existing field and completes the 4L 
   assert.equal(BigInt(option('--base-mask')) | BigInt(option('--target-mask')), finalMask);
   assert.equal(option('--patterns'), 'P7');
   assert.equal(option('--workers'), '11');
-  assert.ok(argv.includes('--no-mirror'));
+  assert.ok(!argv.includes('--no-mirror'));
   assert.ok(!argv.includes('--cpu-warmup'));
 });
 

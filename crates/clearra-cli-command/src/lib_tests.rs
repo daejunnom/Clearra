@@ -10,7 +10,7 @@ use clearra_core_domain::{
     piece::{piece_kind::PieceKind, rotation::RotationState},
     solution::StandardBoard64ColoredTilingIdentity,
 };
-use clearra_forward_search::{ForwardSearchMode, ForwardSpinCategory, MAX_REN_QUEUE_PIECES};
+use clearra_forward_search::{ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory};
 use clearra_objectives::policy::{
     objective_policy::ObjectivePolicy,
     score_objective_policy::{ScoreObjectiveMode, ScoreProfileSelection, SpinProfileSelection},
@@ -519,9 +519,9 @@ fn pc_path_rejects_semantic_and_resource_overrides() {
 #[test]
 fn cli_build_queue_shapes_have_measurable_typed_request_memory() {
     for command in [
-        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --max-memory-mib 1",
-        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --patterns I --no-hold --no-mirror --max-memory-mib 1",
-        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --no-hold --no-mirror --max-memory-mib 1",
+        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --max-memory-mib 1",
+        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --patterns I --no-hold --max-memory-mib 1",
+        "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --no-hold --max-memory-mib 1",
     ] {
         let request = CliCommandParser::parse(command)
             .expect("CLI Build command")
@@ -832,7 +832,7 @@ fn exact_accelerator_policy_is_default_on_and_independently_disableable() {
     for source in [
         "clearra pc --lines 4 --backend cpu --no-legal-board --no-conditioned-reachability",
         "clearra setup --remaining IOTSZJL --no-legal-board --no-conditioned-reachability",
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --no-legal-board --no-conditioned-reachability",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-legal-board --no-conditioned-reachability",
     ] {
         let request = CliCommandParser::parse(source)
             .expect(source)
@@ -851,7 +851,7 @@ fn shared_parser_preserves_all_accelerator_combinations_in_pc_setup_and_build_re
     for source in [
         "clearra pc --lines 4 --backend cpu",
         "clearra setup --remaining IOTSZJL",
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold",
         "clearra build cover --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold",
     ] {
         for legal in [false, true] {
@@ -1832,7 +1832,7 @@ fn pc_score_table_selection_is_independent_from_rotation_rule() {
 #[test]
 fn build_probability_back_to_back_preservation_reaches_the_core_query() {
     let request = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --preserve-b2b --spin-profile t-spins-plus",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --preserve-b2b --spin-profile t-spins-plus",
     )
     .expect("CLI command")
     .to_app_request()
@@ -1852,7 +1852,7 @@ fn build_probability_back_to_back_preservation_reaches_the_core_query() {
 
 #[test]
 fn build_probability_result_aggregation_is_cli_owned_and_independent_from_engine_aggregation() {
-    let base = "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --aggregate buildability";
+    let base = "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --aggregate buildability";
     for (suffix, expected) in [
         (
             " --result-mode complete-replay-paths",
@@ -1899,7 +1899,7 @@ fn build_probability_result_aggregation_is_cli_owned_and_independent_from_engine
     ] {
         assert!(
             CliCommandParser::parse(&format!(
-                "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror {suffix}"
+                "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold {suffix}"
             ))
             .is_err(),
             "{suffix}"
@@ -1915,7 +1915,7 @@ fn build_replay_and_score_occupied_height_is_bounded_before_execution() {
         "fixed-queue-maximum-score",
         "highest-score-minimum-set",
     ] {
-        let command = format!("clearra build-probability --base-mask 0 --target-mask 0xf --height 8 --queue I --no-hold --no-mirror --result-mode {mode}");
+        let command = format!("clearra build-probability --base-mask 0 --target-mask 0xf --height 8 --queue I --no-hold --result-mode {mode}");
         let request = CliCommandParser::parse(&command)
             .expect("empty display rows are allowed")
             .to_app_request()
@@ -1925,7 +1925,7 @@ fn build_replay_and_score_occupied_height_is_bounded_before_execution() {
         };
         assert!(build.query().field().is_compact());
         for (base, target) in [("0", "0xf000000000000000"), ("0x1000000000000000", "0xf")] {
-            let error = CliCommandParser::parse(&format!("clearra build-probability --base-mask {base} --target-mask {target} --height 8 --queue I --no-hold --no-mirror --result-mode {mode}"))
+            let error = CliCommandParser::parse(&format!("clearra build-probability --base-mask {base} --target-mask {target} --height 8 --queue I --no-hold --result-mode {mode}"))
                 .expect_err("occupied seventh row must fail before Geometry");
             assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
             assert!(error.message().contains("bottom six rows"));
@@ -1935,7 +1935,7 @@ fn build_replay_and_score_occupied_height_is_bounded_before_execution() {
 
 #[test]
 fn build_queue_knowledge_is_closed_and_reaches_the_actual_build_query() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     for (suffix, expected) in [
         ("", QueueObservationPolicy::FullQueueOracle),
         (
@@ -1979,7 +1979,7 @@ fn build_queue_knowledge_is_closed_and_reaches_the_actual_build_query() {
 
 #[test]
 fn build_visible_seven_rejects_tiling_before_app_execution() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     for command in [
         format!("{base} --aggregate tiling --queue-knowledge visible-7"),
         format!("{base} --queue-knowledge visible-7 --aggregate tiling"),
@@ -2004,7 +2004,7 @@ fn build_visible_seven_rejects_tiling_before_app_execution() {
 #[test]
 fn build_probability_dependency_dag_is_opt_in_and_reaches_the_core_policy() {
     let enabled = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --build-dependency-dag",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --build-dependency-dag",
     )
     .expect("CLI command")
     .to_app_request()
@@ -2019,7 +2019,7 @@ fn build_probability_dependency_dag_is_opt_in_and_reaches_the_core_policy() {
         .precompute_build_dependencies());
 
     let disabled = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold",
     )
     .expect("CLI command")
     .to_app_request()
@@ -2038,7 +2038,7 @@ fn build_probability_dependency_dag_is_opt_in_and_reaches_the_core_policy() {
 fn build_probability_memory_limit_is_one_exact_query_and_app_request_authority() {
     let finite = CliCommandParser::parse(
         "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror --workers 2 --max-memory-mib 64",
+         --queue I --no-hold --workers 2 --max-memory-mib 64",
     )
     .expect("finite Build CLI command")
     .to_app_request()
@@ -2059,7 +2059,7 @@ fn build_probability_memory_limit_is_one_exact_query_and_app_request_authority()
 
     let unlimited = CliCommandParser::parse(
         "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror",
+         --queue I --no-hold",
     )
     .expect("unlimited Build CLI command")
     .to_app_request()
@@ -2083,7 +2083,7 @@ fn build_probability_memory_limit_is_one_exact_query_and_app_request_authority()
 fn build_probability_memory_limit_rejects_lossy_app_authority_projection() {
     let command = format!(
         "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-         --queue I --no-hold --no-mirror --max-memory-mib {}",
+         --queue I --no-hold --max-memory-mib {}",
         u64::from(u32::MAX) + 1
     );
     let error = CliCommandParser::parse(&command)
@@ -2096,7 +2096,7 @@ fn build_probability_memory_limit_rejects_lossy_app_authority_projection() {
 
 #[test]
 fn build_probability_solution_probabilities_are_opt_in_and_reach_the_typed_query() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     let included = CliCommandParser::parse(&format!("{base} --solution-probabilities"))
         .expect("CLI command")
         .to_app_request()
@@ -2124,7 +2124,7 @@ fn build_probability_solution_probabilities_are_opt_in_and_reach_the_typed_query
 
 #[test]
 fn build_probability_solution_probabilities_reject_duplicates_and_tiling() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     let duplicate = CliCommandParser::parse(&format!(
         "{base} --solution-probabilities --solution-probabilities"
     ))
@@ -2190,14 +2190,14 @@ fn programmatic_build_probability_rejects_solution_probabilities_with_finesse_sc
 }
 
 #[test]
-fn finesse_search_accepts_the_discord_fixed_queue_contract() {
+fn finesse_search_uses_the_same_reflection_rule_as_build_probability() {
     let base = "0".repeat(60);
     let target = format!("{}f", "0".repeat(59));
     let request = CliCommandParser::parse(&format!(
         "finesse search --base-mask {base} --target-mask {target} --height 1 \
          --queue I --hold empty --pattern-knowledge both --rule srs-x"
     ))
-    .expect("Discord finesse search command")
+    .expect("finesse search command")
     .to_app_request()
     .expect("finesse search AppRequest");
 
@@ -2208,7 +2208,18 @@ fn finesse_search_accepts_the_discord_fixed_queue_contract() {
     assert_eq!(query.field().base_words(), [0; 4]);
     assert_eq!(query.field().target_words(), [0xf, 0, 0, 0]);
     assert_eq!(query.field().height(), 1);
-    assert!(!query.field().includes_horizontal_mirror());
+    assert!(query.field().includes_applicable_horizontal_mirror());
+    let primary = CliCommandParser::parse(&format!(
+        "build-probability --base-mask {base} --target-mask {target} --height 1 \
+         --queue I --hold empty --pattern-knowledge both --rule srs-x --finesse inputs"
+    ))
+    .unwrap()
+    .to_app_request()
+    .unwrap();
+    let AppCommand::BuildProbability(primary) = primary.command() else {
+        panic!("expected the primary Build command");
+    };
+    assert_eq!(primary.query(), query);
     assert_eq!(
         query.finesse_metric(),
         clearra_problem::FinesseMetric::Inputs
@@ -2232,14 +2243,14 @@ fn finesse_search_accepts_the_discord_fixed_queue_contract() {
 }
 
 #[test]
-fn finesse_search_accepts_the_discord_pattern_policy_contract() {
+fn finesse_search_accepts_the_pattern_policy_contract() {
     let base = "0".repeat(60);
     let target = format!("{}f", "0".repeat(59));
     let request = CliCommandParser::parse(&format!(
         "finesse search --base-mask {base} --target-mask {target} --height 1 \
          --patterns [TI]! --no-hold --pattern-knowledge visible-7"
     ))
-    .expect("Discord pattern finesse search")
+    .expect("pattern finesse search")
     .to_app_request()
     .expect("pattern finesse AppRequest");
 
@@ -2350,6 +2361,7 @@ fn finesse_score_command_text_accepts_multiple_comma_separated_placements() {
     let AppCommand::BuildProbability(command) = request.command() else {
         panic!("expected AppCommand::BuildProbability");
     };
+    assert!(!command.query().field().includes_horizontal_mirror());
     let placements = command
         .query()
         .finesse_score()
@@ -2516,7 +2528,7 @@ fn finesse_score_rejects_more_than_sixty_typed_placements() {
 #[test]
 fn build_probability_preserves_rule_spin_profile_and_initial_hold() {
     let request = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --hold T --no-mirror --aggregate spin --rule srs-x --spin-profile all-mini-plus",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --hold T --aggregate spin --rule srs-x --spin-profile all-mini-plus",
     )
     .expect("CLI command")
     .to_app_request()
@@ -2557,7 +2569,7 @@ fn canonical_setup_finder_matches_legacy_compatibility_alias() {
 #[test]
 fn build_probability_tiling_only_preserves_hold_supply_and_sets_tiling_objective() {
     let request = CliCommandParser::parse(
-        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue IO --hold T --no-mirror --aggregate tiling",
+        "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue IO --hold T --aggregate tiling",
     )
     .expect("CLI command")
     .to_app_request()
@@ -2588,7 +2600,7 @@ fn build_probability_tiling_only_rejects_buildup_only_options() {
         "--solution-probabilities",
     ] {
         let command = format!(
-            "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror --aggregate tiling {option}"
+            "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --aggregate tiling {option}"
         );
         assert!(CliCommandParser::parse(&command).is_err(), "{option}");
     }
@@ -2596,7 +2608,7 @@ fn build_probability_tiling_only_rejects_buildup_only_options() {
 
 #[test]
 fn build_probability_tiling_rejects_explicit_inactive_options_in_either_order() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     for option in [
         "--rule srs-plus",
         "--spin-profile t-spins",
@@ -2618,7 +2630,7 @@ fn build_probability_tiling_rejects_explicit_inactive_options_in_either_order() 
 
 #[test]
 fn build_probability_rejects_conflicting_aggregation_selectors_in_either_order() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     for (left, right) in [
         ("--aggregate tiling", "--aggregate buildability"),
         ("--aggregate tiling", "--aggregate spin"),
@@ -2645,7 +2657,7 @@ fn build_probability_rejects_conflicting_aggregation_selectors_in_either_order()
 
 #[test]
 fn build_probability_rejects_orphan_spin_and_pattern_knowledge_options_in_either_order() {
-    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror";
+    let base = "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 --queue I --no-hold";
     for option in ["--spin-profile t-spins", "--pattern-knowledge both"] {
         for command in [
             format!("{base} --aggregate buildability {option}"),
@@ -3544,7 +3556,7 @@ fn backend_fallback_command(family: &str, arguments: &str) -> String {
     let base = match family {
         "pc" => "clearra pc --lines 2",
         "build" => {
-            "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold --no-mirror"
+            "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I --no-hold"
         }
         _ => panic!("unsupported backend fallback test family '{family}'"),
     };
@@ -3651,22 +3663,164 @@ fn ren_command_compiles_to_its_isolated_typed_forward_search() {
 }
 
 #[test]
-fn ren_command_enforces_the_fixed_queue_and_twenty_two_piece_boundary() {
-    let maximum_queue = "I".repeat(MAX_REN_QUEUE_PIECES);
-    CliCommandParser::parse(&format!(
-        "clearra ren --board-mask 0 --height 4 --queue {maximum_queue}"
-    ))
-    .expect("22-piece REN queue");
+fn automatic_reflection_requires_field_queue_and_initial_hold_symmetry() {
+    for (base, source, expected) in [
+        ("0", "--queue I --no-hold", true),
+        ("0x10", "--queue I --no-hold", false),
+        ("0", "--queue JL --hold empty", false),
+        ("0", "--patterns [JL]! --hold empty", true),
+        ("0", "--patterns [JS] --hold empty", false),
+        ("0", "--patterns P7 --hold S", false),
+        ("0", "--patterns P7 --hold T", true),
+    ] {
+        let text = format!(
+            "clearra build-probability --base-mask {base} --target-mask 0xf --height 4 {source}"
+        );
+        let tokens: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+        for parsed in [
+            CliCommandParser::parse(&text),
+            CliCommandParser::parse_gui_tokens(&tokens),
+            CliCommandParser::parse_web_with_worker_limit(&text, 2),
+        ] {
+            let request = parsed
+                .expect("Build source")
+                .to_app_request()
+                .expect("typed Build");
+            let AppCommand::BuildProbability(command) = request.command() else {
+                panic!("expected Build")
+            };
+            assert_eq!(
+                command
+                    .query()
+                    .field()
+                    .includes_applicable_horizontal_mirror(),
+                expected,
+                "{text}"
+            );
+        }
+    }
+    for command in [
+        "build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I",
+        "damage --guarantee build",
+        "spin-finder --guarantee spin",
+    ] {
+        for option in [
+            "--include-mirror",
+            "--no-mirror",
+            "--mirror",
+            "--guarantee-mirror either",
+        ] {
+            let text = format!("clearra {command} {option}");
+            assert!(CliCommandParser::parse(&text).is_err(), "{text}");
+        }
+    }
+}
 
-    let overlong_queue = "I".repeat(MAX_REN_QUEUE_PIECES + 1);
-    let overlong = CliCommandParser::parse(&format!(
-        "clearra ren --board-mask 0 --height 4 --queue {overlong_queue}"
-    ))
-    .expect_err("23-piece REN queue");
-    assert_eq!(overlong.code(), CliCommandErrorCode::InvalidValue);
+#[test]
+fn forward_sources_share_the_same_queue_and_pattern_policy() {
+    let long_queue = "I".repeat(usize::from(u16::MAX) + 1);
+    for command in ["damage", "ren", "spin-finder"] {
+        let fixed = CliCommandParser::parse(&format!(
+            "clearra {command} --board-mask 0 --height 4 --queue {long_queue}"
+        ))
+        .expect("long queue");
+        assert_eq!(
+            fixed
+                .forward_search_query()
+                .unwrap()
+                .piece_source()
+                .sequence_len(),
+            long_queue.len()
+        );
+        let patterns = CliCommandParser::parse(&format!(
+            "clearra {command} --patterns P7P7 --representative-per-queue"
+        ))
+        .expect("factorized two-bag input");
+        let query = patterns.forward_search_query().unwrap();
+        assert_eq!(query.piece_source().pattern_count(), 5040 * 5040);
+        assert!(query.representative_per_queue());
+        let singleton = CliCommandParser::parse(&format!(
+            "clearra {command} --patterns [T] --representative-per-queue"
+        ))
+        .expect("a singleton pattern still has a source identity");
+        let query = singleton.forward_search_query().unwrap();
+        assert_eq!(query.piece_source().pattern_count(), 1);
+        assert!(query.representative_per_queue());
+        assert!(
+            CliCommandParser::parse(&format!("clearra {command} --queue T --patterns P1")).is_err()
+        );
+    }
+}
 
+#[test]
+fn forward_guarantee_goals_reach_typed_app_requests() {
+    for (source, expected) in [
+        ("damage --guarantee build", ForwardGuaranteeKind::Build),
+        ("spin-finder --guarantee build", ForwardGuaranteeKind::Build),
+        (
+            "damage --minimum-damage 2 --guarantee damage",
+            ForwardGuaranteeKind::Damage,
+        ),
+        (
+            "spin-finder --lines 2 --spin-category t --guarantee spin",
+            ForwardGuaranteeKind::Spin,
+        ),
+    ] {
+        let request = CliCommandParser::parse(&format!("clearra {source} --guarantee-depth all"))
+            .expect("guarantee")
+            .to_app_request()
+            .expect("forward app request");
+        let query = match request.command() {
+            AppCommand::Damage(cmd) => cmd.query(),
+            AppCommand::SpinFinder(cmd) => cmd.query(),
+            _ => panic!("unexpected forward command"),
+        };
+        let goal = query.guarantee().expect("typed guarantee");
+        assert_eq!(goal.kind, expected);
+        assert!(goal.all_locks);
+        assert_eq!(query.piece_source().pattern_count(), 5040);
+    }
+    for family in ["damage", "spin-finder"] {
+        for kind in forward_contract_values(family, "guarantee") {
+            for depth in forward_contract_values(family, "guarantee-depth") {
+                let threshold = if kind == "damage" {
+                    "--minimum-damage 1"
+                } else {
+                    ""
+                };
+                let command = format!(
+                    "{family} --queue I --guarantee {kind} --guarantee-depth {depth} {threshold}"
+                );
+                let parsed =
+                    CliCommandParser::parse(&command).expect("typed fixed-source guarantee");
+                let query = parsed.forward_search_query().unwrap();
+                assert_eq!(query.guarantee().unwrap().all_locks, depth == "all");
+                assert!(!query.piece_source().is_pattern());
+            }
+        }
+    }
+    for invalid in [
+        "damage --guarantee damage",
+        "damage --minimum-damage 0 --guarantee damage",
+        "damage --guarantee spin",
+        "spin-finder --guarantee damage",
+        "damage --guarantee build --guarantee damage",
+        "damage --guarantee build --guarantee-depth wrong",
+        "damage --queue I --guarantee-depth all",
+        "damage --queue I --representative-per-queue",
+        "damage --patterns P1 --guarantee build --representative-per-queue",
+        "ren --guarantee build",
+    ] {
+        assert!(
+            CliCommandParser::parse(&format!("clearra {invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn ren_command_rejects_damage_and_spin_options() {
     for unsupported in [
-        "--patterns [TI]",
         "--spin-profile t-spins",
         "--minimum-damage 1",
         "--initial-combo 1",
@@ -3787,7 +3941,7 @@ fn spin_finder_command_preserves_profile_and_target_group() {
 }
 
 #[test]
-fn spin_finder_cli_accepts_patterns_beyond_the_gui_piece_limit() {
+fn spin_and_damage_cli_accept_pattern_sources() {
     let request = CliCommandParser::parse(
         "clearra spin-finder --patterns P7P1 --spin-profile t-spins --lines any",
     )
@@ -3809,12 +3963,11 @@ fn spin_finder_cli_accepts_patterns_beyond_the_gui_piece_limit() {
         9
     );
 
-    let damage_pattern = CliCommandParser::parse("clearra damage --patterns [TI]")
-        .expect_err("damage pattern must be rejected");
-    assert_eq!(
-        damage_pattern.code(),
-        CliCommandErrorCode::UnsupportedCommand
-    );
+    let damage_pattern =
+        CliCommandParser::parse("clearra damage --patterns [TI]").expect("damage pattern");
+    let query = damage_pattern.forward_search_query().unwrap();
+    assert_eq!(query.piece_source().pattern_count(), 2);
+    assert!(!query.representative_per_queue());
 }
 
 const SEARCH_OPTION_CONTRACT: &str =
@@ -3895,7 +4048,7 @@ fn forward_contract_command(family: &str, selections: &[ForwardContractSelection
         match (selection.option, selection.value) {
             ("height", value) => tokens.extend(["--height".to_owned(), value.to_owned()]),
             ("source", "fixed") => tokens.extend(["--queue".to_owned(), "T".to_owned()]),
-            ("source", "pattern") if family == "spin-finder" => {
+            ("source", "pattern") => {
                 tokens.extend(["--patterns".to_owned(), "P1".to_owned()]);
             }
             ("hold", "on") => tokens.push("--hold".to_owned()),
@@ -4208,16 +4361,13 @@ fn forward_fixture_dependency_contradictions_are_invalid_in_both_orders() {
         }
     }
 
-    for (family, expected_code) in [
-        ("damage", CliCommandErrorCode::UnsupportedCommand),
-        ("spin-finder", CliCommandErrorCode::InvalidValue),
-    ] {
+    for family in ["damage", "spin-finder", "ren"] {
         for command in [
             format!("clearra {family} --board-mask 0 --queue T --patterns P1"),
             format!("clearra {family} --board-mask 0 --patterns P1 --queue T"),
         ] {
             let error = CliCommandParser::parse(&command).expect_err(&command);
-            assert_eq!(error.code(), expected_code, "{command}");
+            assert_eq!(error.code(), CliCommandErrorCode::InvalidValue, "{command}");
         }
     }
 }
@@ -4256,10 +4406,6 @@ fn forward_fixture_invalid_representatives_fail_at_the_authoritative_parser_boun
     for (family, option) in relevant {
         for value in forward_contract_invalid_values(family, option) {
             let (command, expected_code) = match (family, option, value) {
-                ("damage", "source", "pattern") => (
-                    "clearra damage --board-mask 0 --patterns P1".to_owned(),
-                    CliCommandErrorCode::UnsupportedCommand,
-                ),
                 (_, "source", "both") => (
                     format!("clearra {family} --board-mask 0 --queue T --patterns P1"),
                     CliCommandErrorCode::InvalidValue,
@@ -4552,9 +4698,6 @@ fn build_contract_command(selections: &[SearchContractSelection<'_>]) -> String 
             ("pattern-knowledge", value) => {
                 tokens.extend(["--pattern-knowledge".to_owned(), value.to_owned()]);
             }
-            ("mirror", "auto") => {}
-            ("mirror", "include") => tokens.push("--include-mirror".to_owned()),
-            ("mirror", "exclude") => tokens.push("--no-mirror".to_owned()),
             ("backend", value) => tokens.extend(["--backend".to_owned(), value.to_owned()]),
             ("fallback", "default") => {}
             ("fallback", "allow") => tokens.push("--allow-backend-fallback".to_owned()),
@@ -4978,7 +5121,6 @@ fn build_fixture_reaches_the_actual_parser_for_every_single_and_ordered_option_p
         "dependency-dag",
         "finesse",
         "pattern-knowledge",
-        "mirror",
         "backend",
         "fallback",
         "workers",

@@ -116,18 +116,26 @@ pub(super) fn lengths(q: &RecoveryBuildQuery) -> Result<Vec<u16>, Error> {
 /// Full target suffixes, not mirrored output counts. Actual physical locks and
 /// original queue tokens are verified separately for EVERY retained orientation.
 pub(super) fn orientations(
-    q: &RecoveryBuildQuery,
+    prepared: &super::population::PreparedPopulation,
     control: &clearra_core_domain::execution_cancellation::ExecutionControl,
 ) -> Result<Vec<(RecoveryBuildFields, Vec<Mask>)>, Error> {
+    let q = &prepared.query;
+    if control.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if !prepared.mirror_closed {
+        return Ok(vec![(
+            q.fields.clone(),
+            q.chain_stages.iter().map(|s| s.target).collect(),
+        )]);
+    }
     if q.chain_stages.is_empty() {
         let mut roots = vec![q.fields.clone()];
-        if symmetric(q.fields.initial, q.fields.height) {
-            let mut reflected = q.fields.clone();
-            reflected.middle = mirror(reflected.middle, reflected.height);
-            reflected.result = mirror(reflected.result, reflected.height);
-            if !roots.contains(&reflected) {
-                roots.push(reflected);
-            }
+        let mut reflected = q.fields.clone();
+        reflected.middle = mirror(reflected.middle, reflected.height);
+        reflected.result = mirror(reflected.result, reflected.height);
+        if !roots.contains(&reflected) {
+            roots.push(reflected);
         }
         let mut out = Vec::new();
         for root in roots {

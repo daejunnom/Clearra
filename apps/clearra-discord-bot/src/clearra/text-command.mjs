@@ -29,6 +29,8 @@ const OPTION_ALIASES = new Map([
 const BOOLEAN_FLAGS = new Map([
   ["--allow-post-cycle-borrow", ["post-cycle-borrow", "on"]],
   ["--no-post-cycle-borrow", ["post-cycle-borrow", "off"]],
+  ["--representative-per-queue", ["representative-per-queue", "on"]],
+  ["--no-representative-per-queue", ["representative-per-queue", "off"]],
   ["--preserve-b2b", ["preserve-b2b", "on"]],
   ["--no-preserve-b2b", ["preserve-b2b", "off"]],
   ["--solution-probabilities", ["solution-probabilities", "on"]],

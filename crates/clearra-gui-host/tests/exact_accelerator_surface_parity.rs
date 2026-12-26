@@ -17,12 +17,12 @@ const COMMANDS: &[&str] = &[
     "clearra pc path --lines 2 --queue IIOOO --no-hold",
     "clearra setup pc --remaining IOTSZJL",
     "clearra build cover --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode all-solutions",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode complete-replay-paths",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode field-average-score",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode fixed-queue-maximum-score",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode highest-score-minimum-set",
-    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --no-mirror --result-mode failed-queues",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode all-solutions",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode complete-replay-paths",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode field-average-score",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode fixed-queue-maximum-score",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode highest-score-minimum-set",
+    "clearra build-probability --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --result-mode failed-queues",
 ];
 
 fn desktop_json(arguments: &[String]) -> String {

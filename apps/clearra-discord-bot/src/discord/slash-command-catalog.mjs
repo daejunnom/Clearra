@@ -516,7 +516,6 @@ function registrationOptions(input, capabilityId = null) {
         onOffOption("solution-probabilities", "Include exact per-solution probabilities", "off"),
         buildFinesseOption(),
         buildFinesseKnowledgeOption(),
-        buildMirrorOption(),
         pcScoreProfileOption(),
         boundedIntegerOption("initial-b2b", "Initial back-to-back chain used by score result modes", 0, 65_535),
         boundedIntegerOption("failed-count", "Maximum failed Build patterns returned", 1, 4_294_967_295),
@@ -576,7 +575,8 @@ function registrationOptions(input, capabilityId = null) {
       ]);
     case "forward-spin-v2":
       return Object.freeze([
-        nextOption(false),
+        nextOption(false, 6000),
+        ...forwardOptions("spin"),
         fieldOption(input),
         heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during the ordered search", "on"),
@@ -590,7 +590,8 @@ function registrationOptions(input, capabilityId = null) {
       ]);
     case "forward-damage-v2":
       return Object.freeze([
-        nextOption(true),
+        nextOption(false, 6000),
+        ...forwardOptions("damage"),
         fieldOption(input),
         heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during damage search", "on"),
@@ -604,7 +605,8 @@ function registrationOptions(input, capabilityId = null) {
       ]);
     case "forward-ren-v1":
       return Object.freeze([
-        nextOption(true),
+        nextOption(false, 6000),
+        ...forwardOptions("ren"),
         fieldOption(input),
         heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during exact REN search", "on"),
@@ -1046,14 +1048,27 @@ function minimalityOption() {
   );
 }
 
-function nextOption(fixed) {
+function forwardOptions(tool) {
+  const representative = onOffOption("representative-per-queue",
+    "Keep one result per queue by default for ordinary multi-queue patterns", "on");
+  if (tool === "ren") return [representative];
+  return [
+    choiceOption("guarantee", "Find a field all queues can build, optionally requiring the goal on every queue. P7 by default.",
+      [["100% build", "build"], [`100% ${tool}`, tool]]),
+    choiceOption("guarantee-depth", "Match common fields after any lock or only after the last lock",
+      [["Any lock (default)", "within"], ["Last lock", "all"]]),
+    representative,
+  ];
+}
+
+function nextOption(fixed, maxLength = NEXT_MAX_LENGTH) {
   return stringOption(
     "next",
     fixed
       ? "Exact queue using only IOTSZJL; omit it to enter the queue in the Modal"
       : "Queue/pattern such as *!, *p4, or [IOSZ]p2; omit it to use the Modal",
     false,
-    NEXT_MAX_LENGTH,
+    maxLength,
   );
 }
 
@@ -1215,14 +1230,6 @@ function buildFinesseKnowledgeOption() {
   );
 }
 
-function buildMirrorOption() {
-  return choiceOption(
-    "mirror",
-    "Mirror policy for the selected target field",
-    [["Automatic (default)", "auto"], ["Include", "include"], ["Exclude", "exclude"]],
-  );
-}
-
 function choiceOption(name, description, choices) {
   return Object.freeze({
     ...stringOption(name, description, false, 32),
@@ -1343,7 +1350,7 @@ function syntax(entry, locale = "en") {
       case "pc-failed-v2":
         return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [failed-count:1..4294967295]`;
       case "build-cover":
-        return `/${path} next:<패턴> base:<기존 필드> target:<추가할 칸> [result-mode:<7개 결과 집계>] [kicktable:<내장 프로필>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<프로필>] [initial-b2b:0..65535] [failed-count:<개수>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>] [mirror:<auto|include|exclude>]`;
+        return `/${path} next:<패턴> base:<기존 필드> target:<추가할 칸> [result-mode:<7개 결과 집계>] [kicktable:<내장 프로필>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<프로필>] [initial-b2b:0..65535] [failed-count:<개수>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
       case "build-v2-cover":
         return `/${path} base-mask:<10진수|0x16진수> target-mask:<10진수|0x16진수> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>] [source-pieces:<개수>]`;
       case "build-v2-target":
@@ -1351,11 +1358,11 @@ function syntax(entry, locale = "en") {
       case "build-v2-supplied":
         return `/${path} solution-format:<ctk3|fumen> solution-document:<색상 supplied-solution 문서> (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
       case "forward-spin-v2":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
       case "forward-damage-v2":
-        return `/${path} next:<정확한 IOTSZJL 큐> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
       case "forward-ren-v1":
-        return `/${path} next:<정확한 IOTSZJL 큐> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [representative-per-queue:<on|off>]`;
       case "setup-v2":
         return `/${path} remaining:<순서 없는 IOTSZJL 목록> [mode:<oracle|qb>] [qb:<다음 가방의 정확한 접두사|패턴>] [queue-knowledge:<full-queue|visible-7>] [next-cycle-remaining:<정확한 목록>] [post-cycle-borrow:<on|off>] [setup-length:<auto|longer|shorter>] [max-setup-pieces:1..10] [kicktable:<내장 프로필>]`;
       case "setup-score-v1":
@@ -1396,7 +1403,7 @@ function syntax(entry, locale = "en") {
     case "pc-failed-v2":
       return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [failed-count:1..4294967295]`;
     case "build-cover":
-      return `/${path} next:<pattern> base:<field> target:<delta> [result-mode:<7 result aggregations>] [kicktable:<built-in>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<profile>] [initial-b2b:0..65535] [failed-count:<count>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>] [mirror:<auto|include|exclude>]`;
+      return `/${path} next:<pattern> base:<field> target:<delta> [result-mode:<7 result aggregations>] [kicktable:<built-in>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<profile>] [initial-b2b:0..65535] [failed-count:<count>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
     case "build-v2-cover":
       return `/${path} base-mask:<decimal|0x-hex> target-mask:<decimal|0x-hex> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>] [source-pieces:<count>]`;
     case "build-v2-target":
@@ -1404,11 +1411,11 @@ function syntax(entry, locale = "en") {
     case "build-v2-supplied":
       return `/${path} solution-format:<ctk3|fumen> solution-document:<colored supplied-solution document> (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
     case "forward-spin-v2":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
     case "forward-damage-v2":
-      return `/${path} next:<exact IOTSZJL queue> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
     case "forward-ren-v1":
-      return `/${path} next:<exact IOTSZJL queue> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [representative-per-queue:<on|off>]`;
     case "setup-v2":
       return `/${path} remaining:<unordered IOTSZJL inventory> [mode:<oracle|qb>] [qb:<exact next-bag prefix|pattern>] [queue-knowledge:<full-queue|visible-7>] [next-cycle-remaining:<exact inventory>] [post-cycle-borrow:<on|off>] [setup-length:<auto|longer|shorter>] [max-setup-pieces:1..10] [kicktable:<built-in>]`;
     case "setup-score-v1":
@@ -1505,7 +1512,7 @@ function inputHelp(entry, locale = "en") {
         `Both fields accept 1–${DISCORD_WIDE_FIELD_MAX_ROWS} top-first grid rows or one static CTK3/v115 Fumen/URL.`,
         "`hold` is disabled, empty, or one occupied IOTSZJL piece. `source-pieces` sets the exact source window; when omitted, the engine derives it from the target piece count and initial hold.",
         "`solution-probabilities=on` includes exact per-solution probabilities. It is unavailable with geometry-only tiling.",
-        "`finesse=inputs` enables minimum-input evaluation; only then may `finesse-knowledge` be set. `mirror` controls reflected solutions.",
+        "`finesse=inputs` enables minimum-input evaluation; only then may `finesse-knowledge` be set. Reflections count only when both the starting field and queue set are symmetric.",
         "`result-mode` selects All solutions, Complete replay paths, Minimum solutions, Field average score, Fixed-queue maximum score, Highest-score minimum set, or Failed queues. Non-all modes use the explicit Buildability compatibility row; score ties never use attack and Discord selects the first result in deterministic order.",
         nativeKickHelp,
       ];
@@ -1532,20 +1539,27 @@ function inputHelp(entry, locale = "en") {
     case "forward-spin-v2":
       return [
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
+        "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
+        "`guarantee=build` finds fields reachable for every queue (default P7) after any lock, or only the last with `guarantee-depth=all`. Reflections count only if both the field and queue set are symmetric.",
+        "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.",
         "`hold`, `spin-profile`, terminal `lines`, `spin-category`, initial combo/B2B, and B2B preservation are independent named options. `other` is valid with every All-Spin(+) and All-Mini(+) profile.",
         nativeKickHelp,
       ];
     case "forward-damage-v2":
       return [
-        `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` must be one exact queue. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
+        `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
+        "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
+        "`guarantee=build` finds fields reachable for every queue (default P7) after any lock, or only the last with `guarantee-depth=all`. Reflections count only if both the field and queue set are symmetric.",
+        "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.",
         "Damage defaults to `spin-profile=all-mini-plus`, `hold=on`, and maximum mode. `damage-mode=at-least` requires `minimum-damage`; maximum mode rejects it.",
         "Initial combo/B2B and B2B preservation are named, result-affecting options.",
         nativeKickHelp,
       ];
     case "forward-ren-v1":
       return [
-        `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` must be one exact queue. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
-        "Every accepted lock must clear at least one line. The first clear is REN 0; initial complete rows are normalized without counting. Discord returns the first result in deterministic order when maximum-REN witnesses tie.",
+        `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
+        "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
+        "Each lock must clear a line. The first clear is REN 0. Initial complete lines do not count. For a fixed queue, Discord returns the first tied route.",
         nativeKickHelp,
       ];
     case "setup-v2":
@@ -1685,7 +1699,7 @@ function koreanInputHelp(entry) {
         `두 필드는 위쪽 줄부터 적은 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 격자 또는 정적 CTK3/v115 Fumen/URL 하나를 받습니다.`,
         "`hold`는 비활성, 빈 홀드 또는 IOTSZJL 미노 하나가 들어 있는 홀드입니다. `source-pieces`는 정확한 소스 미노 창이며, 생략하면 엔진이 목표 미노 수와 초기 홀드에서 자동으로 계산합니다.",
         "`solution-probabilities=on`은 해법별 정확한 확률을 포함합니다. 기하학 타일링에서는 사용할 수 없습니다.",
-        "`finesse=inputs`에서만 `finesse-knowledge`를 설정할 수 있습니다. `mirror`는 반전 해법을 제어합니다.",
+        "`finesse=inputs`에서만 `finesse-knowledge`를 설정할 수 있습니다. 시작 필드와 큐 집합이 모두 대칭일 때만 반전 해법을 인정합니다.",
         "`result-mode`은 전체 해법, 전체 리플레이 경로, 최소 해법, 필드 평균 점수, 고정 큐 최고 점수, 최고 점수 최소 해법 집합, 실패 큐 중 하나를 선택합니다. all 이외 모드는 명시적인 구축 가능성 호환 조합으로 실행하고, 점수 동점에는 공격력을 사용하지 않으며 Discord는 결정적으로 정렬된 첫 결과 하나만 선택합니다.",
         nativeKickHelp,
       ];
@@ -1712,20 +1726,27 @@ function koreanInputHelp(entry) {
     case "forward-spin-v2":
       return [
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 정확한 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8이고 입력 필드를 잘라낼 수 없습니다.`,
+        "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
+        "`guarantee=build`는 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다. 시작 필드와 큐 집합이 모두 대칭일 때만 좌우 반전을 인정합니다.",
+        "`guarantee=spin`은 모든 큐에서 공통 필드를 완성하는 배치가 선택한 스핀 조건을 만족해야 합니다.",
         "`hold`, `spin-profile`, 마지막 스핀의 `lines`, `spin-category`, 초기 콤보/B2B, B2B 보존은 각각 명명 옵션입니다. `other`는 모든 All-Spin(+)·All-Mini(+) 프로필에서 사용할 수 있습니다.",
         nativeKickHelp,
       ];
     case "forward-damage-v2":
       return [
-        `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받고 \`next\`는 정확한 큐 하나여야 합니다. \`height\` 기본값은 최소 8입니다.`,
+        `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8입니다.`,
+        "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
+        "`guarantee=build`는 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다. 시작 필드와 큐 집합이 모두 대칭일 때만 좌우 반전을 인정합니다.",
+        "`guarantee=damage`는 모든 큐에서 공통 필드에 도달할 때 양수로 지정한 `minimum-damage` 이상의 데미지를 요구합니다.",
         "기본값은 `spin-profile=all-mini-plus`, `hold=on`, 최대 피해 모드입니다. `damage-mode=at-least`에는 `minimum-damage`가 필요합니다.",
         "초기 콤보/B2B와 B2B 보존도 각각 명명 옵션입니다.",
         nativeKickHelp,
       ];
     case "forward-ren-v1":
       return [
-        `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받고 \`next\`는 정확한 미노 큐 하나여야 합니다. \`height\` 기본값은 최소 8입니다.`,
-        "모든 배치는 한 줄 이상을 지워야 합니다. 첫 줄 삭제는 REN 0이며 초기 완성 줄은 세지 않고 정규화합니다. 최대 REN 경로가 여럿이면 Discord는 결정적으로 정렬된 첫 결과 하나만 반환합니다.",
+        `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8입니다.`,
+        "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
+        "모든 배치는 한 줄 이상을 지워야 합니다. 첫 줄 삭제는 REN 0이며 초기 완성 줄은 세지 않고 정규화합니다. 고정 큐에 동점 경로가 여럿이면 첫 결과만 반환합니다.",
         nativeKickHelp,
       ];
     case "setup-v2":
@@ -2336,18 +2357,17 @@ function koreanChoiceName(name, value, path = "") {
       "visible-7": "공개 7개",
     })[value] ?? name;
   }
-  if (path.endsWith(".mirror")) {
-    return ({
-      auto: "자동 (기본값)",
-      include: "포함",
-      exclude: "제외",
-    })[value] ?? name;
-  }
   if (path.endsWith(".mode")) {
     return ({ oracle: "Oracle (기본값)", qb: "QB 접두사 / 패턴" })[value] ?? name;
   }
   if (path.endsWith(".spin-category")) {
     return ({ any: "모든 미노 (기본값)", t: "T 미노", other: "T 외 미노" })[value] ?? name;
+  }
+  if (path.endsWith(".guarantee")) {
+    return ({ build: "구축 100%", damage: "데미지 100%", spin: "스핀 100%" })[value] ?? name;
+  }
+  if (path.endsWith(".guarantee-depth")) {
+    return ({ within: "임의 배치 직후 (기본값)", all: "마지막 배치 직후" })[value] ?? name;
   }
   if (path.endsWith(".damage-mode")) {
     return ({ maximum: "최대값 (기본값)", "at-least": "최소값 이상" })[value] ?? name;
@@ -2467,8 +2487,10 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   "max-memory-mib": "최대-메모리-mib",
   finesse: "피네스",
   "finesse-knowledge": "피네스-공개-범위",
-  mirror: "미러",
   "post-cycle-borrow": "다음-회차-차용",
+  "guarantee": "공통필드",
+  "guarantee-depth": "공통필드-시점",
+  "representative-per-queue": "큐별-대표",
   "damage-mode": "대미지-모드",
   "minimum-damage": "최소-대미지",
   "spin-category": "스핀-종류",
@@ -2597,9 +2619,10 @@ const KOREAN_COMMAND_DESCRIPTIONS = Object.freeze({
   "evaluate-score": "제공한 해법 문서의 score-only 포트폴리오를 찾습니다",
   "evaluate-b2b-cover": "제공한 해법 문서의 일반 B2B 보존 커버 family를 평가합니다",
   "evaluate-cover-percent": "제공한 해법 문서의 정확한 커버 확률을 계산합니다",
-  spin: "선택한 스핀 프로필의 전방 완성 경로를 찾습니다",
+  spin: "선택한 스핀 조건으로 경로나 공통 필드를 찾습니다",
+  ren: "큐 또는 패턴에서 최대 REN 경로를 찾습니다",
   "score-finder": "고정 넥스트 큐에서 Jstris 점수가 가장 높은 퍼펙트 클리어를 찾습니다",
-  damage: "정확한 넥스트 큐 하나에서 최대 대미지를 찾습니다",
+  damage: "큐 또는 패턴에서 피해 목표를 만족하는 경로나 공통 필드를 찾습니다",
   "spin-structure": "순서 없는 미노 목록에서 부분집합 최소 스핀 구조를 찾습니다",
   sequence: "구체적 배치 문서의 operation trace를 정규화하고 재생 일치를 확인합니다",
   "sequence-dependencies": "구체적 배치 문서에서 정확한 순서 의존성과 독립 관계를 계산합니다",
@@ -2650,9 +2673,9 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "setup.build": "빌드 가능성을 우선해 셋업 후보의 순위를 계산합니다",
   "setup.pc": "PC 가능성을 우선해 셋업 후보의 순위를 계산합니다",
   "setup.score": "색상 셋업 문서 후보를 명시한 후속 공급으로 점수화합니다",
-  "forward.spin": "선택한 스핀 프로필의 순서 있는 전방 완성 경로를 찾습니다",
-  "forward.damage": "정확한 넥스트 큐에서 명시한 피해 목표를 탐색합니다",
-  "forward.ren": "정확한 넥스트 큐에서 최대 REN 경로를 찾습니다",
+  "forward.spin": "선택한 스핀 조건으로 경로나 공통 필드를 찾습니다",
+  "forward.damage": "큐 또는 패턴에서 피해 목표를 만족하는 경로나 공통 필드를 찾습니다",
+  "forward.ren": "큐 또는 패턴에서 최대 REN 경로를 찾습니다",
   "spin-structure.search": "순서 없는 미노에서 부분집합 최소 스핀 구조를 찾습니다",
   "spin-structure.cover": "요청한 스핀 패턴을 덮는 최소 구조 포트폴리오를 찾습니다",
   "spin-structure.guaranteed": "요청한 마지막 미노가 보장되는 스핀 구조를 찾습니다",
@@ -2685,8 +2708,10 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "max-memory-mib": "탐색에 사용할 최대 메모리 MiB입니다",
   finesse: "빌드 결과에 최소 입력 수 계산을 포함할지 선택합니다",
   "finesse-knowledge": "최소 입력 수 계산에 공개되는 패턴 정보입니다",
-  mirror: "좌우 반전 해법을 포함할지 선택합니다",
   "post-cycle-borrow": "다음 가방에서 미노 하나를 빌리도록 허용합니다",
+  "guarantee": "모든 큐에서 만들 수 있는 필드를 찾습니다. 큐마다 목표 달성을 요구할 수 있으며 기본 입력은 P7입니다.",
+  "guarantee-depth": "임의 배치 직후 또는 마지막 배치 직후에만 공통 필드를 찾습니다",
+  "representative-per-queue": "일반 탐색에서 큐가 여러 개면 기본적으로 큐당 대표 결과 하나를 남깁니다",
   "damage-mode": "최대 피해 또는 최소 피해 임계값 탐색을 선택합니다",
   "minimum-damage": "최소 피해 임계값 모드에서 요구하는 피해량입니다",
   "spin-category": "마지막 스핀의 미노 종류를 제한합니다",
@@ -2729,7 +2754,7 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "score-finder.field": `1–${DISCORD_PC_FIELD_MAX_ROWS}줄 PC 필드: grid:줄/줄 또는 문서, 여러 줄은 입력 창 사용`,
   "score-finder.lines": `퍼펙트 클리어 목표 높이는 1–${DISCORD_PC_FIELD_MAX_ROWS}줄이며 기본값은 4줄입니다`,
   "score-finder.options": "초기 B2B 상태이며 기본값은 사용 안 함입니다",
-  "damage.next": "정확한 IOTSZJL 큐이며 생략하면 입력 창에서 작성합니다",
+  "damage.next": "넥스트 큐 또는 패턴이며 공통 필드 탐색의 기본값은 P7입니다",
   "damage.options": "hold, spin-profile, minimum-damage, initial-combo, initial-b2b, preserve-b2b 설정",
   "spin-structure.pieces": "순서 없는 IOTSZJL 미노 목록이며 반복 문자는 수량을 보존합니다",
   "spin-structure.field": `1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 필드: grid:줄/줄 또는 문서, 여러 줄은 입력 창 사용`,

@@ -11,6 +11,19 @@ use clearra_problem::{
     FinesseScoreRequest,
 };
 use clearra_rules::profile::rule_profile::RuleProfile;
+use clearra_supply::queue::queue_pattern_expression::fixed_sequence_is_mirror_symmetric;
+
+fn mirror_closed(queue: &PcQueueInput) -> bool {
+    match queue {
+        PcQueueInput::Standard7Bag => true,
+        PcQueueInput::FixedSequence(q) => fixed_sequence_is_mirror_symmetric(q.pieces()),
+        PcQueueInput::BagAlignedPattern(q) => fixed_sequence_is_mirror_symmetric(q.pieces()),
+        PcQueueInput::Observed(q) => fixed_sequence_is_mirror_symmetric(q.pieces()),
+        PcQueueInput::PatternExpression(q) => q
+            .try_is_mirror_closed(|| false)
+            .expect("uncancelled mirror check"),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebBuildProbabilityInput {
@@ -140,10 +153,15 @@ impl WebBuildProbabilityInput {
             )?
         } else {
             BuildProbabilityField::from_words(height, self.base_words, self.target_words)?
-        }
-        .with_horizontal_mirror_included(
+        };
+        // Both the initial field and the supplied language must be invariant.
+        // The held piece is independent of the queue and cannot swap with it.
+        let field = field.with_horizontal_mirror_included(
             self.include_horizontal_mirror
-                && !matches!(&self.finesse, BuildProbabilityFinesseRequest::Score { .. }),
+                && !matches!(&self.finesse, BuildProbabilityFinesseRequest::Score { .. })
+                && field.base_is_horizontally_symmetric()
+                && fixed_sequence_is_mirror_symmetric(self.hold_piece.as_slice())
+                && mirror_closed(&queue),
         );
         let target_piece_count = self.finesse.score().map_or_else(
             || field.target_piece_count(),

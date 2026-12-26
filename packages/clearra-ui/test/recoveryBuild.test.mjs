@@ -136,7 +136,7 @@ test('ordinary and mandatory minimum use native solver arguments and a stale-sou
 });
 
 
-test('first export checkpoint follows original supply ownership through a terminal hold',()=>{
+function terminalHoldFixture(){
  const p=structuredClone(fixture), h=n=>'0x'+n.toString(16);
  p.height=4;p.first_supply='I';p.second_supply='O';p.hold_enabled=true;
  p.allow_piece_exchange=false;p.preserve_b2b=false;p.early_limit=null;
@@ -151,6 +151,27 @@ test('first export checkpoint follows original supply ownership through a termin
   effective_max_early:'1',actual_early:'1',exchange_balance:[0,0,0,0,0,0,0],terminal_board_mask:'0xc03f',
   steps:[step(1,'O',0xc030n,0n,0xc030n,true,'store',false),
     step(0,'I',0xfn,0xc030n,0xc03fn,false,'release-held-at-terminal',true)]}];
+ return p;
+}
+
+test('reflected recovery paths require the core decision and a symmetric start',()=>{
+ const p=terminalHoldFixture();
+ p.examples[0].middle_target_mask='0xf';
+ p.middle_target_mask='0x3c0';
+ assert.equal(api.validateRecoveryBuildPayload(p),false);
+ p.mirror_eligible=false;
+ assert.equal(api.validateRecoveryBuildPayload(p),false);
+ p.mirror_eligible='true';
+ assert.equal(api.validateRecoveryBuildPayload(p),false);
+ p.mirror_eligible=true;
+ assert.ok(api.validateRecoveryBuildPayload(p));
+ const asymmetric=structuredClone(fixture);
+ asymmetric.mirror_eligible=true;
+ assert.equal(api.validateRecoveryBuildPayload(asymmetric),false);
+});
+
+test('first export checkpoint follows original supply ownership through a terminal hold',()=>{
+ const p=terminalHoldFixture();
  assert.ok(api.validateRecoveryBuildPayload(p));
  const [first,final]=api.recoveryBuildExportPages(p);
  assert.equal(first.placements.length,1);
