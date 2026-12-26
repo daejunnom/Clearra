@@ -390,6 +390,7 @@ struct ResidualChunk {
 
 #[derive(Debug)]
 struct ResidualMemo {
+    direct: Vec<ResidualEntry>,
     bucket_heads: Vec<u32>,
     chunks: Vec<ResidualChunk>,
     entry_count: u32,
@@ -399,6 +400,7 @@ struct ResidualMemo {
 impl ResidualMemo {
     fn disabled() -> Self {
         Self {
+            direct: Vec::new(),
             bucket_heads: Vec::new(),
             chunks: Vec::new(),
             entry_count: 0,
@@ -406,19 +408,46 @@ impl ResidualMemo {
         }
     }
 
-    fn new(piece_count: u8) -> Self {
-        let bucket_count = match piece_count {
+    fn bucket_count(piece_count: u8) -> usize {
+        match piece_count {
             0..=5 => 1 << 12,
             6..=7 => 1 << 14,
             8..=10 => 1 << 18,
             _ => 1 << 20,
-        };
+        }
+    }
+
+    // The authoritative planner has already admitted the bucket heads.
+    // Spend that fixed space on complete entries, never on growing chains.
+    // Evicting a collision can only turn a potential hit into a miss.
+    fn enable_direct(&mut self, slots: usize) {
+        debug_assert!(self.insertion_disabled && self.bucket_heads.is_empty());
+        debug_assert!(slots.is_power_of_two());
+        let mut direct = Vec::new();
+        if direct.try_reserve_exact(slots).is_err() || direct.capacity() > slots {
+            return;
+        }
+        direct.resize(
+            slots,
+            ResidualEntry {
+                remaining: 0,
+                // Seven four-bit counts leave the high nibble unused.
+                packed_counts: u32::MAX,
+                suffix_family: FAMILY_INVALID,
+            },
+        );
+        self.direct = direct;
+    }
+
+    fn new(piece_count: u8) -> Self {
+        let bucket_count = Self::bucket_count(piece_count);
         let mut bucket_heads = Vec::new();
         let insertion_disabled = bucket_heads.try_reserve_exact(bucket_count).is_err();
         if !insertion_disabled {
             bucket_heads.resize(bucket_count, 0);
         }
         Self {
+            direct: Vec::new(),
             bucket_heads,
             chunks: Vec::new(),
             entry_count: 0,
@@ -427,6 +456,11 @@ impl ResidualMemo {
     }
 
     fn lookup(&self, key: ResidualKey) -> Option<u32> {
+        if !self.direct.is_empty() {
+            let entry = &self.direct[residual_hash(key) as usize & (self.direct.len() - 1)];
+            return (entry.remaining == key.remaining && entry.packed_counts == key.packed_counts)
+                .then_some(entry.suffix_family);
+        }
         if self.bucket_heads.is_empty() {
             return None;
         }
@@ -446,6 +480,15 @@ impl ResidualMemo {
     // Every caller has just observed a miss. Residual recursion strictly removes cells,
     // so the same key cannot be inserted by a descendant while it is being evaluated.
     fn insert_after_miss(&mut self, key: ResidualKey, suffix_family: u32) {
+        if !self.direct.is_empty() {
+            let slot = residual_hash(key) as usize & (self.direct.len() - 1);
+            self.direct[slot] = ResidualEntry {
+                remaining: key.remaining,
+                packed_counts: key.packed_counts,
+                suffix_family,
+            };
+            return;
+        }
         if self.insertion_disabled {
             return;
         }
@@ -558,7 +601,8 @@ impl ResidualMemo {
     }
 
     fn retained_bytes(&self) -> usize {
-        self.bucket_heads.capacity() * core::mem::size_of::<u32>()
+        self.direct.capacity() * core::mem::size_of::<ResidualEntry>()
+            + self.bucket_heads.capacity() * core::mem::size_of::<u32>()
             + self.chunks.capacity() * core::mem::size_of::<ResidualChunk>()
             + self
                 .chunks
@@ -606,6 +650,42 @@ mod residual_memo_tests {
                 super::feasible_piece_mask_for(&prefixes, super::unpack_piece_counts(prefix),)
             );
         }
+    }
+
+    #[test]
+    fn fixed_residual_cache_evicts_only_after_exact_key_checks() {
+        let mut memo = ResidualMemo::disabled();
+        memo.enable_direct(1);
+        let empty = ResidualKey {
+            remaining: 0,
+            packed_counts: 0,
+        };
+        let left = ResidualKey {
+            remaining: 0xff,
+            packed_counts: 0x12,
+        };
+        let right = ResidualKey {
+            packed_counts: 0x21,
+            ..left
+        };
+        assert_eq!(memo.lookup(empty), None);
+        memo.insert_after_miss(left, super::FAMILY_INVALID);
+        assert_eq!(memo.lookup(left), Some(super::FAMILY_INVALID));
+        assert_eq!(memo.lookup(right), None);
+        assert_eq!(
+            memo.lookup(ResidualKey {
+                remaining: 0x0f,
+                ..left
+            }),
+            None
+        );
+        memo.insert_after_miss(right, 32);
+        assert_eq!(memo.lookup(left), None);
+        assert_eq!(memo.lookup(right), Some(32));
+        assert_eq!(
+            memo.retained_bytes(),
+            core::mem::size_of::<super::ResidualEntry>()
+        );
     }
 
     #[test]
@@ -1712,6 +1792,25 @@ impl FamilyCompiler {
         self.stack[frame_index]
             .union_levels
             .finish(&mut self.family)
+    }
+
+    fn prepare_fixed_parallel_cache(&mut self) {
+        // In a parallel plan no explicit step budget or cooperative cursor
+        // is active. Keep the family interner even on cache hits: a direct
+        // slot can be evicted and the family may then be rediscovered.
+        let bytes = ResidualMemo::bucket_count(self.target_depth) * core::mem::size_of::<u32>();
+        let mut slots = bytes / core::mem::size_of::<ResidualEntry>();
+        if self.admissible_prefixes.len() <= bytes / 2 {
+            let masks = compile_next_piece_masks(&self.admissible_prefixes);
+            if !masks.is_empty() && masks.capacity() <= bytes / 2 {
+                self.next_piece_masks = masks;
+                slots /= 2;
+            }
+        }
+        self.residual_memo.enable_direct(slots);
+        debug_assert!(
+            self.residual_memo.retained_bytes() + self.next_piece_masks.capacity() <= bytes
+        );
     }
 
     fn feasible_piece_mask(&self, packed_counts: u32) -> u8 {
@@ -4091,12 +4190,7 @@ pub(super) fn checked_target_group_build_peak_additional_bytes(
             (FAMILY_INTERN_INITIAL_SLOT_COUNT as u128)
                 .checked_mul(core::mem::size_of::<u32>() as u128)?,
         )?;
-    let residual_bucket_count = match target_depth {
-        0..=5 => 1_u128 << 12,
-        6..=7 => 1_u128 << 14,
-        8..=10 => 1_u128 << 18,
-        _ => 1_u128 << 20,
-    };
+    let residual_bucket_count = ResidualMemo::bucket_count(target_depth) as u128;
     bytes = bytes
         .checked_add(residual_bucket_count.checked_mul(core::mem::size_of::<u32>() as u128)?)?;
     if !compile_pattern_indexes {
@@ -4736,6 +4830,13 @@ impl GeometrySearch {
             None => None,
         };
         if let Some(compiler) = self.compiler.as_mut() {
+            if compiler.expanded_nodes == 0
+                && compiler.resource_authoritative
+                && parallel_counts.is_some()
+                && internal_limit.is_none()
+            {
+                compiler.prepare_fixed_parallel_cache();
+            }
             if internal_limit.is_some_and(|limit| !compiler.set_retained_limit_bytes(limit)) {
                 return GeometryAdvance::ResourceIncomplete(
                     "geometry_solution_family_memory_capacity_exceeded",

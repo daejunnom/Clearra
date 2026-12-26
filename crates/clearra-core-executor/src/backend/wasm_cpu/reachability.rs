@@ -958,6 +958,32 @@ impl ReachabilityWorkspace {
         if self.lock_harddrop_reachable_instantiated(catalog.width(), board, realization) {
             return true;
         }
+        self.search_after_drop_miss(catalog, board, piece, realization, frame)
+    }
+
+    /// The dependency check has already rejected vertical entry for the
+    /// footprint shared by these rotations. Preserve logical query counts.
+    pub(super) fn lock_after_shared_drop_miss(
+        &mut self,
+        catalog: &GeometryCatalog,
+        board: u64,
+        piece: PieceKind,
+        realization: InstantiatedRealization,
+        frame: Option<LocalRelationRowFrame>,
+    ) -> bool {
+        self.metrics.lock_queries = self.metrics.lock_queries.saturating_add(1);
+        self.metrics.harddrop_queries = self.metrics.harddrop_queries.saturating_add(1);
+        self.search_after_drop_miss(catalog, board, piece, realization, frame)
+    }
+
+    fn search_after_drop_miss(
+        &mut self,
+        catalog: &GeometryCatalog,
+        board: u64,
+        piece: PieceKind,
+        realization: InstantiatedRealization,
+        frame: Option<LocalRelationRowFrame>,
+    ) -> bool {
         self.prepare_template(catalog, piece);
         self.lock_reachable_cached(
             catalog,
@@ -3154,9 +3180,6 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
     let end = template.reverse_rotation_offsets[target_index + 1] as usize;
     let mut best = None::<((bool, bool, u8), ScoringLockEvidence)>;
     for source in &template.reverse_rotation_sources[start..end] {
-        if !reverse_rotation_is_first_success(template, board, *source) {
-            continue;
-        }
         let source_index = usize::from(source.source);
         let transition = source_index * 3 + usize::from(source.slot);
         let target_offset = template.rotation_target_offsets[transition] as usize
@@ -3180,7 +3203,9 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
         if best.as_ref().is_some_and(|(current, _)| rank <= *current) {
             continue;
         }
-        if !scoring_predecessor_reachable(template, board, source_index, scratch) {
+        if !reverse_rotation_is_first_success(template, board, *source)
+            || !scoring_predecessor_reachable(template, board, source_index, scratch)
+        {
             continue;
         }
         let predecessor = state_from_index(template.width, template.ceiling, source_index);
@@ -3198,6 +3223,11 @@ fn preferred_scoring_lock_evidence<const LEGACY_T_SPIN: bool>(
             predecessor.x,
             predecessor.y,
         );
+        // A fifth-kick quarter turn (any fifth kick for legacy T-spin)
+        // has maximum rank. Ties retain the first legal witness.
+        if rank.0 {
+            return Some(evidence);
+        }
         best = Some((rank, evidence));
     }
     best.map(|(_, evidence)| evidence)

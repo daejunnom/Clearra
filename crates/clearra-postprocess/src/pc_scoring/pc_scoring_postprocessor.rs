@@ -101,7 +101,9 @@ impl PcScoringPostProcessResult {
 pub struct PcScoringMemoryProjection {
     pub profile_retained_bytes: u128,
     pub matrix_retained_bytes: u128,
+    /// Guarded reduction reads the caller's weights in place.
     pub weight_storage_bytes: u128,
+    /// One group maximum is kept on the stack.
     pub highest_cell_storage_bytes: u128,
     pub field_capacity: usize,
     pub field_outer_storage_bytes: u128,
@@ -193,14 +195,15 @@ impl PcScoringPostProcessor {
             profile_retained_bytes,
             matrix,
             evaluation_policy,
+            score_field_facts_without_allocation(input, matrix, None).ok()?,
         )
     }
 
     /// Fallible typed score-summary construction under one total memory cap.
     ///
     /// `already_retained_bytes` is caller-owned storage outside `profile` and
-    /// `matrix`; the returned projection charges both of them, weights, the
-    /// highest-cell index, field vector, and every field key/value string.
+    /// `matrix`, including the borrowed weights. The projection charges the
+    /// profile, matrix, field vector, and every field key/value string.
     pub fn process_materialized_with_memory_guard(
         input: PcScoringPostProcessInput<'_>,
         profile: &ScoreProfile,
@@ -222,12 +225,16 @@ impl PcScoringPostProcessor {
             return Err(PcScoringMemoryGuardError::ProfileMismatch);
         }
         let evaluation_policy = ScoreEvaluationPolicy::tetrio_pc(input.score_policy.initial_b2b());
+        // Project and emit from the same immutable reduction. In particular,
+        // no separate per-pattern weight or highest-cell buffers are needed.
+        let facts = score_field_facts_without_allocation(input, &matrix, Some(control))?;
         let projection = checked_guarded_projection(
             input,
             profile,
             profile_retained_bytes,
             &matrix,
             evaluation_policy,
+            facts,
         )
         .ok_or(PcScoringMemoryGuardError::ProjectionOverflow)?;
         let required_memory_bytes = already_retained_bytes
@@ -240,41 +247,17 @@ impl PcScoringPostProcessor {
             });
         }
 
-        let weights =
-            guarded_materialized_weights(input.pattern_weights, input.pattern_count, control)?;
-        let highest = guarded_highest_cells_by_pattern(&matrix, control)?;
-        let facts = score_field_facts_from_highest(&highest, weights.as_deref());
         let mut sink = GuardedFieldSink::with_capacity(projection.field_capacity, control)?;
-        emit_score_fields(
-            &mut sink,
-            input,
-            profile,
-            &matrix,
-            evaluation_policy,
-            weights.is_some(),
-            facts,
-        )?;
+        emit_score_fields(&mut sink, input, profile, &matrix, evaluation_policy, facts)?;
         let result = PcScoringPostProcessResult {
             fields: sink.into_fields(),
         };
         let result_retained_bytes = result
             .checked_retained_bytes()
             .ok_or(PcScoringMemoryGuardError::ProjectionOverflow)?;
-        let actual_peak_bytes = matrix
-            .checked_retained_bytes()
-            .and_then(|bytes| bytes.checked_add(profile_retained_bytes))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    (weights.as_ref().map_or(0, Vec::capacity) as u128)
-                        .checked_mul(core::mem::size_of::<ProbabilityValue>() as u128)?,
-                )
-            })
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    (highest.capacity() as u128)
-                        .checked_mul(core::mem::size_of::<&ScoreCell>() as u128)?,
-                )
-            })
+        let actual_peak_bytes = projection
+            .matrix_retained_bytes
+            .checked_add(profile_retained_bytes)
             .and_then(|bytes| bytes.checked_add(result_retained_bytes))
             .and_then(|bytes| already_retained_bytes.checked_add(bytes))
             .ok_or(PcScoringMemoryGuardError::ProjectionOverflow)?;
@@ -318,6 +301,7 @@ struct ScoreFieldFacts<'a> {
     best: Option<&'a ScoreCell>,
     pattern_optimal_count: usize,
     totals: WeightedScoreTotals,
+    weights_valid: bool,
 }
 
 trait ScoreFieldSink {
@@ -438,47 +422,23 @@ fn checked_guarded_projection(
     profile_retained_bytes: u128,
     matrix: &ScoreMatrix,
     evaluation_policy: ScoreEvaluationPolicy,
+    facts: ScoreFieldFacts<'_>,
 ) -> Option<PcScoringMemoryProjection> {
-    let weights_valid =
-        materialized_weight_values_are_valid(input.pattern_weights, input.pattern_count);
-    let facts = score_field_facts_without_allocation(
-        matrix,
-        weights_valid.then_some(input.pattern_weights),
-    );
     let mut sink = ProjectionFieldSink::default();
-    emit_score_fields(
-        &mut sink,
-        input,
-        profile,
-        matrix,
-        evaluation_policy,
-        weights_valid,
-        facts,
-    )
-    .ok()?;
+    emit_score_fields(&mut sink, input, profile, matrix, evaluation_policy, facts).ok()?;
 
     let matrix_retained_bytes = matrix.checked_retained_bytes()?;
-    let weight_storage_bytes = if weights_valid {
-        (input.pattern_count as u128)
-            .checked_mul(core::mem::size_of::<ProbabilityValue>() as u128)?
-    } else {
-        0
-    };
-    let highest_cell_storage_bytes = (facts.pattern_optimal_count as u128)
-        .checked_mul(core::mem::size_of::<&ScoreCell>() as u128)?;
     let field_outer_storage_bytes =
         (sink.field_count as u128).checked_mul(core::mem::size_of::<(String, String)>() as u128)?;
     let required_peak_bytes = profile_retained_bytes
         .checked_add(matrix_retained_bytes)?
-        .checked_add(weight_storage_bytes)?
-        .checked_add(highest_cell_storage_bytes)?
         .checked_add(field_outer_storage_bytes)?
         .checked_add(sink.string_storage_bytes)?;
     Some(PcScoringMemoryProjection {
         profile_retained_bytes,
         matrix_retained_bytes,
-        weight_storage_bytes,
-        highest_cell_storage_bytes,
+        weight_storage_bytes: 0,
+        highest_cell_storage_bytes: 0,
         field_capacity: sink.field_count,
         field_outer_storage_bytes,
         field_string_storage_bytes: sink.string_storage_bytes,
@@ -486,89 +446,43 @@ fn checked_guarded_projection(
     })
 }
 
-fn materialized_weight_values_are_valid(values: &[f64], pattern_count: usize) -> bool {
-    if values.len() != pattern_count || pattern_count == 0 {
-        return false;
-    }
-    let Some(total_weight) = values.iter().try_fold(0.0, |total, value| {
-        ProbabilityValue::new(*value).ok().map(|_| total + value)
-    }) else {
-        return false;
-    };
-    let weighted_set_tolerance = f64::EPSILON * values.len().max(1) as f64 * 2.0;
-    (total_weight - 1.0).abs() <= 1.0e-8 && total_weight <= 1.0 + weighted_set_tolerance
-}
-
-fn guarded_materialized_weights(
+fn materialized_weight_values_are_valid(
     values: &[f64],
     pattern_count: usize,
-    control: &ExecutionControl,
-) -> Result<Option<Vec<ProbabilityValue>>, PcScoringMemoryGuardError> {
-    if !materialized_weight_values_are_valid(values, pattern_count) {
-        return Ok(None);
+    control: Option<&ExecutionControl>,
+) -> Result<bool, PcScoringMemoryGuardError> {
+    if values.len() != pattern_count || pattern_count == 0 {
+        return Ok(false);
     }
-    let mut weights = Vec::new();
-    weights
-        .try_reserve_exact(pattern_count)
-        .map_err(|_| PcScoringMemoryGuardError::AllocationFailed)?;
-    for value in values {
-        if control.is_cancelled() {
+    let mut total_weight = 0.0;
+    for chunk in values.chunks(1024) {
+        if control.is_some_and(ExecutionControl::is_cancelled) {
             return Err(PcScoringMemoryGuardError::Cancelled);
         }
-        let weight = ProbabilityValue::new(*value)
-            .map_err(|_| PcScoringMemoryGuardError::ProjectionOverflow)?;
-        weights.push(weight);
-    }
-    Ok(Some(weights))
-}
-
-fn guarded_highest_cells_by_pattern<'a>(
-    matrix: &'a ScoreMatrix,
-    control: &ExecutionControl,
-) -> Result<Vec<&'a ScoreCell>, PcScoringMemoryGuardError> {
-    let group_count = score_field_facts_without_allocation(matrix, None).pattern_optimal_count;
-    let mut highest = Vec::new();
-    highest
-        .try_reserve_exact(group_count)
-        .map_err(|_| PcScoringMemoryGuardError::AllocationFailed)?;
-    let cells = matrix.cells();
-    let mut cursor = 0;
-    while cursor < cells.len() {
-        if control.is_cancelled() {
-            return Err(PcScoringMemoryGuardError::Cancelled);
-        }
-        let pattern_id = cells[cursor].pattern_id();
-        let mut best = &cells[cursor];
-        cursor += 1;
-        while cursor < cells.len() && cells[cursor].pattern_id() == pattern_id {
-            if score_cell_is_preferred_for_maximum(&cells[cursor], best) {
-                best = &cells[cursor];
+        for &value in chunk {
+            if ProbabilityValue::new(value).is_err() {
+                return Ok(false);
             }
-            cursor += 1;
+            total_weight += value;
         }
-        highest.push(best);
     }
-    debug_assert_eq!(highest.len(), group_count);
-    Ok(highest)
+    let weighted_set_tolerance = f64::EPSILON * values.len() as f64 * 2.0;
+    Ok((total_weight - 1.0).abs() <= 1.0e-8 && total_weight <= 1.0 + weighted_set_tolerance)
 }
 
 fn score_field_facts_without_allocation<'a>(
+    input: PcScoringPostProcessInput<'_>,
     matrix: &'a ScoreMatrix,
-    weights: Option<&[f64]>,
-) -> ScoreFieldFacts<'a> {
-    let cells = matrix.cells();
-    let mut facts = ScoreFieldFacts::default();
-    let mut cursor = 0;
-    while cursor < cells.len() {
-        let pattern_id = cells[cursor].pattern_id();
-        let mut best = &cells[cursor];
-        cursor += 1;
-        while cursor < cells.len() && cells[cursor].pattern_id() == pattern_id {
-            if score_cell_is_preferred_for_maximum(&cells[cursor], best) {
-                best = &cells[cursor];
-            }
-            cursor += 1;
-        }
+    control: Option<&ExecutionControl>,
+) -> Result<ScoreFieldFacts<'a>, PcScoringMemoryGuardError> {
+    let weights_valid =
+        materialized_weight_values_are_valid(input.pattern_weights, input.pattern_count, control)?;
+    let weights = weights_valid.then_some(input.pattern_weights);
+    let mut facts = ScoreFieldFacts {
+        weights_valid,
+        ..ScoreFieldFacts::default()
+    };
+    let mut record = |best: &'a ScoreCell| {
         facts.pattern_optimal_count += 1;
         if facts
             .best
@@ -576,40 +490,35 @@ fn score_field_facts_without_allocation<'a>(
         {
             facts.best = Some(best);
         }
-        if let Some(weight) = weights.and_then(|values| values.get(pattern_id)).copied() {
+        if let Some(&weight) = weights.and_then(|values| values.get(best.pattern_id())) {
             facts.totals.covered_probability += weight;
             facts.totals.expected_score += weight * best.score() as f64;
             facts.totals.expected_attack += weight * f64::from(best.attack());
         }
-    }
-    facts
-}
-
-fn score_field_facts_from_highest<'a>(
-    highest: &[&'a ScoreCell],
-    weights: Option<&[ProbabilityValue]>,
-) -> ScoreFieldFacts<'a> {
-    let mut facts = ScoreFieldFacts {
-        pattern_optimal_count: highest.len(),
-        ..ScoreFieldFacts::default()
     };
-    for &cell in highest {
-        if facts
-            .best
-            .is_none_or(|current| score_cell_is_preferred_for_maximum(cell, current))
-        {
-            facts.best = Some(cell);
+
+    // Cells are ordered by pattern. Keep the running maximum across polling
+    // boundaries, including when a single pattern has many candidate traces.
+    let mut active: Option<&ScoreCell> = None;
+    for chunk in matrix.cells().chunks(1024) {
+        if control.is_some_and(ExecutionControl::is_cancelled) {
+            return Err(PcScoringMemoryGuardError::Cancelled);
         }
-        if let Some(weight) = weights
-            .and_then(|values| values.get(cell.pattern_id()))
-            .copied()
-        {
-            facts.totals.covered_probability += weight.get();
-            facts.totals.expected_score += weight.get() * cell.score() as f64;
-            facts.totals.expected_attack += weight.get() * f64::from(cell.attack());
+        for cell in chunk {
+            if let Some(best) = active {
+                if cell.pattern_id() != best.pattern_id() {
+                    record(best);
+                } else if !score_cell_is_preferred_for_maximum(cell, best) {
+                    continue;
+                }
+            }
+            active = Some(cell);
         }
     }
-    facts
+    if let Some(best) = active {
+        record(best);
+    }
+    Ok(facts)
 }
 
 fn score_cell_is_preferred_for_maximum(candidate: &ScoreCell, current: &ScoreCell) -> bool {
@@ -635,9 +544,9 @@ fn emit_score_fields(
     profile: &ScoreProfile,
     matrix: &ScoreMatrix,
     evaluation_policy: ScoreEvaluationPolicy,
-    weights_valid: bool,
     facts: ScoreFieldFacts<'_>,
 ) -> Result<(), PcScoringMemoryGuardError> {
+    let weights_valid = facts.weights_valid;
     emit_guarded(
         sink,
         "score_post_processing",
@@ -1268,14 +1177,60 @@ mod tests {
             report.result_retained_bytes
                 <= projection.field_outer_storage_bytes + projection.field_string_storage_bytes
         );
+        assert_eq!(projection.weight_storage_bytes, 0);
+        assert_eq!(projection.highest_cell_storage_bytes, 0);
         assert_eq!(
-            projection.weight_storage_bytes,
-            2 * core::mem::size_of::<ProbabilityValue>() as u128
+            projection.required_peak_bytes,
+            projection.profile_retained_bytes
+                + projection.matrix_retained_bytes
+                + projection.field_outer_storage_bytes
+                + projection.field_string_storage_bytes
         );
-        assert_eq!(
-            projection.highest_cell_storage_bytes,
-            2 * core::mem::size_of::<&ScoreCell>() as u128
-        );
+    }
+
+    #[test]
+    fn guarded_summary_keeps_ties_across_chunks_and_weights_missing_patterns_as_zero() {
+        let (mut input, profile, retained, _) = guarded_fixture();
+        input.pattern_count = 3;
+        input.pattern_weights = &[0.25, 0.25, 0.5];
+        let accuracy = profile.accuracy_level().as_str();
+        let mut cells = Vec::new();
+        for id in 1..=1025 {
+            cells.push(ScoreCell::new_with_static_accuracy(
+                id, 0, "trace-z", 100, 99, accuracy,
+            ));
+        }
+        cells.push(ScoreCell::new_with_static_accuracy(
+            1, 0, "trace-a", 100, 1, accuracy,
+        ));
+        cells.push(ScoreCell::new_with_static_accuracy(
+            2, 2, "trace-b", 75, 2, accuracy,
+        ));
+        let matrix = ScoreMatrix::from_materialized_cells(cells, &profile, 3, true);
+        let facts = score_field_facts_without_allocation(input, &matrix, None).unwrap();
+        assert_eq!(facts.pattern_optimal_count, 2);
+        assert_eq!(facts.best.unwrap().attack(), 1);
+        assert_eq!(facts.totals.covered_probability, 0.75);
+        assert_eq!(facts.totals.expected_score, 62.5);
+        assert_eq!(facts.totals.expected_attack, 1.25);
+        assert_guarded_matches_compatibility(input, &profile, retained, matrix);
+    }
+
+    #[test]
+    fn guarded_reduction_checks_cancellation_in_both_borrowed_inputs() {
+        let (mut input, _, _, matrix) = guarded_fixture();
+        let token = clearra_core_domain::execution_cancellation::ExecutionCancellationToken::new();
+        token.handle().cancel();
+        let control = ExecutionControl::new(token);
+        // Empty weights bypass the weight loop and still poll the cells.
+        for weights in [input.pattern_weights, &[]] {
+            input.pattern_weights = weights;
+            assert_eq!(
+                score_field_facts_without_allocation(input, &matrix, Some(&control))
+                    .expect_err("cancelled reduction"),
+                PcScoringMemoryGuardError::Cancelled
+            );
+        }
     }
 
     #[test]

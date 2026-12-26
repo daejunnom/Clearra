@@ -268,3 +268,98 @@ fn all_fifteen_operations_keep_their_rotations_when_rows_drop_away() {
         Err(WasmExactSearchError::Cancelled)
     ));
 }
+
+#[test]
+fn score_supply_prunes_only_prefixes_without_enough_draws() {
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    use clearra_pc_graph::request::SupplyWindowSize;
+    let (catalog, candidate, _) = fixture(0, &[(I, 15), (I, 240), (O, 0xc03 << 8)]);
+    let masks = |kind| {
+        candidate
+            .row_ids()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| catalog.skeleton(**row).piece == kind)
+            .fold(0_u16, |bits, (i, _)| bits | (1 << i))
+    };
+    let bars = masks(I);
+    let square = masks(O);
+    let all = bars | square;
+    let first = bars.isolate_lowest_one();
+    for (hold, queue) in [(true, vec![T, O, I, I]), (false, vec![O, I, I])] {
+        let len = queue.len();
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(2, 0xff << 10),
+            PcQueueInput::fixed_sequence(FixedSequence::new(queue)),
+            PieceWindow::new(3),
+        )
+        .with_exact_pieces(Some(3))
+        .with_supply_window_size(SupplyWindowSize::new(len))
+        .with_min_remaining_queue(0)
+        .with_allow_hold(hold)
+        .with_rule(builtin_rules::srs_plus())
+        .with_objective(ObjectivePolicy::all().with_score_summary());
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        let supply = ScoreSupply::for_verification(&problem, &catalog, &candidate).unwrap();
+        assert_eq!(supply.permitted(0, all), square);
+        assert_eq!(supply.permitted(square, bars), bars);
+        assert_eq!(supply.permitted(square | first, bars ^ first), bars ^ first);
+    }
+}
+
+#[test]
+fn score_supply_respects_bag_boundaries_with_and_without_hold() {
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    use clearra_pc_graph::request::SupplyWindowSize;
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let (catalog, candidate, _) = fixture(0, &[(I, 15), (I, 240), (O, 0xc03 << 8)]);
+    let (all_catalog, all_candidate, _) = fixture(
+        0,
+        &(0..10)
+            .map(|i| (O, 0xc03_u64 << (20 * (i / 5) + 2 * (i % 5))))
+            .collect::<Vec<_>>(),
+    );
+    let compile = |queue, hold| {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(4, 0),
+            queue,
+            PieceWindow::new(10),
+        )
+        .with_exact_pieces(Some(10))
+        .with_supply_window_size(SupplyWindowSize::new(11))
+        .with_min_remaining_queue(0)
+        .with_allow_hold(hold)
+        .with_rule(builtin_rules::srs_plus())
+        .with_objective(ObjectivePolicy::all().with_score_summary());
+        ProblemCompiler::compile_scenario_pc(&query).unwrap()
+    };
+    for hold in [false, true] {
+        let problem = compile(PcQueueInput::standard_7_bag(), hold);
+        let supply = ScoreSupply::for_verification(&problem, &catalog, &candidate).unwrap();
+        let bars = supply.operations[piece_index(I)];
+        let first = bars.isolate_lowest_one();
+        assert_eq!(supply.permitted(first, bars ^ first), 0);
+        let limits = ScoreSupply::for_verification(&problem, &all_catalog, &all_candidate)
+            .unwrap()
+            .limits;
+        let split = 7 - usize::from(hold);
+        assert!(limits[..split].iter().all(|limit| *limit == [1; 7]));
+        assert!(limits[split..10].iter().all(|limit| *limit == [2; 7]));
+
+        // An initial partial bag ends after the first draw. The second
+        // boundary is after draw eight, independent of Hold.
+        let problem = compile(
+            PcQueueInput::pattern_expression(
+                QueuePatternExpression::parse("P1P7P3", usize::MAX).unwrap(),
+            ),
+            hold,
+        );
+        let limits = ScoreSupply::for_verification(&problem, &all_catalog, &all_candidate)
+            .unwrap()
+            .limits;
+        for (depth, &limit) in limits[..10].iter().enumerate() {
+            let draws = depth + 1 + usize::from(hold);
+            assert_eq!(limit, [1 + u8::from(draws > 1) + u8::from(draws > 8); 7]);
+        }
+    }
+}

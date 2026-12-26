@@ -80,16 +80,29 @@ impl Inventory {
         }
     }
 
-    pub(super) fn permitted(&self, placed: u16, mut pending: u16) -> u16 {
+    pub(super) fn permitted(&self, placed: u16, pending: u16) -> u16 {
         if (placed.count_ones() as usize) < self.depth {
-            for (&mask, &limit) in self.kinds.iter().zip(&self.supply) {
-                if (placed & mask).count_ones() >= u32::from(limit) {
-                    pending &= !mask;
-                }
-            }
+            permitted_by_supply(&self.kinds, &self.supply, placed, pending)
+        } else {
+            pending
         }
-        pending
     }
+}
+
+/// A kind at its draw limit cannot supply another operation in this prefix.
+#[inline]
+pub(super) fn permitted_by_supply(
+    kinds: &[u16; 7],
+    supply: &[u8; 7],
+    placed: u16,
+    mut pending: u16,
+) -> u16 {
+    for (&mask, &limit) in kinds.iter().zip(supply) {
+        if (placed & mask).count_ones() >= u32::from(limit) {
+            pending &= !mask;
+        }
+    }
+    pending
 }
 
 struct Prefix {

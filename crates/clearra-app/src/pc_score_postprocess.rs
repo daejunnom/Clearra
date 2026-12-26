@@ -525,11 +525,16 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
                     },
                 )?;
                 for execution in materialized.into_scored_executions() {
+                    // Compact cells carry the original graph-major ordinal.
+                    // Remapped, sparse or duplicated identities still use the
+                    // authoritative sorted lookup if that hint disagrees.
+                    let hint = execution.source_ordinal().checked_div(pattern_count);
                     let (candidate_identity, pattern_id, trace_identity, score, attack) =
                         execution.into_parts();
-                    let candidate_index = compact_identities
-                        .binary_search(&candidate_identity)
-                        .map_err(|_| CoreExecutionError::RuntimeUnavailable {
+                    let candidate_index = hint
+                        .filter(|&index| compact_identities.get(index) == Some(&candidate_identity))
+                        .or_else(|| compact_identities.binary_search(&candidate_identity).ok())
+                        .ok_or(CoreExecutionError::RuntimeUnavailable {
                             component: "pc_score_matrix_candidate_identity_missing",
                         })?;
                     trace_identity_bytes = trace_identity_bytes
@@ -555,12 +560,16 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
                 .ok_or(CoreExecutionError::RuntimeUnavailable {
                     component: "pc_score_compact_identity_source_missing",
                 })?;
+        let mut previous_index = None;
         for source in result.postprocess_score_cells() {
-            let candidate_index = compact_identities
-                .binary_search(&source.candidate_identity())
-                .map_err(|_| CoreExecutionError::RuntimeUnavailable {
+            let identity = source.candidate_identity();
+            let candidate_index = previous_index
+                .filter(|&index| compact_identities.get(index) == Some(&identity))
+                .or_else(|| compact_identities.binary_search(&identity).ok())
+                .ok_or(CoreExecutionError::RuntimeUnavailable {
                     component: "pc_score_matrix_candidate_identity_missing",
                 })?;
+            previous_index = Some(candidate_index);
             if source.pattern_id() >= pattern_count {
                 return Err(CoreExecutionError::RuntimeUnavailable {
                     component: "pc_score_matrix_pattern_id_invalid",
@@ -645,7 +654,7 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
         )?,
     )?;
 
-    let projected_pattern_winner_count = checked_pattern_winner_count(&matrix)?;
+    let projected_pattern_winner_count = pattern_winners(&matrix).count();
     let projected_pattern_winner_retained_bytes =
         checked_pattern_winner_retained_bytes(projected_pattern_winner_count)?;
     let projected_solution_field_average_retained_bytes =
@@ -912,75 +921,22 @@ pub(crate) fn apply_pc_postprocess_with_derivation_and_memory_guard(
     })
 }
 
-fn for_each_candidate_score_maximum(matrix: &ScoreMatrix, mut visit: impl FnMut(&ScoreCell)) {
-    let cells = matrix.cells();
-    let mut index = 0;
-    while index < cells.len() {
-        let pattern_id = cells[index].pattern_id();
-        let candidate_id = cells[index].candidate_id();
-        let mut selected = &cells[index];
-        index += 1;
-        while index < cells.len()
-            && cells[index].pattern_id() == pattern_id
-            && cells[index].candidate_id() == candidate_id
-        {
-            let cell = &cells[index];
-            if cell.score() > selected.score()
-                || cell.score() == selected.score()
-                    && cell.trace_identity() < selected.trace_identity()
-            {
-                selected = cell;
-            }
-            index += 1;
-        }
-        visit(selected);
-    }
-}
-
-fn checked_pattern_winner_count(matrix: &ScoreMatrix) -> Result<usize, CoreExecutionError> {
-    let mut active_pattern = None;
-    let mut active_maximum_score = 0_u64;
-    let mut active_winner_count = 0_usize;
-    let mut total = 0_usize;
-    let mut overflow = false;
-
-    for_each_candidate_score_maximum(matrix, |cell| {
-        if overflow {
-            return;
-        }
-        if active_pattern != Some(cell.pattern_id()) {
-            total = match total.checked_add(active_winner_count) {
-                Some(total) => total,
-                None => {
-                    overflow = true;
-                    return;
-                }
-            };
-            active_pattern = Some(cell.pattern_id());
-            active_maximum_score = cell.score();
-            active_winner_count = 1;
-        } else if cell.score() > active_maximum_score {
-            active_maximum_score = cell.score();
-            active_winner_count = 1;
-        } else if cell.score() == active_maximum_score {
-            active_winner_count = match active_winner_count.checked_add(1) {
-                Some(count) => count,
-                None => {
-                    overflow = true;
-                    return;
-                }
-            };
-        }
-    });
-    if overflow {
-        return Err(CoreExecutionError::RuntimeUnavailable {
-            component: "pc_score_pattern_winner_count_overflow",
-        });
-    }
-    total
-        .checked_add(active_winner_count)
-        .ok_or(CoreExecutionError::RuntimeUnavailable {
-            component: "pc_score_pattern_winner_count_overflow",
+/// A matrix is ordered by pattern, candidate and trace identity. Emit
+/// only final maxima. Provisional ties can outnumber all final winners
+/// and must never grow the already admitted vector.
+fn pattern_winners(matrix: &ScoreMatrix) -> impl Iterator<Item = &ScoreCell> {
+    matrix
+        .cells()
+        .chunk_by(|a, b| a.pattern_id() == b.pattern_id())
+        .flat_map(|pattern| {
+            let highest = pattern
+                .iter()
+                .map(ScoreCell::score)
+                .max()
+                .expect("nonempty chunk");
+            pattern
+                .chunk_by(|a, b| a.candidate_id() == b.candidate_id())
+                .filter_map(move |candidate| candidate.iter().find(|cell| cell.score() == highest))
         })
 }
 
@@ -1025,41 +981,25 @@ fn try_materialize_pattern_winners(
     })?;
     authorize_reserved_capacity(winners.capacity())?;
 
-    let mut active_pattern = None;
-    let mut active_maximum_score = 0_u64;
-    let mut active_pattern_start = 0_usize;
-    let mut error = None;
-    for_each_candidate_score_maximum(matrix, |cell| {
-        if error.is_some() {
-            return;
+    for cell in pattern_winners(matrix) {
+        if winners.len() == winner_count {
+            return Err(CoreExecutionError::RuntimeUnavailable {
+                component: "pc_score_pattern_winner_count_mismatch",
+            });
         }
-        if active_pattern != Some(cell.pattern_id()) {
-            active_pattern = Some(cell.pattern_id());
-            active_maximum_score = cell.score();
-            active_pattern_start = winners.len();
-        } else if cell.score() > active_maximum_score {
-            active_maximum_score = cell.score();
-            winners.truncate(active_pattern_start);
-        } else if cell.score() < active_maximum_score {
-            return;
-        }
-
-        let Some(identity_index) = cell
+        let identity_index = cell
             .candidate_id()
             .checked_sub(1)
             .and_then(|index| usize::try_from(index).ok())
-        else {
-            error = Some(CoreExecutionError::RuntimeUnavailable {
+            .ok_or(CoreExecutionError::RuntimeUnavailable {
                 component: "pc_score_pattern_winner_candidate_id_invalid",
-            });
-            return;
-        };
-        let Some(solution_identity) = identities.identity(identity_index) else {
-            error = Some(CoreExecutionError::RuntimeUnavailable {
-                component: "pc_score_pattern_winner_candidate_identity_missing",
-            });
-            return;
-        };
+            })?;
+        let solution_identity =
+            identities
+                .identity(identity_index)
+                .ok_or(CoreExecutionError::RuntimeUnavailable {
+                    component: "pc_score_pattern_winner_candidate_identity_missing",
+                })?;
         winners.push(PcScorePatternWinnerV1::new(
             cell.pattern_id(),
             cell.candidate_id(),
@@ -1067,9 +1007,6 @@ fn try_materialize_pattern_winners(
             cell.score(),
             cell.attack(),
         ));
-    });
-    if let Some(error) = error {
-        return Err(error);
     }
     if winners.len() != winner_count {
         return Err(CoreExecutionError::RuntimeUnavailable {
@@ -1724,10 +1661,10 @@ mod tests {
     use clearra_postprocess::{ScoreCell, ScoreMatrix};
 
     use super::{
-        checked_pattern_winner_count, checked_pattern_winner_retained_bytes,
-        checked_solution_field_average_retained_bytes, score_profile_for_policy,
-        solution_average_score_reports, try_materialize_pattern_winners,
-        try_materialize_solution_field_averages, PcScoreIdentitySource,
+        checked_pattern_winner_retained_bytes, checked_solution_field_average_retained_bytes,
+        pattern_winners, score_profile_for_policy, solution_average_score_reports,
+        try_materialize_pattern_winners, try_materialize_solution_field_averages,
+        PcScoreIdentitySource,
     };
 
     #[test]
@@ -1752,7 +1689,7 @@ mod tests {
             true,
         );
 
-        let count = checked_pattern_winner_count(&matrix).unwrap();
+        let count = pattern_winners(&matrix).count();
         assert_eq!(count, 3);
         let winners = try_materialize_pattern_winners(
             &matrix,
@@ -1776,6 +1713,41 @@ mod tests {
         assert!(winners.iter().all(|winner| {
             winner.informational_attack_basis() == "canonical-equal-score-trace"
         }));
+    }
+
+    #[test]
+    fn early_ties_cannot_expand_the_admitted_final_winner_storage() {
+        let profile = score_profile_for_policy(ScoreObjectivePolicy::default());
+        let identities = PcScoreIdentitySource::Compact(
+            (0..33)
+                .map(|id| {
+                    StandardBoard64TilingIdentity::from_placements(id, std::iter::empty()).unwrap()
+                })
+                .collect(),
+        );
+        let cells = (1..=33)
+            .map(|id| {
+                ScoreCell::new(
+                    id,
+                    0,
+                    "trace",
+                    if id == 33 { 200 } else { 100 },
+                    0,
+                    profile.accuracy_level().as_str(),
+                )
+            })
+            .collect();
+        let matrix = ScoreMatrix::from_materialized_cells(cells, &profile, 1, true);
+        let count = pattern_winners(&matrix).count();
+        assert_eq!(count, 1);
+        let mut admitted = 0;
+        let winners = try_materialize_pattern_winners(&matrix, &identities, count, |capacity| {
+            admitted = capacity;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(winners.capacity(), admitted);
+        assert_eq!(winners[0].candidate_id(), 33);
     }
 
     #[test]
@@ -1829,7 +1801,7 @@ mod tests {
         let winner_error = try_materialize_pattern_winners(
             &matrix,
             &PcScoreIdentitySource::Compact(Vec::new()),
-            checked_pattern_winner_count(&matrix).unwrap(),
+            pattern_winners(&matrix).count(),
             |capacity| {
                 let fake_overallocated_capacity = capacity.checked_add(1).unwrap();
                 assert!(

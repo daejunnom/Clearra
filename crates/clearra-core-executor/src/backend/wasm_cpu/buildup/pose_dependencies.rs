@@ -16,7 +16,10 @@ use super::{
     GeometryCandidate, GeometryCatalog, LocalRelationRowFrame, RealizationFeasibility,
     RotationState, SearchProblem, WasmExactSearchError, LEGAL_BOARD_PENDING_NODE,
 };
-use crate::backend::wasm_cpu::{reachability::harddrop_path_mask, MAX_BOARD64_PIECES};
+use crate::backend::wasm_cpu::{
+    grounded_cut::permitted_by_supply, piece_index, reachability::harddrop_path_mask,
+    MAX_BOARD64_PIECES,
+};
 
 const _: () = assert!(4 * MAX_BOARD64_PIECES <= u64::BITS as usize);
 const ROTATIONS: u64 = 0xf;
@@ -42,6 +45,82 @@ pub(super) fn entry(width: u8, board: u64, cells: u64, mode: BuildReachabilityMo
         Entry::Search
     } else {
         Entry::Direct
+    }
+}
+
+/// At lock d, at most d actual draws plus the one Hold spare can
+/// have been consumed. Subset membership fixes the counts, independent
+/// of the way the subset was reached. These are necessary conditions
+/// only. The product still counts every legal Hold and rotation history.
+struct ScoreSupply {
+    operations: [u16; 7],
+    limits: [[u8; 7]; MAX_BOARD64_PIECES],
+}
+
+impl ScoreSupply {
+    fn for_verification(
+        problem: &SearchProblem,
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+    ) -> Option<Self> {
+        let initial = problem.initial_hold();
+        let supply = problem.supply();
+        if !problem.objective().score().requested()
+            || problem
+                .queue_observation_policy()
+                .requires_observation_policy()
+            || initial.cursor() != 0
+            || !initial.hold_empty()
+            || initial.hold_piece().is_some()
+            || supply.projects_unplaced_lookahead()
+            || supply.projects_standard_bag_lookahead()
+        {
+            return None;
+        }
+        let locks = candidate.row_ids().len();
+        let spare = usize::from(supply.hold_enabled());
+        let mut limits = [[0; 7]; MAX_BOARD64_PIECES];
+        if let Some(queue) = problem.piece_source().fixed_sequence() {
+            let mut counts = [0; 7];
+            let mut draws = queue.pieces().iter().copied();
+            if spare != 0 {
+                counts[piece_index(draws.next()?)] += 1;
+            }
+            for limit in &mut limits[..locks] {
+                if let Some(piece) = draws.next() {
+                    counts[piece_index(piece)] += 1;
+                }
+                *limit = counts;
+            }
+        } else {
+            let universe = problem.piece_source().materialized_universe()?;
+            let (length, boundaries) = universe.canonical_bag_permutations()?;
+            for (depth, limit) in limits[..locks].iter_mut().enumerate() {
+                let draws = (depth + 1 + spare).min(length);
+                if draws == 0 {
+                    return None;
+                }
+                // A partial permutation also contains each kind at most
+                // once. The boundary at the last draw starts no new bag.
+                let bags = if boundaries == 0 {
+                    draws.div_ceil(7)
+                } else {
+                    1 + (boundaries & ((1 << (draws - 1)) - 1)).count_ones() as usize
+                };
+                *limit = [bags as u8; 7];
+            }
+        }
+        let mut operations = [0; 7];
+        for (index, &row) in candidate.row_ids().iter().enumerate() {
+            operations[piece_index(catalog.skeleton(row).piece)] |= 1 << index;
+        }
+        Some(Self { operations, limits })
+    }
+
+    #[inline]
+    fn permitted(&self, placed: u16, pending: u16) -> u16 {
+        let limits = &self.limits[placed.count_ones() as usize];
+        permitted_by_supply(&self.operations, limits, placed, pending)
     }
 }
 
@@ -94,6 +173,13 @@ impl PoseDependencies {
                 .realization_feasibility
                 .has_current_partial_dependency_graph(proof)
         });
+        // Only the coverage product owns this restriction. The exported
+        // physical graph (feasibility = None) must work for other queues.
+        let supply = if feasibility.is_some() && mode == BuildReachabilityMode::Existing {
+            ScoreSupply::for_verification(problem, catalog, candidate)
+        } else {
+            None
+        };
         let grounded = mode != BuildReachabilityMode::GeometryOnly;
         workspace.graph_subset_queue.clear();
         workspace
@@ -128,6 +214,9 @@ impl PoseDependencies {
                 continue;
             }
             let mut pending = projection.all_placed as u16 & !subset;
+            if let Some(supply) = &supply {
+                pending = supply.permitted(subset, pending);
+            }
             if let Some(proof) = feasibility {
                 pending &= workspace
                     .realization_feasibility
@@ -212,9 +301,9 @@ impl PoseDependencies {
                     let bit = 1 << pose.rotation.quarter_turns();
                     if rotations & bit == 0
                         && (!prove_motion
-                            || workspace.reachability.lock_reachable_instantiated_in_frame(
-                                catalog, board, piece, pose, frame,
-                            ))
+                            || workspace
+                                .reachability
+                                .lock_after_shared_drop_miss(catalog, board, piece, pose, frame))
                     {
                         rotations |= bit;
                     }

@@ -451,6 +451,8 @@ pub(super) struct CoverageProductEvaluator {
     product_generation: u32,
     depth_queues: Vec<Vec<usize>>,
     coverage_words: Vec<u64>,
+    // A counter is initialized exactly when its state's current-generation
+    // mask contains that lane. Inactive slots can still hold an older word.
     path_counts: Vec<u128>,
     count_stride: usize,
     supply: SupplyLayout,
@@ -1001,7 +1003,6 @@ impl CoverageProductEvaluator {
         let (state_index, _) = self.activate_state(node_index, root.depth, hold_code, bits)?;
         if count_paths {
             let base = state_index * self.count_stride;
-            self.path_counts[base..base + self.count_stride].fill(0);
             for bit in set_bits(bits) {
                 self.path_counts[base + bit] = 1;
             }
@@ -1028,14 +1029,11 @@ impl CoverageProductEvaluator {
         if G::DYNAMIC_SLOTS {
             self.ensure_node_capacity(node_index, graph.max_depth(), count_paths)?;
         }
-        let (state_index, new_state) = self.activate_state(node_index, depth, hold_code, bits)?;
+        let (state_index, previous) = self.activate_state(node_index, depth, hold_code, bits)?;
         if !count_paths {
             return Ok(());
         }
         let destination_base = state_index * self.count_stride;
-        if new_state {
-            self.path_counts[destination_base..destination_base + self.count_stride].fill(0);
-        }
         let source_base = source_state_index * self.count_stride;
         for bit in set_bits(bits) {
             let source = self.path_counts[source_base + bit];
@@ -1044,8 +1042,14 @@ impl CoverageProductEvaluator {
             } else {
                 source.checked_mul(u128::from(multiplicity))
             };
-            let next = contribution
-                .and_then(|value| self.path_counts[destination_base + bit].checked_add(value));
+            // Current and Swap can reach the same state on the same lane.
+            // Only such overlaps need to read and accumulate an earlier count.
+            let next = if previous & (1_u64 << bit) == 0 {
+                contribution
+            } else {
+                contribution
+                    .and_then(|value| self.path_counts[destination_base + bit].checked_add(value))
+            };
             self.path_counts[destination_base + bit] = next.unwrap_or(u128::MAX);
             *count_complete &= next.is_some();
         }
@@ -1058,7 +1062,7 @@ impl CoverageProductEvaluator {
         depth: u8,
         hold_code: u8,
         bits: u64,
-    ) -> Result<(usize, bool), WasmExactSearchError> {
+    ) -> Result<(usize, u64), WasmExactSearchError> {
         debug_assert_ne!(bits, 0);
         if usize::from(hold_code) >= HOLD_STATE_COUNT {
             return Err(WasmExactSearchError::InvalidProblem(
@@ -1066,14 +1070,15 @@ impl CoverageProductEvaluator {
             ));
         }
         let state_index = self.supply.index(node_index, hold_code);
-        let first = self.product_stamps[state_index] != self.product_generation;
-        if first {
+        let previous = if self.product_stamps[state_index] != self.product_generation {
             self.product_stamps[state_index] = self.product_generation;
-            self.product_masks[state_index] = 0;
             self.depth_queues[usize::from(depth)].push(state_index);
-        }
-        self.product_masks[state_index] |= bits;
-        Ok((state_index, first))
+            0
+        } else {
+            self.product_masks[state_index]
+        };
+        self.product_masks[state_index] = previous | bits;
+        Ok((state_index, previous))
     }
 
     /// Rooted language slots appear lazily as the product visits edges. Grow
@@ -1179,6 +1184,75 @@ mod resource_tests {
             true,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn count_all_initializes_new_lanes_and_accumulates_only_overlaps() {
+        let graph = graph();
+        let language = BuildGraphLanguage::new(&graph);
+        let mut evaluator = CoverageProductEvaluator {
+            count_stride: 64,
+            ..Default::default()
+        };
+        evaluator.ensure_capacity(2, 1, true).unwrap();
+        evaluator.path_counts.fill(u128::MAX);
+        evaluator.begin_generation();
+        let high = 1_u64 << 63;
+        evaluator
+            .activate_root(0, 0, high | 7, &language, true)
+            .unwrap();
+        let mut complete = true;
+        for (bits, weight) in [(high | 1, 3), (2, 5), (high | 4, 2)] {
+            evaluator
+                .activate_transition(1, 1, 0, bits, 0, &language, true, weight, &mut complete)
+                .unwrap();
+        }
+        assert!(complete);
+        assert_eq!(evaluator.depth_queues[1], [1]);
+        assert_eq!(&evaluator.path_counts[64..68], &[3, 5, 2, u128::MAX]);
+        assert_eq!(evaluator.path_counts[127], 5);
+
+        // A partial final word starts with no valid counts from the previous word.
+        for queue in &mut evaluator.depth_queues {
+            queue.clear();
+        }
+        evaluator.begin_generation();
+        evaluator.activate_root(0, 0, 1, &language, true).unwrap();
+        evaluator
+            .activate_transition(1, 1, 0, 1, 0, &language, true, 1, &mut complete)
+            .unwrap();
+        assert!(complete);
+        assert_eq!(evaluator.product_masks[1], 1);
+        assert_eq!(evaluator.path_counts[64], 1);
+    }
+
+    #[test]
+    fn count_all_reports_both_first_product_and_overlapping_sum_overflows() {
+        let graph = graph();
+        let language = BuildGraphLanguage::new(&graph);
+        let mut evaluator = CoverageProductEvaluator {
+            count_stride: 2,
+            ..Default::default()
+        };
+        evaluator.ensure_capacity(2, 1, true).unwrap();
+        evaluator.begin_generation();
+        evaluator.activate_root(0, 0, 3, &language, true).unwrap();
+        evaluator.path_counts[..2].fill(u128::MAX);
+        let mut complete = true;
+        evaluator
+            .activate_transition(1, 1, 0, 1, 0, &language, true, 1, &mut complete)
+            .unwrap();
+        assert!(complete);
+        evaluator
+            .activate_transition(1, 1, 0, 1, 0, &language, true, 1, &mut complete)
+            .unwrap();
+        assert!(!complete);
+        let mut complete = true;
+        evaluator
+            .activate_transition(1, 1, 0, 2, 0, &language, true, 2, &mut complete)
+            .unwrap();
+        assert!(!complete);
+        assert_eq!(&evaluator.path_counts[2..4], &[u128::MAX; 2]);
     }
 
     #[test]
