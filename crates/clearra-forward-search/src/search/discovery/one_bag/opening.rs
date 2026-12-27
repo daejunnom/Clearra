@@ -783,8 +783,8 @@ mod tests {
                     if x.mask & y.mask != 0 || tiling::has_line(board) {
                         continue;
                     }
-                    let branch = usize::from(covers.forced(x, y))
-                        + 2 * usize::from(covers.forced(y, x));
+                    let branch =
+                        usize::from(covers.forced(x, y)) + 2 * usize::from(covers.forced(y, x));
                     branches[branch] = true;
                     let expected = reference.rec::<7>(catalog(), board ^ base, BAG);
                     assert_eq!(covers.starters(&mut cache, x, y), expected, "{board:x}");

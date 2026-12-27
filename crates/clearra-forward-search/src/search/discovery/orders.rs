@@ -178,8 +178,8 @@ mod tests {
             return true;
         };
         let mut remaining = queue.to_vec();
-        for i in 0..queue.len().min(1 + usize::from(hold)) {
-            if queue[i] == want {
+        for (i, &piece) in queue.iter().take(1 + usize::from(hold)).enumerate() {
+            if piece == want {
                 remaining.remove(i);
                 return playable(&remaining, tail, hold);
             }
@@ -192,9 +192,8 @@ mod tests {
         let ctl = ExecutionControl::default();
         for pattern in ["[IOSZ]!", "I[IO]![OT]!", "[IOT]![IOT]!", "[IOTSZ]!"] {
             for hold in [false, true] {
-                let source = ForwardPieceSource::pattern(
-                    QueuePatternExpression::parse(pattern, 0).unwrap(),
-                );
+                let source =
+                    ForwardPieceSource::pattern(QueuePatternExpression::parse(pattern, 0).unwrap());
                 let query = ForwardSearchQuery::new_with_source(
                     Board256Mask::from_words([0; 4]),
                     24,

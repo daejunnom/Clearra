@@ -3,7 +3,9 @@ use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::collections::HashMap;
 
 pub(super) fn compile(pattern: &str, hold: bool) -> Option<OneBag> {
-    let visible = QueuePatternExpression::parse(pattern, 5040).unwrap().prefix(7);
+    let visible = QueuePatternExpression::parse(pattern, 5040)
+        .unwrap()
+        .prefix(7);
     let query = ForwardSearchQuery::new_with_source(
         Board256Mask::from_words([0; 4]),
         8,

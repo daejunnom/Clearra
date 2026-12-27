@@ -216,7 +216,13 @@ fn reordered_hold_intervals_preserve_the_earliest_witness_across_roots() {
             let q = ForwardSearchQuery::new(
                 Board256Mask::from_words(floor.words()),
                 24,
-                vec![PieceKind::O, PieceKind::T, PieceKind::O, PieceKind::O, PieceKind::O],
+                vec![
+                    PieceKind::O,
+                    PieceKind::T,
+                    PieceKind::O,
+                    PieceKind::O,
+                    PieceKind::O,
+                ],
                 true,
                 RuleProfileId::SrsPlus,
                 SpinProfileId::AllMiniPlus,

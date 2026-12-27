@@ -678,9 +678,7 @@ mod tests {
                         // plane kernel, including inaccessible empty pockets.
                         let mut seen = HashSet::new();
                         for (i, &mask) in template.state_masks.iter().enumerate() {
-                            if !template.lock_inside_field[i]
-                                || board.intersects_words::<4>(mask)
-                            {
+                            if !template.lock_inside_field[i] || board.intersects_words::<4>(mask) {
                                 continue;
                             }
                             assert_eq!(

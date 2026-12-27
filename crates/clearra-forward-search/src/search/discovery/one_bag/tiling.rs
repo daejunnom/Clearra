@@ -510,9 +510,13 @@ impl Fixed {
             |arrival, piece| {
                 let mask = rows.project(self.tiles[piece], arrival.phase);
                 let valid = if arrival.rotations & (1 << piece) != 0 {
-                    proof.reach.can_rotate_into(board(arrival.field), PIECES[piece], board(mask))
+                    proof
+                        .reach
+                        .can_rotate_into(board(arrival.field), PIECES[piece], board(mask))
                 } else {
-                    proof.reach.can_lock(board(arrival.field), PIECES[piece], board(mask))
+                    proof
+                        .reach
+                        .can_lock(board(arrival.field), PIECES[piece], board(mask))
                 };
                 confirmed += u64::from(valid);
                 valid
@@ -664,8 +668,7 @@ pub(super) fn reachable(
     piece: usize,
     mask: u128,
 ) -> bool {
-    drop_shadow(before) & mask == 0
-        || reach.can_lock(board(before), PIECES[piece], board(mask))
+    drop_shadow(before) & mask == 0 || reach.can_lock(board(before), PIECES[piece], board(mask))
 }
 
 pub(in crate::search::discovery) struct Solver {
@@ -946,7 +949,10 @@ fn phase_groups_partition_all_surviving_top_windows() {
                     let window = |phase| {
                         let at = rows.project(anchor, phase);
                         let four = at | (at >> 10) | (at >> 20) | (at >> 30);
-                        (rows.lift(four, phase), inside || at == rows.project(anchor, repr))
+                        (
+                            rows.lift(four, phase),
+                            inside || at == rows.project(anchor, repr),
+                        )
                     };
                     while labels != 0 {
                         let phase = labels.trailing_zeros() as usize;

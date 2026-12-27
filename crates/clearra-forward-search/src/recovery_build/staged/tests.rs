@@ -343,9 +343,9 @@ fn recovery_build_staged_matches_fixed_oracle_hold_exchange_clear_and_b2b() {
 fn recovery_build_staged_multiple_early_and_held_terminal_are_not_lost() {
     for count in [2_usize, 3] {
         let mut q = query();
-        let columns = (0..count).fold(0_u64, |m, x| m | (1 << 2 * x));
-        q.fields.middle = mask((0..4).fold(0, |m, y| m | (columns << 10 * y)));
-        q.fields.result = mask((0..count * 2).fold(0, |m, y| m | (0x300 << 10 * y)));
+        let columns = (0..count).fold(0_u64, |m, x| m | (1 << (2 * x)));
+        q.fields.middle = mask((0..4).fold(0, |m, y| m | (columns << (10 * y))));
+        q.fields.result = mask((0..count * 2).fold(0, |m, y| m | (0x300 << (10 * y))));
         q.first_supply = "O".repeat(count);
         q.second_supply = "I".repeat(count);
         for hold in [false, true] {
@@ -419,8 +419,7 @@ fn recovery_build_staged_fixture_benchmark() {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(32)
-        .min(5040)
-        .max(1);
+        .clamp(1, 5040);
     for exchange in [false, true] {
         q.allow_piece_exchange = exchange;
         let p = PreparedPopulation::new(q.clone()).unwrap();

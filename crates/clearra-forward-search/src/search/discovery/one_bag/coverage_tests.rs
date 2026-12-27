@@ -54,7 +54,11 @@ fn verify(
 ) {
     for (bit, &(opening, tail)) in classes.iter().enumerate() {
         let covered = missing[bit / 64] & (1 << (bit % 64)) == 0;
-        assert_eq!(coverage.covers(opening, tail), covered, "{opening:?} {tail}");
+        assert_eq!(
+            coverage.covers(opening, tail),
+            covered,
+            "{opening:?} {tail}"
+        );
     }
     assert_eq!(complete, missing.iter().all(|&word| word == 0));
 }
@@ -152,8 +156,8 @@ fn different_tilings_accumulate_complete_witnesses_only() {
     // Add a single order at a time, switching between stopping depths.
     // The final six one-lock proofs suffice for all opening pairs.
     for order in [
-        "TILOSZJ", "TLIJOSZ", "OL", "ZJISOT", "JLSTO", "SZT", "ZIOTJL", "O", "I", "L",
-        "S", "J", "T",
+        "TILOSZJ", "TLIJOSZ", "OL", "ZJISOT", "JLSTO", "SZT", "ZIOTJL", "O", "I", "L", "S", "J",
+        "T",
     ] {
         let mut edges = [0; 128];
         let mut active = 0u8;

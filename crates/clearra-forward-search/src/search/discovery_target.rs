@@ -340,12 +340,8 @@ mod tests {
                         for clears in 0..=placed / 10 {
                             let b = placed - 10 * clears;
                             let bits = (1u128 << b) - 1;
-                            let board = ForwardBoard::from_words([
-                                bits as u64,
-                                (bits >> 64) as u64,
-                                0,
-                                0,
-                            ]);
+                            let board =
+                                ForwardBoard::from_words([bits as u64, (bits >> 64) as u64, 0, 0]);
                             assert_eq!(
                                 target.clear_budget(board, left),
                                 direct(b, left).map(|(_, d)| d)

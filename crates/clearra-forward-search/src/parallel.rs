@@ -2891,7 +2891,9 @@ mod tests {
 
     #[test]
     fn field_wire_carries_projected_ranks_without_expanding_p7() {
-        let source = QueuePatternExpression::parse("[IOSZ]!P7", 0).unwrap().prefix(4);
+        let source = QueuePatternExpression::parse("[IOSZ]!P7", 0)
+            .unwrap()
+            .prefix(4);
         let q = field_query(ForwardPieceSource::pattern(source), true, 1)
             .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
         assert!(ForwardParallelCoordinator::is_worthwhile(&q, 9));

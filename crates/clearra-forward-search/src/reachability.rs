@@ -894,10 +894,7 @@ mod tests {
     #[test]
     fn slide_needs_a_free_descent_and_every_intermediate_pose() {
         let square = 3 | (3 << 10);
-        for (mask, roof, wall) in [
-            (square, 1 << 21, 1 << 2),
-            (square << 8, 1 << 28, 1 << 7),
-        ] {
+        for (mask, roof, wall) in [(square, 1 << 21, 1 << 2), (square << 8, 1 << 28, 1 << 7)] {
             assert_ne!(drop_shadow(roof) & mask, 0);
             assert!(can_slide(roof, mask, drop_shadow(roof)));
             assert!(!can_slide(roof | wall, mask, drop_shadow(roof | wall)));

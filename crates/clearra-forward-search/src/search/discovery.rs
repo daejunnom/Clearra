@@ -1149,7 +1149,10 @@ mod tests {
         for (kind, mode) in [
             (Kind::Build, ForwardSearchMode::MaximumDamage),
             (Kind::Damage, ForwardSearchMode::DamageAtLeast(1)),
-            (Kind::Spin, ForwardSearchMode::SpinFinder(ForwardSpinTarget::default())),
+            (
+                Kind::Spin,
+                ForwardSearchMode::SpinFinder(ForwardSpinTarget::default()),
+            ),
         ] {
             for all in [false, true] {
                 for (input, valid) in [

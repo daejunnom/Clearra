@@ -187,7 +187,7 @@ fn recovery_build_user_image_pair_keeps_fragmented_logical_s_and_z() {
             let y = row.checked_sub(if second { 5 } else { 0 });
             let allowed = y
                 .filter(|y| *y < 6)
-                .map_or(0, |y| ((color as u64 >> (10 * y)) & 1023) as u16);
+                .map_or(0, |y| ((color >> (10 * y)) & 1023) as u16);
             cells & !allowed == 0
         })
     };
