@@ -43,6 +43,7 @@
   export let tool: ForwardTool;
   export let damageAggregation: ForwardDamageAggregation = 'maximum';
   export let minimumDamage = 0;
+  export let preserveB2B: boolean;
   export let representativePerQueue = false;
 
   const dispatch = createEventDispatcher<{ selectField: bigint }>();
@@ -279,6 +280,9 @@
       <header class="result-header">
       <h2>{label(forwardToolLabel[tool])}</h2>
       <dl>
+        {#if tool !== 'ren'}
+          <div><dt>{label('preserveB2B')}</dt><dd>{label(preserveB2B ? 'enabled' : 'disabled')}</dd></div>
+        {/if}
         {#if guarantee}
           <div><dt>{label('forwardPatterns')}</dt><dd>{guarantee.total_patterns.toLocaleString(language)}</dd></div>
           <div><dt>{label('forwardCommonFields')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>

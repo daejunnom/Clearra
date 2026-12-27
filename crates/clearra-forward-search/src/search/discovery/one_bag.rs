@@ -81,6 +81,17 @@ impl OneBag {
         }))
     }
 
+    pub(super) fn suffix(&self) -> Option<opening::Suffix> {
+        // A no-clear prefix adds exactly four cells per lock. Use the
+        // reverse pair filter only when the initial support fits.
+        if usize::from(self.initial.occupied_height_10()) > tiling::ROWS {
+            return None;
+        }
+        let start = tiling::packed(self.initial);
+        (!tiling::has_line(start))
+            .then(|| opening::Suffix::for_field(start, self.reflected, self.preserve))
+    }
+
     pub(super) fn impossible_size(&self, end: usize) -> bool {
         // With 3..5 locks and no clear, +12/+16/+20 cannot be reached
         // another way in seven locks. Subtract the invariant initial

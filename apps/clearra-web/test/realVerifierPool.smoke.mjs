@@ -412,7 +412,12 @@ async function distributed(text, activated, {
 }
 
 async function guaranteedFieldWorkers() {
+  // Vertical I in the gap makes a non-perfect ordinary single. Toggle
+  // the policy in the same pool to catch stale worker initialization.
+  const single = '--board-mask 0x3fe --queue III --no-hold --spin-profile t-spins';
+  const counts = [];
   for (const options of [
+    single, `${single} --preserve-b2b`, single,
     '--board-mask 0 --queue III --hold --spin-profile all-mini-plus',
     '--board-mask 0x21000a5 --queue TTI --no-hold --spin-profile all-mini-plus --preserve-b2b',
     // Three open rows. Force second-lock partitioning and overlapping witnesses.
@@ -438,8 +443,11 @@ async function guaranteedFieldWorkers() {
     assert.ok(snapshots.every(s => s.worker_count === 3 && s.active_workers >= 0 && s.active_workers <= 3));
     assert.deepEqual(actual.forward_guarantee, baseline.search_report.forward_guarantee);
     assert.deepEqual(actual.forward_outcomes, baseline.search_report.forward_outcomes);
+    if (options.startsWith(single)) counts.push(actual.forward_outcomes.length);
     console.log(`real_web_field_roots=passed fields=${actual.forward_outcomes.length} participants=${participants} peak_sample=${Math.max(...snapshots.map(s => s.active_workers))}`);
   }
+  assert.equal(counts[0], counts[2]);
+  assert.ok(counts[0] > counts[1]);
 }
 
 async function oneIProductWithoutAccelerators() {

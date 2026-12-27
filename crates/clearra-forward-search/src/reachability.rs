@@ -274,15 +274,39 @@ impl ReachabilityWorkspace {
         piece: PieceKind,
         mask: ForwardBoard,
     ) -> bool {
+        self.lock_membership(board, piece, mask, false)
+    }
+
+    /// Does an ordered rotation land on this exact grounded footprint?
+    /// The caller separately checks corners and immobility on the pre-clear
+    /// board. This predicate does not distinguish mini and regular spins.
+    pub(crate) fn can_rotate_into(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        mask: ForwardBoard,
+    ) -> bool {
+        self.lock_membership(board, piece, mask, true)
+    }
+
+    fn lock_membership(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        mask: ForwardBoard,
+        require_rotation: bool,
+    ) -> bool {
         let planes = self.forward[piece_index(piece)].get_or_insert_with(|| {
             planes::ForwardPlanes::compile(self.height, piece, self.rule_profile)
         });
-        if let Some(found) = planes.can_lock(board, mask) {
+        if let Some(found) = planes.can_lock(board, mask, require_rotation) {
             return found;
         }
-        self.reachable_locks(board, piece, false, false)
+        self.reachable_locks(board, piece, require_rotation, false)
             .iter()
-            .any(|lock| lock.mask == mask)
+            .any(|lock| {
+                lock.mask == mask && (!require_rotation || lock.evidence.last_action_was_rotation())
+            })
     }
 
     /// Forward scoring only exposes the arrival class and the physical pose.

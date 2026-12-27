@@ -99,12 +99,6 @@ impl Plan {
         }
         Ok(plan)
     }
-    // Only the full one-bag proof may use these geometric tests. Actual
-    // movement always uses the request's kick profile. A no-clear path
-    // cannot break B2B, irrespective of the line-clear policy.
-    fn empty_symmetric(self) -> bool {
-        self.mirror && self.config.board.is_empty()
-    }
     fn reverse(self, board: ForwardBoard) -> ForwardBoard {
         ForwardBoard::from_mask(
             Board256Mask::from_words(board.words())
@@ -372,6 +366,24 @@ impl Walk {
             if plan.condition.kind == Kind::Build && !plan.config.representative_per_queue {
                 identity.combo = None;
                 identity.back_to_back = None;
+                // With an empty hold, active A plus next draw B can play
+                // exactly the same future orders as active B, held A
+                // with B already drawn. Either choice leaves the other
+                // available alongside the next draw. Only canonicalize
+                // the visited key, never the actual hold transcript.
+                if plan.config.hold_enabled {
+                    if identity.hold.is_none() {
+                        if let Some(&next) = self.queue.get(identity.cursor as usize) {
+                            identity.hold = Some(next);
+                            identity.cursor += 1;
+                        }
+                    }
+                    if let Some(held) = identity.hold.as_mut() {
+                        if *held < identity.active {
+                            std::mem::swap(held, &mut identity.active);
+                        }
+                    }
+                }
             }
             if plausible && self.seen.insert((identity, score)) {
                 let mut a = self.free.pop().unwrap_or_default();
@@ -510,8 +522,8 @@ impl Discovery {
         Ok(Self::with_engine(plan, proof, Engine::new(plan)?))
     }
     fn with_engine(plan: Plan, proof: Arc<Proof>, mut engine: Engine) -> Self {
-        if proof.bag.is_some() && plan.empty_symmetric() {
-            engine.suffix = Some(one_bag::opening::Suffix::new());
+        if let Some(bag) = &proof.bag {
+            engine.suffix = bag.suffix();
         }
         Self {
             plan,
@@ -594,7 +606,7 @@ impl Discovery {
                     // A prefix may have bypassed suffix pruning. In that
                     // case stop() computes the necessary condition directly.
                     if let (Some(bits), Some(suffix)) = (frame, &self.engine.suffix) {
-                        if count == 24 && !suffix.stop(bits) {
+                        if suffix.at_six(count) && !suffix.stop(bits) {
                             self.refuted(pair[0]);
                             return Ok(false);
                         }

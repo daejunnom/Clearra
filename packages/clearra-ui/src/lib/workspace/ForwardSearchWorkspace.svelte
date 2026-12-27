@@ -44,7 +44,6 @@
     useForwardRepresentative,
     trimForwardBoardMask,
     MAX_FORWARD_HEIGHT,
-    type ForwardDamageAggregation,
     type ForwardSearchRequest,
     type ForwardTool
   } from './forwardSearchModel';
@@ -73,11 +72,8 @@
     elapsedMs = value;
     elapsedTimerRunning = running;
   });
-  let resultHeight = forwardEditorHeight(request);
-  let resultInitialBoardMask = request.boardMask;
-  let resultDamageAggregation: ForwardDamageAggregation = request.damageAggregation;
-  let resultMinimumDamage = request.minimumDamage;
-  let resultRepresentative = false;
+  // Editing controls or selecting a field must not relabel the previous run.
+  let resultRequest = request;
   let workerCount = 1;
   let disposed = false;
 
@@ -214,17 +210,17 @@
 
   async function run() {
     if (active || validationCodes.length) return;
-    resultHeight = editorHeight;
-    resultInitialBoardMask = request.boardMask;
-    resultDamageAggregation = request.damageAggregation;
-    resultMinimumDamage = request.minimumDamage;
-    resultRepresentative = useForwardRepresentative(request);
+    const submitted = { ...request };
     if (runtime === 'web') {
-      updateWasmCommandText(buildForwardSearchCommand(request, workerCount));
-      if (workerController.run()) elapsedTimer.start();
+      updateWasmCommandText(buildForwardSearchCommand(submitted, workerCount));
+      if (workerController.run()) {
+        resultRequest = submitted;
+        elapsedTimer.start();
+      }
       return;
     }
-    updateDesktopRequest(forwardSearchRequestForDesktop(request, language, workerCount));
+    updateDesktopRequest(forwardSearchRequestForDesktop(submitted, language, workerCount));
+    resultRequest = submitted;
     elapsedTimer.start();
     await startDesktopJob();
   }
@@ -296,11 +292,12 @@
     forwardPatternDone={runtimeView.forwardPatternDone}
     forwardPatternTotal={runtimeView.forwardPatternTotal}
     {language}
-    height={resultHeight}
-    initialBoardMask={resultInitialBoardMask}
-    damageAggregation={resultDamageAggregation}
-    minimumDamage={resultMinimumDamage}
-    representativePerQueue={resultRepresentative}
+    height={forwardEditorHeight(resultRequest)}
+    initialBoardMask={resultRequest.boardMask}
+    damageAggregation={resultRequest.damageAggregation}
+    minimumDamage={resultRequest.minimumDamage}
+    preserveB2B={resultRequest.preserveB2B}
+    representativePerQueue={useForwardRepresentative(resultRequest)}
     on:selectField={(event) => selectField(event.detail)}
     {tool}
   />

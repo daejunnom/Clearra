@@ -1796,12 +1796,13 @@ fn expand_locks<const DISCOVER: bool>(
     }
     let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
     let unconstrained = matches!(config.mode, ForwardSearchMode::DamageAtLeast(0));
-    // Pure build probes never expose their paths. A B2B restriction still
-    // requires the original rotation evidence and immobility tests.
+    // A pure probe never reports a path. If the target forces zero
+    // further clears, no surviving edge can break the B2B condition.
     let geometry_only = DISCOVER
-        && target.is_some()
         && unconstrained
-        && config.line_clear_policy == ForwardLineClearPolicy::Any;
+        && target.is_some_and(|t| {
+            config.line_clear_policy == ForwardLineClearPolicy::Any || t.no_more_clears(key.board)
+        });
     if spin_search
         && (key.cursor == 1 || config.hold_enabled)
         && (key.hold.is_some() || (key.cursor as usize) < queue.len())
@@ -1825,8 +1826,13 @@ fn expand_locks<const DISCOVER: bool>(
             return Err(ForwardSearchError::Cancelled);
         }
         *seen_lock_outcomes = SeenLockOutcomes::default();
-        let retain_rotation_evidence =
-            !geometry_only && rotation_evidence_affects_result(config.spin_profile, source.piece);
+        // A mobile non-T can never spin. An immobile pose has no legal
+        // predecessor above or on either side, so every arrival is a
+        // rotation. A single representative suffices in either case.
+        // T corner spins still distinguish rotation and kick classes.
+        let retain_rotation_evidence = !geometry_only
+            && (!DISCOVER || source.piece == PieceKind::T)
+            && rotation_evidence_affects_result(config.spin_profile, source.piece);
         let measure_immobility =
             !geometry_only && immobility_affects_result(config.spin_profile, source.piece);
         let locks = if config.mode.is_ren() {
@@ -2258,22 +2264,25 @@ pub(crate) fn t_corner_counts(
         RotationState::Right => (i16::from(x), i16::from(y) + 1),
         RotationState::Two | RotationState::Left => (i16::from(x) + 1, i16::from(y) + 1),
     };
-    let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
+    let blocked = t_blocked_corners(board, height, center_x, center_y);
     let front = match rotation {
         RotationState::Zero => [(-1, 1), (1, 1)],
         RotationState::Right => [(1, -1), (1, 1)],
         RotationState::Two => [(-1, -1), (1, -1)],
         RotationState::Left => [(-1, -1), (-1, 1)],
     };
-    let blocked = corners
-        .into_iter()
-        .filter(|(dx, dy)| corner_blocked(board, height, center_x + dx, center_y + dy))
-        .count() as u8;
     let blocked_front = front
         .into_iter()
         .filter(|(dx, dy)| corner_blocked(board, height, center_x + dx, center_y + dy))
         .count() as u8;
     (blocked, blocked_front)
+}
+
+fn t_blocked_corners(board: ForwardBoard, height: u8, center_x: i16, center_y: i16) -> u8 {
+    [(-1, -1), (1, -1), (-1, 1), (1, 1)]
+        .into_iter()
+        .filter(|(dx, dy)| corner_blocked(board, height, center_x + dx, center_y + dy))
+        .count() as u8
 }
 
 fn corner_blocked(board: ForwardBoard, height: u8, x: i16, y: i16) -> bool {

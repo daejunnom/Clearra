@@ -5,14 +5,8 @@
 //! Each tile carries the phases in which it is a legal physical shape.
 use super::{Missing, OneBag};
 use crate::{
-    board::ForwardBoard,
-    reachability::ReachabilityWorkspace,
-    search::discovery::Metrics,
-    search::{
-        immobility_affects_result, rotation_evidence_affects_result, scoring_edge,
-        t_corners_affect_result,
-    },
-    ForwardSearchError,
+    board::ForwardBoard, reachability::ReachabilityWorkspace, search::discovery::Metrics,
+    search::t_blocked_corners, ForwardSearchError,
 };
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -115,9 +109,13 @@ pub(super) fn catalog() -> &'static [Vec<Pose>; 7] {
 }
 #[inline]
 pub(super) fn has_line(bits: u128) -> bool {
+    full_rows(bits) != 0
+}
+#[inline]
+pub(super) fn full_rows(bits: u128) -> u128 {
     let pairs = bits & (bits >> 1);
     let fours = pairs & (pairs >> 2);
-    fours & (fours >> 4) & (pairs >> 8) & COLUMN != 0
+    fours & (fours >> 4) & (pairs >> 8) & COLUMN
 }
 // Enumerate only grounded poses. Straight drops are certified by an
 // unobstructed column shadow. Every other pose needs actual movement reachability.
@@ -262,47 +260,58 @@ impl Rows {
 struct Layout {
     at: [Vec<Tile>; BITS],
     rows: Rows,
+    free: u128,
+    physical_mask: u128,
+    built: u128,
 }
 impl Layout {
     fn prepare(&mut self, free: u128, rows: Rows, physical_mask: u128) {
-        // Only these high-cell buckets can be consulted by tile().
-        let mut used = free;
-        while used != 0 {
-            self.at[used.trailing_zeros() as usize].clear();
-            used &= used - 1;
-        }
         self.rows = rows;
-        let pieces = catalog();
-        for phase in 0..(1usize << rows.count) {
-            let physical = rows.project(free, phase);
-            for (piece, variants) in pieces.iter().enumerate() {
-                for &pose in variants {
-                    pose.contained(physical & physical_mask, |m| {
-                        let mask = rows.lift(m, phase);
-                        let list = &mut self.at[mask.ilog2() as usize];
-                        if phase != 0 {
-                            if let Some(tile) =
-                                list.iter_mut().find(|t| t.piece == piece && t.mask == mask)
-                            {
-                                tile.phases |= 1 << phase;
-                                return;
-                            }
-                        }
-                        list.push(Tile {
-                            piece,
-                            mask,
-                            phases: 1 << phase,
-                        });
-                    });
-                }
+        self.free = free;
+        self.physical_mask = physical_mask;
+        self.built = 0;
+    }
+
+    // Projecting away rows preserves the ordering of every surviving
+    // cell. Thus the top of a virtual tile must project to the top of
+    // the physical pose. Materialize just this bucket, once per frame,
+    // using all original free cells so it is valid for every sibling.
+    fn prepare_top(&mut self, top: usize) {
+        let anchor = 1u128 << top;
+        if self.built & anchor != 0 {
+            return;
+        }
+        self.built |= anchor;
+        let rows = self.rows;
+        let list = &mut self.at[top];
+        list.clear();
+        for phase in 0..1usize << rows.count {
+            let target = rows.project(anchor, phase) & self.physical_mask;
+            if target == 0 {
+                continue;
             }
+            let free = rows.project(self.free, phase) & self.physical_mask;
+            super::opening::at_top(free, target.ilog2() as usize, |piece, m| {
+                let mask = rows.lift(m, phase);
+                if phase != 0 {
+                    if let Some(t) = list.iter_mut().find(|t| t.piece == piece && t.mask == mask) {
+                        t.phases |= 1 << phase;
+                        return;
+                    }
+                }
+                list.push(Tile {
+                    mask,
+                    piece,
+                    phases: 1 << phase,
+                });
+            });
         }
     }
 
     // Cover the highest remaining cell. It must be the highest cell
     // of its own tile, so each tiling is visited exactly once.
     fn tile<const SUPPORT_ONLY: bool>(
-        &self,
+        &mut self,
         free: u128,
         remaining: u8,
         fixed: &mut Fixed,
@@ -333,7 +342,16 @@ impl Layout {
                     test &= test - 1;
                     let m = physical(fixed.tiles[p]);
                     if m & support != 0
-                        && (SUPPORT_ONLY || allows(proof.reach, proof.preserve, field, p, m))
+                        && (if SUPPORT_ONLY {
+                            let full = full_rows(field | m);
+                            full == 0
+                                || proof.preserve.is_none_or(|profile| {
+                                    preservation(profile, PIECES[p], field, m, full)
+                                        != BeforeSpinEvidenceDecision::Rejects
+                                })
+                        } else {
+                            allows(proof.reach, proof.preserve, field, p, m)
+                        })
                     {
                         moves |= 1 << p;
                     }
@@ -351,7 +369,10 @@ impl Layout {
             }
             return proof.missing.iter().all(|&w| w == 0);
         }
-        for &tile in &self.at[free.ilog2() as usize] {
+        let top = free.ilog2() as usize;
+        self.prepare_top(top);
+        for i in 0..self.at[top].len() {
+            let tile = self.at[top][i];
             let bit = 1 << tile.piece;
             if remaining & bit != 0 && tile.mask & !free == 0 {
                 fixed.tiles[tile.piece] = tile.mask;
@@ -394,44 +415,63 @@ fn allows(
     p: usize,
     mask: u128,
 ) -> bool {
-    let Some(profile) = preserve.filter(|_| has_line(before | mask)) else {
+    let Some(profile) = preserve else {
         return reachable(reach, before, p, mask);
     };
-    // B2B save depends only on this lock and its immediate clear.
-    // A straight drop proves geometry but cannot prove a required spin.
+    let placed = before | mask;
+    let rows = full_rows(placed);
+    if rows == 0 {
+        return reachable(reach, before, p, mask);
+    }
     let piece = PIECES[p];
-    let height = reach.height();
-    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
-    let perfect = after.is_empty();
-    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
-    match policy.before_spin_evidence(piece, lines, perfect) {
+    match preservation(profile, piece, before, mask, rows) {
         BeforeSpinEvidenceDecision::Rejects => false,
         BeforeSpinEvidenceDecision::Preserves => reachable(reach, before, p, mask),
         BeforeSpinEvidenceDecision::RequiresSpinEvidence => {
-            let before = board(before);
-            let required = board(mask);
-            reach
-                .forward_locks(
-                    before,
-                    piece,
-                    rotation_evidence_affects_result(profile, piece),
-                    immobility_affects_result(profile, piece),
-                )
-                .iter()
-                .any(|&lock| {
-                    lock.mask == required
-                        && policy.allows(scoring_edge(
-                            before,
-                            height,
-                            piece,
-                            lock,
-                            lines,
-                            perfect,
-                            t_corners_affect_result(profile, piece),
-                        ))
-                })
+            reach.can_rotate_into(board(before), piece, board(mask))
         }
     }
+}
+
+// This is a yes/no test on a grounded footprint. Full and mini both
+// preserve. Kick rank affects which one is scored, never their union.
+// The first bit of every completed row gives the exact post-lock line
+// count and (by expanding it to ten bits) the perfect-clear predicate.
+pub(super) fn preservation(
+    profile: SpinProfileId,
+    piece: PieceKind,
+    before: u128,
+    mask: u128,
+    rows: u128,
+) -> BeforeSpinEvidenceDecision {
+    use BeforeSpinEvidenceDecision::*;
+    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+    let decision = policy.before_spin_evidence(
+        piece,
+        rows.count_ones() as u8,
+        rows * FULL == (before | mask),
+    );
+    if decision != RequiresSpinEvidence {
+        return decision;
+    }
+    // Down is blocked by construction. The sky stays open above the
+    // packed window, including on a board whose visible height is lower.
+    if (piece != PieceKind::T || profile.allows_immobile_t_fallback())
+        && (mask << 10) & before != 0
+        && (mask & COLUMN != 0 || (mask >> 1) & before != 0)
+        && (mask & (COLUMN << 9) != 0 || (mask << 1) & before != 0)
+    {
+        return RequiresSpinEvidence;
+    }
+    if piece == PieceKind::T {
+        // The pivot is the middle of the unique run of three cells.
+        let pivot = (mask & (((mask << 1) & (mask >> 1)) | ((mask << 10) & (mask >> 10))))
+            .trailing_zeros() as i16;
+        if t_blocked_corners(board(before), ROWS as u8, pivot % 10, pivot / 10) >= 3 {
+            return RequiresSpinEvidence;
+        }
+    }
+    Rejects
 }
 
 // A[S] is the set of inputs with every member of S among their first
@@ -566,6 +606,9 @@ impl Solver {
         Self {
             layout: Layout {
                 at: std::array::from_fn(|_| vec![]),
+                free: 0,
+                physical_mask: 0,
+                built: 0,
                 rows: Rows::default(),
             },
             masks: vec![[0; super::WORDS]; 128].into_boxed_slice(),
@@ -579,24 +622,24 @@ impl Solver {
         field: u128,
         control: &ExecutionControl,
     ) -> Result<bool, ForwardSearchError> {
-        // Large no-clear targets frequently fail on support and supply
-        // alone. Ignoring obstacles adds edges, so this pass can only
-        // refute a target. Never carry relaxed witnesses into the proof.
-        if matches!(
-            (field.count_ones() as usize).checked_sub(bag.start_cells),
-            Some(24 | 28)
-        ) {
-            if !bag.initial.is_empty() {
-                let start = packed(bag.initial);
-                if field & start != start
-                    || !super::opening::from_board(field ^ start, start, bag.reflected)
-                {
-                    return Ok(false);
-                }
-            }
-            if !self.check::<true>(bag, reach, field, control)? {
+        // For a no-clear target, the original cells remain untouched.
+        if !bag.initial.is_empty()
+            && matches!(
+                (field.count_ones() as usize).checked_sub(bag.start_cells),
+                Some(24 | 28)
+            )
+        {
+            let start = packed(bag.initial);
+            if field & start != start
+                || !super::opening::from_board(field ^ start, start, bag.reflected)
+            {
                 return Ok(false);
             }
+        }
+        // Relaxing movement and rotation access adds edges. The first
+        // pass can reject any target, but only the exact pass can prove it.
+        if !self.check::<true>(bag, reach, field, control)? {
+            return Ok(false);
         }
         self.check::<false>(bag, reach, field, control)
     }
@@ -735,4 +778,115 @@ fn b2b_uses_the_arrival_of_the_clearing_tile() {
         t,
         mask
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn projected_top_buckets_match_full_pose_enumeration() {
+    use std::collections::BTreeMap;
+    let mut solver = Solver::new();
+    let mut random = 1_u128;
+    for selected in [0, 1, 8, 5, 0x108, 0x25, 0x512, 0x80b] {
+        let rows = Rows::new(selected);
+        for height in [6, 8, ROWS] {
+            for _ in 0..4 {
+                random = random.wrapping_mul(0xda942042e4dd58b5).wrapping_add(1);
+                let free = (random | random.rotate_right(19)) & ((1 << BITS) - 1);
+                let limit = (1 << (10 * height)) - 1;
+                let mut expected = BTreeMap::new();
+                for phase in 0..1usize << rows.count {
+                    for (piece, poses) in catalog().iter().enumerate() {
+                        for &pose in poses {
+                            pose.contained(rows.project(free, phase) & limit, |m| {
+                                *expected.entry((piece, rows.lift(m, phase))).or_insert(0u16) |=
+                                    1 << phase;
+                            });
+                        }
+                    }
+                }
+                solver.layout.prepare(free, rows, limit);
+                let mut actual = BTreeMap::new();
+                let mut todo = free;
+                while todo != 0 {
+                    let top = todo.trailing_zeros() as usize;
+                    todo &= todo - 1;
+                    solver.layout.prepare_top(top);
+                    for tile in &solver.layout.at[top] {
+                        assert_eq!(tile.mask.ilog2() as usize, top);
+                        assert_eq!(actual.insert((tile.piece, tile.mask), tile.phases), None);
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projected_preservation_matches_concrete_scoring_edges() {
+    use crate::search::scoring_edge;
+    use clearra_rules::profile::rule_profile::RuleProfileId;
+    use SpinProfileId::*;
+    let mut seed = 15961_u64;
+    let mut accepted = [0usize; 2];
+    for rule in [
+        RuleProfileId::NoKick,
+        RuleProfileId::Srs,
+        RuleProfileId::SrsPlus,
+        RuleProfileId::SrsX,
+        RuleProfileId::Jstris180,
+    ] {
+        let mut reach = ReachabilityWorkspace::new(24, rule).unwrap();
+        for (p, piece) in PIECES.into_iter().enumerate() {
+            for &pose in &catalog()[p] {
+                for x in [0, 3, 5] {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let mask = pose.cells << x;
+                    // Fill the bottom row except the tile, then vary the
+                    // overhang and the cells adjacent to the clearing lock.
+                    for roof in [0, (seed as u128 & 0x7efc_bedf) << 10] {
+                        let before = (FULL | roof) & !mask;
+                        let (end, _, lines) =
+                            crate::board::place_and_clear(10, 24, board(before | mask));
+                        let locks = reach
+                            .reachable_locks(board(before), piece, true, true)
+                            .to_vec();
+                        for profile in [
+                            Disabled,
+                            TSpinSimple,
+                            TSpins,
+                            TSpinsPlus,
+                            AllSpin,
+                            AllSpinPlus,
+                            AllMini,
+                            AllMiniPlus,
+                        ] {
+                            let policy =
+                                BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+                            let reference = locks.iter().any(|&lock| {
+                                lock.mask == board(mask)
+                                    && policy.allows(scoring_edge(
+                                        board(before),
+                                        24,
+                                        piece,
+                                        lock,
+                                        lines,
+                                        end.is_empty(),
+                                        true,
+                                    ))
+                            });
+                            assert_eq!(
+                                allows(&mut reach, Some(profile), before, p, mask),
+                                reference,
+                                "{rule:?} {piece:?} {profile:?} {before:x} {mask:x}"
+                            );
+                            accepted[usize::from(reference)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(accepted.into_iter().all(|v| v > 0));
 }

@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { get } from 'svelte/store';
+import { desktopJobState, updateDesktopRequest } from '../src/lib/stores/desktopJobStore';
+import { runWasmCommand, updateWasmCommandText, wasmWorkerState } from '../src/lib/wasm/wasmWorkerStore';
+import { decodeInterchangeField } from '../src/lib/workspace/fumenFieldImport';
 import {
   buildForwardSearchCommand,
   buildForwardSearchCommandArguments,
@@ -59,6 +63,45 @@ const common = createDefaultForwardSearchRequest('build-100');
 assert.ok(!('height' in common));
 assert.ok(common.tool === 'build-100');
 assert.equal(forwardEditorHeight(common), 8);
+
+// The same imported board and worker can be reused across runs. The B2B
+// filter must change independently of the initial B2B count and spin rule.
+const { boardMask } = decodeInterchangeField('ctk3_w0kCQBhw_OGBAwS4_Q', 24);
+assert.equal(boardMask, 0x40381e1fc7n);
+const idleWeb = get(wasmWorkerState);
+const idleDesktop = get(desktopJobState);
+const commands: string[] = [];
+const worker: Pick<Worker, 'postMessage'> = {
+  postMessage(message) { commands.push(message.commandText); }
+};
+try {
+  for (const tool of ['build-100', 'damage', 'spin-finder'] as const) {
+    const base = { ...createDefaultForwardSearchRequest(tool), boardMask, queue: 'P7',
+      initialB2B: 3, spinProfile: 'all-mini-plus' as const, useAllLogicalProcessors: true };
+    const off = buildForwardSearchCommandArguments(base, 9);
+    for (const preserveB2B of [false, true, false]) {
+      const request = { ...base, preserveB2B };
+      updateDesktopRequest(forwardSearchRequestForDesktop(request, 'ko', 9));
+      const args = get(desktopJobState).request.arguments;
+      assert.deepEqual(args.filter(token => token !== '--preserve-b2b'), off);
+      assert.equal(args.filter(token => token === '--preserve-b2b').length, Number(preserveB2B));
+      assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), boardMask);
+      assert.equal(args[args.indexOf('--patterns') + 1], 'P7');
+      assert.equal(args[args.indexOf('--spin-profile') + 1], base.spinProfile);
+      assert.equal(args[args.indexOf('--auto-workers') + 1], '9');
+      assert.ok(args.includes('--use-all-cpu-threads'));
+      if (tool === 'spin-finder') assert.ok(!args.includes('--initial-b2b'));
+      else assert.equal(args[args.indexOf('--initial-b2b') + 1], tool === 'damage' ? '3' : '0');
+      updateWasmCommandText(buildForwardSearchCommand(request, 9));
+      runWasmCommand(worker as Worker, 9);
+      assert.equal(commands.pop(), args.join(' '));
+    }
+  }
+} finally {
+  wasmWorkerState.set(idleWeb);
+  desktopJobState.set(idleDesktop);
+}
+
 const short = { ...common, queue: 'I', boardMask: 15n };
 for (const editorRows of [1, 4, 8, 12, 24]) {
   assert.equal(forwardEditorHeight({ ...short, editorRows }), editorRows);

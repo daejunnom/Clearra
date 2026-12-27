@@ -50,15 +50,20 @@ impl ForwardPlanes {
         }
     }
 
-    pub(super) fn can_lock(&mut self, board: ForwardBoard, mask: ForwardBoard) -> Option<bool> {
+    pub(super) fn can_lock(
+        &mut self,
+        board: ForwardBoard,
+        mask: ForwardBoard,
+        require_rotation: bool,
+    ) -> Option<bool> {
         // The membership specialization never emits locks or allocates.
         let mut unused = Vec::new();
         match self {
             Self::Short(kernel) => {
-                Some(kernel.solve::<true>(board, false, false, &mut unused, &mask))
+                Some(kernel.solve::<true>(board, require_rotation, false, &mut unused, &mask))
             }
             Self::Tall(kernel) => {
-                Some(kernel.solve::<true>(board, false, false, &mut unused, &mask))
+                Some(kernel.solve::<true>(board, require_rotation, false, &mut unused, &mask))
             }
             Self::Scalar => None,
         }
@@ -322,7 +327,8 @@ impl<const N: usize> Kernel<N> {
 
     // The two specializations share the movement closure. The full query
     // returns whether its ordered witnesses are ready, while SINGLE returns
-    // membership as soon as any matching grounded anchor is reached.
+    // membership as soon as a matching grounded anchor is reached. In a
+    // membership query retaining rotation evidence means requiring it.
     fn solve<const SINGLE: bool>(
         &mut self,
         board: ForwardBoard,
@@ -331,6 +337,7 @@ impl<const N: usize> Kernel<N> {
         output: &mut Vec<ReachableLock>,
         mask: &ForwardBoard,
     ) -> bool {
+        let require_rotation = SINGLE && retain;
         let words = board.words();
         let occupied = Plane::<N>(std::array::from_fn(|i| {
             if i < 2 {
@@ -369,7 +376,7 @@ impl<const N: usize> Kernel<N> {
             if !wanted.iter().any(|p| p.any()) {
                 return false;
             }
-            if (0..4).any(|i| plain[i].and(wanted[i]).any()) {
+            if !require_rotation && (0..4).any(|i| plain[i].and(wanted[i]).any()) {
                 return true;
             }
             wanted
@@ -413,6 +420,11 @@ impl<const N: usize> Kernel<N> {
                         // was seen already. Such arrivals still witness spins.
                         remaining = remaining.without(selected);
                         let targets = selected.shifted(kick.shift);
+                        // Test the edge before translation and rotation arrivals
+                        // are combined and before known destinations are dropped.
+                        if require_rotation && targets.and(wanted[to]).any() {
+                            return true;
+                        }
                         next[to] = next[to].or(targets);
                         if !SINGLE {
                             let class = usize::from(slot != 2 && kick.rank == 4);
@@ -437,7 +449,7 @@ impl<const N: usize> Kernel<N> {
             }
             let mut more = false;
             for i in 0..4 {
-                if SINGLE && next[i].and(wanted[i]).any() {
+                if SINGLE && !require_rotation && next[i].and(wanted[i]).any() {
                     return true;
                 }
                 frontier[i] = next[i].without(seen[i]);
@@ -619,6 +631,8 @@ mod tests {
         let mut seed = 927_u64;
         let mut saw_alias = false;
         let mut saw_unreachable = false;
+        let mut saw_plain_only = false;
+        let mut saw_both = false;
         for rule in [
             RuleProfileId::NoKick,
             RuleProfileId::Srs,
@@ -644,15 +658,22 @@ mod tests {
                         if board == roof && height < 3 {
                             continue;
                         }
-                        let expected: HashSet<_> = work
-                            .forward_locks(board, piece, false, false)
+                        let locks = work.reachable_locks(board, piece, true, true);
+                        let expected: HashSet<_> = locks.iter().map(|lock| lock.mask).collect();
+                        let rotated: HashSet<_> = locks
                             .iter()
+                            .filter(|lock| lock.evidence.last_action_was_rotation())
                             .map(|lock| lock.mask)
                             .collect();
+                        saw_both |= locks.iter().any(|lock| {
+                            !lock.evidence.last_action_was_rotation()
+                                && rotated.contains(&lock.mask)
+                        });
                         if board == roof && piece == PieceKind::O {
                             assert!(expected.contains(&ForwardBoard::from_words([0xc03, 0, 0, 0])));
                         }
                         assert!(!work.can_lock(board, piece, ForwardBoard::EMPTY));
+                        assert!(!work.can_rotate_into(board, piece, ForwardBoard::EMPTY));
                         // Enumerate physical candidates independently of the
                         // plane kernel, including inaccessible empty pockets.
                         let mut seen = HashSet::new();
@@ -666,6 +687,12 @@ mod tests {
                             saw_alias |= !seen.insert(mask);
                             let reachable = expected.contains(&mask);
                             saw_unreachable |= !reachable;
+                            saw_plain_only |= reachable && !rotated.contains(&mask);
+                            assert_eq!(
+                                work.can_rotate_into(board, piece, mask),
+                                rotated.contains(&mask),
+                                "rotation {rule:?} {height} {piece:?} {board:?} {mask:?}"
+                            );
                             assert_eq!(
                                 work.can_lock(board, piece, mask),
                                 reachable,
@@ -677,7 +704,7 @@ mod tests {
                 }
             }
         }
-        assert!(saw_alias && saw_unreachable);
+        assert!(saw_alias && saw_unreachable && saw_plain_only && saw_both);
     }
 
     #[test]

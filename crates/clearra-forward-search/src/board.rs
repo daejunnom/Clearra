@@ -378,6 +378,33 @@ fn write_packed_row_10<const ACTIVE_WORDS: usize>(words: &mut [u64; 4], row: u8,
     }
 }
 
+// All one-clear inverse images of a board. Lift once, then exchange
+// the full row with its neighbor by toggling just their differing bits.
+pub(crate) fn restored_rows(
+    board: ForwardBoard,
+    height: u8,
+) -> impl Iterator<Item = (u8, ForwardBoard)> {
+    let mut words = [0u64; 4];
+    for y in 1..height {
+        write_packed_row_10::<4>(&mut words, y, board.row_10(y - 1));
+    }
+    words[0] |= 1023;
+    (0..height).map(move |row| {
+        let image = ForwardBoard::from_words(words);
+        if row + 1 < height {
+            let start = usize::from(row) * 10;
+            let shift = start % 64;
+            let diff = u64::from(1023 ^ board.row_10(row));
+            let change = diff | (diff << 10);
+            words[start / 64] ^= change << shift;
+            if shift > 44 {
+                words[start / 64 + 1] ^= change >> (64 - shift);
+            }
+        }
+        (row, image)
+    })
+}
+
 fn place_and_clear_cells(width: u8, height: u8, board: ForwardBoard) -> (ForwardBoard, u32, u8) {
     let full_row = (1_u16 << width) - 1;
     let mut compacted = ForwardBoard::EMPTY;
@@ -402,6 +429,30 @@ fn place_and_clear_cells(width: u8, height: u8, board: ForwardBoard) -> (Forward
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_row_inverse_matches_individual_rows() {
+        let f = ForwardBoard::from_words([
+            0x1b0536167e9,
+            0xaf8c239146d0b7c1,
+            0xded841e4552e251f,
+            0x4d699d05d0ad,
+        ]);
+        for h in 1..=24 {
+            for (r, b) in restored_rows(f, h) {
+                for y in 0..24 {
+                    let expected = if y >= h {
+                        0
+                    } else if y == r {
+                        1023
+                    } else {
+                        f.row_10(y - u8::from(y > r))
+                    };
+                    assert_eq!(b.row_10(y), expected, "inverse row {r}, height {h}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn packed_clear_matches_cell_reference_across_word_boundaries() {

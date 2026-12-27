@@ -294,6 +294,57 @@ mod cli_request_parser {
         }
 
         #[test]
+        fn build_guarantee_keeps_b2b_policy_independent_of_chain_and_editor_height() {
+            use clearra_forward_search::{
+                ForwardGuaranteeKind, ForwardLineClearPolicy, FORWARD_BOARD_HEIGHT,
+            };
+            use clearra_scoring::profile::SpinProfileId;
+
+            for (flag, policy) in [
+                ("", ForwardLineClearPolicy::Any),
+                (
+                    " --preserve-b2b",
+                    ForwardLineClearPolicy::PreserveBackToBack,
+                ),
+            ] {
+                // Bit 80 is above the default eight visible rows.
+                let text = format!(
+                    "clearra damage --board-mask 0x100000000000000000000 --patterns P7 \
+                     --hold --rule srs-plus --spin-profile t-spins-plus{flag} \
+                     --guarantee build --guarantee-depth within --initial-b2b 0"
+                );
+                let desktop = desktop_request_builds_app_request(
+                    &json!({
+                        "app_request_model": "clearra-cli/CommandRequest",
+                        "command": "cli", "language": "en",
+                        "arguments": text.split_whitespace().collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                )
+                .expect("desktop build command");
+                let web = CliCommandParser::parse_web_with_worker_limit(
+                    &text,
+                    WorkerPolicy::hardware_worker_limit(),
+                )
+                .and_then(|request| request.without_candidate_digest().to_app_request())
+                .expect("web build command")
+                .with_language(LanguageId::En);
+                assert_eq!(desktop, web);
+                let AppCommand::Damage(command) = desktop.command() else {
+                    panic!("expected build via damage command");
+                };
+                let query = command.query();
+                assert_eq!(query.guarantee().unwrap().kind, ForwardGuaranteeKind::Build);
+                assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
+                assert!(query.board().contains_index(80));
+                assert!(query.hold_enabled());
+                assert_eq!(query.spin_profile(), SpinProfileId::TSpinsPlus);
+                assert_eq!(query.initial_back_to_back(), None);
+                assert_eq!(query.line_clear_policy(), policy);
+            }
+        }
+
+        #[test]
         fn desktop_rejects_unmounted_commands_including_profile_prefixed_pc_modes() {
             for source in [
                 "clearra pc --board-profile standard-10 chance --lines 2 --queue IIOOO",

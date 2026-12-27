@@ -212,6 +212,35 @@ fn other_kick_tables_and_preservation_keep_unfiltered_witnesses() {
     }
 }
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release comparison with unfiltered suffixes"
+)]
+fn prefilled_suffix_matches_unfiltered_witnesses() {
+    let ctl = ExecutionControl::default();
+    for initial in [0x30, 0x100005, 0x40381e1fc7] {
+        for save in [false, true] {
+            let mut q = query_on(RuleProfileId::SrsPlus, initial);
+            if save {
+                q = q.with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+            }
+            let mut fast = Discovery::new(&q, &ctl).unwrap();
+            let mut reference = Discovery::empty(fast.plan, Arc::clone(&fast.proof)).unwrap();
+            assert!(reference.engine.suffix.take().is_some());
+            for id in [7, 33, 1000, 1023, 1254] {
+                let a = suffix(&mut fast, &q, &ctl, id, 24).unwrap();
+                let b = suffix(&mut reference, &q, &ctl, id, 24).unwrap();
+                assert_eq!(a.is_some(), b.is_some());
+                assert_eq!(
+                    fast.fields, reference.fields,
+                    "{initial:x} save={save} prefix {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "complete sampled P7 suffixes, use a supervised release build"]
 fn empty_p7_generation() {
     let ctl = ExecutionControl::default().with_parallelism(9);
@@ -279,17 +308,36 @@ fn ctk_query() -> ForwardSearchQuery {
 #[test]
 #[ignore = "time under the search benchmark supervisor in release mode"]
 fn ctk_tail() {
-    sampled_ctk(&[false, true, true, false], false);
+    sampled_ctk::<5>(ctk_query(), &[false, true, true, false], false);
 }
 
 #[test]
 #[ignore = "replay the sampled common fields with the forward verifier in release mode"]
 fn ctk_forward_replay() {
-    sampled_ctk(&[true], true);
+    sampled_ctk::<5>(ctk_query(), &[true], true);
 }
 
-fn sampled_ctk(schedules: &[bool], recheck: bool) {
-    let query = ctk_query();
+#[test]
+#[ignore = "benchmark with B2B preservation under the search supervisor"]
+fn ctk_b2b() {
+    let query = ctk_query().with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+    // Leave the entire suffix from lock five onward unrestricted.
+    sampled_ctk::<4>(query, &[true], false);
+}
+
+#[test]
+#[ignore = "replay B2B-preserving fields with the forward verifier"]
+fn ctk_preserving_replay() {
+    let query = ctk_query().with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+    sampled_ctk::<5>(query, &[true], true);
+}
+
+fn sampled_ctk<const SAMPLE_THROUGH: usize>(
+    query: ForwardSearchQuery,
+    schedules: &[bool],
+    recheck: bool,
+) {
+    let save = query.line_clear_policy() == ForwardLineClearPolicy::PreserveBackToBack;
     let control = ExecutionControl::default().with_parallelism(9);
     let mut expected = None;
     for &split in schedules {
@@ -335,7 +383,7 @@ fn sampled_ctk(schedules: &[bool], recheck: bool) {
                                     job.seed.seen.clear();
                                     job.failed.clear();
                                     second_locks += 1;
-                                } else if (3..=5).contains(&depth) {
+                                } else if (3..=SAMPLE_THROUGH).contains(&depth) {
                                     job.seed.pending -= actions.len() - 1;
                                     let mid = actions.swap_remove(actions.len() / 2);
                                     actions.clear();
@@ -368,14 +416,23 @@ fn sampled_ctk(schedules: &[bool], recheck: bool) {
             forward_recheck(&query, &d, fields.keys().copied().collect(), &control);
             eprintln!("rechecked {}", fields.len());
         }
-        assert_eq!(second_locks, 1268);
-        assert_eq!(fields.len(), 489);
+        let counts = match (save, SAMPLE_THROUGH) {
+            (false, 5) => (1268, 489),
+            (true, 5) => (1189, 135),
+            (true, 4) => (1189, 7323),
+            _ => unreachable!(),
+        };
+        assert_eq!((second_locks, fields.len()), counts);
         let result = (
             second_locks,
             steps,
             d.report(9, fields.into_values()).outcomes().to_vec(),
         );
-        assert_eq!(&result, expected.get_or_insert_with(|| result.clone()));
+        if let Some(before) = &expected {
+            assert_eq!(&result, before);
+        } else {
+            expected = Some(result);
+        }
     }
 }
 

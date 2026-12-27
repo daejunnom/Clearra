@@ -78,28 +78,20 @@ impl Target {
                     | SpinProfileId::TSpins
                     | SpinProfileId::TSpinsPlus
             );
-        target.add_rows(pair[0], config.height);
+        target.add_rows(pair[0], config.height, config.board);
         if pair[0] != pair[1] {
-            target.add_rows(pair[1], config.height);
+            target.add_rows(pair[1], config.height, config.board);
         }
         target
     }
 
-    fn add_rows(&mut self, field: ForwardBoard, height: u8) {
+    fn add_rows(&mut self, field: ForwardBoard, height: u8, initial: ForwardBoard) {
         // A row inserted above the highest occupied row is permitted.
         // Upper target cells may also have been added after compaction.
-        for row in 0..height {
-            let mut expanded = ForwardBoard::default();
-            for y in 0..height {
-                let mut bits = if y == row {
-                    1023
-                } else {
-                    field.row_10(y - u8::from(y > row))
-                };
-                while bits != 0 {
-                    expanded.insert(10 * u16::from(y) + bits.trailing_zeros() as u16);
-                    bits &= bits - 1;
-                }
+        for (row, expanded) in crate::board::restored_rows(field, height) {
+            // All initial cells either survive or belong to the one row.
+            if !subset(initial, expanded) {
+                continue;
             }
             if !self.require_t {
                 self.before.push(expanded);
@@ -161,6 +153,12 @@ impl Target {
         self.max_one_clear
     }
 
+    // A deletion changes bit 1 of the occupied count. When at most
+    // one is possible, equal residues rule out any subsequent clear.
+    pub(super) fn no_more_clears(&self, board: ForwardBoard) -> bool {
+        self.max_one_clear && cells(board) & 2 == self.residue
+    }
+
     #[inline]
     pub fn allows(&self, board: ForwardBoard, piece: PieceKind, cleared: u8) -> bool {
         if !self.max_one_clear {
@@ -210,10 +208,36 @@ impl FirstLocks {
             if needed & (1 << i) == 0 {
                 continue;
             }
-            for lock in reach.forward_locks(config.board, piece, false, false) {
+            let save =
+                config.line_clear_policy == super::ForwardLineClearPolicy::PreserveBackToBack;
+            let policy = super::BackToBackPreservationPolicy::new(super::SpinProfile::builtin(
+                config.spin_profile,
+            ));
+            for &lock in reach.forward_locks(
+                config.board,
+                piece,
+                save && super::rotation_evidence_affects_result(config.spin_profile, piece),
+                save && super::immobility_affects_result(config.spin_profile, piece),
+            ) {
                 let (next, _, lines) =
                     super::place_and_clear(10, config.height, config.board.union(lock.mask));
-                self.starts[i].push((next, lines));
+                if save
+                    && lines != 0
+                    && !policy.allows(super::scoring_edge(
+                        config.board,
+                        config.height,
+                        piece,
+                        lock,
+                        lines,
+                        next.is_empty(),
+                        super::t_corners_affect_result(config.spin_profile, piece),
+                    ))
+                {
+                    continue;
+                }
+                if !self.starts[i].contains(&(next, lines)) {
+                    self.starts[i].push((next, lines));
+                }
             }
         }
     }
