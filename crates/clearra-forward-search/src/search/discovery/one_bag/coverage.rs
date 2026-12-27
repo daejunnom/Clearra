@@ -79,6 +79,15 @@ static TRANSFERS: Transfers = {
     t
 };
 
+// Ready edges have a constructive witness (or are sufficient for the
+// relaxed pass). Pending edges need a physical check before their result
+// can contribute. Keep the parent data by value across recursive calls.
+pub(super) struct Choices<T> {
+    pub(super) ready: u8,
+    pub(super) pending: u8,
+    pub(super) parent: T,
+}
+
 struct Local<'a> {
     active: u8,
     tiles: &'a [u128; 7],
@@ -87,11 +96,12 @@ struct Local<'a> {
 }
 
 impl Local<'_> {
-    fn solve(
+    fn solve<T>(
         &mut self,
         used: u8,
         board: u128,
-        choices: &mut impl FnMut(u8, u128) -> u8,
+        choices: &mut impl FnMut(u8, u128) -> Choices<T>,
+        confirm: &mut impl FnMut(&T, usize) -> bool,
     ) -> u64 {
         let key = 1u128 << used;
         if self.seen & key != 0 {
@@ -109,27 +119,38 @@ impl Local<'_> {
         if used == self.active {
             won = all;
         } else {
-            let mut moves = choices(used, board) & self.active & !used;
-            while moves != 0 {
-                let bit = moves.isolate_lowest_one();
-                moves ^= bit;
-                let tile = self.tiles[bit.trailing_zeros() as usize];
-                let child = self.solve(used | bit, board | tile, choices);
-                if child == 0 {
-                    continue;
-                }
-                let p = ((bit - 1) & !used).count_ones() as usize;
-                won |= match depth {
-                    2 => {
-                        let t = &TRANSFERS.five[p];
-                        t[0][child as usize & 63] | t[1][(child >> 6) as usize]
+            let edges = choices(used, board);
+            // A suffix depends only on its placed subset. It is valid to
+            // compute its contribution before testing the incoming edge.
+            // If that contribution is empty or dominated, skip the test.
+            'classes: for group in [edges.ready, edges.pending] {
+                let mut moves = group & self.active & !used;
+                while moves != 0 {
+                    let bit = moves.isolate_lowest_one();
+                    moves ^= bit;
+                    let piece = bit.trailing_zeros() as usize;
+                    let child = self.solve(used | bit, board | self.tiles[piece], choices, confirm);
+                    if child == 0 {
+                        continue;
                     }
-                    3 => TRANSFERS.four[p][child as usize],
-                    4 => TRANSFERS.three[p],
-                    _ => 1,
-                };
-                if won == all {
-                    break;
+                    let p = ((bit - 1) & !used).count_ones() as usize;
+                    let offered = match depth {
+                        2 => {
+                            let t = &TRANSFERS.five[p];
+                            t[0][child as usize & 63] | t[1][(child >> 6) as usize]
+                        }
+                        3 => TRANSFERS.four[p][child as usize],
+                        4 => TRANSFERS.three[p],
+                        _ => 1,
+                    };
+                    if offered & !won != 0
+                        && (edges.ready & bit != 0 || confirm(&edges.parent, piece))
+                    {
+                        won |= offered;
+                        if won == all {
+                            break 'classes;
+                        }
+                    }
                 }
             }
         }
@@ -170,13 +191,14 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    pub(super) fn include(
+    pub(super) fn include<T>(
         &mut self,
         active: u8,
         base: u128,
         tiles: &[u128; 7],
         masks: &mut [u64; 128],
-        mut choices: impl FnMut(u8, u128) -> u8,
+        mut choices: impl FnMut(u8, u128) -> Choices<T>,
+        mut confirm: impl FnMut(&T, usize) -> bool,
     ) -> bool {
         if self.checked == TRIPLES.len() {
             return true;
@@ -188,11 +210,16 @@ impl Coverage {
             masks,
         };
         let mut changed = false;
-        let mut first = choices(0, base) & active;
+        let root = choices(0, base);
+        let mut first = (root.ready | root.pending) & active;
         while first != 0 {
             let x = first.isolate_lowest_one();
             first ^= x;
             let a = x.trailing_zeros() as usize;
+            // Check the first lock before entering a whole opening branch.
+            if root.ready & x == 0 && !confirm(&root.parent, a) {
+                continue;
+            }
             if x == active {
                 // Already ended on the first lock. Any continuation works.
                 self.orders[a].fill(FIVE);
@@ -201,13 +228,19 @@ impl Coverage {
                 continue;
             }
             let after = base | tiles[a];
-            let mut second = choices(x, after) & active & !x;
+            let edges = choices(x, after);
+            let mut second = (edges.ready | edges.pending) & active & !x;
             while second != 0 {
                 let y = second.isolate_lowest_one();
                 second ^= y;
                 let b = y.trailing_zeros() as usize;
-                let mask = local.solve(x | y, after | tiles[b], &mut choices);
-                if mask & !self.orders[a][b] != 0 {
+                if self.orders[a][b] == FIVE {
+                    continue;
+                }
+                let mask = local.solve(x | y, after | tiles[b], &mut choices, &mut confirm);
+                if mask & !self.orders[a][b] != 0
+                    && (edges.ready & y != 0 || confirm(&edges.parent, b))
+                {
                     self.orders[a][b] |= mask;
                     self.starters |= x;
                     changed = true;

@@ -59,6 +59,46 @@ fn verify(
     assert_eq!(complete, missing.iter().all(|&word| word == 0));
 }
 
+// Pending arcs deliberately include both possible and impossible moves.
+// Decide them only if the suffix can add a previously uncovered class.
+fn include_graph(
+    coverage: &mut coverage::Coverage,
+    active: u8,
+    edges: &[u8; 128],
+    masks: &mut [u64; 128],
+    pending: u8,
+) -> bool {
+    coverage.include(
+        active,
+        0,
+        &[0; 7],
+        masks,
+        |s, _| coverage::Choices {
+            ready: edges[usize::from(s)] & !pending,
+            pending: pending & active & !s,
+            parent: s,
+        },
+        |&s, p| edges[usize::from(s)] & (1 << p) != 0,
+    )
+}
+
+#[test]
+fn empty_suffix_needs_no_second_lock_check() {
+    let mut coverage = coverage::Coverage::default();
+    assert!(!coverage.include(
+        7,
+        0,
+        &[0; 7],
+        &mut [0; 128],
+        |s, _| coverage::Choices {
+            ready: u8::from(s == 0),
+            pending: if s == 1 { 2 } else { 0 },
+            parent: (),
+        },
+        |_, _| panic!("the third lock is impossible"),
+    ));
+}
+
 #[test]
 fn subset_coverage_matches_explicit_orders_in_every_input_class() {
     let bag = tests::compile("P7", true).unwrap();
@@ -93,11 +133,11 @@ fn subset_coverage_matches_explicit_orders_in_every_input_class() {
             });
             let mut missing = OneBag::missing();
             enumerate(&bag, active, &edges, 0, &mut Vec::new(), &mut missing);
-            let mut coverage = coverage::Coverage::default();
-            let complete = coverage.include(active, 0, &[0; 7], &mut masks, |s, _| {
-                edges[s as usize]
-            });
-            verify(&classes, &coverage, complete, &missing);
+            for pending in [0, 0x35, 127] {
+                let mut coverage = coverage::Coverage::default();
+                let complete = include_graph(&mut coverage, active, &edges, &mut masks, pending);
+                verify(&classes, &coverage, complete, &missing);
+            }
         }
     }
 }
@@ -126,7 +166,7 @@ fn different_tilings_accumulate_complete_witnesses_only() {
             pieces.push(piece);
         }
         bag.apply(&mut missing, pieces.into_iter());
-        let complete = coverage.include(active, 0, &[0; 7], &mut masks, |s, _| edges[s as usize]);
+        let complete = include_graph(&mut coverage, active, &edges, &mut masks, 0x35);
         verify(&classes, &coverage, complete, &missing);
     }
     assert!(missing.iter().all(|&word| word == 0));

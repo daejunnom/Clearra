@@ -316,9 +316,15 @@ impl Prefix {
     }
     pub(super) fn first(&mut self, f: u128) -> bool {
         debug_assert_eq!(f.count_ones(), 28);
-        let c = catalog();
-        let g = self.rec::<7>(c, f, BAG) & BAG;
-        g.count_ones() >= 6 || self.mirrored && (g | c.reflected[g as usize]).count_ones() >= 6
+        let starters = self.rec::<7>(catalog(), f, BAG);
+        self.enough(starters)
+    }
+
+    #[inline]
+    fn enough(&self, starters: u8) -> bool {
+        let g = starters & BAG;
+        g.count_ones() >= 6
+            || self.mirrored && (g | catalog().reflected[g as usize]).count_ones() >= 6
     }
 }
 
@@ -327,11 +333,98 @@ impl Prefix {
 #[derive(Default)]
 struct Route {
     mask: u128,
+    adjacent: u128,
+    thin: bool,
+    six: Option<u8>,
     clear: bool,
     unbounded_last: bool,
     stop: bool,
     last: Vec<ForwardBoard>,
 }
+
+// Orthogonal contact only. A row boundary cannot connect columns 0 and 9.
+#[inline]
+fn adjacent(m: u128) -> u128 {
+    let left = (m & !tiling::COLUMN) >> 1;
+    let right = (m & !(tiling::COLUMN << 9)) << 1;
+    left | right | (m >> 10) | (m << 10)
+}
+
+#[inline]
+fn at_most_one(m: u128) -> bool {
+    m & m.wrapping_sub(1) == 0
+}
+
+// A split of a four-cell seed tile needs at least two disjoint crossing
+// tiles. Each crossing uses an adjacent pair of cells on opposite sides
+// of the cut. One contact cell on either side therefore forces the whole
+// footprint, whose shape fixes its identity. Initial cells are not tiles.
+struct PairCovers {
+    free: u128,
+    adjacent: u128,
+    pieces: [u8; 2],
+    five: Option<u8>,
+}
+
+impl PairCovers {
+    fn new(free: u128, pieces: [PieceKind; 2]) -> Self {
+        Self {
+            free,
+            adjacent: adjacent(free),
+            pieces: pieces.map(|p| 1 << piece_index(p)),
+            five: None,
+        }
+    }
+
+    fn prepare(&self, r: &mut Route, mask: u128) {
+        r.mask = mask;
+        r.adjacent = adjacent(mask);
+        r.thin = at_most_one(r.adjacent & self.free) || at_most_one(mask & self.adjacent);
+        r.six = None;
+    }
+
+    #[inline]
+    fn forced(&self, x: &Route, y: &Route) -> bool {
+        x.thin
+            && (x.adjacent & y.mask == 0
+                || at_most_one(x.adjacent & (self.free | y.mask))
+                || at_most_one(x.mask & (self.adjacent | y.adjacent)))
+    }
+
+    // A forced tile can be peeled regardless of the highest remaining
+    // cell. Each route has just one opposite piece and one prefix board.
+    // Keep the existence bit even if no residual tile can start.
+    fn starters(&mut self, cache: &mut Prefix, x: &mut Route, y: &mut Route) -> u8 {
+        let [p, q] = self.pieces;
+        let (a, b) = (self.forced(x, y), self.forced(y, x));
+        let c = catalog();
+        let free = self.free;
+        let (mx, my) = (x.mask, y.mask);
+        let mut starters = match (a, b) {
+            (false, false) => return cache.rec::<7>(c, free | mx | my, BAG),
+            (true, true) => *self
+                .five
+                .get_or_insert_with(|| cache.rec::<5>(c, free, BAG ^ p ^ q)),
+            (true, false) => *y
+                .six
+                .get_or_insert_with(|| cache.rec::<6>(c, free | my, BAG ^ p)),
+            (false, true) => *x
+                .six
+                .get_or_insert_with(|| cache.rec::<6>(c, free | mx, BAG ^ q)),
+        };
+        if starters == 0 {
+            return 0;
+        }
+        if a && mx & cache.support != 0 {
+            starters |= p;
+        }
+        if b && my & cache.support != 0 {
+            starters |= q;
+        }
+        starters
+    }
+}
+
 pub(in crate::search::discovery) struct Suffix {
     first: Prefix,
     initial: u128,
@@ -472,6 +565,7 @@ impl Suffix {
         self.before = b;
         self.allowed.clear();
         let [a, z] = pieces.map(|p| &tiling::catalog()[piece_index(p)]);
+        let mut covers = PairCovers::new(b ^ base, pieces);
         let mut split = 0;
         for (side, poses) in [a, z].into_iter().enumerate() {
             if side == 1 {
@@ -484,7 +578,7 @@ impl Suffix {
                 }
                 let r = &mut self.routes[self.size];
                 self.size += 1;
-                r.mask = m;
+                covers.prepare(r, m);
                 let rows = tiling::full_rows(b | m);
                 r.clear = rows != 0;
                 r.stop = if r.clear {
@@ -499,15 +593,17 @@ impl Suffix {
             })
         }
         let cache = &mut self.first;
-        let mut useful = |f| cache.first(f ^ base) && from_board(f ^ base, base, mirrored);
         let (left, right) = self.routes[..self.size].split_at_mut(split);
         for x in left {
             for y in &mut *right {
                 if x.mask & y.mask == 0 {
                     let f = b | x.mask | y.mask;
                     let rows = tiling::full_rows(f);
-                    if rows == 0 && !useful(f) {
-                        continue;
+                    if rows == 0 {
+                        let starters = covers.starters(cache, x, y);
+                        if !cache.enough(starters) || !from_board(f ^ base, base, mirrored) {
+                            continue;
+                        }
                     }
                     if !x.clear
                         && !x.unbounded_last
@@ -532,7 +628,8 @@ impl Suffix {
                     let keep = if rows != 0 {
                         may_clear(preserve, pieces[usize::from(i < split)], next, m, rows)
                     } else {
-                        useful(next | m)
+                        let free = (next | m) ^ base;
+                        cache.first(free) && from_board(free, base, mirrored)
                     };
                     if keep {
                         r.last.push(tiling::board(m));
@@ -647,6 +744,54 @@ mod tests {
         assert!(check.allowed(tall, 20, pair, true).is_none());
         assert!(check.last(child).is_none());
         assert!(tiling::frame(tall, 28).is_none());
+    }
+
+    #[test]
+    fn forced_pairs_preserve_every_starter_and_cover_existence() {
+        assert_eq!(adjacent(1 << 9) & (1 << 10), 0);
+        assert_eq!(adjacent(1 << 10) & (1 << 9), 0);
+
+        let mut branches = [false; 4];
+        let mut left = Vec::<Route>::new();
+        let mut right = Vec::<Route>::new();
+        let pieces = [PieceKind::T, PieceKind::S];
+        // Reuse the route slots across two different support masks and
+        // an artificial disconnected prefix with no guaranteed cover.
+        let disconnected = (0..20).fold(0u128, |b, i| b | (1u128 << (i / 5 * 20 + i % 5 * 2)));
+        for (base, before) in [
+            (0, 0x6038_0f43_d0e6u128),
+            (0x0040_381e_1fc7, 0x0080_e008_0210_8760_fe7f_9fc7),
+            (0, disconnected),
+        ] {
+            let mut cache = Suffix::for_field(base, base == 0, None).first;
+            let mut reference = Suffix::for_field(base, base == 0, None).first;
+            let mut covers = PairCovers::new(before ^ base, pieces);
+            for (piece, slots) in pieces.into_iter().zip([&mut left, &mut right]) {
+                let mut n = 0;
+                tiling::placements(&tiling::catalog()[piece_index(piece)], before, |m| {
+                    if n == slots.len() {
+                        slots.push(Route::default());
+                    }
+                    covers.prepare(&mut slots[n], m);
+                    n += 1;
+                });
+                slots.truncate(n);
+            }
+            for x in &mut left {
+                for y in &mut right {
+                    let board = before | x.mask | y.mask;
+                    if x.mask & y.mask != 0 || tiling::has_line(board) {
+                        continue;
+                    }
+                    let branch = usize::from(covers.forced(x, y))
+                        + 2 * usize::from(covers.forced(y, x));
+                    branches[branch] = true;
+                    let expected = reference.rec::<7>(catalog(), board ^ base, BAG);
+                    assert_eq!(covers.starters(&mut cache, x, y), expected, "{board:x}");
+                }
+            }
+        }
+        assert!(branches.into_iter().all(|seen| seen));
     }
 
     #[test]

@@ -251,12 +251,48 @@ pub(crate) struct ReachabilityWorkspace {
 // A collision shadows all lower cells in its column. This is sufficient
 // only for a physical footprint that is already known to be grounded.
 #[inline]
-pub(crate) fn clear_drop(before: u128, mask: u128) -> bool {
+pub(crate) fn drop_shadow(before: u128) -> u128 {
     let mut shadow = before | (before >> 10);
     shadow |= shadow >> 20;
     shadow |= shadow >> 40;
     shadow |= shadow >> 80;
-    mask & shadow == 0
+    shadow
+}
+
+// Starting from any free sky column is legal in the forward movement
+// kernel. Walk backwards from the grounded pose along the same row. A
+// clear column gives an explicit descent and a horizontal translation
+// sequence. A collision or a wall terminates just that direction.
+// This gives no evidence of rotation and is never used to prove a spin.
+#[inline]
+pub(crate) fn can_slide(before: u128, mask: u128, shadow: u128) -> bool {
+    const LEFT: u128 = ((1u128 << 120) - 1) / 1023;
+    const RIGHT: u128 = LEFT << 9;
+    // The last partial row cannot represent all horizontal shifts.
+    if mask == 0 || mask >> 120 != 0 || before & mask != 0 {
+        return false;
+    }
+    let mut m = mask;
+    while m & LEFT == 0 {
+        m >>= 1;
+        if m & before != 0 {
+            break;
+        }
+        if m & shadow == 0 {
+            return true;
+        }
+    }
+    m = mask;
+    while m & RIGHT == 0 {
+        m <<= 1;
+        if m & before != 0 {
+            break;
+        }
+        if m & shadow == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 impl ReachabilityWorkspace {
@@ -304,7 +340,8 @@ impl ReachabilityWorkspace {
             if cells & (1023 | (before << 10)) == 0 {
                 return false;
             }
-            if clear_drop(before, cells) {
+            let shadow = drop_shadow(before);
+            if cells & shadow == 0 || can_slide(before, cells, shadow) {
                 return true;
             }
         }
@@ -853,6 +890,22 @@ pub(crate) const fn piece_index(piece: PieceKind) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slide_needs_a_free_descent_and_every_intermediate_pose() {
+        let square = 3 | (3 << 10);
+        for (mask, roof, wall) in [
+            (square, 1 << 21, 1 << 2),
+            (square << 8, 1 << 28, 1 << 7),
+        ] {
+            assert_ne!(drop_shadow(roof) & mask, 0);
+            assert!(can_slide(roof, mask, drop_shadow(roof)));
+            assert!(!can_slide(roof | wall, mask, drop_shadow(roof | wall)));
+            assert!(!can_slide(roof | mask, mask, drop_shadow(roof | mask)));
+        }
+        assert!(!can_slide(0, 0, 0));
+        assert!(!can_slide(0, 1 << 120, 0));
+    }
 
     #[test]
     fn sky_prefix_preserves_every_lock_and_kick_in_bfs_order() {

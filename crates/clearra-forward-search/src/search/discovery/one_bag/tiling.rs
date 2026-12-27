@@ -3,12 +3,17 @@
 //! Insert the deleted rows back into the target. A subset of a fixed
 //! tiling determines both occupancy and which rows have disappeared.
 //! Each tile carries the phases in which it is a legal physical shape.
-use super::{coverage::Coverage, OneBag};
 #[cfg(test)]
 use super::Missing;
+use super::{
+    coverage::{Choices, Coverage},
+    OneBag,
+};
 use crate::{
-    board::ForwardBoard, reachability::ReachabilityWorkspace, search::discovery::Metrics,
-    search::t_blocked_corners, ForwardSearchError,
+    board::ForwardBoard,
+    reachability::{can_slide, drop_shadow, ReachabilityWorkspace},
+    search::{discovery::Metrics, t_blocked_corners},
+    ForwardSearchError,
 };
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -119,8 +124,7 @@ pub(super) fn full_rows(bits: u128) -> u128 {
     let fours = pairs & (pairs >> 2);
     fours & (fours >> 4) & (pairs >> 8) & COLUMN
 }
-// Enumerate only grounded poses. Straight drops are certified by an
-// unobstructed column shadow. Every other pose needs actual movement reachability.
+// Enumerate only grounded poses. Reachability is checked separately.
 #[inline]
 pub(super) fn placements(poses: &[Pose], before: u128, visit: impl FnMut(u128)) {
     supported(poses, before, 0, visit)
@@ -375,46 +379,7 @@ impl Layout {
             if proof.control.is_cancelled() {
                 return true;
             }
-            let rows = self.rows;
-            return proof.coverage.include(
-                BAG ^ remaining,
-                proof.base,
-                &fixed.tiles,
-                proof.masks,
-                |used, b| {
-                    let phase = rows.phase(b);
-                    let physical = |m: u128| rows.project(m, phase);
-                    let field = physical(b);
-                    let support = FULL | (field << 10);
-                    let mut test = fixed.allowed[phase] & !used;
-                    let mut moves = 0u8;
-                    proof.metrics.visited += 1;
-                    while test != 0 {
-                        let p = test.trailing_zeros() as usize;
-                        test &= test - 1;
-                        let m = physical(fixed.tiles[p]);
-                        if m & support != 0
-                            && (if SUPPORT_ONLY {
-                                let full = full_rows(field | m);
-                                full == 0
-                                    || proof.preserve.is_none_or(|profile| {
-                                        preservation(profile, PIECES[p], field, m, full)
-                                            != BeforeSpinEvidenceDecision::Rejects
-                                    })
-                            } else {
-                                allows(proof.reach, proof.preserve, field, p, m)
-                            })
-                        {
-                            moves |= 1 << p;
-                        }
-                    }
-                    // A relaxed transition is not a proved lock.
-                    if !SUPPORT_ONLY {
-                        proof.metrics.locks += u64::from(moves.count_ones());
-                    }
-                    moves
-                },
-            );
+            return fixed.covers::<SUPPORT_ONLY>(BAG ^ remaining, self.rows, proof);
         }
         let top = free.ilog2() as usize;
         self.prepare_top(top);
@@ -454,6 +419,177 @@ struct ProofRun<'a> {
     metrics: &'a mut Metrics,
 }
 
+// No row disappears in a six- or seven-lock no-clear tiling. Adding
+// tiles takes unions both of support cells and of vertical shadows.
+// Compile their effects on each other once. The low byte identifies
+// grounded tiles, the high byte those that cannot drop straight down.
+struct Contacts([u16; 24]);
+
+impl Contacts {
+    fn compile<const RELAXED: bool>(base: u128, tiles: &[u128; 7], active: u8) -> Self {
+        let effects = |source: u128, floor: u128, mut targets: u8| {
+            let support = floor | (source << 10);
+            let shadow = if RELAXED { 0 } else { drop_shadow(source) };
+            let mut changes = 0u16;
+            while targets != 0 {
+                let bit = targets.isolate_lowest_one();
+                targets ^= bit;
+                let mask = tiles[bit.trailing_zeros() as usize];
+                if mask & support != 0 {
+                    changes |= u16::from(bit);
+                }
+                if mask & shadow != 0 {
+                    changes |= u16::from(bit) << 8;
+                }
+            }
+            changes
+        };
+        let mut changes = [0; 7];
+        let mut left = active;
+        while left != 0 {
+            let bit = left.isolate_lowest_one();
+            left ^= bit;
+            let i = bit.trailing_zeros() as usize;
+            changes[i] = effects(tiles[i], 0, active ^ bit);
+        }
+        // Split the subset into four and three bits, so 16 + 8 entries
+        // suffice. Apply the starting board once, on the low side.
+        let mut table = [0; 24];
+        table[0] = effects(base, FULL, active);
+        for set in 1usize..16 {
+            table[set] = table[set & (set - 1)] | changes[set.trailing_zeros() as usize];
+        }
+        for set in 1usize..8 {
+            table[16 + set] =
+                table[16 + (set & (set - 1))] | changes[4 + set.trailing_zeros() as usize];
+        }
+        Self(table)
+    }
+
+    #[inline]
+    fn at(&self, used: u8) -> (u8, u8) {
+        let mask = self.0[usize::from(used & 15)] | self.0[16 + usize::from(used >> 4)];
+        let grounded = mask as u8 & !used;
+        (grounded, (mask >> 8) as u8 & grounded)
+    }
+}
+
+struct Arrival {
+    field: u128,
+    phase: usize,
+    rotations: u8,
+}
+
+impl Fixed {
+    fn covers<const RELAXED: bool>(
+        &self,
+        active: u8,
+        rows: Rows,
+        proof: &mut ProofRun<'_>,
+    ) -> bool {
+        // All tiles in this completed cover were legal in phase zero
+        // when no rows were restored. A subset cannot complete a line
+        // absent from the final board.
+        let contacts = (rows.count == 0 && active.count_ones() >= 6)
+            .then(|| Contacts::compile::<RELAXED>(proof.base, &self.tiles, active));
+        let mut confirmed = 0;
+        let complete = proof.coverage.include(
+            active,
+            proof.base,
+            &self.tiles,
+            proof.masks,
+            |used, b| {
+                proof.metrics.visited += 1;
+                let edges =
+                    self.choices::<RELAXED>(rows, contacts.as_ref(), proof.preserve, used, b);
+                if !RELAXED {
+                    proof.metrics.locks += u64::from(edges.ready.count_ones());
+                }
+                edges
+            },
+            |arrival, piece| {
+                let mask = rows.project(self.tiles[piece], arrival.phase);
+                let valid = if arrival.rotations & (1 << piece) != 0 {
+                    proof.reach.can_rotate_into(board(arrival.field), PIECES[piece], board(mask))
+                } else {
+                    proof.reach.can_lock(board(arrival.field), PIECES[piece], board(mask))
+                };
+                confirmed += u64::from(valid);
+                valid
+            },
+        );
+        proof.metrics.locks += confirmed;
+        complete
+    }
+
+    fn choices<const RELAXED: bool>(
+        &self,
+        rows: Rows,
+        contacts: Option<&Contacts>,
+        preserve: Option<SpinProfileId>,
+        used: u8,
+        b: u128,
+    ) -> Choices<Arrival> {
+        let phase = rows.phase(b);
+        let field = rows.project(b, phase);
+        let mut rotations = 0;
+        let (grounded, mut blocked) = if let Some(table) = contacts {
+            table.at(used)
+        } else {
+            let support = FULL | (field << 10);
+            let mut left = self.allowed[phase] & !used;
+            let mut grounded = 0;
+            while left != 0 {
+                let bit = left.isolate_lowest_one();
+                left ^= bit;
+                let p = bit.trailing_zeros() as usize;
+                let mask = rows.project(self.tiles[p], phase);
+                if mask & support == 0 {
+                    continue;
+                }
+                if let Some(profile) = preserve {
+                    let full = full_rows(field | mask);
+                    if full != 0 {
+                        match preservation(profile, PIECES[p], field, mask, full) {
+                            BeforeSpinEvidenceDecision::Rejects => continue,
+                            BeforeSpinEvidenceDecision::RequiresSpinEvidence => rotations |= bit,
+                            BeforeSpinEvidenceDecision::Preserves => {}
+                        }
+                    }
+                }
+                grounded |= bit;
+            }
+            // Without a fixed projection the shadow depends on the phase.
+            // Compute it once for all remaining non-spin candidates.
+            (grounded, if RELAXED { 0 } else { grounded })
+        };
+        // Horizontal motion is a constructive geometry witness only.
+        // A B2B clear requiring a spin must still enter by rotation.
+        if !RELAXED && blocked & !rotations != 0 {
+            let shadow = drop_shadow(field);
+            let mut test = blocked & !rotations;
+            while test != 0 {
+                let bit = test.isolate_lowest_one();
+                test ^= bit;
+                let mask = rows.project(self.tiles[bit.trailing_zeros() as usize], phase);
+                if mask & shadow == 0 || can_slide(field, mask, shadow) {
+                    blocked ^= bit;
+                }
+            }
+        }
+        Choices {
+            ready: grounded & !blocked,
+            pending: blocked,
+            parent: Arrival {
+                field,
+                phase,
+                rotations,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 fn allows(
     reach: &mut ReachabilityWorkspace,
     preserve: Option<SpinProfileId>,
@@ -520,17 +656,15 @@ pub(super) fn preservation(
     Rejects
 }
 
-// A[S] is the set of inputs with every member of S among their first
-// |S|+1 draws. On an edge to S only the latest piece is new. The earlier
-// pieces already passed stronger prefix checks. Testing A[S] once per
-// vertex is therefore equivalent to testing readiness on every edge.
+// Eager reference for the small-board and scoring differential tests.
+#[cfg(test)]
 pub(super) fn reachable(
     reach: &mut ReachabilityWorkspace,
     before: u128,
     piece: usize,
     mask: u128,
 ) -> bool {
-    crate::reachability::clear_drop(before, mask)
+    drop_shadow(before) & mask == 0
         || reach.can_lock(board(before), PIECES[piece], board(mask))
 }
 
@@ -714,6 +848,43 @@ fn support_alone_cannot_certify_a_common_field() {
 
 #[cfg(test)]
 #[test]
+fn compiled_contacts_match_board_tests_for_every_subset() {
+    let column = 1u128 | (1 << 10) | (1 << 20) | (1 << 30);
+    let tiles = std::array::from_fn(|i| column << (2 * (i % 3) + 40 * (i / 3)));
+    let base = (1 << 104) | (1 << 92) | (1 << 7);
+    for omit in 0..=7 {
+        let active = BAG & !(1 << omit);
+        let exact = Contacts::compile::<false>(base, &tiles, active);
+        let relaxed = Contacts::compile::<true>(base, &tiles, active);
+        for used in 0..=BAG {
+            if used & !active != 0 {
+                continue;
+            }
+            let mut field = base;
+            for (i, mask) in tiles.iter().enumerate() {
+                if used & (1 << i) != 0 {
+                    field |= *mask;
+                }
+            }
+            let mut grounded = 0;
+            let mut blocked = 0;
+            for (i, &mask) in tiles.iter().enumerate() {
+                let bit = 1 << i;
+                if active & !used & bit != 0 && mask & (FULL | (field << 10)) != 0 {
+                    grounded |= bit;
+                    if mask & drop_shadow(field) != 0 {
+                        blocked |= bit;
+                    }
+                }
+            }
+            assert_eq!(exact.at(used), (grounded, blocked));
+            assert_eq!(relaxed.at(used), (grounded, 0));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn b2b_uses_the_arrival_of_the_clearing_tile() {
     use clearra_rules::profile::rule_profile::RuleProfileId;
     let mut reach =
@@ -730,6 +901,20 @@ fn b2b_uses_the_arrival_of_the_clearing_tile() {
     let t = crate::reachability::piece_index(PieceKind::T);
     let mask = 8 | (7 << 12);
     assert!(allows(&mut reach, save, before, t, mask));
+    let mut fixed = Fixed::default();
+    fixed.tiles[t] = mask;
+    fixed.allowed[0] = 1 << t;
+    let rows = Rows::new(1);
+    let exact = fixed.choices::<false>(rows, None, save, 0, before);
+    assert_eq!(exact.ready, 0);
+    assert_eq!(exact.pending, 1 << t);
+    assert_eq!(exact.parent.rotations, 1 << t);
+    let relaxed = fixed.choices::<true>(rows, None, save, 0, before);
+    assert_eq!(relaxed.ready, 1 << t);
+    assert_eq!(relaxed.pending, 0);
+    let disabled = Some(SpinProfileId::Disabled);
+    let rejected = fixed.choices::<false>(rows, None, disabled, 0, before);
+    assert_eq!(rejected.ready | rejected.pending, 0);
     assert!(!allows(
         &mut reach,
         Some(SpinProfileId::Disabled),
@@ -827,6 +1012,8 @@ fn projected_preservation_matches_concrete_scoring_edges() {
     use SpinProfileId::*;
     let mut seed = 15961_u64;
     let mut accepted = [0usize; 2];
+    let control = ExecutionControl::default();
+    let mut masks = [0; 128];
     for rule in [
         RuleProfileId::NoKick,
         RuleProfileId::Srs,
@@ -840,6 +1027,9 @@ fn projected_preservation_matches_concrete_scoring_edges() {
                 for x in [0, 3, 5] {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let mask = pose.cells << x;
+                    let mut fixed = Fixed::default();
+                    fixed.tiles[p] = mask;
+                    fixed.allowed[0] = 1 << p;
                     // Fill the bottom row except the tile, then vary the
                     // overhang and the cells adjacent to the clearing lock.
                     for roof in [0, (seed as u128 & 0x7efc_bedf) << 10] {
@@ -875,6 +1065,25 @@ fn projected_preservation_matches_concrete_scoring_edges() {
                             });
                             assert_eq!(
                                 allows(&mut reach, Some(profile), before, p, mask),
+                                reference,
+                                "{rule:?} {piece:?} {profile:?} {before:x} {mask:x}"
+                            );
+                            // An input starting with this piece can use a
+                            // one-lock tiling iff its only edge is proved.
+                            let mut coverage = Coverage::default();
+                            let mut proof = ProofRun {
+                                base: before,
+                                control: &control,
+                                reach: &mut reach,
+                                preserve: Some(profile),
+                                masks: &mut masks,
+                                coverage: &mut coverage,
+                                metrics: &mut Metrics::default(),
+                            };
+                            fixed.covers::<false>(1 << p, Rows::new(1), &mut proof);
+                            let opening = [p, (p + 1) % 7, (p + 2) % 7];
+                            assert_eq!(
+                                coverage.covers(opening, 0),
                                 reference,
                                 "{rule:?} {piece:?} {profile:?} {before:x} {mask:x}"
                             );
