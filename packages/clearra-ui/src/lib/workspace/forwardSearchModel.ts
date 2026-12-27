@@ -8,7 +8,7 @@ import {
 } from './solverWorkspaceModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
-import { isValidForwardChain, MAX_FORWARD_CHAIN } from './forwardSearchLimits.ts';
+import { isValidForwardChain, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
 import {
   cliCommandRequestForDesktop,
   serializeCliCommandArguments
@@ -17,7 +17,7 @@ import {
 const MAX_DAMAGE = 0xffff_ffff;
 export const MAX_FORWARD_QUEUE_PIECES = 0xffff_ffff;
 export const MAX_REN_QUEUE_PIECES = MAX_FORWARD_QUEUE_PIECES;
-export { MAX_FORWARD_CHAIN } from './forwardSearchLimits.ts';
+export { MAX_FORWARD_CHAIN, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
 
 export type ForwardTool = 'damage' | 'spin-finder' | 'build-100' | 'ren';
 
@@ -42,9 +42,10 @@ export type ForwardSpinLines =
   | '4+';
 export type ForwardSpinCategory = 'any' | 't' | 'other';
 
-export type ForwardSearchRequest = {
-  tool: ForwardTool;
-  height: number;
+export type ForwardSearchRequest = (
+  | { tool: 'build-100' }
+  | { tool: Exclude<ForwardTool, 'build-100'>; height: number }
+) & {
   boardMask: bigint;
   queue: string;
   holdEnabled: boolean;
@@ -71,8 +72,7 @@ export type ForwardSearchValidationCode =
 
 export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSearchRequest {
   return {
-    tool,
-    height: 8,
+    ...(tool === 'build-100' ? { tool } : { tool, height: 8 }),
     boardMask: 0n,
     queue: '',
     holdEnabled: true,
@@ -88,6 +88,11 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     spinCategory: 'any',
     useAllLogicalProcessors: false
   };
+}
+
+// Build has no target height. Its editor covers the entire physical board.
+export function forwardEditorHeight(request: ForwardSearchRequest): number {
+  return request.tool === 'build-100' ? MAX_FORWARD_HEIGHT : request.height;
 }
 
 export function normalizeForwardQueue(value: string): string {
@@ -118,7 +123,8 @@ export function forwardSearchValidationCodes(
   } else if (sourcePieces > MAX_FORWARD_QUEUE_PIECES) {
     errors.push('forward_queue_too_long');
   }
-  if (!Number.isInteger(request.height) || request.height < 1 || request.height > 24) {
+  if (request.tool !== 'build-100' &&
+      (!Number.isInteger(request.height) || request.height < 1 || request.height > MAX_FORWARD_HEIGHT)) {
     errors.push('forward_height_invalid');
   }
   if (request.tool === 'damage' && !isValidForwardChain(request.initialCombo)) {
@@ -148,9 +154,8 @@ export function buildForwardSearchCommandArguments(
     'clearra',
     request.tool === 'build-100' ? 'damage' : request.tool,
     '--board-mask',
-    boardMaskHex(trimForwardBoardMask(request.boardMask, request.height)),
-    '--height',
-    String(request.height),
+    boardMaskHex(trimForwardBoardMask(request.boardMask, forwardEditorHeight(request))),
+    ...(request.tool === 'build-100' ? [] : ['--height', String(request.height)]),
     queue?.kind === 'pattern' ? '--patterns' : '--queue',
     queue?.source ?? normalizeForwardQueue(request.queue),
     request.holdEnabled ? '--hold' : '--no-hold',

@@ -35,12 +35,14 @@
   import {
     buildForwardSearchCommand,
     createDefaultForwardSearchRequest,
+    forwardEditorHeight,
     forwardSourcePieceCount,
     forwardToolLabel,
     forwardSearchRequestForDesktop,
     forwardSearchValidationCodes,
     useForwardRepresentative,
     trimForwardBoardMask,
+    MAX_FORWARD_HEIGHT,
     type ForwardDamageAggregation,
     type ForwardSearchRequest,
     type ForwardTool
@@ -59,7 +61,7 @@
     workerFactory,
     hostCapabilitySnapshot
   );
-  type FieldState = { height: number; mask: string };
+  type FieldState = { mask: string };
   let workspaceShell: { scrollWorkspaceIntoView: () => void } | null = null;
   let boardEditor: { applyForwardField: (mask: bigint, height: number) => void } | null = null;
   let request = createDefaultForwardSearchRequest(tool);
@@ -70,7 +72,7 @@
     elapsedMs = value;
     elapsedTimerRunning = running;
   });
-  let resultHeight = request.height;
+  let resultHeight = forwardEditorHeight(request);
   let resultInitialBoardMask = request.boardMask;
   let resultDamageAggregation: ForwardDamageAggregation = request.damageAggregation;
   let resultMinimumDamage = request.minimumDamage;
@@ -84,6 +86,7 @@
     request.useAllLogicalProcessors
   );
   $: if (request.tool !== tool) request = createDefaultForwardSearchRequest(tool);
+  $: editorHeight = forwardEditorHeight(request);
   $: runtimeView = runtime === 'web'
     ? workspaceViewFromWasm($wasmWorkerState)
     : workspaceViewFromDesktop($desktopJobState);
@@ -149,54 +152,40 @@
     persistWorkspaceLanguage(next);
   }
 
-  function setHeight(value: number) {
-    const height = Math.max(1, Math.min(24, Math.trunc(value || 1)));
-    request = {
-      ...request,
-      height,
-      boardMask: trimForwardBoardMask(request.boardMask, height)
-    };
-  }
-
-  function setBoardMask(boardMask: bigint, height = request.height) {
-    request = { ...request, height, boardMask: trimForwardBoardMask(boardMask, height) };
+  function setBoardMask(mask: bigint, rows = forwardEditorHeight(request)) {
+    if (request.tool === 'build-100') {
+      request = { ...request, boardMask: trimForwardBoardMask(mask, MAX_FORWARD_HEIGHT) };
+      return;
+    }
+    const height = Math.max(1, Math.min(MAX_FORWARD_HEIGHT, Math.trunc(rows || 1)));
+    request = { ...request, height, boardMask: trimForwardBoardMask(mask, height) };
   }
 
   function restoreField(state: { clearraBuildField?: FieldState }) {
     const saved = state?.clearraBuildField;
-    if (!saved || !Number.isInteger(saved.height) || saved.height < 1 || saved.height > 24 ||
-        !/^0x[0-9a-f]{1,60}$/i.test(saved.mask)) return;
+    if (!saved || !/^0x[0-9a-f]{1,60}$/i.test(saved.mask)) return;
     const mask = BigInt(saved.mask);
-    if (request.height !== saved.height || request.boardMask !== mask) setBoardMask(mask, saved.height);
+    if (request.boardMask !== mask) setBoardMask(mask);
   }
 
   async function selectField(mask: bigint) {
     if (tool !== 'build-100' || active || !boardEditor) return;
-    const height = Math.max(request.height, Math.ceil(mask.toString(2).length / 10));
-    if (mask !== request.boardMask || height !== request.height) {
+    if (mask !== request.boardMask) {
       // Shallow navigation keeps the current results mounted. Record the actual
       // editor contents, including any manual edits made after the last search.
-      const state = (board: bigint, rows: number) => ({
-        ...$page.state, clearraBuildField: { mask: '0x' + board.toString(16), height: rows }
+      const state = (board: bigint) => ({
+        ...$page.state, clearraBuildField: { mask: '0x' + board.toString(16) }
       });
-      replaceState('', state(request.boardMask, request.height));
-      pushState('', state(mask, height));
-      boardEditor.applyForwardField(mask, height);
+      replaceState('', state(request.boardMask));
+      pushState('', state(mask));
+      boardEditor.applyForwardField(mask, MAX_FORWARD_HEIGHT);
       await tick();
     }
     workspaceShell?.scrollWorkspaceIntoView();
   }
 
-  function importBoard(existingMask: bigint, height: number) {
-    const nextHeight = Math.max(request.height, Math.max(1, Math.min(24, height)));
-    request = {
-      ...request,
-      height: nextHeight,
-      boardMask: trimForwardBoardMask(existingMask, nextHeight)
-    };
-  }
-
   function updateRequest(next: ForwardSearchRequest) {
+    if (next.tool !== tool) return;
     const useAllChanged = next.useAllLogicalProcessors !== request.useAllLogicalProcessors;
     if (useAllChanged) {
       workerCount = automaticWorkerCount(next.useAllLogicalProcessors);
@@ -212,7 +201,7 @@
         );
       }
     }
-    request = { ...next, tool };
+    request = next;
   }
 
   function automaticWorkerCount(useAllLogicalProcessors: boolean): number {
@@ -224,7 +213,7 @@
 
   async function run() {
     if (active || validationCodes.length) return;
-    resultHeight = request.height;
+    resultHeight = editorHeight;
     resultInitialBoardMask = request.boardMask;
     resultDamageAggregation = request.damageAggregation;
     resultMinimumDamage = request.minimumDamage;
@@ -268,15 +257,16 @@
     {active}
     statusLabel={label(runtimeView.status)}
     workspaceLabel={label(toolLabelKey)}
+    showDimension={tool !== 'build-100'}
     dimensionLabel={label('fieldHeight')}
-    dimensionValue={request.height}
+    dimensionValue={editorHeight}
     dimensionMin={1}
-    dimensionMax={24}
+    dimensionMax={MAX_FORWARD_HEIGHT}
     cancelLabel={label('cancel')}
     runLabel={label('run')}
     runDisabled={validationCodes.length > 0}
     on:language={(event) => setLanguage(event.detail)}
-    on:dimension={(event) => setHeight(event.detail)}
+    on:dimension={(event) => setBoardMask(request.boardMask, event.detail)}
     on:cancel={cancel}
     on:run={run}
   >
@@ -284,13 +274,13 @@
     bind:this={boardEditor}
     slot="editor"
     mode="forward"
-    height={request.height}
+    height={editorHeight}
     existingMask={request.boardMask}
     targetMask={0n}
     {piecesNeeded}
     {language}
     on:change={(event) => setBoardMask(event.detail.existingMask, event.detail.height)}
-    on:import={(event) => importBoard(event.detail.existingMask, event.detail.height)}
+    on:import={(event) => setBoardMask(event.detail.existingMask, Math.max(editorHeight, event.detail.height))}
   />
   <ForwardSearchControls slot="controls" {request} {language} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
   <ForwardSearchResult

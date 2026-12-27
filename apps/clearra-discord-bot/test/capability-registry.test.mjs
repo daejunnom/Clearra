@@ -351,13 +351,18 @@ test("forward pattern and common-field choices share slash and text lowering", (
     assert.equal(common[common.indexOf("--patterns") + 1], "P7");
     assert.equal(common[common.indexOf("--guarantee") + 1], "build");
     assert.equal(common[common.indexOf("--guarantee-depth") + 1], "within");
-    for (const flag of ["--representative-per-queue", "--lines", "--minimum-damage"]) {
+    for (const flag of ["--height", "--representative-per-queue", "--lines", "--minimum-damage"]) {
       assert.ok(!common.includes(flag));
     }
+    assert.throws(() => argumentsFor(tool, { height: 8, guarantee: "build" }), /height/);
+    assert.throws(() => parseClearraTextRequest(
+      `$forward ${tool} --field __________ --guarantee build --height 8`, "$", options,
+    ), /height/);
     const target = argumentsFor(tool, {
-      next: "[TI]!", guarantee: tool, "guarantee-depth": "all",
+      next: "[TI]!", guarantee: tool, "guarantee-depth": "all", height: 4,
       ...(tool === "spin" ? { lines: "2+" } : { "minimum-damage": 2 }),
     });
+    assert.equal(target[target.indexOf("--height") + 1], "4");
     assert.equal(target[target.indexOf("--guarantee") + 1], tool);
     assert.equal(target[target.indexOf("--guarantee-depth") + 1], "all");
     assert.ok(target.includes(tool === "spin" ? "--lines" : "--minimum-damage"));

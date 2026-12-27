@@ -1730,6 +1730,38 @@ pub(crate) fn expand_search_node(
     )
 }
 
+// Shared by ordinary scoring and the exact build proof. Distinct
+// arrivals with the same footprint can have different spin evidence.
+#[inline]
+fn scoring_edge(
+    before: ForwardBoard,
+    height: u8,
+    piece: PieceKind,
+    lock: crate::reachability::ReachableLock,
+    cleared_lines: u8,
+    perfect_clear: bool,
+    needs_t_corners: bool,
+) -> ScoringExecutionEdge {
+    let (blocked, front) = if needs_t_corners {
+        t_corner_counts(before, height, piece, lock.rotation, lock.x, lock.y)
+    } else {
+        (0, 0)
+    };
+    ScoringExecutionEdge::new(
+        0,
+        0,
+        piece,
+        lock.rotation,
+        lock.x,
+        lock.y,
+        cleared_lines,
+        blocked,
+        front,
+        lock.evidence.scoring(lock.rotation, lock.immobile),
+    )
+    .with_perfect_clear(perfect_clear)
+}
+
 // A discovery walk must continue after a matching spin: a later event
 // may produce a different common field, including on the last lock.
 #[allow(clippy::too_many_arguments)]
@@ -1869,32 +1901,16 @@ fn expand_locks<const DISCOVER: bool>(
                     || t_corners_affect_result(config.spin_profile, source.piece),
                     |acceleration| acceleration.needs_corner_counts(source.piece, lock.evidence),
                 );
-            let (blocked_corners, blocked_front) = if needs_t_corners {
-                t_corner_counts(
-                    key.board,
-                    config.height,
-                    source.piece,
-                    lock.rotation,
-                    lock.x,
-                    lock.y,
-                )
-            } else {
-                (0, 0)
-            };
             let perfect_clear = board_after.is_empty() && cleared_lines > 0;
-            let edge = ScoringExecutionEdge::new(
-                0,
-                0,
+            let edge = scoring_edge(
+                key.board,
+                config.height,
                 source.piece,
-                lock.rotation,
-                lock.x,
-                lock.y,
+                lock,
                 cleared_lines,
-                blocked_corners,
-                blocked_front,
-                lock.evidence.scoring(lock.rotation, lock.immobile),
-            )
-            .with_perfect_clear(perfect_clear);
+                perfect_clear,
+                needs_t_corners,
+            );
             let preservation_requires_spin = matches!(
                 config.line_clear_policy,
                 ForwardLineClearPolicy::PreserveBackToBack
@@ -1906,7 +1922,7 @@ fn expand_locks<const DISCOVER: bool>(
                         source.piece,
                         lock.evidence,
                         lock.immobile,
-                        blocked_corners,
+                        edge.blocked_t_corners(),
                     )
                 })
                 || preservation_requires_spin;
@@ -2122,7 +2138,7 @@ pub(crate) fn validate_query(query: &ForwardSearchQuery) -> Result<(), ForwardSe
             return Err(ForwardSearchError::RenSpinProfileMustBeDisabled);
         }
     }
-    if !(1..=24).contains(&query.height()) {
+    if !(1..=crate::FORWARD_BOARD_HEIGHT).contains(&query.height()) {
         return Err(ForwardSearchError::InvalidHeight);
     }
     if !query

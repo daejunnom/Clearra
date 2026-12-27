@@ -36,23 +36,28 @@ test('the selectable and copied board contains only the cells left after clearin
   assert.equal(witness.page.initialMask, 0x3fn);
   assert.equal(witness.page.placements.length, 2);
   assert.equal(witness.height, 5);
-  const board = forwardCommonFieldBoard({ source_queue: 'IO', final_board_mask: '0xc03', path }, 4);
+  const board = forwardCommonFieldBoard({ source_queue: 'IO', final_board_mask: '0xc03', path });
   assert.equal(board.height, 4);
   assert.deepEqual(board.page, { height: 4, initialMask: 0xc03n, placements: [], comment: 'IO' });
   assert.deepEqual(board.cells.flatMap((cell, index) => cell === 'G' ? [index] : []), [20, 21, 30, 31]);
 });
 
-test('empty common fields and bit 239 survive selection without number conversion', () => {
-  for (const mask of [0n, (1n << 239n) | 1n]) {
+test('common fields fit each occupied row through bit 239, independent of input height', () => {
+  for (let rows = 0; rows <= 24; ++rows) {
+    const mask = rows === 0 ? 0n : (1n << BigInt(rows * 10 - 1)) | 1n;
     const board = forwardCommonFieldBoard({
-      source_queue: 'I', final_board_mask: '0x' + mask.toString(16)
-    }, 24);
+      source_queue: 'I', final_board_mask: '0x' + mask.toString(16).padStart(64, '0')
+    });
+    assert.equal(board.height, Math.max(4, rows));
+    assert.equal(board.page.height, board.height);
+    assert.equal(board.cells.length, board.height * 10);
+    if (rows) assert.equal(board.cells[(board.height - rows) * 10 + 9], 'G');
     assert.equal(board.page.initialMask, mask);
   }
 });
 
 test('a malformed or out-of-bounds final field cannot become a selectable card', () => {
-  for (const final_board_mask of ['', ' ', '0xz', '-1', '0x10000000000']) {
-    assert.equal(forwardCommonFieldBoard({ source_queue: 'I', final_board_mask }, 4), null);
+  for (const final_board_mask of ['', ' ', '0xz', '-1', '0x' + (1n << 240n).toString(16)]) {
+    assert.equal(forwardCommonFieldBoard({ source_queue: 'I', final_board_mask }), null);
   }
 });

@@ -1,4 +1,5 @@
 use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ForwardSpinGroup {
@@ -268,7 +269,9 @@ pub struct ForwardSearchReport {
     visited_states: u64,
     generated_locks: u64,
     peak_frontier: usize,
-    outcomes: Vec<ForwardSearchOutcome>,
+    // Completed sessions and host renderers can share the same witnesses.
+    // Intermediate reports stay uniquely owned while workers merge them.
+    outcomes: Arc<Vec<ForwardSearchOutcome>>,
     pub(crate) guarantee: Option<ForwardGuaranteeReport>,
 }
 
@@ -289,7 +292,7 @@ impl ForwardSearchReport {
             visited_states,
             generated_locks,
             peak_frontier,
-            outcomes,
+            outcomes: Arc::new(outcomes),
             guarantee: None,
         }
     }
@@ -304,9 +307,10 @@ impl ForwardSearchReport {
                 .then_with(|| b.total_damage().cmp(&a.total_damage()))
                 .then_with(|| compare_canonical_outcomes(a, b))
         }) {
-            self.outcomes.swap(0, i);
-            self.outcomes.truncate(1);
-            self.outcomes[0].assign_id(1);
+            let outcomes = self.outcomes_mut();
+            outcomes.swap(0, i);
+            outcomes.truncate(1);
+            outcomes[0].assign_id(1);
         }
     }
     pub const fn complete(&self) -> bool {
@@ -341,7 +345,7 @@ impl ForwardSearchReport {
     }
 
     pub(crate) fn outcomes_mut(&mut self) -> &mut Vec<ForwardSearchOutcome> {
-        &mut self.outcomes
+        Arc::make_mut(&mut self.outcomes)
     }
     pub fn maximum_damage(&self) -> Option<u32> {
         self.outcomes

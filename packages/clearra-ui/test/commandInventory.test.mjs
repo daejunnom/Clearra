@@ -103,6 +103,12 @@ function workspaceCommands(includeOptions = false) {
     check(tool, { ...forward.createDefaultForwardSearchRequest(tool), queue: 'T' },
       forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
   }
+  // Keep the full-height build projection in the live desktop and browser matrix.
+  const common = check('damage', { ...forward.createDefaultForwardSearchRequest('build-100'),
+    boardMask: 1n << 80n, queue: 'I' }, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+  assert.ok(!common.includes('--height'));
+  assert.equal(common[common.indexOf('--guarantee') + 1], 'build');
+  assert.equal(BigInt(common[common.indexOf('--board-mask') + 1]), 1n << 80n);
   for (const mode of ['search', 'cover', 'guaranteed']) {
     check(`spin-structure ${mode}`, { ...spin.createDefaultSpinStructureRequest(), mode, workers: 1 },
       spin.buildSpinStructureCommand, spin.spinStructureRequestForDesktop);

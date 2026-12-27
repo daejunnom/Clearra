@@ -276,6 +276,11 @@ impl ForwardSearchQuery {
     }
 
     pub const fn with_guarantee(mut self, guarantee: ForwardGuarantee) -> Self {
+        // A shared build is defined by its post-clear occupancy. Never
+        // inherit a damage/spin height from the surrounding search mode.
+        if matches!(guarantee.kind, ForwardGuaranteeKind::Build) {
+            self.height = crate::FORWARD_BOARD_HEIGHT;
+        }
         self.guarantee = Some(guarantee);
         self
     }

@@ -119,7 +119,7 @@
     outcome: ClearraForwardSearchOutcome
   ) {
     return tool === 'build-100'
-      ? forwardCommonFieldBoard(outcome, boardHeight)
+      ? forwardCommonFieldBoard(outcome)
       : replayForwardPlacementBoard(boardMask, boardHeight, outcome.path);
   }
 

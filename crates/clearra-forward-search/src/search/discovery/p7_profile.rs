@@ -5,12 +5,16 @@ use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::time::Instant;
 
 fn query() -> ForwardSearchQuery {
+    query_for(RuleProfileId::SrsPlus)
+}
+
+fn query_for(rule: RuleProfileId) -> ForwardSearchQuery {
     ForwardSearchQuery::new_with_source(
         Board256Mask::from_words([0; 4]),
-        8,
+        crate::FORWARD_BOARD_HEIGHT,
         ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap()),
         true,
-        RuleProfileId::SrsPlus,
+        rule,
         SpinProfileId::AllMiniPlus,
         None,
         None,
@@ -155,15 +159,45 @@ fn pruning_keeps_stops_clears_and_exact_witnesses() {
     let mut reference = Discovery::empty(fast.plan, Arc::clone(&fast.proof)).unwrap();
     assert!(reference.engine.suffix.take().is_some());
     let mut fewer = false;
-    for (id, cap, cnt) in [(1000, 8, 28), (1015, 8, 24), (1023, 8, 18), (2537, 4, 8)] {
+    for (id, cap, cnt) in [
+        (1000, 8, 28),
+        (1015, 8, 24),
+        (1023, 8, 18),
+        (2537, 4, 8),
+        (1254, 8, 28),
+    ] {
         let a = suffix(&mut fast, &q, &ctl, id, cap).unwrap().unwrap();
         let b = suffix(&mut reference, &q, &ctl, id, cap).unwrap().unwrap();
         assert!(fast.fields.keys().any(|&k| cells(k) == cnt), "{id}");
+        if id == 1254 {
+            assert!(fast.fields.keys().any(|b| b.occupied_height_10() == 10));
+        }
         assert_eq!(fast.fields, reference.fields, "prefix {id}");
         assert!(a <= b);
         fewer |= a < b;
     }
     assert!(fewer);
+}
+
+#[test]
+fn other_kick_tables_and_preservation_keep_unfiltered_witnesses() {
+    let ctl = ExecutionControl::default();
+    for rule in [
+        RuleProfileId::Srs,
+        RuleProfileId::SrsX,
+        RuleProfileId::Jstris180,
+        RuleProfileId::NoKick,
+    ] {
+        let q = query_for(rule).with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+        let mut fast = Discovery::new(&q, &ctl).unwrap();
+        let mut reference = Discovery::empty(fast.plan, Arc::clone(&fast.proof)).unwrap();
+        assert!(reference.engine.suffix.take().is_some());
+        for id in [1000, 1023] {
+            suffix(&mut fast, &q, &ctl, id, 8).unwrap().unwrap();
+            suffix(&mut reference, &q, &ctl, id, 8).unwrap().unwrap();
+            assert_eq!(fast.fields, reference.fields, "{rule:?} prefix {id}");
+        }
+    }
 }
 #[test]
 #[ignore = "complete sampled P7 suffixes, use a supervised release build"]
@@ -179,7 +213,7 @@ fn empty_p7_generation() {
             let d = Discovery::new(&q, &ctl)?;
             let n = d.seed.stack[0].len() * 128;
             for cap in [8, 4] {
-                let total = Mutex::new([0u64; 3]);
+                let total = Mutex::new([0u64; 5]);
                 let start = Instant::now();
                 try_for_each_chunk(
                     &ctl,
@@ -193,21 +227,27 @@ fn empty_p7_generation() {
                                 v[0] += 1;
                                 v[1] += ticks;
                                 v[2] += job.fields.len() as u64;
+                                for b in job.fields.keys() {
+                                    v[3] += u64::from(b.occupied_height_10() > 8);
+                                    v[4] = v[4].max(u64::from(b.occupied_height_10()));
+                                }
                             }
                         }
                         Ok(())
                     },
                 )
                 .map_err(parallel_error)?;
-                let [prefixes, ticks, hits] = total.into_inner().unwrap();
+                let [prefixes, ticks, hits, tall, max_height] = total.into_inner().unwrap();
+                // Keep the historical low-field counts separate. The cap
+                // applies to the sampled five locks, never to their suffix.
                 let expected = if cap == 8 {
-                    (3328, 9137)
+                    (3328, 9137, 86, 10)
                 } else {
-                    (3327, 40237)
+                    (3327, 40237, 539, 10)
                 };
-                assert_eq!((prefixes, hits), expected);
+                assert_eq!((prefixes, hits - tall, tall, max_height), expected);
                 eprintln!(
-                    "cap={cap} prefixes={prefixes} ticks={ticks} hits={hits} elapsed={:?}",
+                    "cap={cap} prefixes={prefixes} ticks={ticks} hits={hits} tall={tall} max_height={max_height} elapsed={:?}",
                     start.elapsed()
                 );
             }

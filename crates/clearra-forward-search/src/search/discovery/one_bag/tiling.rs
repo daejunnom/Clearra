@@ -1,11 +1,17 @@
-//! Reverse an empty-field, SRS+ P7 build target including intermediate clears.
+//! Reverse an empty-field P7 build target including intermediate clears.
 //! The final occupancy alone does not specify when a line disappeared.
 //! Insert the deleted rows back into the target. A subset of a fixed
 //! tiling determines both occupancy and which rows have disappeared.
 //! Each tile carries the phases in which it is a legal physical shape.
 use super::{Missing, OneBag};
 use crate::{
-    board::ForwardBoard, reachability::ReachabilityWorkspace, search::discovery::Metrics,
+    board::ForwardBoard,
+    reachability::ReachabilityWorkspace,
+    search::discovery::Metrics,
+    search::{
+        immobility_affects_result, rotation_evidence_affects_result, scoring_edge,
+        t_corners_affect_result,
+    },
     ForwardSearchError,
 };
 use clearra_core_domain::{
@@ -13,27 +19,48 @@ use clearra_core_domain::{
     piece::{piece_kind::PieceKind, rotation::RotationState},
 };
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
+use clearra_scoring::{
+    b2b_preservation::{BackToBackPreservationPolicy, BeforeSpinEvidenceDecision},
+    profile::{SpinProfile, SpinProfileId},
+};
 use std::sync::OnceLock;
 
 pub(super) const PIECES: [PieceKind; 7] = PieceKind::STANDARD_TETROMINOES;
 pub(super) const FULL: u128 = 1023;
-pub(super) const COLUMN: u128 = ((1 << 80) - 1) / FULL;
+// Pack complete ten-cell rows and a seven-identity supply into one
+// cache key. This is a representation limit, never a search limit.
+pub(super) const ROWS: usize = (u128::BITS as usize - 7) / 10;
+pub(super) const BITS: usize = ROWS * 10;
+pub(super) const COLUMN: u128 = ((1 << BITS) - 1) / FULL;
 pub(super) const BAG: u8 = 127;
 
 pub(super) fn board(bits: u128) -> ForwardBoard {
     ForwardBoard::from_words([bits as u64, (bits >> 64) as u64, 0, 0])
 }
 
-pub(in crate::search::discovery) fn packed(field: ForwardBoard) -> u128 {
+// The virtual frame must also accommodate any restored rows. With
+// seven tetrominoes, 24 and 28 cells force zero clears, 10/14/18 one,
+// and 0/4/8 may need two. Larger frames use the exact forward verifier.
+pub(in crate::search::discovery) fn frame(field: ForwardBoard, cells: usize) -> Option<u128> {
+    let reserve = match cells {
+        24 | 28 => 0,
+        10 | 14 | 18 => 1,
+        _ => 2,
+    };
+    (usize::from(field.occupied_height_10()) + reserve <= ROWS).then(|| packed(field))
+}
+
+pub(super) fn packed(field: ForwardBoard) -> u128 {
+    debug_assert!(usize::from(field.occupied_height_10()) <= ROWS);
     let words = field.words();
     u128::from(words[0]) | (u128::from(words[1]) << 64)
 }
 
 pub(super) fn mirror(bits: u128) -> u128 {
-    let reversed = bits.reverse_bits() >> 48;
+    let reversed = bits.reverse_bits() >> (128 - BITS);
     let mut other = 0;
-    for y in 0..8 {
-        other |= ((reversed >> ((7 - y) * 10)) & FULL) << (10 * y);
+    for y in 0..ROWS {
+        other |= ((reversed >> ((ROWS - 1 - y) * 10)) & FULL) << (10 * y);
     }
     other
 }
@@ -45,7 +72,13 @@ pub(super) struct Pose {
     pub(super) anchors: u128,
 }
 
+// The independent historical eight-row enumeration has its own bounds.
+#[cfg(test)]
 pub(super) fn poses(piece: PieceKind) -> Vec<Pose> {
+    poses_in(piece, 8)
+}
+
+fn poses_in(piece: PieceKind, rows: usize) -> Vec<Pose> {
     let mut result = Vec::<Pose>::new();
     let definition = standard_tetromino_registry().get(piece).unwrap();
     for turn in RotationState::ALL {
@@ -65,7 +98,8 @@ pub(super) fn poses(piece: PieceKind) -> Vec<Pose> {
             others &= others - 1;
             shift
         });
-        let positions = (COLUMN * ((1 << (11 - width)) - 1)) & ((1 << (10 * (9 - height))) - 1);
+        let positions =
+            (COLUMN * ((1 << (11 - width)) - 1)) & ((1 << (10 * (rows + 1 - height as usize))) - 1);
         result.push(Pose {
             cells,
             offsets,
@@ -77,7 +111,7 @@ pub(super) fn poses(piece: PieceKind) -> Vec<Pose> {
 
 pub(super) fn catalog() -> &'static [Vec<Pose>; 7] {
     static POSES: OnceLock<[Vec<Pose>; 7]> = OnceLock::new();
-    POSES.get_or_init(|| PIECES.map(poses))
+    POSES.get_or_init(|| PIECES.map(|piece| poses_in(piece, ROWS)))
 }
 #[inline]
 pub(super) fn has_line(bits: u128) -> bool {
@@ -86,7 +120,7 @@ pub(super) fn has_line(bits: u128) -> bool {
     fours & (fours >> 4) & (pairs >> 8) & COLUMN != 0
 }
 // Enumerate only grounded poses. Straight drops are certified by an
-// unobstructed column shadow. Every other pose needs actual SRS+ reachability.
+// unobstructed column shadow. Every other pose needs actual movement reachability.
 #[inline]
 pub(super) fn placements(poses: &[Pose], before: u128, visit: impl FnMut(u128)) {
     supported(poses, before, 0, visit)
@@ -173,11 +207,11 @@ impl Rows {
     }
 }
 struct Layout {
-    at: [Vec<Tile>; 100],
+    at: [Vec<Tile>; BITS],
     rows: Rows,
 }
 impl Layout {
-    fn prepare(&mut self, field: u128, y: usize, count: usize) -> u128 {
+    fn prepare(&mut self, field: u128, y: usize, count: usize, physical_mask: u128) -> u128 {
         for list in &mut self.at {
             list.clear()
         }
@@ -191,7 +225,7 @@ impl Layout {
             let physical = (frame & low) | ((frame >> shift) & !low);
             for (piece, variants) in pieces.iter().enumerate() {
                 for &pose in variants {
-                    pose.contained(physical, |m| {
+                    pose.contained(physical & physical_mask, |m| {
                         let mask = (m & low) | ((m & !low) << shift);
                         let list = &mut self.at[mask.ilog2() as usize];
                         if phase != 0 {
@@ -248,7 +282,9 @@ impl Layout {
                     let p = test.trailing_zeros() as usize;
                     test &= test - 1;
                     let m = physical(fixed.tiles[p]);
-                    if m & support != 0 && (SUPPORT_ONLY || reachable(proof.reach, field, p, m)) {
+                    if m & support != 0
+                        && (SUPPORT_ONLY || allows(proof.reach, proof.preserve, field, p, m))
+                    {
                         moves |= 1 << p;
                     }
                 }
@@ -293,10 +329,58 @@ struct Fixed {
 struct ProofRun<'a> {
     control: &'a ExecutionControl,
     reach: &'a mut ReachabilityWorkspace,
+    preserve: Option<SpinProfileId>,
     available: &'a [Missing],
     masks: &'a mut [Missing],
     missing: Missing,
     metrics: &'a mut Metrics,
+}
+
+fn allows(
+    reach: &mut ReachabilityWorkspace,
+    preserve: Option<SpinProfileId>,
+    before: u128,
+    p: usize,
+    mask: u128,
+) -> bool {
+    let Some(profile) = preserve.filter(|_| has_line(before | mask)) else {
+        return reachable(reach, before, p, mask);
+    };
+    // B2B save depends only on this lock and its immediate clear.
+    // A straight drop proves geometry but cannot prove a required spin.
+    let piece = PIECES[p];
+    let height = reach.height();
+    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
+    let perfect = after.is_empty();
+    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+    match policy.before_spin_evidence(piece, lines, perfect) {
+        BeforeSpinEvidenceDecision::Rejects => false,
+        BeforeSpinEvidenceDecision::Preserves => reachable(reach, before, p, mask),
+        BeforeSpinEvidenceDecision::RequiresSpinEvidence => {
+            let before = board(before);
+            let required = board(mask);
+            reach
+                .forward_locks(
+                    before,
+                    piece,
+                    rotation_evidence_affects_result(profile, piece),
+                    immobility_affects_result(profile, piece),
+                )
+                .iter()
+                .any(|&lock| {
+                    lock.mask == required
+                        && policy.allows(scoring_edge(
+                            before,
+                            height,
+                            piece,
+                            lock,
+                            lines,
+                            perfect,
+                            t_corners_affect_result(profile, piece),
+                        ))
+                })
+        }
+    }
 }
 
 // A[S] is the set of inputs with every member of S among their first
@@ -417,6 +501,7 @@ pub(super) fn reachable(
     let mut shadow = before | (before >> 10);
     shadow |= shadow >> 20;
     shadow |= shadow >> 40;
+    shadow |= shadow >> 80;
     mask & shadow == 0 || reach.can_lock(board(before), PIECES[piece], board(mask))
 }
 
@@ -461,10 +546,15 @@ impl Solver {
         control: &ExecutionControl,
     ) -> Result<bool, ForwardSearchError> {
         let cells = field.count_ones() as usize;
+        // A restored row can lie outside a bounded research field even
+        // when the target fits. Limit physical poses, not the virtual frame.
+        let limit = ROWS.min(usize::from(reach.height()));
+        let physical_mask = (1u128 << (limit * 10)) - 1;
         let mut proof = ProofRun {
             control,
             reach,
             available: bag.available(),
+            preserve: bag.preserve,
             masks: &mut self.masks,
             missing: OneBag::missing(),
             metrics: &mut self.metrics,
@@ -484,13 +574,13 @@ impl Solver {
             if total == 0 || total > 28 || total % 4 != 0 || bag.all_locks && total != 28 {
                 continue;
             }
-            let last = if count == 0 { 0 } else { height.min(7) };
+            let last = if count == 0 { 0 } else { height.min(limit - 1) };
             for y in 0..=last {
                 for side in [field, other] {
                     if control.is_cancelled() {
                         return Err(ForwardSearchError::Cancelled);
                     }
-                    let frame = self.layout.prepare(side, y, count);
+                    let frame = self.layout.prepare(side, y, count, physical_mask);
                     let done = self.layout.tile::<SUPPORT_ONLY>(
                         frame,
                         BAG,
@@ -534,4 +624,31 @@ fn support_alone_cannot_certify_a_common_field() {
         assert!(solver.metrics.locks > 0);
         solver.metrics = Metrics::default();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn b2b_uses_the_arrival_of_the_clearing_tile() {
+    use clearra_rules::profile::rule_profile::RuleProfileId;
+    let mut reach =
+        ReachabilityWorkspace::new(crate::FORWARD_BOARD_HEIGHT, RuleProfileId::SrsPlus).unwrap();
+    let save = Some(SpinProfileId::AllMiniPlus);
+    let hole = 0b1111001111;
+    let square = 0b110000 | (0b110000 << 10);
+    let o = crate::reachability::piece_index(PieceKind::O);
+    assert!(allows(&mut reach, None, hole, o, square));
+    assert!(!allows(&mut reach, save, hole, o, square));
+    assert!(allows(&mut reach, save, hole | (hole << 10), o, square));
+    // Same T single as the forward damage/spin fixture, after the O.
+    let before = 0x3f7 | (0x301 << 10) | (7 << 20) | (4 << 30);
+    let t = crate::reachability::piece_index(PieceKind::T);
+    let mask = 8 | (7 << 12);
+    assert!(allows(&mut reach, save, before, t, mask));
+    assert!(!allows(
+        &mut reach,
+        Some(SpinProfileId::Disabled),
+        before,
+        t,
+        mask
+    ));
 }

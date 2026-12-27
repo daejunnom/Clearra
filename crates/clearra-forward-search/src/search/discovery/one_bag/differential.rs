@@ -42,7 +42,7 @@ fn reverse_tilings_agree_with_concrete_hold_walks() {
     let source = ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap());
     let query = ForwardSearchQuery::new_with_source(
         Board256Mask::from_words([0; 4]),
-        8,
+        crate::FORWARD_BOARD_HEIGHT,
         source,
         true,
         RuleProfileId::SrsPlus,
@@ -67,7 +67,8 @@ fn reverse_tilings_agree_with_concrete_hold_walks() {
     .unwrap();
     let mut engine = Engine::new(plan).unwrap();
     let mut solver = tiling::Solver::new();
-    let mut reach = ReachabilityWorkspace::new(8, RuleProfileId::SrsPlus).unwrap();
+    let mut reach =
+        ReachabilityWorkspace::new(plan.config.height, plan.config.rule_profile).unwrap();
 
     // Low and tall positive fixtures for each size. For the counterexamples
     // I is horizontal (single) or vertical (no clear), with J and L at the
@@ -121,6 +122,60 @@ fn reverse_tilings_agree_with_concrete_hold_walks() {
                 .accepts(&bag, &mut reach, negative, &control)
                 .unwrap(),
             "tiling {negative:020x}"
+        );
+    }
+}
+
+// A ten-row result of the unrestricted five-lock sample (prefix 1254).
+// The reference plays each of the 5,040 inputs with actual holds, without
+// pair folding, suffix pruning, shared supply masks or a tiling solver.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run all concrete P7 walks in release mode")]
+fn tall_build_covers_every_concrete_queue() {
+    let control = ExecutionControl::default();
+    let source = ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap());
+    let query = ForwardSearchQuery::new_with_source(
+        Board256Mask::EMPTY,
+        crate::FORWARD_BOARD_HEIGHT,
+        source,
+        true,
+        RuleProfileId::SrsPlus,
+        SpinProfileId::AllMiniPlus,
+        None,
+        None,
+        ForwardSearchMode::MaximumDamage,
+    )
+    .with_guarantee(ForwardGuarantee {
+        kind: Kind::Build,
+        all_locks: true,
+    });
+    let plan = Plan::new(&query, &control).unwrap();
+    let mut engine = Engine::new(plan).unwrap();
+    let field = 0x2008_0601_0040_1004_131f_7f9d;
+    assert_eq!(tiling::board(field).occupied_height_10(), 10);
+    assert!(opening::possible(field));
+    let bag = OneBag::compile(
+        plan,
+        query.piece_source(),
+        &mut FirstLocks::default(),
+        &control,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(tiling::Solver::new()
+        .accepts(&bag, &mut engine.reach, field, &control)
+        .unwrap());
+    assert_eq!(plan.total, 5040);
+    for i in 0..plan.total {
+        let input: String = query
+            .piece_source()
+            .sequence_at(i)
+            .iter()
+            .map(|p| p.as_ascii())
+            .collect();
+        assert!(
+            reaches(plan, &mut engine, &control, field, &input),
+            "{input}"
         );
     }
 }

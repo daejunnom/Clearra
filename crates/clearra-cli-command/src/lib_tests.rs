@@ -10,7 +10,9 @@ use clearra_core_domain::{
     piece::{piece_kind::PieceKind, rotation::RotationState},
     solution::StandardBoard64ColoredTilingIdentity,
 };
-use clearra_forward_search::{ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory};
+use clearra_forward_search::{
+    ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory, FORWARD_BOARD_HEIGHT,
+};
 use clearra_objectives::policy::{
     objective_policy::ObjectivePolicy,
     score_objective_policy::{ScoreObjectiveMode, ScoreProfileSelection, SpinProfileSelection},
@@ -3753,6 +3755,49 @@ fn forward_sources_share_the_same_queue_and_pattern_policy() {
 }
 
 #[test]
+fn build_guarantees_use_the_whole_board_across_cli_web_and_desktop() {
+    for family in ["damage", "spin-finder"] {
+        let command = format!("clearra {family} --queue I --guarantee build");
+        let requests = |source: &str| {
+            let tokens = source
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            [
+                CliCommandParser::parse(source),
+                CliCommandParser::parse_web_with_worker_limit(source, 9),
+                CliCommandParser::parse_gui_tokens(&tokens),
+            ]
+        };
+        for request in requests(&command) {
+            let request = request.expect("unbounded build guarantee");
+            let query = request.forward_search_query().unwrap();
+            assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
+        }
+        for source in [
+            format!("{command} --height 8"),
+            format!("clearra {family} --height 24 --queue I --guarantee build"),
+        ] {
+            for request in requests(&source) {
+                let error = request.expect_err("build cannot take a target height");
+                assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
+                assert!(error.message().contains("--height"));
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_forward_height_can_be_below_the_default_when_the_mask_fits() {
+    let mask = format!("{}1", "0".repeat(59));
+    for family in ["damage", "spin-finder", "ren"] {
+        let source = format!("clearra {family} --board-mask-v1 {mask} --queue I --height 1");
+        let request = CliCommandParser::parse(&source).expect("one occupied row fits");
+        assert_eq!(request.forward_search_query().unwrap().height(), 1);
+    }
+}
+
+#[test]
 fn forward_guarantee_goals_reach_typed_app_requests() {
     for (source, expected) in [
         ("damage --guarantee build", ForwardGuaranteeKind::Build),
@@ -3777,6 +3822,11 @@ fn forward_guarantee_goals_reach_typed_app_requests() {
         };
         let goal = query.guarantee().expect("typed guarantee");
         assert_eq!(goal.kind, expected);
+        let height = match expected {
+            ForwardGuaranteeKind::Build => FORWARD_BOARD_HEIGHT,
+            ForwardGuaranteeKind::Damage | ForwardGuaranteeKind::Spin => 8,
+        };
+        assert_eq!(query.height(), height);
         assert!(goal.all_locks);
         assert_eq!(query.piece_source().pattern_count(), 5040);
     }

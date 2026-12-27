@@ -551,6 +551,7 @@ function containsInternalSurface(message) {
 }
 
 const KOREAN_VALIDATION_MESSAGES = new Map([
+  ["guarantee=build searches the whole board and does not accept height.", "구축 100%는 보드 전체를 탐색합니다. 높이 옵션을 빼 주세요."],
   ["Enter a Clearra command.", "Clearra 명령어를 입력해 주세요."],
   ["The command has too many arguments.", "명령어 인수가 너무 많습니다."],
   ["The command is too long.", "명령어가 너무 깁니다."],

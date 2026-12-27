@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {
+  buildForwardSearchCommand,
   buildForwardSearchCommandArguments,
   createDefaultForwardSearchRequest,
+  forwardEditorHeight,
   forwardSourcePieceCount,
   forwardSearchValidationCodes,
   forwardSearchRequestForDesktop,
@@ -22,6 +24,7 @@ for (const tool of ['damage', 'spin-finder', 'build-100', 'ren'] as const) {
 
 for (const tool of ['damage', 'spin-finder', 'ren'] as const) {
   const base = createDefaultForwardSearchRequest(tool);
+  assert.ok(base.tool === tool);
   for (const queue of ['P7', 'P7P2', 'P7P7', '[TI]!', 'I'.repeat(65_536) + '[OT]']) {
     const request = { ...base, queue };
     assert.deepEqual(forwardSearchValidationCodes(request), []);
@@ -41,6 +44,8 @@ for (const tool of ['damage', 'spin-finder', 'ren'] as const) {
   const args = buildForwardSearchCommandArguments({ ...base, queue: 'P7' });
   assert.ok(!args.includes('--guarantee'));
   assert.ok(!args.includes('--guarantee-depth'));
+  assert.equal(args[args.indexOf('--height') + 1], '8');
+  assert.deepEqual(forwardSearchValidationCodes({ ...base, queue: 'I', height: 25 }), ['forward_height_invalid']);
 }
 
 const damage = { ...createDefaultForwardSearchRequest('damage'), queue: 'I' };
@@ -51,19 +56,30 @@ assert.deepEqual(forwardSearchValidationCodes({
 }), ['minimum_damage_invalid']);
 
 const common = createDefaultForwardSearchRequest('build-100');
-for (const queue of ['P7', 'TI']) {
+assert.ok(!('height' in common));
+assert.equal(forwardEditorHeight(common), 24);
+const tallMask = (1n << 239n) | 3n;
+for (const [queue, sourceOption] of [
+  ['TI', '--queue'], ['P7', '--patterns'], ['P7P4', '--patterns'],
+  ['[TJ]!', '--patterns'], ['I'.repeat(65_536), '--queue']
+] as const) {
   for (const preserveB2B of [true, false]) {
-    const request = { ...common, queue, preserveB2B, boardMask: 3n };
+    const request = { ...common, queue, preserveB2B, boardMask: tallMask };
     assert.deepEqual(forwardSearchValidationCodes(request, forwardSourcePieceCount(request)), []);
     const args = buildForwardSearchCommandArguments(request, 9);
     assert.equal(args[1], 'damage');
-    assert.equal(args[args.indexOf(queue === 'P7' ? '--patterns' : '--queue') + 1], queue);
+    assert.equal(args[args.indexOf(sourceOption) + 1], queue);
     assert.equal(args[args.indexOf('--guarantee') + 1], 'build');
     assert.equal(args[args.indexOf('--guarantee-depth') + 1], 'within');
     assert.equal(args.includes('--preserve-b2b'), preserveB2B);
-    assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), 3n);
+    assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), tallMask);
     assert.deepEqual(forwardSearchRequestForDesktop(request, 'ko', 9).arguments, args);
-    for (const flag of ['--representative-per-queue', '--lines', '--spin-category', '--minimum-damage']) {
+    assert.equal(buildForwardSearchCommand(request, 9), args.join(' '));
+    // A stale UI object must neither crop the mask nor disable a legal search.
+    const stale = { ...request, height: 0 };
+    assert.deepEqual(forwardSearchValidationCodes(stale), []);
+    assert.deepEqual(buildForwardSearchCommandArguments(stale, 9), args);
+    for (const flag of ['--height', '--visible-height', '--representative-per-queue', '--lines', '--spin-category', '--minimum-damage']) {
       assert.ok(!args.includes(flag));
     }
   }

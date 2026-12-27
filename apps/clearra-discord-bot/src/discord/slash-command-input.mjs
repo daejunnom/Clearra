@@ -709,11 +709,18 @@ function multipleForwardQueues(source) {
   return false;
 }
 
-function forwardSearchArguments(command, values, spinFinder) {
+function forwardBoardArguments(values, guarantee) {
   const field = normalizeSearchField(values.get("field"), {
     maxBits: 240,
     maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
   });
+  const board = ["--board-mask-v1", field.mask];
+  if (guarantee === "build") {
+    if (values.has("height")) {
+      throw new Error("guarantee=build searches the whole board and does not accept height.");
+    }
+    return board;
+  }
   const requestedHeight = optionalInteger(
     values,
     "height",
@@ -724,7 +731,10 @@ function forwardSearchArguments(command, values, spinFinder) {
   if (height < field.height) {
     throw new Error("height must include every occupied row in field.");
   }
+  return [...board, "--height", String(height)];
+}
 
+function forwardSearchArguments(command, values, spinFinder) {
   const { sourceArguments, guarantee } = forwardSupply(values, spinFinder ? "spin" : "damage");
   if (guarantee === "build" && ["lines", "spin-category", "minimum-damage", "damage-mode"]
       .some((name) => values.has(name))) {
@@ -789,10 +799,7 @@ function forwardSearchArguments(command, values, spinFinder) {
 
   return [
     ...command.argvPrefix,
-    "--board-mask-v1",
-    field.mask,
-    "--height",
-    String(height),
+    ...forwardBoardArguments(values, guarantee),
     ...sourceArguments,
     hold ? "--hold" : "--no-hold",
     "--spin-profile",
@@ -818,28 +825,11 @@ function forwardSearchArguments(command, values, spinFinder) {
 }
 
 function forwardRenArguments(command, values) {
-  const field = normalizeSearchField(values.get("field"), {
-    maxBits: 240,
-    maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
-  });
-  const requestedHeight = optionalInteger(
-    values,
-    "height",
-    1,
-    DISCORD_WIDE_FIELD_MAX_ROWS,
-  );
-  const height = requestedHeight ?? Math.max(8, field.height);
-  if (height < field.height) {
-    throw new Error("height must include every occupied row in field.");
-  }
   const { sourceArguments } = forwardSupply(values, "ren");
   const hold = onOffValue(values, "hold", true);
   return [
     ...command.argvPrefix,
-    "--board-mask-v1",
-    field.mask,
-    "--height",
-    String(height),
+    ...forwardBoardArguments(values),
     ...sourceArguments,
     hold ? "--hold" : "--no-hold",
     ...nativeRuleArguments(values),

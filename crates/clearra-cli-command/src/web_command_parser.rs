@@ -13,8 +13,9 @@ use clearra_app::{
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_core_domain::piece::piece_kind::PieceKind;
 use clearra_forward_search::{
-    ForwardGuarantee, ForwardLineClearPolicy, ForwardPieceSource, ForwardSearchMode,
-    ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement, ForwardSpinTarget,
+    ForwardGuarantee, ForwardGuaranteeKind, ForwardLineClearPolicy, ForwardPieceSource,
+    ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement,
+    ForwardSpinTarget, FORWARD_BOARD_HEIGHT,
 };
 use clearra_fumen::SourceFumenColoredFieldSet;
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
@@ -2785,6 +2786,37 @@ fn parse_boundary_recovery_command(
     }
 }
 
+/// Eight rows is an ordinary search default, never a minimum or a build limit.
+fn resolve_forward_height(
+    guarantee: Option<ForwardGuarantee>,
+    requested: Option<u8>,
+    minimum_height: Option<u8>,
+) -> Result<u8, WebCommandError> {
+    if guarantee.is_some_and(|goal| goal.kind == ForwardGuaranteeKind::Build) {
+        if requested.is_some() {
+            return Err(WebCommandError::new(
+                WebCommandErrorCode::InvalidValue,
+                "--guarantee build searches the whole board and does not accept --height",
+            ));
+        }
+        return Ok(FORWARD_BOARD_HEIGHT);
+    }
+    let height = requested.unwrap_or(8.max(minimum_height.unwrap_or(0)));
+    if !(1..=FORWARD_BOARD_HEIGHT).contains(&height) {
+        return Err(WebCommandError::new(
+            WebCommandErrorCode::InvalidValue,
+            format!("forward-search --height must be between 1 and {FORWARD_BOARD_HEIGHT}"),
+        ));
+    }
+    if let Some(minimum) = minimum_height.filter(|&minimum| height < minimum) {
+        return Err(WebCommandError::new(
+            WebCommandErrorCode::InvalidValue,
+            format!("--height {height} is below the --board-mask-v1 minimum height {minimum}"),
+        ));
+    }
+    Ok(height)
+}
+
 fn parse_forward_command(
     tokens: &[String],
     spin_finder: bool,
@@ -2792,9 +2824,8 @@ fn parse_forward_command(
     worker_hardware_limit: usize,
 ) -> Result<WebCommandRequest, WebCommandError> {
     let mut board = Board256Mask::EMPTY;
-    let mut height = 8_u8;
+    let mut requested_height = None;
     let mut board_option = None;
-    let mut height_was_explicit = false;
     let mut canonical_minimum_height = None;
     let mut piece_source: Option<ForwardPieceSource> = None;
     let mut guarantee_kind = None;
@@ -2831,11 +2862,13 @@ fn parse_forward_command(
                 let value = next_value(tokens, &mut cursor, "--board-mask-v1")?;
                 let mask = parse_ctk3_board_mask(value, "--board-mask-v1")?;
                 board = Board256Mask::from_words(mask.words());
-                canonical_minimum_height = Some(mask.visible_height().max(8));
+                canonical_minimum_height = Some(mask.visible_height());
             }
             "--height" => {
-                height = parse_positive(next_value(tokens, &mut cursor, "--height")?, "--height")?;
-                height_was_explicit = true;
+                requested_height = Some(parse_positive(
+                    next_value(tokens, &mut cursor, "--height")?,
+                    "--height",
+                )?);
             }
             "--queue" => {
                 let value = next_value(tokens, &mut cursor, "--queue")?;
@@ -3026,23 +3059,6 @@ fn parse_forward_command(
             }
         }
     }
-    if let Some(minimum_height) = canonical_minimum_height {
-        if height_was_explicit && height < minimum_height {
-            return Err(WebCommandError::new(
-                WebCommandErrorCode::InvalidValue,
-                format!(
-                    "--height {height} is below the --board-mask-v1 minimum height {minimum_height}"
-                ),
-            ));
-        }
-        height = height.max(minimum_height);
-    }
-    if !(1..=24).contains(&height) {
-        return Err(WebCommandError::new(
-            WebCommandErrorCode::InvalidValue,
-            "forward-search --height must be between 1 and 24",
-        ));
-    }
     if spin_finder && spin_profile == SpinProfileId::Disabled {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
@@ -3073,6 +3089,7 @@ fn parse_forward_command(
     let invalid = |reason| WebCommandError::new(WebCommandErrorCode::InvalidValue, reason);
     let guarantee =
         ForwardGuarantee::parse_options(mode, guarantee_kind, guarantee_depth).map_err(invalid)?;
+    let height = resolve_forward_height(guarantee, requested_height, canonical_minimum_height)?;
     let piece_source = match piece_source {
         Some(source) => source,
         None if guarantee.is_some() => ForwardPieceSource::pattern(

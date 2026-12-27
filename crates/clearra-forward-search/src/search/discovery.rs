@@ -98,12 +98,11 @@ impl Plan {
         }
         Ok(plan)
     }
-    fn supports_tiling(self) -> bool {
-        self.mirror
-            && self.config.board.is_empty()
-            && self.config.height == 8
-            && self.config.rule_profile == RuleProfileId::SrsPlus
-            && self.config.line_clear_policy == ForwardLineClearPolicy::Any
+    // Only the full one-bag proof may use these geometric tests. Actual
+    // movement always uses the request's kick profile. A no-clear path
+    // cannot break B2B, irrespective of the line-clear policy.
+    fn empty_symmetric(self) -> bool {
+        self.mirror && self.config.board.is_empty()
     }
     fn reverse(self, board: ForwardBoard) -> ForwardBoard {
         ForwardBoard::from_mask(
@@ -242,16 +241,12 @@ impl Engine {
         let mut allowed = None;
         if target.is_none() && key.cursor >= 6 {
             if let Some(suffix) = self.suffix.as_mut() {
-                let before = one_bag::tiling::packed(key.board);
-                allowed = match before.count_ones() {
-                    20 => Some(suffix.prepare(
-                        before,
-                        [key.active, key.hold.unwrap_or(q[6])],
-                        !plan.condition.all_locks,
-                    )),
-                    24 => suffix.last(before),
-                    _ => None,
-                };
+                allowed = suffix.allowed(
+                    key.board,
+                    cells(key.board),
+                    [key.active, key.hold.unwrap_or(q[6])],
+                    !plan.condition.all_locks,
+                );
                 if allowed.is_some_and(|masks| masks.is_empty()) {
                     return Ok(());
                 }
@@ -476,6 +471,7 @@ pub(super) struct Discovery {
     check: Option<Check>,
     failed: HashSet<ForwardBoard>,
     fields: Fields,
+    completed: Option<ForwardSearchReport>,
 }
 impl Discovery {
     pub(super) fn new(
@@ -499,7 +495,7 @@ impl Discovery {
         Ok(Self::with_engine(plan, proof, Engine::new(plan)?))
     }
     fn with_engine(plan: Plan, proof: Arc<Proof>, mut engine: Engine) -> Self {
-        if proof.bag.is_some() && plan.supports_tiling() {
+        if proof.bag.is_some() && plan.empty_symmetric() {
             engine.suffix = Some(one_bag::opening::Suffix::new());
         }
         Self {
@@ -513,6 +509,7 @@ impl Discovery {
             check: None,
             failed: HashSet::new(),
             fields: Fields::new(),
+            completed: None,
         }
     }
     fn refuted(&mut self, key: ForwardBoard) {
@@ -565,9 +562,10 @@ impl Discovery {
                 Step::End => return Ok(true),
                 Step::Pending => return Ok(false),
                 Step::Found(b) => {
+                    let count = cells(b);
                     if self.proof.bag.is_some()
                         && self.plan.config.board.is_empty()
-                        && one_bag::impossible(cells(b))
+                        && one_bag::impossible(count)
                     {
                         return Ok(false);
                     }
@@ -575,13 +573,18 @@ impl Discovery {
                     if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
                         return Ok(false);
                     }
-                    // This rejects only the current stop. Its seventh-lock
-                    // children are already scheduled independently.
-                    if self.engine.suffix.as_ref().is_some_and(|suffix| {
-                        cells(b) == 24 && !suffix.stop(one_bag::tiling::packed(b))
-                    }) {
-                        self.refuted(pair[0]);
-                        return Ok(false);
+                    let frame = if self.proof.bag.is_some() && self.plan.empty_symmetric() {
+                        one_bag::tiling::frame(b, count)
+                    } else {
+                        None
+                    };
+                    // A prefix may have bypassed suffix pruning. In that
+                    // case stop() computes the necessary condition directly.
+                    if let (Some(bits), Some(suffix)) = (frame, &self.engine.suffix) {
+                        if count == 24 && !suffix.stop(bits) {
+                            self.refuted(pair[0]);
+                            return Ok(false);
+                        }
                     }
                     let target = Target::new(
                         pair,
@@ -589,26 +592,18 @@ impl Discovery {
                         self.seed.queue.len(),
                         self.plan.condition.kind == Kind::Damage,
                     );
-                    // On the no-clear path a compatible first pair was
-                    // already proved in a complete tiling. A floor
-                    // placement on empty is always a straight drop.
-                    if !(self.engine.suffix.is_some() && matches!(cells(b), 24 | 28))
-                        && !self.proof.first.possible(&target)
-                    {
+                    // The exact tiling proof already checks first locks.
+                    if frame.is_none() && !self.proof.first.possible(&target) {
                         return Ok(false);
                     }
                     if let Some(bag) = &self.proof.bag {
                         // The seed path retains every original score event.
-                        if self.plan.supports_tiling() {
+                        if let Some(bits) = frame {
                             let solver = self
                                 .solver
                                 .get_or_insert_with(|| Box::new(one_bag::tiling::Solver::new()));
-                            let accepted = solver.accepts(
-                                bag,
-                                &mut self.engine.reach,
-                                one_bag::tiling::packed(b),
-                                control,
-                            )?;
+                            let accepted =
+                                solver.accepts(bag, &mut self.engine.reach, bits, control)?;
                             self.engine
                                 .metrics
                                 .merge(std::mem::take(&mut solver.metrics));
@@ -678,10 +673,14 @@ impl Discovery {
         }
         Ok(false)
     }
-    fn report(&self, workers: usize) -> ForwardSearchReport {
-        let mut outcomes = Vec::with_capacity(self.fields.len());
-        for (i, o) in self.fields.values().enumerate() {
-            let mut o = o.clone();
+    fn report(
+        &self,
+        workers: usize,
+        fields: impl ExactSizeIterator<Item = ForwardSearchOutcome>,
+    ) -> ForwardSearchReport {
+        let covered_fields = fields.len();
+        let mut outcomes = Vec::with_capacity(covered_fields);
+        for (i, mut o) in fields.enumerate() {
             o.assign_id(i as u64 + 1);
             outcomes.push(o);
         }
@@ -704,7 +703,7 @@ impl Discovery {
             },
             mirror: if self.plan.mirror { "either" } else { "fixed" },
             total_patterns: self.plan.total,
-            covered_fields: self.fields.len(),
+            covered_fields,
         });
         r
     }
@@ -714,9 +713,17 @@ impl Discovery {
         budget: usize,
         control: &ExecutionControl,
     ) -> Result<ForwardSearchAdvance, ForwardSearchError> {
+        if let Some(report) = &self.completed {
+            return Ok(ForwardSearchAdvance::Completed(report.clone()));
+        }
         for _ in 0..budget.max(1) {
             match self.tick(query, control) {
-                Ok(true) => return Ok(ForwardSearchAdvance::Completed(self.report(1))),
+                Ok(true) => {
+                    let fields = std::mem::take(&mut self.fields);
+                    let report = self.report(1, fields.into_values());
+                    self.completed = Some(report.clone());
+                    return Ok(ForwardSearchAdvance::Completed(report));
+                }
                 Ok(false) => {}
                 Err(ForwardSearchError::Cancelled) => return Ok(ForwardSearchAdvance::Cancelled),
                 Err(e) => return Err(e),
@@ -805,8 +812,10 @@ pub fn discover_guaranteed_fields(
             .map_err(parallel_error)?;
             let (m, fields) = gathered.into_inner().unwrap();
             d.engine.metrics.merge(m);
-            d.fields = fields.into_iter().map(|(k, (_, v))| (k, v)).collect();
-            result.lock().unwrap().replace(d.report(workers));
+            // The merged map already has canonical field order. Move each
+            // witness straight into the report without a second tree.
+            let values = fields.into_values().map(|(_, outcome)| outcome);
+            result.lock().unwrap().replace(d.report(workers, values));
             Ok(())
         },
     )
@@ -1048,6 +1057,8 @@ mod tests {
                 _ => panic!("unexpected cancellation"),
             }
         };
+        let again = session.advance(1, &control).unwrap();
+        assert_eq!(again, ForwardSearchAdvance::Completed(serial.clone()));
         let parallel = discover_guaranteed_fields(q, &control).unwrap();
         assert_eq!(serial.guarantee(), parallel.guarantee());
         assert_eq!(serial.outcomes(), parallel.outcomes());
@@ -1087,7 +1098,7 @@ mod tests {
         for i in 0..2 {
             let plain = ForwardSearchQuery::new(
                 q.board(),
-                4,
+                q.height(),
                 q.piece_source().sequence_at(i),
                 false,
                 q.rule_profile(),

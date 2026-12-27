@@ -119,6 +119,7 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
   "Run ordered-queue forward state searches": "順番が決まったキューで前方検索します",
   "Find ordered forward selected-profile spin completions": "指定したスピン判定ルールで、順序付きの完成経路を前方検索します",
   "Field (1–24 rows): CTK3/Fumen/URL or grid:row/row; omit for multiline form": "盤面（1〜24行）: CTK3/Fumen/URLまたはgrid:行/行。複数行入力はフォームで行います",
+  "Search height for ordinary and event searches. Omit for 100% build.": "探索の高さ。構築100%の場合は省略してください",
   "Visible search height; defaults to at least 8 and includes the supplied field": "探索盤面の高さ。既定値は8以上で、指定した盤面をすべて含めます",
   "Whether hold is available during the ordered search": "順序付き検索でホールドを使用するか",
   "Lines cleared by the selected terminal spin; defaults to any": "最後のスピンで消すライン数。既定値は制限なしです",
@@ -468,7 +469,7 @@ export const JAPANESE_HELP_DESCRIPTIONS = Object.freeze({
 export const JAPANESE_HELP_TEXT = Object.freeze({
   "Each lock must clear a line. The first clear is REN 0. Initial complete lines do not count. For a fixed queue, Discord returns the first tied route.": "各配置で1ライン以上を消す必要があります。最初の消去はREN 0で、開始時点の完成行は数えません。固定順では同点の最初の結果だけを返します。",
   "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.": "通常の複数ミノ順検索は各順の代表結果を1件残します。同点の全結果を残すには`representative-per-queue=off`を指定してください。",
-  "`guarantee=build` finds fields reachable for every queue (default P7) after any lock, or only the last with `guarantee-depth=all`. Reflections count only if both the field and queue set are symmetric.": "`guarantee=build`は全順（既定P7）で任意の配置直後に作れる共通盤面を探します。`guarantee-depth=all`は最後の配置直後に限ります。開始盤面とミノ順の集合がともに対称の場合のみ左右反転を認めます。",
+  "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.": "`guarantee=build`は盤面全体で全順（既定P7）に共通する盤面を探します。`height`は省略してください。既定では任意の配置直後、`guarantee-depth=all`では最後の配置直後だけを対象にします。",
   "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.": "`guarantee=damage`は共通盤面到達時にすべてのミノ順で正の`minimum-damage`以上の火力を要求します。",
   "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.": "`guarantee=spin`は全順で共通盤面を作る配置が指定したスピン条件を満たす必要があります。",
   "Calculates success probability across the full queue pattern. `preserve-b2b=on` requires B2B preservation; `spin-profile` selects its spin rules and requires preservation to be on.": "キューパターン全体の成功確率を計算します。`preserve-b2b=on`はB2B維持を条件にし、`spin-profile`でそのスピン判定ルールを選びます。スピンルールを選ぶ場合はB2B維持を有効にしてください。",

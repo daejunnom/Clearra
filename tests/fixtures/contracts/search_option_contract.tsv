@@ -52,7 +52,7 @@ setup	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	n
 setup	tablebase	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 setup	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 setup	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--height	direct-typed-slash-option	must-include-field
+forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--height	direct-typed-slash-option	must-include-field-forbidden-with-guarantee-build
 forward-damage	source	enum	fixed|pattern	both|empty	-	-	named	/forward damage	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
 forward-damage	guarantee	enum	build|damage	spin	-	-	named	/forward damage	guarantee	--guarantee	common-post-clear-field	damage-requires-positive-minimum
 forward-damage	guarantee-depth	enum	within|all	invalid	within	within	named	/forward damage	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
@@ -67,7 +67,7 @@ forward-damage	initial-b2b	integer	0|1|65535	65536	0	0	named	/forward damage	ini
 forward-damage	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward damage	preserve-b2b	--preserve-b2b	direct-objective-filter	none
 forward-damage	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-damage	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	direct-typed-slash-option	must-include-field
+forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	direct-typed-slash-option	must-include-field-forbidden-with-guarantee-build
 forward-spin	source	enum	fixed|pattern	both|empty	-	-	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
 forward-spin	guarantee	enum	build|spin	damage	-	-	named	/forward spin	guarantee	--guarantee	common-post-clear-field	spin-requires-terminal-event
 forward-spin	guarantee-depth	enum	within|all	invalid	within	within	named	/forward spin	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee

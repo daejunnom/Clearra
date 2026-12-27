@@ -794,6 +794,7 @@ try {
           assert.equal(await queue.inputValue(), '', `${tool}: no prefilled queue`);
           assert.doesNotMatch(await queue.getAttribute('placeholder') ?? '', /P7/iu);
           await assertRunState(workspace, false, `${tool}: initial`);
+          assert.equal(await workspace.locator('.dimension-field input').count(), tool === 'build-100' ? 0 : 1);
           if (tool === 'build-100') {
             assert.equal(await workspace.locator('.workspace-controls option[value="within"]').count(), 0);
             assert.doesNotMatch(await workspace.locator('.workspace-controls').innerText(), /mirror/iu);
@@ -801,6 +802,27 @@ try {
           for (const [pattern, enabled] of [['P', false], ['P7', true], ['[I', false], ['I', true], ['', false]]) {
             await queue.fill(pattern);
             await assertRunState(workspace, enabled, `${tool}: ${pattern || 'cleared'}`);
+          }
+          if (tool === 'build-100') {
+            // A vertical I on the ninth-row support must be selectable at row 13.
+            const support = 1n << 80n;
+            const tall = support | (1n << 90n) | (1n << 100n) | (1n << 110n) | (1n << 120n);
+            await paint(page, 0, support, 24);
+            await queue.fill('I');
+            await completeRun(page, () => workspace.locator('.run-actions button.run').click(), 'full-height common fields');
+            const cards = workspace.locator('.outcome-grid article');
+            const count = await cards.count();
+            assert.equal(await cards.locator('.select-field').count(), count);
+            const tallest = cards.filter({ has: page.locator('.board > i:nth-child(130)') });
+            assert.equal(await tallest.count(), 1);
+            await tallest.locator('.select-field').click();
+            assert.equal(await readPaintedMask(page, 0, 24), tall);
+            assert.equal(await cards.count(), count, 'selection must keep the completed search mounted');
+            await page.goBack();
+            await page.waitForFunction(() => document.querySelectorAll('.board-tool .board button.existing').length === 1);
+            assert.equal(await readPaintedMask(page, 0, 24), support);
+            assert.equal(await cards.count(), count);
+            results.push({ case: 'Common fields above eight rows and back navigation', result: 'passed', count });
           }
         }
         results.push({ case: 'Forward queue editing', tools: forwardTools, result: 'passed' });

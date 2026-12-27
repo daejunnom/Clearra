@@ -14,6 +14,7 @@ pub(super) type Missing = [u64; WORDS];
 pub(super) struct OneBag {
     indices: Vec<usize>,
     all_locks: bool,
+    preserve: Option<SpinProfileId>,
     subsets: std::sync::OnceLock<Box<[Missing]>>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
@@ -68,6 +69,8 @@ impl OneBag {
             indices,
             ready,
             all_locks: plan.condition.all_locks,
+            preserve: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
+                .then_some(plan.config.spin_profile),
             subsets: Default::default(),
         }))
     }

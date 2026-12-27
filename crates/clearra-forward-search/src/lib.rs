@@ -1,5 +1,8 @@
 //! Exact forward search for damage, REN and spin outcomes on queues and patterns.
 
+/// Physical ten-column field used by forward movement and build discovery.
+pub const FORWARD_BOARD_HEIGHT: u8 = 24;
+
 mod board;
 mod boundary_recovery;
 mod boundary_recovery_pattern;

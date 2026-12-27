@@ -262,6 +262,10 @@ impl ReachabilityWorkspace {
         })
     }
 
+    pub(crate) const fn height(&self) -> u8 {
+        self.height
+    }
+
     /// Geometry-only membership. Any physical orientation with this exact
     /// footprint suffices, including arrivals whose scoring witnesses differ.
     pub(crate) fn can_lock(

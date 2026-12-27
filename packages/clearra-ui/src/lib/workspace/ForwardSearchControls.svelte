@@ -32,7 +32,7 @@
   $: categoryOptions = spinCategoryOptions(request.spinProfile);
   $: if (!categoryOptions.includes(request.spinCategory)) update({ spinCategory: 'any' });
 
-  function update(change: Partial<ForwardSearchRequest>) {
+  function update(change: Partial<Omit<ForwardSearchRequest, 'tool'>>) {
     dispatch('change', { ...request, ...change });
   }
 </script>

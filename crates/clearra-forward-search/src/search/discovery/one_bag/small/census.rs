@@ -5,6 +5,12 @@ use super::*;
 use PieceKind::{I, J, L, O, S, T, Z};
 const PARTS: usize = 128;
 
+// This historical census and its expected checksums use eight physical rows.
+fn bounded_catalog() -> &'static [Vec<Pose>; 7] {
+    static SHAPES: std::sync::OnceLock<[Vec<Pose>; 7]> = std::sync::OnceLock::new();
+    SHAPES.get_or_init(|| PIECES.map(poses))
+}
+
 // A deferral records every contact already possible when the older
 // piece lost priority. Later contacts contain all earlier ones.
 fn contacts(b: u128) -> u128 {
@@ -13,7 +19,7 @@ fn contacts(b: u128) -> u128 {
 
 #[inline]
 fn moves(p: PieceKind, b: u128, forbidden: u128, mut cb: impl FnMut(u128)) {
-    tiling::supported(&tiling::catalog()[piece_index(p)], b, forbidden, |m| {
+    tiling::supported(&bounded_catalog()[piece_index(p)], b, forbidden, |m| {
         if !has_line(b | m) {
             cb(m);
         }
@@ -44,7 +50,7 @@ fn every_elevated_second_piece_keeps_its_orientation() {
     // whether Z can be played first.
     let jobs = roots();
     let mut extra = 0;
-    let poses = tiling::catalog();
+    let poses = bounded_catalog();
     tiling::placements(&poses[piece_index(S)], 0, |a| {
         tiling::placements(&poses[piece_index(Z)], a, |b| {
             if has_line(a | b) {

@@ -71,6 +71,65 @@ fn compare(q: ForwardSearchQuery, mirror: bool) -> HashSet<ForwardBoard> {
     actual
 }
 
+fn column(x: u16, height: u16) -> ForwardBoard {
+    let mut board = ForwardBoard::EMPTY;
+    for y in 0..height {
+        board.insert(10 * y + x);
+    }
+    board
+}
+
+#[test]
+fn a_single_i_can_extend_a_twenty_row_wall_to_the_board_ceiling() {
+    let base = column(0, 20);
+    let q = ForwardSearchQuery::new(
+        Board256Mask::from_words(base.words()),
+        24,
+        vec![PieceKind::I],
+        false,
+        RuleProfileId::SrsPlus,
+        SpinProfileId::AllMiniPlus,
+        None,
+        None,
+        ForwardSearchMode::MaximumDamage,
+    )
+    .with_guarantee(ForwardGuarantee {
+        kind: Kind::Build,
+        all_locks: true,
+    });
+    // Ten vertical and seven horizontal drops. Only the two touching
+    // column zero rest on the wall. All other drops land on the floor.
+    let mut expected = HashSet::from([column(0, 24)]);
+    for x in 1..10 {
+        expected.insert(base.union(column(x, 4)));
+    }
+    for x in 0..=6 {
+        let mut board = base;
+        let y = if x == 0 { 20 } else { 0 };
+        for dx in 0..4 {
+            board.insert(10 * y + x + dx);
+        }
+        expected.insert(board);
+    }
+    assert_eq!(compare(q, false), expected);
+}
+
+#[test]
+fn repeated_i_builds_reach_twelve_rows_even_with_an_eight_row_input() {
+    let q = query("III", 0, 8, Kind::Build, false);
+    assert_eq!(q.height(), 24);
+    let fields = compare(q, true);
+    // Every vertical stack is possible, with one field per reflected pair.
+    for height in [4, 8, 12] {
+        for x in 0..5 {
+            assert_ne!(
+                fields.contains(&column(x, height)),
+                fields.contains(&column(9 - x, height))
+            );
+        }
+    }
+}
+
 #[test]
 fn projected_hold_prefixes_include_repeated_t_and_nonprojected_witnesses() {
     let base = 15 | (15 << 10);

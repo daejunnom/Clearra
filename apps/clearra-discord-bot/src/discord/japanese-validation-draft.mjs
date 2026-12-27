@@ -3,6 +3,7 @@
 import { JAPANESE_DISCORD_MESSAGES } from "./japanese-i18n-draft.mjs";
 
 export const JAPANESE_VALIDATION_MESSAGES = new Map([
+  ["guarantee=build searches the whole board and does not accept height.", "構築100%は盤面全体を探索します。高さの指定を外してください。"],
   ["Enter a Clearra command.", "Clearraのコマンドを入力してください。"],
   ["The command has too many arguments.", "コマンドの引数が多すぎます。"],
   ["The command is too long.", "コマンドが長すぎます。"],
