@@ -219,7 +219,7 @@ fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
         assert!(!plan.mirror);
         let mut engine = Engine::new(plan).unwrap();
         assert_eq!(reaches(plan, &mut engine, &control, field, input), expected);
-        let mut bag = OneBag::compile(
+        let bag = OneBag::compile(
             plan,
             query.piece_source(),
             &mut FirstLocks::default(),
@@ -227,22 +227,17 @@ fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
         )
         .unwrap()
         .unwrap();
-        // Replicate one input across the supply mask to compare individual
-        // witnesses even when the full P7 intersection rejects the target.
-        let mut ready = [[0; 7]; 6];
-        for (i, step) in ready.iter_mut().enumerate() {
-            for p in input.chars().take(i + 2) {
-                step[piece_index(PieceKind::from_ascii(p).unwrap())] = u64::MAX;
-            }
-        }
-        bag.ready.fill(ready);
+        let queue: Vec<_> = input
+            .chars()
+            .map(|c| PieceKind::from_ascii(c).unwrap())
+            .collect();
         assert_eq!(
             bag.frame(tiling::board(field), field.count_ones() as usize),
             Some(field)
         );
         assert_eq!(
             solver
-                .accepts(&bag, &mut engine.reach, field, &control)
+                .accepts_input(&bag, &mut engine.reach, field, &queue, &control)
                 .unwrap(),
             expected,
             "{initial:x} -> {field:x} {policy:?} {input}"

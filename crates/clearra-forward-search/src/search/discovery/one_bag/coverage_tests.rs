@@ -24,9 +24,46 @@ fn enumerate(
     }
 }
 
+// Label the existing (shuffled) input classes without using the transfer
+// tables. The final four draws use their ordinary Lehmer rank.
+pub(super) fn input_class(q: &[PieceKind]) -> ([usize; 3], usize) {
+    assert_eq!(q.len(), 7);
+    let first = std::array::from_fn(|i| piece_index(q[i]));
+    let mut rank = 0;
+    for i in 3..7 {
+        let smaller = q[i + 1..].iter().filter(|&&p| p < q[i]).count();
+        rank = rank * (7 - i) + smaller;
+    }
+    (first, rank)
+}
+
+fn classes(bag: &OneBag) -> Vec<([usize; 3], usize)> {
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let source = QueuePatternExpression::parse("P7", 5040).unwrap();
+    bag.indices
+        .iter()
+        .map(|&index| input_class(&source.sequence_at(index)))
+        .collect()
+}
+
+fn verify(
+    classes: &[([usize; 3], usize)],
+    coverage: &coverage::Coverage,
+    complete: bool,
+    missing: &Missing,
+) {
+    for (bit, &(opening, tail)) in classes.iter().enumerate() {
+        let covered = missing[bit / 64] & (1 << (bit % 64)) == 0;
+        assert_eq!(coverage.covers(opening, tail), covered, "{opening:?} {tail}");
+    }
+    assert_eq!(complete, missing.iter().all(|&word| word == 0));
+}
+
 #[test]
 fn subset_coverage_matches_explicit_orders_in_every_input_class() {
     let bag = tests::compile("P7", true).unwrap();
+    let classes = classes(&bag);
+    let mut masks = [0; 128];
     let mut seed = 0x1973_243f_e791_502bu64;
     for active in [1u8, 64, 3, 65, 31, 109, 63, 123, 127] {
         let first = active.isolate_lowest_one();
@@ -56,12 +93,43 @@ fn subset_coverage_matches_explicit_orders_in_every_input_class() {
             });
             let mut missing = OneBag::missing();
             enumerate(&bag, active, &edges, 0, &mut Vec::new(), &mut missing);
-            let all = OneBag::missing();
-            let expected: Missing = std::array::from_fn(|i| all[i] ^ missing[i]);
-            let actual = tiling::coverage_for_test(&bag, active, &edges);
-            assert_eq!(actual, expected, "active={active:07b}, case={case}");
+            let mut coverage = coverage::Coverage::default();
+            let complete = coverage.include(active, 0, &[0; 7], &mut masks, |s, _| {
+                edges[s as usize]
+            });
+            verify(&classes, &coverage, complete, &missing);
         }
     }
+}
+
+#[test]
+fn different_tilings_accumulate_complete_witnesses_only() {
+    let bag = tests::compile("P7", true).unwrap();
+    let classes = classes(&bag);
+    let mut masks = [0; 128];
+    let mut coverage = coverage::Coverage::default();
+    let mut missing = OneBag::missing();
+    // Add a single order at a time, switching between stopping depths.
+    // The final six one-lock proofs suffice for all opening pairs.
+    for order in [
+        "TILOSZJ", "TLIJOSZ", "OL", "ZJISOT", "JLSTO", "SZT", "ZIOTJL", "O", "I", "L",
+        "S", "J", "T",
+    ] {
+        let mut edges = [0; 128];
+        let mut active = 0u8;
+        let mut pieces = Vec::new();
+        for c in order.chars() {
+            let piece = PieceKind::from_ascii(c).unwrap();
+            let bit = 1 << piece_index(piece);
+            edges[active as usize] = bit;
+            active |= bit;
+            pieces.push(piece);
+        }
+        bag.apply(&mut missing, pieces.into_iter());
+        let complete = coverage.include(active, 0, &[0; 7], &mut masks, |s, _| edges[s as usize]);
+        verify(&classes, &coverage, complete, &missing);
+    }
+    assert!(missing.iter().all(|&word| word == 0));
 }
 
 #[test]

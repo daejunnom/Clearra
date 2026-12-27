@@ -1,0 +1,263 @@
+//! Supply coverage for one exact tiling at a time. With k locks used,
+//! n = 7-k pieces remain in the input, including any unused by the tiling.
+//! The two playable draws are unordered. The other n-2 retain their order.
+//! For k >= 2 this quotient has at most 5!/2 = 60 elements.
+const FIVE: u64 = (1 << 60) - 1;
+const FOUR: u64 = (1 << 12) - 1;
+const THREE: u64 = 7;
+const TAILS: u32 = (1 << 24) - 1;
+
+// Lexicographic pair rank, followed by lexicographic tail rank. Names are
+// the ranks of the remaining pieces in the original piece-index order.
+const fn pair(n: usize, a: usize, b: usize) -> usize {
+    let (i, j) = if a < b { (a, b) } else { (b, a) };
+    i * (2 * n - i - 1) / 2 + (j - i - 1)
+}
+
+// Pull a child mask back through playing p. Before the lock the available
+// pair is {p,h} and the next draw is d. Afterwards it is {h,d}. Removing
+// those three names leaves the same ordered tail in both descriptions.
+const fn lift(n: usize, p: usize, child: u64) -> u64 {
+    let width = if n == 5 { 2 } else { 1 }; // (n-3)!
+    let mut result = 0;
+    let mut h = 0;
+    while h < n {
+        if h != p {
+            let mut d = 0;
+            while d < n {
+                if d != p && d != h {
+                    let a = h - (h > p) as usize;
+                    let b = d - (d > p) as usize;
+                    let draw = b - (b > a) as usize;
+                    let src = pair(n - 1, a, b) * width;
+                    let dst = (pair(n, p, h) * (n - 2) + draw) * width;
+                    result |= ((child >> src) & ((1 << width) - 1)) << dst;
+                }
+                d += 1;
+            }
+        }
+        h += 1;
+    }
+    result
+}
+
+// Lifting distributes over union. Two six-bit lookups replace a 4,096
+// entry table per choice. All tables are shared immutable program data.
+struct Transfers {
+    five: [[[u64; 64]; 2]; 5],
+    four: [[u64; 8]; 4],
+    three: [u64; 3],
+    shifts: [[u8; 4]; 5],
+}
+
+static TRANSFERS: Transfers = {
+    let mut t = Transfers {
+        five: [[[0; 64]; 2]; 5],
+        four: [[0; 8]; 4],
+        three: [0; 3],
+        shifts: [[0; 4]; 5],
+    };
+    let mut p = 0;
+    while p < 5 {
+        let mut i = 0;
+        while i < 64 {
+            t.five[p][0][i] = lift(5, p, i as u64);
+            t.five[p][1][i] = lift(5, p, (i as u64) << 6);
+            if p < 4 && i < 8 {
+                t.four[p][i] = lift(4, p, i as u64);
+            }
+            if i < 4 {
+                t.shifts[p][i] = (pair(5, p, i + (i >= p) as usize) * 6) as u8;
+            }
+            i += 1;
+        }
+        if p < 3 {
+            t.three[p] = lift(3, p, 1);
+        }
+        p += 1;
+    }
+    t
+};
+
+struct Local<'a> {
+    active: u8,
+    tiles: &'a [u128; 7],
+    seen: u128,
+    masks: &'a mut [u64; 128],
+}
+
+impl Local<'_> {
+    fn solve(
+        &mut self,
+        used: u8,
+        board: u128,
+        choices: &mut impl FnMut(u8, u128) -> u8,
+    ) -> u64 {
+        let key = 1u128 << used;
+        if self.seen & key != 0 {
+            return self.masks[used as usize];
+        }
+        self.seen |= key;
+        let depth = used.count_ones();
+        let all = match depth {
+            2 => FIVE,
+            3 => FOUR,
+            4 => THREE,
+            _ => 1,
+        };
+        let mut won = 0;
+        if used == self.active {
+            won = all;
+        } else {
+            let mut moves = choices(used, board) & self.active & !used;
+            while moves != 0 {
+                let bit = moves.isolate_lowest_one();
+                moves ^= bit;
+                let tile = self.tiles[bit.trailing_zeros() as usize];
+                let child = self.solve(used | bit, board | tile, choices);
+                if child == 0 {
+                    continue;
+                }
+                let p = ((bit - 1) & !used).count_ones() as usize;
+                won |= match depth {
+                    2 => {
+                        let t = &TRANSFERS.five[p];
+                        t[0][child as usize & 63] | t[1][(child >> 6) as usize]
+                    }
+                    3 => TRANSFERS.four[p][child as usize],
+                    4 => TRANSFERS.three[p],
+                    _ => 1,
+                };
+                if won == all {
+                    break;
+                }
+            }
+        }
+        self.masks[used as usize] = won;
+        won
+    }
+}
+
+// Group P7 inputs by the unordered first three draws. There are three
+// possible opening pairs per triple and 24 permutations of the last four.
+const TRIPLES: [[usize; 3]; 35] = {
+    let mut groups = [[0; 3]; 35];
+    let mut g = 0;
+    let mut a = 0;
+    while a < 7 {
+        let mut b = a + 1;
+        while b < 7 {
+            let mut c = b + 1;
+            while c < 7 {
+                groups[g] = [a, b, c];
+                g += 1;
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    groups
+};
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    // Each bit comes from one complete path, including both opening locks.
+    // No intermediate physical state is shared between tilings.
+    orders: [[u64; 7]; 7],
+    starters: u8,
+    checked: usize,
+}
+
+impl Coverage {
+    pub(super) fn include(
+        &mut self,
+        active: u8,
+        base: u128,
+        tiles: &[u128; 7],
+        masks: &mut [u64; 128],
+        mut choices: impl FnMut(u8, u128) -> u8,
+    ) -> bool {
+        if self.checked == TRIPLES.len() {
+            return true;
+        }
+        let mut local = Local {
+            active,
+            tiles,
+            seen: 0,
+            masks,
+        };
+        let mut changed = false;
+        let mut first = choices(0, base) & active;
+        while first != 0 {
+            let x = first.isolate_lowest_one();
+            first ^= x;
+            let a = x.trailing_zeros() as usize;
+            if x == active {
+                // Already ended on the first lock. Any continuation works.
+                self.orders[a].fill(FIVE);
+                self.starters |= x;
+                changed = true;
+                continue;
+            }
+            let after = base | tiles[a];
+            let mut second = choices(x, after) & active & !x;
+            while second != 0 {
+                let y = second.isolate_lowest_one();
+                second ^= y;
+                let b = y.trailing_zeros() as usize;
+                let mask = local.solve(x | y, after | tiles[b], &mut choices);
+                if mask & !self.orders[a][b] != 0 {
+                    self.orders[a][b] |= mask;
+                    self.starters |= x;
+                    changed = true;
+                }
+            }
+        }
+        changed && self.complete()
+    }
+
+    // The survivor of the first three draws is paired with the fourth.
+    // Each partner selects a six-bit block. The remaining three draws
+    // have the same lexicographic order regardless of which two locked.
+    #[inline]
+    fn tails(&self, a: usize, b: usize, survivor: usize) -> u32 {
+        let mask = self.orders[a][b];
+        let rank = survivor - (a < survivor) as usize - (b < survivor) as usize;
+        let [i, j, k, l] = TRANSFERS.shifts[rank];
+        (((mask >> i) & 63)
+            | (((mask >> j) & 63) << 6)
+            | (((mask >> k) & 63) << 12)
+            | (((mask >> l) & 63) << 18)) as u32
+    }
+
+    fn start(&self, a: usize, b: usize, c: usize) -> u32 {
+        self.tails(a, b, c) | self.tails(a, c, b)
+    }
+
+    #[cfg(test)]
+    pub(super) fn covers(&self, [a, b, c]: [usize; 3], tail: usize) -> bool {
+        (self.start(a, b, c) | self.start(b, a, c)) & (1 << tail) != 0
+    }
+
+    fn complete(&mut self) -> bool {
+        // Two absent starters would refute their opening pair. Previously
+        // proved triples remain proved as more complete paths are added.
+        if self.starters.count_ones() < 6 {
+            return false;
+        }
+        while self.checked < TRIPLES.len() {
+            let [a, b, c] = TRIPLES[self.checked];
+            let x = self.start(a, b, c);
+            let y = self.start(b, a, c);
+            let z = self.start(c, a, b);
+            // Every opening pair succeeds iff at least two starters
+            // work for each tail. The third draw can always play second.
+            if ((x & y) | ((x | y) & z)) != TAILS {
+                return false;
+            }
+            self.checked += 1;
+        }
+        true
+    }
+}

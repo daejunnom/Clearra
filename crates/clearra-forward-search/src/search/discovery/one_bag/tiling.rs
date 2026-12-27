@@ -3,7 +3,9 @@
 //! Insert the deleted rows back into the target. A subset of a fixed
 //! tiling determines both occupancy and which rows have disappeared.
 //! Each tile carries the phases in which it is a legal physical shape.
-use super::{Missing, OneBag};
+use super::{coverage::Coverage, OneBag};
+#[cfg(test)]
+use super::Missing;
 use crate::{
     board::ForwardBoard, reachability::ReachabilityWorkspace, search::discovery::Metrics,
     search::t_blocked_corners, ForwardSearchError,
@@ -149,6 +151,7 @@ pub(super) fn supported(
     }
 }
 
+#[cfg(test)]
 pub(super) fn intersect(left: &mut Missing, right: &Missing) {
     for (a, b) in left.iter_mut().zip(right) {
         *a &= *b;
@@ -179,10 +182,7 @@ impl OneBag {
         if self.initial.is_empty() {
             return frame(field, end);
         }
-        // 4k = end + 10d - start. The size bound alone can overcount
-        // deletions by one when its parity disagrees with this identity.
-        let slack = (self.start_cells + 28).checked_sub(end)?;
-        let max = (slack / 10).checked_sub(usize::from(slack % 10 % 4 != 0))?;
+        let (_, max) = crate::search::discovery_target::last_stop(self.start_cells, end, 7)?;
         let height = usize::from(
             self.initial
                 .occupied_height_10()
@@ -202,6 +202,24 @@ struct Tile {
     phases: u16,
 }
 
+// Bit p of SUBSETS[m] is set iff phase p is a subset of m.
+const SUBSETS: [u16; 1 << MAX_DELETIONS] = {
+    let mut sets = [0; 1 << MAX_DELETIONS];
+    let mut i = 0;
+    while i < sets.len() {
+        let mut sub = i;
+        loop {
+            sets[i] |= 1u16 << sub;
+            if sub == 0 {
+                break;
+            }
+            sub = (sub - 1) & i;
+        }
+        i += 1;
+    }
+    sets
+};
+
 // Each bit names a deleted virtual row. Keep the original cells in
 // every subset and remove only rows already full at that subset.
 // A tile may span a gap precisely after that row has disappeared.
@@ -209,10 +227,14 @@ struct Tile {
 struct Rows {
     lines: [u128; MAX_DELETIONS],
     count: usize,
+    selected: u16,
 }
 impl Rows {
     fn new(mut selected: u16) -> Self {
-        let mut rows = Self::default();
+        let mut rows = Self {
+            selected,
+            ..Self::default()
+        };
         while selected != 0 {
             rows.lines[rows.count] = FULL << (10 * selected.trailing_zeros());
             rows.count += 1;
@@ -220,6 +242,32 @@ impl Rows {
         }
         rows
     }
+    // Enumerate only distinct four-row windows, preserving the full
+    // phase labels for later physical checks. The anchor row must survive.
+    // Cuts above it cannot change a pose. Of n lower cuts, at most n-1
+    // others can close the gap to a particular cut. If its distance is
+    // greater than 3+(n-1), it can only translate the entire pose.
+    // Keep all lower cuts when translation can bring the anchor in bounds.
+    #[inline]
+    fn top_phases(&self, y: usize, inside: bool) -> (u16, u16) {
+        if self.count == 0 {
+            return (1, 1);
+        }
+        let anchor = 1u16 << y;
+        let below = self.selected & (anchor - 1);
+        let n = below.count_ones() as usize;
+        let distant = if inside {
+            let low = y.saturating_sub(n + 2);
+            (below & ((1u16 << low) - 1)).count_ones()
+        } else {
+            0
+        };
+        let varying = (1usize << n) - (1usize << distant);
+        let excluded = usize::from(self.selected & anchor != 0) << n;
+        let ignored = ((1usize << self.count) - 1) & !(varying | excluded);
+        (SUBSETS[varying], SUBSETS[ignored])
+    }
+
     fn phase(self, b: u128) -> usize {
         let mut phase = 0;
         for i in 0..self.count {
@@ -285,7 +333,13 @@ impl Layout {
         let rows = self.rows;
         let list = &mut self.at[top];
         list.clear();
-        for phase in 0..1usize << rows.count {
+        let (mut phases, copies) = rows.top_phases(top / 10, anchor & self.physical_mask != 0);
+        while phases != 0 {
+            let phase = phases.trailing_zeros() as usize;
+            phases &= phases - 1;
+            // Ignored bits and the representative are disjoint, so
+            // adding phase to each index is the same as bitwise union.
+            let labels = copies << phase;
             let target = rows.project(anchor, phase) & self.physical_mask;
             if target == 0 {
                 continue;
@@ -295,14 +349,14 @@ impl Layout {
                 let mask = rows.lift(m, phase);
                 if phase != 0 {
                     if let Some(t) = list.iter_mut().find(|t| t.piece == piece && t.mask == mask) {
-                        t.phases |= 1 << phase;
+                        t.phases |= labels;
                         return;
                     }
                 }
                 list.push(Tile {
                     mask,
                     piece,
-                    phases: 1 << phase,
+                    phases: labels,
                 });
             });
         }
@@ -322,52 +376,45 @@ impl Layout {
                 return true;
             }
             let rows = self.rows;
-            let mut graph = Coverage {
-                available: proof.available,
-                masks: proof.masks,
-                seen: 0,
-                live: 0,
-                active: BAG ^ remaining,
-            };
-            let has_path = graph.compute(0, proof.base, &fixed.tiles, &mut |used, b| {
-                let phase = rows.phase(b);
-                let physical = |m: u128| rows.project(m, phase);
-                let field = physical(b);
-                let support = FULL | (field << 10);
-                let mut test = fixed.allowed[phase] & !used;
-                let mut moves = 0u8;
-                proof.metrics.visited += 1;
-                while test != 0 {
-                    let p = test.trailing_zeros() as usize;
-                    test &= test - 1;
-                    let m = physical(fixed.tiles[p]);
-                    if m & support != 0
-                        && (if SUPPORT_ONLY {
-                            let full = full_rows(field | m);
-                            full == 0
-                                || proof.preserve.is_none_or(|profile| {
-                                    preservation(profile, PIECES[p], field, m, full)
-                                        != BeforeSpinEvidenceDecision::Rejects
-                                })
-                        } else {
-                            allows(proof.reach, proof.preserve, field, p, m)
-                        })
-                    {
-                        moves |= 1 << p;
+            return proof.coverage.include(
+                BAG ^ remaining,
+                proof.base,
+                &fixed.tiles,
+                proof.masks,
+                |used, b| {
+                    let phase = rows.phase(b);
+                    let physical = |m: u128| rows.project(m, phase);
+                    let field = physical(b);
+                    let support = FULL | (field << 10);
+                    let mut test = fixed.allowed[phase] & !used;
+                    let mut moves = 0u8;
+                    proof.metrics.visited += 1;
+                    while test != 0 {
+                        let p = test.trailing_zeros() as usize;
+                        test &= test - 1;
+                        let m = physical(fixed.tiles[p]);
+                        if m & support != 0
+                            && (if SUPPORT_ONLY {
+                                let full = full_rows(field | m);
+                                full == 0
+                                    || proof.preserve.is_none_or(|profile| {
+                                        preservation(profile, PIECES[p], field, m, full)
+                                            != BeforeSpinEvidenceDecision::Rejects
+                                    })
+                            } else {
+                                allows(proof.reach, proof.preserve, field, p, m)
+                            })
+                        {
+                            moves |= 1 << p;
+                        }
                     }
-                }
-                // A relaxed transition is not a proved lock.
-                if !SUPPORT_ONLY {
-                    proof.metrics.locks += u64::from(moves.count_ones());
-                }
-                moves
-            });
-            if has_path {
-                for (word, &won) in proof.missing.iter_mut().zip(&proof.masks[0]) {
-                    *word &= !won;
-                }
-            }
-            return proof.missing.iter().all(|&w| w == 0);
+                    // A relaxed transition is not a proved lock.
+                    if !SUPPORT_ONLY {
+                        proof.metrics.locks += u64::from(moves.count_ones());
+                    }
+                    moves
+                },
+            );
         }
         let top = free.ilog2() as usize;
         self.prepare_top(top);
@@ -402,9 +449,8 @@ struct ProofRun<'a> {
     control: &'a ExecutionControl,
     reach: &'a mut ReachabilityWorkspace,
     preserve: Option<SpinProfileId>,
-    available: &'a [Missing],
-    masks: &'a mut [Missing],
-    missing: Missing,
+    masks: &'a mut [u64; 128],
+    coverage: &'a mut Coverage,
     metrics: &'a mut Metrics,
 }
 
@@ -478,111 +524,6 @@ pub(super) fn preservation(
 // |S|+1 draws. On an edge to S only the latest piece is new. The earlier
 // pieces already passed stronger prefix checks. Testing A[S] once per
 // vertex is therefore equivalent to testing readiness on every edge.
-impl OneBag {
-    fn available(&self) -> &[Missing] {
-        self.subsets.get_or_init(|| {
-            let mut masks = vec![Self::missing(); 128];
-            for (s, mask) in masks.iter_mut().enumerate().skip(1) {
-                let depth = s.count_ones() as usize;
-                if depth >= 6 {
-                    continue;
-                }
-                let mut pieces = s;
-                while pieces != 0 {
-                    let p = pieces.trailing_zeros() as usize;
-                    pieces &= pieces - 1;
-                    for (word, ready) in mask.iter_mut().zip(&self.ready) {
-                        *word &= ready[depth - 1][p]
-                    }
-                }
-            }
-            masks.into_boxed_slice()
-        })
-    }
-}
-
-// For this tiling only, compute C[S] = A[S] AND (OR of C[legal child]).
-// A terminal contributes A[S]. At five locks the last two draws are
-// both available, so one legal suffix suffices. Share only C[empty]
-// across distinct tilings, row placements and target orientations.
-struct Coverage<'a> {
-    available: &'a [Missing],
-    masks: &'a mut [Missing],
-    active: u8,
-    seen: u128,
-    live: u128,
-}
-impl Coverage<'_> {
-    fn compute(
-        &mut self,
-        used: u8,
-        b: u128,
-        tiles: &[u128; 7],
-        choices: &mut impl FnMut(u8, u128) -> u8,
-    ) -> bool {
-        let key = 1u128 << used;
-        if self.seen & key != 0 {
-            return self.live & key != 0;
-        }
-        self.seen |= key;
-        let i = used as usize;
-        if used == self.active {
-            self.masks[i] = self.available[i];
-            self.live |= key;
-            return true;
-        }
-        let mut successors = choices(used, b) & self.active & !used;
-        let mut first = true;
-        while successors != 0 {
-            let bit = successors.isolate_lowest_one();
-            successors ^= bit;
-            let child = used | bit;
-            if !self.compute(
-                child,
-                b | tiles[bit.trailing_zeros() as usize],
-                tiles,
-                choices,
-            ) {
-                continue;
-            }
-            if used.count_ones() >= 5 {
-                self.masks[i] = self.available[i];
-                self.live |= key;
-                return true;
-            }
-            if first {
-                self.masks[i] = self.masks[child as usize];
-                first = false;
-            } else {
-                let (lower, higher) = self.masks.split_at_mut(child as usize);
-                for (word, other) in lower[i].iter_mut().zip(&higher[0]) {
-                    *word |= *other
-                }
-            }
-        }
-        if first {
-            return false;
-        }
-        intersect(&mut self.masks[i], &self.available[i]);
-        self.live |= key;
-        true
-    }
-}
-
-#[cfg(test)]
-pub(super) fn coverage_for_test(bag: &OneBag, active: u8, edges: &[u8; 128]) -> Missing {
-    let mut masks = vec![[0; super::WORDS]; 128];
-    let mut graph = Coverage {
-        available: bag.available(),
-        masks: &mut masks,
-        active,
-        seen: 0,
-        live: 0,
-    };
-    graph.compute(0, 0, &[0; 7], &mut |s, _| edges[s as usize]);
-    masks[0]
-}
-
 pub(super) fn reachable(
     reach: &mut ReachabilityWorkspace,
     before: u128,
@@ -595,7 +536,8 @@ pub(super) fn reachable(
 
 pub(in crate::search::discovery) struct Solver {
     layout: Layout,
-    masks: Box<[Missing]>,
+    masks: Box<[u64; 128]>,
+    coverage: Coverage,
     pub(in crate::search::discovery) metrics: Metrics,
 }
 impl Solver {
@@ -608,7 +550,8 @@ impl Solver {
                 built: 0,
                 rows: Rows::default(),
             },
-            masks: vec![[0; super::WORDS]; 128].into_boxed_slice(),
+            masks: Box::new([0; 128]),
+            coverage: Coverage::default(),
             metrics: Metrics::default(),
         }
     }
@@ -640,6 +583,25 @@ impl Solver {
         }
         self.check::<false>(bag, reach, field, control)
     }
+    #[cfg(test)]
+    pub(super) fn accepts_input(
+        &mut self,
+        bag: &OneBag,
+        reach: &mut ReachabilityWorkspace,
+        field: u128,
+        input: &[PieceKind],
+        control: &ExecutionControl,
+    ) -> Result<bool, ForwardSearchError> {
+        let (opening, tail) = super::coverage_tests::input_class(input);
+        // Inspect the actual bit even when another opening refutes P7.
+        self.check::<true>(bag, reach, field, control)?;
+        let relaxed = self.coverage.covers(opening, tail);
+        self.check::<false>(bag, reach, field, control)?;
+        let exact = self.coverage.covers(opening, tail);
+        assert!(!exact || relaxed);
+        Ok(exact)
+    }
+
     fn check<const SUPPORT_ONLY: bool>(
         &mut self,
         bag: &OneBag,
@@ -653,14 +615,14 @@ impl Solver {
         let limit = ROWS.min(usize::from(reach.height()));
         let physical_mask = (1u128 << (limit * 10)) - 1;
         let start = packed(bag.initial);
+        self.coverage = Coverage::default();
         let mut proof = ProofRun {
             base: start,
             control,
             reach,
-            available: bag.available(),
             preserve: bag.preserve,
             masks: &mut self.masks,
-            missing: OneBag::missing(),
+            coverage: &mut self.coverage,
             metrics: &mut self.metrics,
         };
         let other = if bag.reflected { mirror(field) } else { field };
@@ -775,6 +737,44 @@ fn b2b_uses_the_arrival_of_the_clearing_tile() {
         t,
         mask
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn phase_groups_partition_all_surviving_top_windows() {
+    for selected in 0u16..(1 << ROWS) {
+        if selected.count_ones() as usize > MAX_DELETIONS {
+            continue;
+        }
+        let rows = Rows::new(selected);
+        for y in 0..ROWS {
+            let anchor = 1u128 << (10 * y);
+            for inside in [false, true] {
+                let (mut groups, copies) = rows.top_phases(y, inside);
+                let mut seen = 0u16;
+                while groups != 0 {
+                    let repr = groups.trailing_zeros() as usize;
+                    groups &= groups - 1;
+                    let mut labels = copies << repr;
+                    assert_eq!(seen & labels, 0);
+                    seen |= labels;
+                    let window = |phase| {
+                        let at = rows.project(anchor, phase);
+                        let four = at | (at >> 10) | (at >> 20) | (at >> 30);
+                        (rows.lift(four, phase), inside || at == rows.project(anchor, repr))
+                    };
+                    while labels != 0 {
+                        let phase = labels.trailing_zeros() as usize;
+                        labels &= labels - 1;
+                        assert_eq!(window(phase), window(repr));
+                    }
+                }
+                for phase in 0..(1usize << rows.count) {
+                    assert_eq!(seen & (1 << phase) != 0, rows.project(anchor, phase) != 0);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

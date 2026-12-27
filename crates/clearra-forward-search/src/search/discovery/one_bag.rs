@@ -3,6 +3,7 @@
 //! draws. Both remaining choices are playable. Swapping the first two
 //! draws preserves this invariant, including the release from hold.
 use super::*;
+mod coverage;
 pub(super) mod opening;
 pub(super) mod tiling;
 use crate::reachability::piece_index;
@@ -18,7 +19,6 @@ pub(super) struct OneBag {
     start_cells: usize,
     all_locks: bool,
     preserve: Option<SpinProfileId>,
-    subsets: std::sync::OnceLock<Box<[Missing]>>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
 
@@ -77,7 +77,6 @@ impl OneBag {
             all_locks: plan.condition.all_locks,
             preserve: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
                 .then_some(plan.config.spin_profile),
-            subsets: Default::default(),
         }))
     }
 

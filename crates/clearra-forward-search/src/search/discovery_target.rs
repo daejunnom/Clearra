@@ -12,7 +12,8 @@ use std::sync::OnceLock;
 pub(super) struct Target {
     pub pair: [ForwardBoard; 2],
     max_one_clear: bool,
-    residue: usize,
+    end: usize,
+    unused: usize,
     before: Vec<ForwardBoard>,
     require_t: bool,
 }
@@ -28,6 +29,22 @@ pub(super) fn cells(b: ForwardBoard) -> usize {
     b.words().iter().map(|w| w.count_ones() as usize).sum()
 }
 
+// Return unused draws and the number of lines removed at the latest
+// possible stopping depth. Queue lengths have already been checked as u32.
+pub(super) fn last_stop(start: usize, end: usize, len: usize) -> Option<(usize, usize)> {
+    let slack = (start as u64 + 4 * len as u64).checked_sub(end as u64)?;
+    if !slack.is_multiple_of(2) {
+        return None;
+    }
+    // 4u = slack (mod 10). The inverse of 2 modulo 5 is 3.
+    let unused = ((slack / 2 * 3) % 5) as usize;
+    if unused >= len {
+        return None;
+    }
+    let extra = slack.checked_sub(4 * unused as u64)?;
+    Some((unused, (extra / 10) as usize))
+}
+
 impl Target {
     pub fn new(
         pair: [ForwardBoard; 2],
@@ -35,30 +52,28 @@ impl Target {
         len: usize,
         damage: bool,
     ) -> Self {
+        let start = cells(config.board);
+        let end = cells(pair[0]);
         let mut target = Self {
             pair,
             max_one_clear: false,
-            residue: cells(pair[0]) & 2,
+            end,
+            unused: usize::MAX,
             before: Vec::new(),
             require_t: false,
         };
-        let start = cells(config.board);
-        let end = cells(pair[0]);
-        // At most five possible residues of the lock count. Every earlier
-        // solution would remove two fewer rows than the largest feasible one.
-        let Some(extra) = (len.saturating_sub(4)..=len).rev().find_map(|n| {
-            n.checked_mul(4)?
-                .checked_add(start)?
-                .checked_sub(end)
-                .filter(|v| v % 10 == 0)
-        }) else {
+        // A lock moves four cells from the remaining supply to the board.
+        // Only a clear changes their sum, by ten. Thus the largest feasible
+        // total depth, modulo five, is fixed throughout every probe.
+        let Some((unused, clears)) = last_stop(start, end, len) else {
             return target;
         };
-        if extra >= 20 {
+        target.unused = unused;
+        if clears >= 2 {
             return target;
         }
         target.max_one_clear = true;
-        if extra == 0 {
+        if clears == 0 {
             return target;
         }
         // With a single clear from empty to nonempty, the only attack of
@@ -153,10 +168,27 @@ impl Target {
         self.max_one_clear
     }
 
+    // The caller tests the current lock for success before asking whether
+    // another lock can help. Both target orientations have the same size.
+    pub(super) fn has_locks(&self, left: usize) -> bool {
+        left > self.unused
+    }
+
+    #[inline]
+    pub(super) fn clear_budget(&self, board: ForwardBoard, left: usize) -> Option<usize> {
+        let locks = left.checked_sub(self.unused)?;
+        if locks == 0 {
+            return None;
+        }
+        let extra = (cells(board) as u64 + 4 * locks as u64).checked_sub(self.end as u64)?;
+        debug_assert_eq!(extra % 10, 0);
+        Some((extra / 10) as usize)
+    }
+
     // A deletion changes bit 1 of the occupied count. When at most
     // one is possible, equal residues rule out any subsequent clear.
     pub(super) fn no_more_clears(&self, board: ForwardBoard) -> bool {
-        self.max_one_clear && cells(board) & 2 == self.residue
+        self.max_one_clear && (cells(board) & 2) == (self.end & 2)
     }
 
     #[inline]
@@ -169,7 +201,7 @@ impl Target {
         }
         // Each lock adds 4 and each cleared row removes 10. Matching
         // residues means the sole deletion has already taken place.
-        if cells(board) & 2 == self.residue {
+        if (cells(board) & 2) == (self.end & 2) {
             subset(board, self.pair[0])
                 || (self.pair[0] != self.pair[1] && subset(board, self.pair[1]))
         } else {
@@ -271,5 +303,57 @@ impl FirstLocks {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invariant_stop_depth_matches_direct_row_counts() {
+        for len in 1..=14 {
+            for start in 0..=30 {
+                for end in 0..=48 {
+                    let direct = |b: usize, left: usize| {
+                        (1..=left).rev().find_map(|k| {
+                            let extra = (b + 4 * k).checked_sub(end)?;
+                            extra.is_multiple_of(10).then_some((left - k, extra / 10))
+                        })
+                    };
+                    let bound = last_stop(start, end, len);
+                    assert_eq!(bound, direct(start, len));
+                    let Some((unused, max)) = bound else {
+                        continue;
+                    };
+                    let target = Target {
+                        pair: [ForwardBoard::EMPTY; 2],
+                        end,
+                        unused,
+                        max_one_clear: max < 2,
+                        require_t: false,
+                        before: Vec::new(),
+                    };
+                    for used in 1..len {
+                        let left = len - used;
+                        let placed = start + 4 * used;
+                        for clears in 0..=placed / 10 {
+                            let b = placed - 10 * clears;
+                            let bits = (1u128 << b) - 1;
+                            let board = ForwardBoard::from_words([
+                                bits as u64,
+                                (bits >> 64) as u64,
+                                0,
+                                0,
+                            ]);
+                            assert_eq!(
+                                target.clear_budget(board, left),
+                                direct(b, left).map(|(_, d)| d)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

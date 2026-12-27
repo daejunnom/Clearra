@@ -136,22 +136,7 @@ impl Plan {
 // After t locks, exactly d=(|B|+4t-|F|)/10 rows were deleted.
 // Each old row is either removed or survives intact inside a target row.
 // Bit k says that exactly k of the rows already scanned were removed.
-fn embeds(board: ForwardBoard, target: ForwardBoard, remaining: usize, all: bool) -> bool {
-    let b = cells(board);
-    let f = cells(target);
-    if b + 4 * remaining < f || !(b + 4 * remaining - f).is_multiple_of(2) {
-        return false;
-    }
-    let mut t = remaining;
-    // All feasible depths differ by five. More deletions only relax
-    // this subsequence condition; freshly added rows can also disappear.
-    while !(b + 4 * t - f).is_multiple_of(10) {
-        if all || t <= 1 || b + 4 * (t - 1) < f {
-            return false;
-        }
-        t -= 1;
-    }
-    let d = (b + 4 * t - f) / 10;
+fn embeds(board: ForwardBoard, target: ForwardBoard, d: usize) -> bool {
     if d == 0 {
         return board
             .words()
@@ -399,13 +384,36 @@ impl Walk {
         if let Some((key, state)) = child {
             let left = self.queue.len() - self.path.len();
             let plausible = target.is_none_or(|t| {
+                // A no-clear continuation cannot add attack. A spin target
+                // needs at least its requested lines on a single future lock.
+                let required = match (plan.condition.kind, plan.config.mode) {
+                    (Kind::Damage, ForwardSearchMode::DamageAtLeast(goal)) => {
+                        usize::from(state.total_damage() < goal)
+                    }
+                    (Kind::Spin, ForwardSearchMode::SpinFinder(spin)) => {
+                        usize::from(spin.lines().unwrap_or(0))
+                    }
+                    _ => 0,
+                };
                 if t.compiled() {
-                    return true;
+                    // The inverse-row filter already validated this lock.
+                    // Avoid another popcount for pure build continuations.
+                    return t.has_locks(left)
+                        && (required == 0 || required == 1 && !t.no_more_clears(board));
                 }
+                let Some(d) = t.clear_budget(board, left) else {
+                    return false;
+                };
+                if d < required {
+                    return false;
+                }
+                // More deletions only relax the row embedding condition.
                 let [a, b] = t.pair;
-                embeds(board, a, left, plan.condition.all_locks)
-                    || (a != b && embeds(board, b, left, plan.condition.all_locks))
+                embeds(board, a, d) || (a != b && embeds(board, b, d))
             });
+            if !plausible {
+                return Ok(Step::Pending);
+            }
             // Eviction only causes recomputation. No later event can
             // distinguish histories with this same state and cumulative damage.
             if self.seen.len() >= 65536 {
@@ -441,7 +449,7 @@ impl Walk {
                     }
                 }
             }
-            if plausible && self.seen.insert((identity, score)) {
+            if self.seen.insert((identity, score)) {
                 let mut a = self.free.pop().unwrap_or_default();
                 engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
                 self.pending += a.len();
