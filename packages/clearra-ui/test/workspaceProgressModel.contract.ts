@@ -477,3 +477,14 @@ assert.equal(
   serialMinimumCoverFinalize.stages.find((stage) => stage.id === 'finalize')?.labelKey,
   'progressStageMinimumCover'
 );
+
+const computing = mergeNativeSearchProgress(forwardStates, 'forward-search-workers', 5, 9);
+assert.equal(workspaceActiveWorkerCount(computing, 'running'), 5);
+assert.equal(workspaceWorkerCapacity(computing), 9);
+assert.equal(computing?.geometry_nodes, 120);
+assert.equal(computing?.pass_index, 3);
+assert.equal(mergeNativeSearchProgress(computing, 'forward-search-workers', 10, 9), computing);
+const draining = mergeNativeSearchProgress(computing, 'forward-search-workers', 1, 9);
+assert.equal(workspaceActiveWorkerCount(draining, 'running'), 1);
+assert.equal(workspaceActiveWorkerCount(draining, 'completed'), 0);
+assert.equal(workspaceWorkerCapacity(draining), 9);

@@ -3,6 +3,7 @@ import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
 import {
   boardMaskHex,
+  DEFAULT_FIELD_HEIGHT,
   defaultWorkerCount,
   occupiedCellCount,
   parseBrowserQueueInput,
@@ -146,7 +147,7 @@ const DEFAULT_OBJECTIVES: Readonly<Record<BuildV2Capability, BuildV2Objective>> 
 export function createDefaultBuildV2Request(): BuildV2Request {
   return {
     capability: 'build.setup',
-    height: 4,
+    height: DEFAULT_FIELD_HEIGHT,
     baseMask: 0n,
     targetMask: 15n,
     sourcePieceCount: null,

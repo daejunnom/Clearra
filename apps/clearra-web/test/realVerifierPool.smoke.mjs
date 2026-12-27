@@ -363,7 +363,7 @@ async function assets(profile, legal, relation) {
 async function distributed(text, activated, {
   cancel = false, expectedRootTasks = false, expectedFullHeight = false,
   expectedStreamingPc = false, expectedVisibleSeven = false, expectedWorkerCount = 3,
-  projectTerminal = result
+  projectTerminal = result, onEvent = () => {}
 } = {}) {
   const admissions = () => transports.reduce((sum, transport) => ({
     legal: sum.legal + transport.admitted.legal, relation: sum.relation + transport.admitted.relation
@@ -391,7 +391,7 @@ async function distributed(text, activated, {
       assert.equal(plan.verificationRequired, true, 'full-height BuildUp must use the actual remote verifier');
     }
     if (cancel) cancelOnConsume = () => runner.cancel();
-    const execution = runner.run(text, plan, () => {});
+    const execution = runner.run(text, plan, onEvent);
     if (cancel) {
       // The production runner rejects on cancellation; clearraWorker owns the
       // public cancelled event. Do not fabricate that presenter event here.
@@ -409,6 +409,35 @@ async function distributed(text, activated, {
     if (expectedVisibleSeven) assertVisibleSevenAuthority(terminal);
     return await projectTerminal(terminal);
   } finally { cancelOnConsume = null; runner.dispose(); }
+}
+
+async function guaranteedFieldWorkers() {
+  for (const options of [
+    '--board-mask 0 --queue III --hold --spin-profile all-mini-plus',
+    '--board-mask 0x3f8 --queue TTT --no-hold --spin-profile t-spin-simple --preserve-b2b --spin-sequence full:1:t,full:0:t'
+  ]) {
+    const base = `clearra damage --guarantee build --guarantee-depth within --rule srs-plus ${options}`;
+    const baseline = await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {});
+    assert.equal(baseline.response.status, 'success');
+    assert.ok(baseline.search_report.forward_outcomes.length > 0);
+    const snapshots = [];
+    const before = transports.map(t => t.sent.length);
+    const actual = await distributed(`${base} --auto-workers 3`, { synopsis: null, pack: null }, {
+      expectedRootTasks: true,
+      projectTerminal: terminal => terminal.search_report,
+      onEvent(event) {
+        const snapshot = event.progress?.telemetry;
+        if (snapshot?.execution_mode === 'distributed') snapshots.push(snapshot);
+      }
+    });
+    const participants = transports.filter((t, i) => t.sent.slice(before[i] ?? 0).includes('consume')).length;
+    assert.ok(participants > 0 && participants <= 3);
+    assert.ok(snapshots.length > 0);
+    assert.ok(snapshots.every(s => s.worker_count === 3 && s.active_workers >= 0 && s.active_workers <= 3));
+    assert.deepEqual(actual.forward_guarantee, baseline.search_report.forward_guarantee);
+    assert.deepEqual(actual.forward_outcomes, baseline.search_report.forward_outcomes);
+    console.log(`real_web_field_roots=passed fields=${actual.forward_outcomes.length} participants=${participants} peak_sample=${Math.max(...snapshots.map(s => s.active_workers))}`);
+  }
 }
 
 async function oneIProductWithoutAccelerators() {
@@ -571,6 +600,7 @@ try {
   if (withoutAccelerators) {
     assert.deepEqual(extendedRows.map(row => row.split('\t')[0]),
       ['forced-7L', 'forced-8L', 'forced-12L', 'forced-24L']);
+    await guaranteedFieldWorkers();
     await oneIProductWithoutAccelerators();
     await extendedBuildProductWithoutAccelerators();
     await extendedBuildTilingWithoutAccelerators();

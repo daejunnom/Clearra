@@ -18,18 +18,21 @@ use crate::{
         compare_canonical_outcomes, ForwardPathStep, ForwardSearchOutcome, ForwardSearchReport,
         ForwardSpinGroup,
     },
+    search::discovery::distributed::FieldPartitions,
     search::{
         expand_search_node, validate_query, ExpandedAction, ForwardQueueSession,
         ForwardSearchConfig, ForwardSearchError, SeenLockOutcomes, StateKey,
     },
 };
 
+mod field_wire;
+
 const INIT_MAGIC: u32 = u32::from_le_bytes(*b"FWIN");
 const TASK_MAGIC: u32 = u32::from_le_bytes(*b"FWTK");
 const RESULT_MAGIC: u32 = u32::from_le_bytes(*b"FWRS");
-// v12 widens all expansion cursors and carries the active score pass
-// identically for fixed and layered pattern tasks.
-const WIRE_VERSION: u32 = 12;
+// v13 carries field-discovery roots, ordered spin predicates and both the
+// physical and canonical rotation in complete witness records.
+const WIRE_VERSION: u32 = 13;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
@@ -124,6 +127,11 @@ pub struct ForwardParallelCoordinator {
 }
 
 enum CoordinatorState {
+    Fields {
+        source: Arc<ForwardSearchQuery>,
+        partitions: Box<FieldPartitions>,
+        pending: PendingTasks,
+    },
     Fixed(FixedCoordinator),
     Pattern(PatternCoordinator),
 }
@@ -188,6 +196,10 @@ impl PatternCoordinator {
 }
 
 enum WireTask {
+    Field {
+        id: u64,
+        action: Box<ExpandedAction>,
+    },
     Expand {
         id: u64,
         key: StateKey,
@@ -211,6 +223,10 @@ enum WireTask {
 }
 
 enum WireResult {
+    Field {
+        id: u64,
+        report: ForwardSearchReport,
+    },
     Expansion {
         id: u64,
         generated_locks: u64,
@@ -227,7 +243,7 @@ enum WireResult {
 impl WireResult {
     const fn id(&self) -> u64 {
         match self {
-            Self::Expansion { id, .. } | Self::Pattern { id, .. } => *id,
+            Self::Expansion { id, .. } | Self::Pattern { id, .. } | Self::Field { id, .. } => *id,
         }
     }
 }
@@ -242,6 +258,7 @@ pub struct ForwardParallelResult(Vec<WireResult>);
 /// Immutable queues are shared across native workers. Search scratch is private.
 #[derive(Clone)]
 pub struct ForwardParallelWorkerInitialization {
+    fields: Option<Arc<ForwardSearchQuery>>,
     config: ForwardSearchConfig,
     fixed_queue: Option<Arc<[PieceKind]>>,
     pattern_queues: Arc<[Vec<PieceKind>]>,
@@ -249,6 +266,7 @@ pub struct ForwardParallelWorkerInitialization {
 }
 
 pub struct ForwardParallelWorker {
+    fields: Option<Box<FieldPartitions>>,
     initialization: ForwardParallelWorkerInitialization,
     reachability: ReachabilityWorkspace,
     actions: Vec<ExpandedAction>,
@@ -260,8 +278,14 @@ pub struct ForwardParallelWorker {
 
 impl ForwardParallelCoordinator {
     pub fn is_worthwhile(query: &ForwardSearchQuery, workers: usize) -> bool {
-        if workers < 2 || query.guarantee().is_some() {
+        if workers < 2 {
             return false;
+        }
+        if query.guarantee().is_some() {
+            // Tiny fixed boards finish faster than initializing more Wasm instances.
+            return query.piece_source().sequence_len() >= 3
+                || query.piece_source().sequence_len() >= 2
+                    && query.piece_source().pattern_count() >= 3;
         }
         if query.piece_source().is_pattern() {
             query
@@ -288,7 +312,13 @@ impl ForwardParallelCoordinator {
     ) -> Result<Self, ForwardParallelError> {
         validate_query(&query)?;
         let config = ForwardSearchConfig::from_query(&query);
-        let state = if query.piece_source().is_pattern() {
+        let state = if query.guarantee().is_some() {
+            CoordinatorState::Fields {
+                partitions: Box::new(FieldPartitions::coordinator(&query)?),
+                source: Arc::new(query),
+                pending: PendingTasks::new(),
+            }
+        } else if query.piece_source().is_pattern() {
             let layered = !(config.representative_per_queue
                 && query.piece_source().sequence_len() == 7)
                 && should_layer_pattern_search(
@@ -317,6 +347,7 @@ impl ForwardParallelCoordinator {
         };
         let parallel_workers = worker_count.max(1);
         let tasks_per_batch = match &state {
+            CoordinatorState::Fields { .. } => 1,
             CoordinatorState::Pattern(pattern) if !pattern.layered => 1,
             CoordinatorState::Fixed(_) | CoordinatorState::Pattern(_) => MAX_FIXED_TASKS_PER_BATCH,
         };
@@ -335,6 +366,22 @@ impl ForwardParallelCoordinator {
         })
     }
 
+    pub fn field_roots(&self) -> bool {
+        matches!(self.state, CoordinatorState::Fields { .. })
+    }
+
+    pub fn waiting_for_field_results(&self) -> bool {
+        matches!(&self.state, CoordinatorState::Fields { partitions, pending, .. }
+            if !pending.is_empty() && (partitions.remaining() == 0 || pending.len() >= self.max_outstanding_tasks))
+    }
+
+    fn field_source(&self) -> Option<&Arc<ForwardSearchQuery>> {
+        match &self.state {
+            CoordinatorState::Fields { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     fn worker_queues(&self) -> (Option<&[PieceKind]>, Vec<Vec<PieceKind>>) {
         match &self.state {
             CoordinatorState::Fixed(fixed) => (Some(fixed.session.queue.as_slice()), Vec::new()),
@@ -344,13 +391,14 @@ impl ForwardParallelCoordinator {
                     .map(|index| pattern.query.piece_source().sequence_at(index))
                     .collect(),
             ),
-            CoordinatorState::Pattern(_) => (None, Vec::new()),
+            CoordinatorState::Pattern(_) | CoordinatorState::Fields { .. } => (None, Vec::new()),
         }
     }
 
     pub fn worker_setup(&self) -> ForwardParallelWorkerInitialization {
         let (fixed_queue, pattern_queues) = self.worker_queues();
         ForwardParallelWorkerInitialization {
+            fields: self.field_source().cloned(),
             config: self.config,
             bag_cache: crate::search::discovery::bag_cache(self.config),
             fixed_queue: fixed_queue.map(Arc::from),
@@ -360,12 +408,22 @@ impl ForwardParallelCoordinator {
 
     pub fn worker_initialization(&self) -> Vec<u8> {
         let (fixed_queue, pattern_queues) = self.worker_queues();
-        encode_worker_initialization(self.config, fixed_queue, &pattern_queues)
+        encode_worker_initialization(
+            self.config,
+            fixed_queue,
+            &pattern_queues,
+            self.field_source().map(Arc::as_ref),
+        )
     }
 
     pub fn progress(&self) -> ForwardParallelProgress {
         let mut progress = self.progress;
         match &self.state {
+            CoordinatorState::Fields { partitions, .. } => {
+                progress.layer_count = 1;
+                progress.layer_done = progress.tasks_completed as usize;
+                progress.layer_total = progress.tasks_dispatched as usize + partitions.remaining();
+            }
             CoordinatorState::Fixed(fixed) => {
                 apply_session_progress(
                     &mut progress,
@@ -449,13 +507,33 @@ impl ForwardParallelCoordinator {
                     Err(error) => return Err(error),
                 }
             }
-            CoordinatorState::Pattern(_) => {}
+            CoordinatorState::Pattern(_) | CoordinatorState::Fields { .. } => {}
         }
         let capacity = self
             .selected_batch_capacity(capacity)
             .min(available_capacity);
         let mut tasks = Vec::with_capacity(capacity);
         match &mut self.state {
+            CoordinatorState::Fields {
+                partitions,
+                pending,
+                ..
+            } => {
+                if let Some(action) = partitions.next() {
+                    let id = self.next_task_id;
+                    self.next_task_id += 1;
+                    pending.push_back((id as usize - 1, None));
+                    tasks.push(WireTask::Field {
+                        id,
+                        action: Box::new(action),
+                    });
+                } else if pending.is_empty() {
+                    return Ok((
+                        ForwardParallelProduce::Completed,
+                        ForwardParallelBatch::default(),
+                    ));
+                }
+            }
             CoordinatorState::Fixed(fixed) => {
                 if fixed.session.completed {
                     return Ok((
@@ -607,6 +685,7 @@ impl ForwardParallelCoordinator {
 
     fn pending_mut(&mut self) -> &mut PendingTasks {
         match &mut self.state {
+            CoordinatorState::Fields { pending, .. } => pending,
             CoordinatorState::Fixed(fixed) => &mut fixed.pending,
             CoordinatorState::Pattern(pattern) => &mut pattern.pending,
         }
@@ -619,6 +698,17 @@ impl ForwardParallelCoordinator {
         control: &ExecutionControl,
     ) -> Result<(), ForwardParallelError> {
         match (&mut self.state, result) {
+            (CoordinatorState::Fields { partitions, .. }, WireResult::Field { report, .. }) => {
+                self.progress.visited_states = self
+                    .progress
+                    .visited_states
+                    .saturating_add(report.visited_states());
+                self.progress.generated_locks = self
+                    .progress
+                    .generated_locks
+                    .saturating_add(report.generated_locks());
+                partitions.merge(report, control)?;
+            }
             (
                 CoordinatorState::Fixed(fixed),
                 WireResult::Expansion {
@@ -723,6 +813,14 @@ impl ForwardParallelCoordinator {
             ));
         }
         match &mut self.state {
+            CoordinatorState::Fields { partitions, .. } => {
+                if partitions.remaining() != 0 {
+                    return Err(ForwardParallelError::InvalidState(
+                        "forward_parallel_field_search_incomplete",
+                    ));
+                }
+                Ok(partitions.finish(workers_used))
+            }
             CoordinatorState::Fixed(fixed) => {
                 seal_fixed_layer(fixed);
                 if !fixed.session.completed {
@@ -769,6 +867,7 @@ impl ForwardParallelCoordinator {
 
     fn outstanding_tasks(&self) -> usize {
         match &self.state {
+            CoordinatorState::Fields { pending, .. } => pending.len(),
             CoordinatorState::Fixed(fixed) => fixed.pending.len(),
             CoordinatorState::Pattern(pattern) => pattern.pending.len(),
         }
@@ -792,7 +891,7 @@ impl ForwardParallelCoordinator {
             }
             // Independent pattern searches are already the natural indivisible
             // unit. Combining them would recreate the coarse-tail problem.
-            CoordinatorState::Pattern(_) => return 1,
+            CoordinatorState::Pattern(_) | CoordinatorState::Fields { .. } => return 1,
         };
         let target_batches = self
             .parallel_workers
@@ -818,9 +917,14 @@ fn should_layer_pattern_search(sequence_len: usize, pattern_count: usize, worker
 }
 
 impl ForwardParallelWorker {
+    pub fn field_roots(&self) -> bool {
+        self.initialization.fields.is_some()
+    }
+
     pub fn new(input: &[u8]) -> Result<Self, ForwardParallelError> {
-        let (config, fixed_queue, pattern_queues) = decode_worker_initialization(input)?;
+        let (config, fixed_queue, pattern_queues, fields) = decode_worker_initialization(input)?;
         Self::from_setup(ForwardParallelWorkerInitialization {
+            fields,
             config,
             bag_cache: crate::search::discovery::bag_cache(config),
             fixed_queue: fixed_queue.map(Arc::from),
@@ -837,6 +941,7 @@ impl ForwardParallelWorker {
                 ForwardParallelError::Search(ForwardSearchError::UnsupportedRuleProfile(reason))
             })?;
         Ok(Self {
+            fields: None,
             initialization,
             reachability,
             actions: Vec::new(),
@@ -889,7 +994,30 @@ impl ForwardParallelWorker {
                 return Err(ForwardParallelError::Search(ForwardSearchError::Cancelled));
             }
             let mut config = config;
+            if self.initialization.fields.is_some() != matches!(task, WireTask::Field { .. }) {
+                return Err(ForwardParallelError::InvalidWire(
+                    "forward_parallel_field_task_mismatch",
+                ));
+            }
             let (id, queue, key, damage, fuse_terminal) = match task {
+                WireTask::Field { id, action } => {
+                    let query = self
+                        .initialization
+                        .fields
+                        .as_deref()
+                        .expect("field source validated");
+                    if self.fields.is_none() {
+                        self.fields = Some(Box::new(FieldPartitions::worker(query, control)?));
+                    }
+                    let report = self.fields.as_mut().unwrap().run(query, *action, control)?;
+                    self.visited_states =
+                        self.visited_states.saturating_add(report.visited_states());
+                    self.generated_locks = self
+                        .generated_locks
+                        .saturating_add(report.generated_locks());
+                    results.push(WireResult::Field { id, report });
+                    continue;
+                }
                 WireTask::Expand {
                     id,
                     key,
@@ -1264,6 +1392,7 @@ fn encode_worker_initialization(
     config: ForwardSearchConfig,
     fixed_queue: Option<&[PieceKind]>,
     pattern_queues: &[Vec<PieceKind>],
+    fields: Option<&ForwardSearchQuery>,
 ) -> Vec<u8> {
     let mut output = Vec::new();
     put_header(&mut output, INIT_MAGIC);
@@ -1273,6 +1402,10 @@ fn encode_worker_initialization(
     for queue in pattern_queues {
         encode_piece_slice(&mut output, queue);
     }
+    output.push(u8::from(fields.is_some()));
+    if let Some(query) = fields {
+        field_wire::encode_source(&mut output, query);
+    }
     output
 }
 
@@ -1280,6 +1413,7 @@ type WorkerInitialization = (
     ForwardSearchConfig,
     Option<Vec<PieceKind>>,
     Vec<Vec<PieceKind>>,
+    Option<Arc<ForwardSearchQuery>>,
 );
 
 fn decode_worker_initialization(
@@ -1294,8 +1428,23 @@ fn decode_worker_initialization(
     for _ in 0..pattern_count {
         pattern_queues.push(decode_piece_vec(&mut reader)?);
     }
+    let fields = if reader.bool()? {
+        if !queue.is_empty() || !pattern_queues.is_empty() || config.representative_per_queue {
+            return Err(ForwardParallelError::InvalidWire(
+                "forward_parallel_field_source_mismatch",
+            ));
+        }
+        Some(Arc::new(field_wire::decode_source(&mut reader, config)?))
+    } else {
+        None
+    };
     reader.finish()?;
-    Ok((config, (!queue.is_empty()).then_some(queue), pattern_queues))
+    Ok((
+        config,
+        (!queue.is_empty()).then_some(queue),
+        pattern_queues,
+        fields,
+    ))
 }
 
 fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
@@ -1304,6 +1453,11 @@ fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
     put_u32(&mut output, tasks.len() as u32);
     for task in tasks {
         match task {
+            WireTask::Field { id, action } => {
+                output.push(3);
+                put_u64(&mut output, *id);
+                field_wire::encode_root(&mut output, action);
+            }
             WireTask::Expand {
                 id,
                 key,
@@ -1356,6 +1510,10 @@ fn decode_tasks(input: &[u8]) -> Result<Vec<WireTask>, ForwardParallelError> {
         let tag = reader.u8()?;
         let id = reader.u64()?;
         tasks.push(match tag {
+            3 => WireTask::Field {
+                id,
+                action: Box::new(field_wire::decode_root(&mut reader)?),
+            },
             1 => WireTask::Pattern {
                 id,
                 pattern_index: reader.count()?,
@@ -1412,6 +1570,11 @@ fn encode_results(results: &[WireResult]) -> Vec<u8> {
     put_u32(&mut output, results.len() as u32);
     for result in results {
         match result {
+            WireResult::Field { id, report } => {
+                output.push(2);
+                put_u64(&mut output, *id);
+                encode_report(&mut output, report);
+            }
             WireResult::Expansion {
                 id,
                 generated_locks,
@@ -1449,6 +1612,10 @@ fn decode_results(
         let tag = reader.u8()?;
         let id = reader.u64()?;
         results.push(match tag {
+            2 => WireResult::Field {
+                id,
+                report: decode_report(&mut reader, false, true)?,
+            },
             0 => {
                 let generated_locks = reader.u64()?;
                 let action_count = reader.collection_count(45)?;
@@ -1465,7 +1632,7 @@ fn decode_results(
             }
             1 => WireResult::Pattern {
                 id,
-                report: decode_report(&mut reader, representative)?,
+                report: decode_report(&mut reader, representative, false)?,
             },
             _ => {
                 return Err(ForwardParallelError::InvalidWire(
@@ -1476,6 +1643,43 @@ fn decode_results(
     }
     reader.finish()?;
     Ok(results)
+}
+
+fn encode_spin_target(output: &mut Vec<u8>, target: ForwardSpinTarget) {
+    output.push(match target.line_requirement() {
+        ForwardSpinLineRequirement::Any => u8::MAX,
+        ForwardSpinLineRequirement::Exact(lines) => lines,
+        ForwardSpinLineRequirement::AtLeast(lines) => 0x80 | lines,
+    });
+    output.push(match target.category() {
+        ForwardSpinCategory::Any => 0,
+        ForwardSpinCategory::T => 1,
+        ForwardSpinCategory::Other => 2,
+    });
+}
+
+fn decode_spin_target(reader: &mut Reader<'_>) -> Result<ForwardSpinTarget, ForwardParallelError> {
+    let lines = match reader.u8()? {
+        u8::MAX => ForwardSpinLineRequirement::Any,
+        value @ 0..=4 => ForwardSpinLineRequirement::Exact(value),
+        value @ 0x80..=0x84 => ForwardSpinLineRequirement::AtLeast(value & 0x7f),
+        _ => {
+            return Err(ForwardParallelError::InvalidWire(
+                "forward_spin_lines_invalid",
+            ))
+        }
+    };
+    let category = match reader.u8()? {
+        0 => ForwardSpinCategory::Any,
+        1 => ForwardSpinCategory::T,
+        2 => ForwardSpinCategory::Other,
+        _ => {
+            return Err(ForwardParallelError::InvalidWire(
+                "forward_spin_category_invalid",
+            ))
+        }
+    };
+    Ok(ForwardSpinTarget::with_line_requirement(lines, category))
 }
 
 fn encode_config(output: &mut Vec<u8>, config: ForwardSearchConfig) {
@@ -1499,16 +1703,7 @@ fn encode_config(output: &mut Vec<u8>, config: ForwardSearchConfig) {
         }
         ForwardSearchMode::SpinFinder(target) => {
             output.push(1);
-            output.push(match target.line_requirement() {
-                ForwardSpinLineRequirement::Any => u8::MAX,
-                ForwardSpinLineRequirement::Exact(lines) => lines,
-                ForwardSpinLineRequirement::AtLeast(lines) => 0x80 | lines,
-            });
-            output.push(match target.category() {
-                ForwardSpinCategory::Any => 0,
-                ForwardSpinCategory::T => 1,
-                ForwardSpinCategory::Other => 2,
-            });
+            encode_spin_target(output, target);
         }
         ForwardSearchMode::MaximumRen => output.push(3),
     }
@@ -1535,29 +1730,7 @@ fn decode_config(reader: &mut Reader<'_>) -> Result<ForwardSearchConfig, Forward
     let mode = match reader.u8()? {
         0 => ForwardSearchMode::MaximumDamage,
         2 => ForwardSearchMode::DamageAtLeast(reader.u32()?),
-        1 => {
-            let lines = match reader.u8()? {
-                u8::MAX => ForwardSpinLineRequirement::Any,
-                value @ 0..=4 => ForwardSpinLineRequirement::Exact(value),
-                value @ 0x80..=0x84 => ForwardSpinLineRequirement::AtLeast(value & 0x7f),
-                _ => {
-                    return Err(ForwardParallelError::InvalidWire(
-                        "forward_spin_lines_invalid",
-                    ))
-                }
-            };
-            let category = match reader.u8()? {
-                0 => ForwardSpinCategory::Any,
-                1 => ForwardSpinCategory::T,
-                2 => ForwardSpinCategory::Other,
-                _ => {
-                    return Err(ForwardParallelError::InvalidWire(
-                        "forward_spin_category_invalid",
-                    ))
-                }
-            };
-            ForwardSearchMode::SpinFinder(ForwardSpinTarget::with_line_requirement(lines, category))
-        }
+        1 => ForwardSearchMode::SpinFinder(decode_spin_target(reader)?),
         3 => ForwardSearchMode::MaximumRen,
         _ => return Err(ForwardParallelError::InvalidWire("forward_mode_invalid")),
     };
@@ -1784,6 +1957,7 @@ fn encode_report(output: &mut Vec<u8>, report: &ForwardSearchReport) {
 fn decode_report(
     reader: &mut Reader<'_>,
     representative: bool,
+    fields: bool,
 ) -> Result<ForwardSearchReport, ForwardParallelError> {
     let mut initial_board = [0_u64; 4];
     for word in &mut initial_board {
@@ -1826,7 +2000,7 @@ fn decode_report(
         let evidence_path_count = reader.decimal_string()?;
         let evidence_complete = reader.bool()?;
         if !evidence_complete
-            && !(representative && outcome_count == 1 && evidence_path_count == "1")
+            && !((fields || representative && outcome_count == 1) && evidence_path_count == "1")
         {
             return Err(ForwardParallelError::InvalidWire(
                 "forward_evidence_incomplete",
@@ -1870,6 +2044,7 @@ fn decode_report(
 fn encode_step(output: &mut Vec<u8>, step: &ForwardPathStep) {
     output.push(piece_code(step.piece()));
     output.push(step.rotation().quarter_turns());
+    output.push(step.placement_rotation().quarter_turns());
     output.push(step.x() as u8);
     output.push(step.y() as u8);
     output.push(match step.hold_decision() {
@@ -1929,6 +2104,8 @@ fn decode_step(reader: &mut Reader<'_>) -> Result<ForwardPathStep, ForwardParall
     let piece = piece_from_code(reader.u8()?)?;
     let rotation = RotationState::from_quarter_turns(reader.u8()?)
         .map_err(|_| ForwardParallelError::InvalidWire("forward_step_rotation_invalid"))?;
+    let placement_rotation = RotationState::from_quarter_turns(reader.u8()?)
+        .map_err(|_| ForwardParallelError::InvalidWire("forward_placement_rotation_invalid"))?;
     let x = reader.u8()? as i8;
     let y = reader.u8()? as i8;
     let hold = match reader.u8()? {
@@ -1961,7 +2138,7 @@ fn decode_step(reader: &mut Reader<'_>) -> Result<ForwardPathStep, ForwardParall
     Ok(ForwardPathStep::new(
         piece,
         rotation,
-        rotation,
+        placement_rotation,
         x,
         y,
         hold,
@@ -2482,6 +2659,136 @@ mod tests {
             .expect("parallel finish")
     }
 
+    fn field_query(source: ForwardPieceSource, hold: bool, board: u64) -> ForwardSearchQuery {
+        ForwardSearchQuery::new_with_source(
+            Board256Mask::from_words([board, 0, 0, 0]),
+            8,
+            source,
+            hold,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        )
+        .with_guarantee(crate::ForwardGuarantee {
+            kind: crate::ForwardGuaranteeKind::Build,
+            all_locks: false,
+        })
+    }
+
+    #[test]
+    fn field_wire_matches_serial_under_reversed_completion() {
+        // Compare final IDs, canonical witnesses (including placement
+        // rotations), automatic reflection, and full source cardinality.
+        let pattern =
+            |s| ForwardPieceSource::pattern(QueuePatternExpression::parse(s, 5040).unwrap());
+        for q in [
+            field_query(
+                ForwardPieceSource::fixed_queue(vec![PieceKind::I; 3]),
+                true,
+                0,
+            ),
+            field_query(pattern("[JL]"), false, 0),
+            field_query(pattern("[IO]!"), false, 1),
+            field_query(pattern("[IOT]!"), true, 0)
+                .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack),
+            field_query(pattern("TI"), false, 0b1110001111 | (0b1111011111 << 10))
+                .with_spin_sequence_option(Some("any:0:t"))
+                .unwrap(),
+        ] {
+            let serial = run_serial(q.clone());
+            let parallel = run_parallel(q, 3);
+            assert_eq!(serial.guarantee(), parallel.guarantee());
+            assert_eq!(serial.outcomes(), parallel.outcomes());
+            assert_eq!(parallel.workers_used(), 3);
+        }
+    }
+
+    #[test]
+    fn field_roots_preserve_positive_ordered_spins_and_native_activity() {
+        use clearra_core_domain::execution_cancellation::{ExecutionProgress, ProgressSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Samples {
+            active: Mutex<Vec<ExecutionProgress>>,
+            participants: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+        }
+        impl ProgressSink for Samples {
+            fn report(&self, sample: ExecutionProgress) {
+                match sample.stage {
+                    "forward-search-workers" => self.active.lock().unwrap().push(sample),
+                    "forward-search" => {
+                        self.participants
+                            .lock()
+                            .unwrap()
+                            .insert(std::thread::current().id());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let query = ForwardSearchQuery::new(
+            Board256Mask::from_words([0x3f8, 0, 0, 0]),
+            8,
+            vec![PieceKind::T; 3],
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::TSpinSimple,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        )
+        .with_guarantee(crate::ForwardGuarantee {
+            kind: crate::ForwardGuaranteeKind::Build,
+            all_locks: false,
+        })
+        .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack)
+        .with_spin_sequence_option(Some("full:1:t,full:0:t"))
+        .unwrap();
+        let samples = Arc::new(Samples::default());
+        let control = ExecutionControl::default()
+            .with_parallelism(9)
+            .with_progress_sink(samples.clone());
+        let serial = run_serial(query.clone());
+        let wire = run_parallel(query.clone(), 3);
+        let native = crate::discover_guaranteed_fields(query, &control).unwrap();
+        assert!(!serial.outcomes().is_empty());
+        assert_eq!(wire.outcomes(), serial.outcomes());
+        assert_eq!(native.outcomes(), serial.outcomes());
+        let participants = samples.participants.lock().unwrap().len();
+        let snapshots = samples.active.lock().unwrap();
+        assert_eq!(native.workers_used(), participants);
+        assert!(snapshots
+            .iter()
+            .all(|p| p.total == Some(9) && p.completed <= participants as u64));
+        assert_eq!(snapshots.last().unwrap().completed, 0);
+        let peak = snapshots.iter().map(|p| p.completed).max().unwrap();
+        assert!(peak > 0);
+        eprintln!(
+            "TTT fields={} native_participants={participants} peak={peak}/9",
+            serial.outcomes().len()
+        );
+    }
+
+    #[test]
+    fn field_wire_carries_projected_ranks_and_spin_order_without_expanding_p7() {
+        let source = QueuePatternExpression::parse("P7", 5040).unwrap().prefix(4);
+        let q = field_query(ForwardPieceSource::pattern(source), true, 1)
+            .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack)
+            .with_spin_sequence_option(Some("mini:1:t,full:2+:other,any:any:any"))
+            .unwrap();
+        assert!(ForwardParallelCoordinator::is_worthwhile(&q, 9));
+        assert!(!ForwardParallelCoordinator::is_worthwhile(&q, 1));
+        let coordinator = ForwardParallelCoordinator::new(q.clone(), 9).unwrap();
+        let init = coordinator.worker_initialization();
+        assert!(init.len() < 128);
+        assert!(coordinator.field_roots());
+        let worker = ForwardParallelWorker::new(&init).unwrap();
+        assert_eq!(worker.initialization.fields.as_deref(), Some(&q));
+        assert!(ForwardParallelWorker::new(&init[..init.len() - 1]).is_err());
+    }
+
     fn assert_exact_equivalence(query: ForwardSearchQuery) {
         let mut serial = run_serial(query.clone());
         let parallel = run_parallel(query, 4);
@@ -2537,7 +2844,7 @@ mod tests {
         let mut bytes = Vec::new();
         encode_report(&mut bytes, &report);
         let mut reader = Reader::new(&bytes);
-        let decoded = decode_report(&mut reader, false).expect("decode report");
+        let decoded = decode_report(&mut reader, false, false).expect("decode report");
         reader.finish().expect("consume report bytes");
 
         assert_eq!(decoded.outcomes()[0].evidence_path_count(), expected);

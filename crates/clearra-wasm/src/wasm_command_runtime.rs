@@ -1274,7 +1274,13 @@ impl WasmSearchReport {
                 backend_selected: "wasm-cpu-forward-search".to_owned(),
                 workers_used: result.workers_used(),
                 cpu_parallel_execution: result.workers_used() > 1,
-                cpu_parallel_decision_reason: if result.workers_used() > 1 {
+                cpu_parallel_decision_reason: if result.guarantee().is_some() {
+                    if result.workers_used() > 1 {
+                        "forward_search_guaranteed_field_roots"
+                    } else {
+                        "forward_search_guaranteed_field_single_worker"
+                    }
+                } else if result.workers_used() > 1 {
                     "forward_search_exact_layer_map_reduce"
                 } else {
                     "forward_search_below_parallel_threshold"

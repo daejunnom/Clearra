@@ -1,0 +1,146 @@
+//! Field partitions carry a factorized pattern expression once per worker.
+//! The task body is a complete first step plus child state (if any), not
+//! the lossy compact action used when a parent can reconstruct the board.
+use super::*;
+use crate::{
+    ForwardGuarantee, ForwardGuaranteeKind, ForwardPieceSource, ForwardSpinKind, ForwardSpinStep,
+};
+use clearra_core_domain::board::standard_pc_board::Board256Mask;
+use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+
+pub(super) fn encode_source(output: &mut Vec<u8>, query: &ForwardSearchQuery) {
+    let condition = query.guarantee().expect("field query");
+    output.push(match condition.kind {
+        ForwardGuaranteeKind::Build => 0,
+        ForwardGuaranteeKind::Damage => 1,
+        ForwardGuaranteeKind::Spin => 2,
+    });
+    output.push(u8::from(condition.all_locks));
+    match query.piece_source() {
+        ForwardPieceSource::FixedQueue(queue) => {
+            output.push(0);
+            encode_piece_slice(output, queue);
+        }
+        ForwardPieceSource::Pattern(expr) => {
+            output.push(1);
+            put_u32(output, expr.pattern_count() as u32);
+            put_u32(output, expr.sequence_len() as u32);
+            put_u32(output, expr.source().len() as u32);
+            output.extend_from_slice(expr.source().as_bytes());
+        }
+    }
+    put_u32(output, query.spin_sequence().len() as u32);
+    for step in query.spin_sequence() {
+        output.push(match step.kind() {
+            ForwardSpinKind::Any => 0,
+            ForwardSpinKind::Full => 1,
+            ForwardSpinKind::Mini => 2,
+        });
+        encode_spin_target(output, step.target());
+    }
+}
+
+pub(super) fn decode_source(
+    reader: &mut Reader<'_>,
+    c: ForwardSearchConfig,
+) -> Result<ForwardSearchQuery, ForwardParallelError> {
+    let invalid = ForwardParallelError::InvalidWire("forward_field_source_invalid");
+    let kind = match reader.u8()? {
+        0 => ForwardGuaranteeKind::Build,
+        1 => ForwardGuaranteeKind::Damage,
+        2 => ForwardGuaranteeKind::Spin,
+        _ => return Err(invalid),
+    };
+    let all_locks = reader.bool()?;
+    let source = if reader.bool()? {
+        let count = reader.count()?;
+        let visible = reader.count()?;
+        let length = reader.collection_count(1)?;
+        let source = std::str::from_utf8(reader.take(length)?).map_err(|_| invalid)?;
+        let expr = QueuePatternExpression::parse(source, count).map_err(|_| invalid)?;
+        if count == 0 || count != expr.pattern_count() || visible > expr.sequence_len() {
+            return Err(invalid);
+        }
+        // Prefix projection keeps all ranks, including hidden multiplicities.
+        ForwardPieceSource::Pattern(if visible == expr.sequence_len() {
+            expr
+        } else {
+            expr.prefix(visible)
+        })
+    } else {
+        ForwardPieceSource::FixedQueue(decode_piece_vec(reader)?)
+    };
+    let count = reader.collection_count(3)?;
+    let mut steps = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = match reader.u8()? {
+            0 => ForwardSpinKind::Any,
+            1 => ForwardSpinKind::Full,
+            2 => ForwardSpinKind::Mini,
+            _ => return Err(invalid),
+        };
+        steps.push(ForwardSpinStep::new(kind, decode_spin_target(reader)?));
+    }
+    let query = ForwardSearchQuery::new_with_source(
+        Board256Mask::from_words(c.board.words()),
+        c.height,
+        source,
+        c.hold_enabled,
+        c.rule_profile,
+        c.spin_profile,
+        c.initial_combo,
+        c.initial_back_to_back,
+        c.mode,
+    )
+    .with_line_clear_policy(c.line_clear_policy)
+    .with_guarantee(ForwardGuarantee { kind, all_locks })
+    .with_spin_sequence(steps);
+    validate_query(&query)?;
+    Ok(query)
+}
+
+pub(super) fn encode_root(output: &mut Vec<u8>, action: &ExpandedAction) {
+    match action {
+        ExpandedAction::Child {
+            key,
+            damage_state,
+            step,
+        } => {
+            output.push(1);
+            encode_state(output, *key, *damage_state);
+            encode_step(output, step);
+        }
+        ExpandedAction::DamageTerminal { step, .. } | ExpandedAction::Spin { step, .. } => {
+            // The field walk reads the complete event from the step.
+            output.push(0);
+            encode_step(output, step);
+        }
+        _ => unreachable!("discovery emits only raw legal locks"),
+    }
+}
+
+pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<ExpandedAction, ForwardParallelError> {
+    Ok(if reader.bool()? {
+        let (key, damage_state) = decode_state(reader)?;
+        let step = decode_step(reader)?;
+        if key.board.words() != step.board_after()
+            || step.total_damage() != damage_state.total_damage()
+        {
+            return Err(ForwardParallelError::InvalidWire(
+                "forward_field_step_mismatch",
+            ));
+        }
+        ExpandedAction::Child {
+            key,
+            damage_state,
+            step,
+        }
+    } else {
+        let step = decode_step(reader)?;
+        ExpandedAction::DamageTerminal {
+            board: ForwardBoard::from_words(step.board_after()),
+            total_damage: step.total_damage(),
+            step,
+        }
+    })
+}

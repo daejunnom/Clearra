@@ -1,6 +1,7 @@
 // Translation-only review catalogs. Missing source text must fail review rather than fall back.
 export const JAPANESE_DESCRIPTIONS = Object.freeze({
   "Find a field all queues can build, optionally requiring the goal on every queue. P7 by default.": "すべてのミノ順で作れる盤面を探します。各順での目標達成も指定できます。既定の入力はP7です。",
+  "Ordered spins for guarantee=build, e.g. full:2:t,mini:1+:any": "構築100%で必要なスピンの順序（例 full:2:t,mini:1+:any）",
   "Match common fields after any lock or only after the last lock": "任意の配置直後または最後の配置直後に共通盤面を探します",
   "Keep one result per queue by default for ordinary multi-queue patterns": "通常検索で複数のミノ順がある場合、既定では各順の代表結果を1件残します",
   "Show the exact syntax and limits for a Clearra command": "Clearraコマンドの正確な入力方法と制限を表示します",
@@ -189,6 +190,7 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
 export const JAPANESE_NAMES = Object.freeze({
   "guarantee": "共通盤面",
   "guarantee-depth": "共通盤面タイミング",
+  "spin-sequence": "スピン順序",
   "representative-per-queue": "ミノ順ごとの代表",
   "solutions": "解法",
   "help": "ヘルプ",
@@ -470,6 +472,7 @@ export const JAPANESE_HELP_TEXT = Object.freeze({
   "Each lock must clear a line. The first clear is REN 0. Initial complete lines do not count. For a fixed queue, Discord returns the first tied route.": "各配置で1ライン以上を消す必要があります。最初の消去はREN 0で、開始時点の完成行は数えません。固定順では同点の最初の結果だけを返します。",
   "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.": "通常の複数ミノ順検索は各順の代表結果を1件残します。同点の全結果を残すには`representative-per-queue=off`を指定してください。",
   "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.": "`guarantee=build`は盤面全体で全順（既定P7）に共通する盤面を探します。`height`は省略してください。既定では任意の配置直後、`guarantee-depth=all`では最後の配置直後だけを対象にします。",
+  "With `guarantee=build`, `spin-sequence=full:2:t,mini:1+:any` requires both spins in order on every queue. Other locks may intervene.": "`guarantee=build`で`spin-sequence=full:2:t,mini:1+:any`を指定すると、全順でTスピンダブルの後にミニスピンで1ライン以上消す必要があります。間に別の配置を挟めます。",
   "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.": "`guarantee=damage`は共通盤面到達時にすべてのミノ順で正の`minimum-damage`以上の火力を要求します。",
   "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.": "`guarantee=spin`は全順で共通盤面を作る配置が指定したスピン条件を満たす必要があります。",
   "Calculates success probability across the full queue pattern. `preserve-b2b=on` requires B2B preservation; `spin-profile` selects its spin rules and requires preservation to be on.": "キューパターン全体の成功確率を計算します。`preserve-b2b=on`はB2B維持を条件にし、`spin-profile`でそのスピン判定ルールを選びます。スピンルールを選ぶ場合はB2B維持を有効にしてください。",

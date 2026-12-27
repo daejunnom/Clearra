@@ -1713,6 +1713,16 @@ impl WasmDistributedCoordinator {
                 .map_err(|error| {
                     distributed_error("E_WASM_DISTRIBUTED_FORWARD_START", error.reason())
                 })?;
+            if producer.field_roots() && producer.progress().layer_total == 0 {
+                // Supply and spin impossibility proofs can finish at the
+                // initial field. There is no lock to delegate in this case.
+                let report = producer.finish(1).map_err(|error| {
+                    distributed_error("E_WASM_DISTRIBUTED_FORWARD_FINISH", error.reason())
+                })?;
+                return Ok(WasmDistributedPreparation::Ready(
+                    WasmExecutionResult::from_app_response(prepared.complete(report), false),
+                ));
+            }
             return Ok(WasmDistributedPreparation::Coordinator(Self {
                 prepared: Some(DistributedPreparedSearch::Forward(prepared)),
                 producer: Some(DistributedCandidateProducer::Forward(producer)),
@@ -2185,6 +2195,14 @@ impl WasmDistributedCoordinator {
                 });
             }
         }
+        if let Some(DistributedCandidateProducer::Forward(producer)) = self.producer.as_ref() {
+            let mut worker = WasmDistributedVerifierRuntime::prepare_forward(
+                runtime,
+                &producer.worker_initialization(),
+            )?;
+            worker.control = self.control.clone();
+            return Ok(worker);
+        }
         if let Some(DistributedCandidateProducer::Recovery(producer)) = self.producer.as_ref() {
             let mut worker = WasmDistributedVerifierRuntime::prepare_forward(
                 runtime,
@@ -2232,6 +2250,11 @@ impl WasmDistributedCoordinator {
     }
 
     pub fn root_task_parallel(&self) -> bool {
+        // For common fields only the workers walk lock trees. The source
+        // orders seed roots and merges canonical witnesses, outside the N slots.
+        if let Some(DistributedCandidateProducer::Forward(producer)) = &self.producer {
+            return producer.field_roots();
+        }
         matches!(
             self.producer,
             Some(
@@ -2271,7 +2294,8 @@ impl WasmDistributedCoordinator {
     }
 
     pub fn producer_waiting_for_results(&self) -> bool {
-        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Recovery(producer))
+        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Forward(producer)) if producer.waiting_for_field_results())
+            || matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Recovery(producer))
             if producer.waiting_for_results())
             || matches!(self.producer.as_ref(),Some(DistributedCandidateProducer::SpinStructure(producer)) if producer.waiting_for_results())
     }
@@ -3770,6 +3794,18 @@ impl DistributedCandidateProducer {
             Self::BuildProbability(producer) => producer.progress(),
             Self::Forward(producer) => {
                 let progress = producer.progress();
+                if producer.field_roots() {
+                    return WasmDistributedProgress {
+                        geometry_nodes: progress.tasks_dispatched as usize,
+                        candidates: progress.tasks_dispatched as usize,
+                        coverage_checks: progress.tasks_completed as usize,
+                        candidate_family_count: Some(progress.layer_total as u128),
+                        layer_count: 1,
+                        layer_done: progress.layer_done,
+                        layer_total: progress.layer_total,
+                        ..WasmDistributedProgress::default()
+                    };
+                }
                 WasmDistributedProgress {
                     geometry_nodes: usize::try_from(progress.visited_states).unwrap_or(usize::MAX),
                     candidates: usize::try_from(progress.tasks_dispatched).unwrap_or(usize::MAX),
@@ -3876,6 +3912,11 @@ impl DistributedVerifier {
             Self::Forward(verifier) => {
                 let progress = verifier.progress();
                 WasmDistributedProgress {
+                    geometry_nodes: if verifier.field_roots() {
+                        usize::try_from(progress.visited_states).unwrap_or(usize::MAX)
+                    } else {
+                        0
+                    },
                     candidates: usize::try_from(progress.tasks_completed).unwrap_or(usize::MAX),
                     build_nodes: usize::try_from(progress.visited_states).unwrap_or(usize::MAX),
                     coverage_checks: usize::try_from(progress.generated_locks)

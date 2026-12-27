@@ -85,8 +85,9 @@ impl GuiJobRunner {
 
 // Progress is a sampled display value. Keeping every sample in an unbounded
 // channel lets a slow or suspended UI retain an arbitrarily large history.
-// One shared slot owns the latest undelivered sample between control events.
-// Started/diagnostic/terminal events seal that slot and retain their ordering.
+// Keep independent bounded slots for work progress and worker activity so
+// a fast counter cannot mask the last worker snapshot or vice versa.
+// Started/diagnostic/terminal events seal both and retain their ordering.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 enum QueuedGuiEvent {
@@ -106,6 +107,7 @@ struct PendingGuiProgress {
 #[derive(Debug, Default)]
 struct GuiEventSendState {
     pending_progress: Option<PendingGuiProgress>,
+    pending_workers: Option<PendingGuiProgress>,
     terminal_sent: bool,
 }
 
@@ -139,11 +141,12 @@ impl GuiEventSender {
             return Err(());
         }
         if let GuiJobEvent::Progress { job_id, progress } = event {
-            if let Some(pending) = state
-                .pending_progress
-                .as_ref()
-                .filter(|pending| pending.job_id == job_id)
-            {
+            let slot = if progress.label() == "forward-search-workers" {
+                &mut state.pending_workers
+            } else {
+                &mut state.pending_progress
+            };
+            if let Some(pending) = slot.as_ref().filter(|pending| pending.job_id == job_id) {
                 let mut latest = pending
                     .value
                     .lock()
@@ -167,12 +170,13 @@ impl GuiEventSender {
                     value: Arc::clone(&value),
                 })
                 .map_err(|_| ())?;
-            state.pending_progress = Some(PendingGuiProgress { job_id, value });
+            *slot = Some(PendingGuiProgress { job_id, value });
         } else {
             // No progress slot remains writable across this ordering barrier.
             // This queue never blocks completion on the UI consuming samples,
             // so join_with_events can still join before draining the channel.
             state.pending_progress = None;
+            state.pending_workers = None;
             state.terminal_sent = event.is_terminal();
             self.sender
                 .send(QueuedGuiEvent::Direct(event))

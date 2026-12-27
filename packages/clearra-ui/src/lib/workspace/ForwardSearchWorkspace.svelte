@@ -28,6 +28,7 @@
     WasmTerminalWorkerController,
     type HostCapabilitySnapshot
   } from '../wasm';
+  import { forwardFieldRows } from './forwardSearchLimits';
   import ForwardSearchControls from './ForwardSearchControls.svelte';
   import ForwardSearchResult from './ForwardSearchResult.svelte';
   import WorkspaceBoardEditor from './WorkspaceBoardEditor.svelte';
@@ -61,7 +62,7 @@
     workerFactory,
     hostCapabilitySnapshot
   );
-  type FieldState = { mask: string };
+  type FieldState = { mask: string; rows?: number };
   let workspaceShell: { scrollWorkspaceIntoView: () => void } | null = null;
   let boardEditor: { applyForwardField: (mask: bigint, height: number) => void } | null = null;
   let request = createDefaultForwardSearchRequest(tool);
@@ -153,19 +154,18 @@
   }
 
   function setBoardMask(mask: bigint, rows = forwardEditorHeight(request)) {
-    if (request.tool === 'build-100') {
-      request = { ...request, boardMask: trimForwardBoardMask(mask, MAX_FORWARD_HEIGHT) };
-      return;
-    }
     const height = Math.max(1, Math.min(MAX_FORWARD_HEIGHT, Math.trunc(rows || 1)));
-    request = { ...request, height, boardMask: trimForwardBoardMask(mask, height) };
+    request = request.tool === 'build-100'
+      ? { ...request, editorRows: height, boardMask: trimForwardBoardMask(mask, MAX_FORWARD_HEIGHT) }
+      : { ...request, height, boardMask: trimForwardBoardMask(mask, height) };
   }
 
   function restoreField(state: { clearraBuildField?: FieldState }) {
     const saved = state?.clearraBuildField;
     if (!saved || !/^0x[0-9a-f]{1,60}$/i.test(saved.mask)) return;
     const mask = BigInt(saved.mask);
-    if (request.boardMask !== mask) setBoardMask(mask);
+    const rows = saved.rows ?? forwardEditorHeight(request);
+    if (request.boardMask !== mask || forwardEditorHeight(request) !== rows) setBoardMask(mask, rows);
   }
 
   async function selectField(mask: bigint) {
@@ -173,12 +173,13 @@
     if (mask !== request.boardMask) {
       // Shallow navigation keeps the current results mounted. Record the actual
       // editor contents, including any manual edits made after the last search.
-      const state = (board: bigint) => ({
-        ...$page.state, clearraBuildField: { mask: '0x' + board.toString(16) }
+      const rows = Math.max(editorHeight, forwardFieldRows(mask));
+      const state = (board: bigint, rows: number) => ({
+        ...$page.state, clearraBuildField: { mask: '0x' + board.toString(16), rows }
       });
-      replaceState('', state(request.boardMask));
-      pushState('', state(mask));
-      boardEditor.applyForwardField(mask, MAX_FORWARD_HEIGHT);
+      replaceState('', state(request.boardMask, editorHeight));
+      pushState('', state(mask, rows));
+      boardEditor.applyForwardField(mask, rows);
       await tick();
     }
     workspaceShell?.scrollWorkspaceIntoView();
@@ -257,10 +258,9 @@
     {active}
     statusLabel={label(runtimeView.status)}
     workspaceLabel={label(toolLabelKey)}
-    showDimension={tool !== 'build-100'}
     dimensionLabel={label('fieldHeight')}
     dimensionValue={editorHeight}
-    dimensionMin={1}
+    dimensionMin={tool === 'build-100' ? forwardFieldRows(request.boardMask) : 1}
     dimensionMax={MAX_FORWARD_HEIGHT}
     cancelLabel={label('cancel')}
     runLabel={label('run')}

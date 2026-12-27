@@ -103,6 +103,22 @@ export function mergeNativeSearchProgress(
   done: number | undefined,
   total = 0
 ): ClearraSearchProgressTelemetry | null {
+  if (label === 'forward-search-workers') {
+    if (done === undefined || !Number.isSafeInteger(done) || done < 0 ||
+        !Number.isSafeInteger(total) || total <= 0 || total >= 0xffff_ffff || done > total) {
+      return previous;
+    }
+    const snapshot = previous ?? emptyTelemetry;
+    if (snapshot.active_workers === done && snapshot.worker_count === total &&
+        snapshot.exactness.active_workers && snapshot.exactness.worker_count) return previous;
+    return {
+      ...snapshot,
+      active_workers: done,
+      worker_count: total,
+      availability: { ...snapshot.availability, active_workers: true, worker_count: true },
+      exactness: { ...snapshot.exactness, active_workers: true, worker_count: true }
+    };
+  }
   if (isSearchPostprocessLabel(label)) {
     return previous && previous.phase !== 'postprocessing'
       ? { ...previous, phase: 'postprocessing', producer_complete: true }

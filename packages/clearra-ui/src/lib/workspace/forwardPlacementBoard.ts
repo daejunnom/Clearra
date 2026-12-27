@@ -4,7 +4,7 @@ import type {
   ClearraWasmSearchReport
 } from '../wasm/wasmCommandClient';
 import type { ForwardTool } from './forwardSearchModel';
-import { MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
+import { forwardFieldRows, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
 import type {
   SolutionExportPage,
   SolutionExportPlacement
@@ -38,7 +38,7 @@ export function forwardCommonFieldBoard(
   // previews legible, but fit each taller field independently of the editor.
   if (!/^0x[0-9a-f]{1,64}$/i.test(outcome.final_board_mask)) return null;
   const mask = BigInt(outcome.final_board_mask);
-  const height = Math.max(4, Math.ceil(mask.toString(2).length / BOARD_WIDTH));
+  const height = Math.max(4, forwardFieldRows(mask));
   if (height > MAX_FORWARD_HEIGHT) return null;
   const board = replayForwardPlacementBoard(mask, height, []);
   if (board) board.page.comment = outcome.source_queue;

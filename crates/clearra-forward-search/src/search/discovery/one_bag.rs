@@ -15,6 +15,8 @@ pub(super) struct OneBag {
     indices: Vec<usize>,
     all_locks: bool,
     preserve: Option<SpinProfileId>,
+    profile: SpinProfileId,
+    pub(super) sequence: Arc<[Need]>,
     subsets: std::sync::OnceLock<Box<[Missing]>>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
@@ -71,6 +73,8 @@ impl OneBag {
             all_locks: plan.condition.all_locks,
             preserve: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
                 .then_some(plan.config.spin_profile),
+            profile: plan.config.spin_profile,
+            sequence: Arc::default(),
             subsets: Default::default(),
         }))
     }

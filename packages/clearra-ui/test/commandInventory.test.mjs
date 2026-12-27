@@ -261,7 +261,7 @@ function optionCases(check, field, target, finder) {
         has(tokens, '--pin-solution-document', capability === 'build.evaluate.minimals' ? doc : false);
         has(tokens, '--use-all-cpu-threads');
         if (capability === 'build.cover' && objective === 'min-cover' && req.queueKnowledge === 'oracle') {
-          assert.deepEqual(tokens, buildOptions({ ...minimum, rule, queue: req.queue, useAllLogicalProcessors: true }));
+          assert.deepEqual(tokens, buildOptions({ ...minimum, height: req.height, rule, queue: req.queue, useAllLogicalProcessors: true }));
         }
       }
     }
@@ -321,6 +321,22 @@ function optionCases(check, field, target, finder) {
     }
   }
 
+  for (const [i, lines] of lineFilters.entries()) {
+    const kind = ['any', 'full', 'mini'][i % 3];
+    const spinProfile = spins[i % spins.length];
+    const category = spinProfile.startsWith('t-') ? 'any' : i % 2 ? 't' : 'other';
+    const request = { ...forward.createDefaultForwardSearchRequest('build-100'),
+      queue: i % 2 ? 'TI' : 'T[IJ]', spinProfile, rule: rules[i % rules.length],
+      holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2,
+      spinSequence: [{ kind, lines, category }, { kind: 'mini', lines: '0', category: 'any' }] };
+    assert.deepEqual(forward.forwardSearchValidationCodes(request), []);
+    const tokens = check('damage', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+    has(tokens, '--spin-sequence', `${kind}:${lines}:${category},mini:0:any`);
+    has(tokens, '--guarantee', 'build');
+    has(tokens, '--preserve-b2b', request.preserveB2B);
+    has(tokens, '--height', false);
+  }
+
   for (const mode of ['search', 'cover', 'guaranteed']) {
     for (const [i, lines] of lineFilters.entries()) {
       // A one-row fill window keeps all 30 line/rotation combinations
@@ -371,6 +387,16 @@ if (process.argv.includes('--emit-argv') || process.argv.includes('--emit-option
   const commands = workspaceCommands(process.argv.includes('--emit-options'));
   console.log(JSON.stringify(commands.map(argv => [argv, serializeCliCommandArguments(argv)])));
 } else {
+  test('search field editors start at eight rows except for four-row PC', () => {
+    assert.equal(pc.createDefaultWorkspaceRequest().lines, 4);
+    assert.equal(build.createDefaultBuildV2Request().height, 8);
+    assert.equal(probability.createDefaultBuildProbabilityRequest().height, 8);
+    assert.equal(recovery.createRecoveryBuildRequest().height, 8);
+    assert.equal(spin.createDefaultSpinStructureRequest().visibleHeight, 8);
+    for (const tool of ['damage', 'spin-finder', 'build-100', 'ren']) {
+      assert.equal(forward.forwardEditorHeight(forward.createDefaultForwardSearchRequest(tool)), 8, tool);
+    }
+  });
   test('GUI controls use canonical commands, active flags and equivalent host arguments', () => {
     for (const argv of workspaceCommands(true)) {
       assert.ok(!argv.some(arg => ['--score', '--paths', '--tiling-only', '--build-dependency-dag',

@@ -4525,7 +4525,7 @@ mod validate_request {
         #[test]
         fn desktop_validate_endpoint_rejects_missing_product_capability_contract() {
             let attached = CliCommandParser::parse(
-                "clearra pc allspin-pres-chance --lines 2 --patterns [TI]! --spin-profile all-mini-plus",
+                "clearra pc score --lines 2 --patterns [TIOSZ]!",
             )
             .expect("typed PC product request")
             .to_app_request()

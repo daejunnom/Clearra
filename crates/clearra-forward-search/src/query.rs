@@ -133,6 +133,33 @@ impl ForwardSpinTarget {
     }
 }
 
+/// One required spin event, independent of the piece category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardSpinKind {
+    Any,
+    Full,
+    Mini,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardSpinStep {
+    kind: ForwardSpinKind,
+    target: ForwardSpinTarget,
+}
+
+impl ForwardSpinStep {
+    pub const fn new(kind: ForwardSpinKind, target: ForwardSpinTarget) -> Self {
+        Self { kind, target }
+    }
+
+    pub const fn kind(self) -> ForwardSpinKind {
+        self.kind
+    }
+    pub const fn target(self) -> ForwardSpinTarget {
+        self.target
+    }
+}
+
 impl Default for ForwardSpinTarget {
     fn default() -> Self {
         Self::new(None, ForwardSpinCategory::Any)
@@ -218,6 +245,7 @@ pub struct ForwardSearchQuery {
     line_clear_policy: ForwardLineClearPolicy,
     mode: ForwardSearchMode,
     guarantee: Option<ForwardGuarantee>,
+    spin_sequence: Vec<ForwardSpinStep>,
     representative_per_queue: bool,
 }
 
@@ -270,6 +298,7 @@ impl ForwardSearchQuery {
             initial_back_to_back,
             line_clear_policy: ForwardLineClearPolicy::Any,
             guarantee: None,
+            spin_sequence: Vec::new(),
             representative_per_queue: false,
             mode,
         }
@@ -283,6 +312,15 @@ impl ForwardSearchQuery {
         }
         self.guarantee = Some(guarantee);
         self
+    }
+    /// Ordered subsequence required on each individual build witness.
+    /// One lock can satisfy at most one step. Extra events are allowed.
+    pub fn with_spin_sequence(mut self, sequence: Vec<ForwardSpinStep>) -> Self {
+        self.spin_sequence = sequence;
+        self
+    }
+    pub fn spin_sequence(&self) -> &[ForwardSpinStep] {
+        &self.spin_sequence
     }
     pub const fn guarantee(&self) -> Option<ForwardGuarantee> {
         self.guarantee

@@ -1,7 +1,7 @@
 import { workerCommandArguments } from './searchExecutionModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
-import { defaultWorkerCount } from './solverWorkspaceModel.ts';
+import { DEFAULT_FIELD_HEIGHT, defaultWorkerCount } from './solverWorkspaceModel.ts';
 import {
   cliCommandRequestForDesktop,
   serializeCliCommandArguments
@@ -73,7 +73,7 @@ export function createDefaultSpinStructureRequest(): SpinStructureRequest {
   return {
     mode: 'search',
     boardMaskV1: EMPTY_SPIN_BOARD_MASK_V1,
-    visibleHeight: 8,
+    visibleHeight: DEFAULT_FIELD_HEIGHT,
     inventory: 'T',
     spinProfile: 't-spins',
     lines: '1+',

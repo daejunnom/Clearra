@@ -47,6 +47,24 @@ fn desktop_relay_coalesces_undelivered_samples_without_crossing_jobs() {
 }
 
 #[test]
+fn worker_samples_and_node_progress_do_not_overwrite_each_other() {
+    let (sender, receiver) = gui_event_channel();
+    let job_id = GuiJobId::new(3);
+    let sink = GuiProgressSink::new(job_id, sender);
+    for count in 0..1000 {
+        sink.report(ExecutionProgress::new(
+            "forward-search-workers",
+            count % 8,
+            Some(8),
+        ));
+        sink.report(ExecutionProgress::new("forward-search", count, None));
+    }
+    assert_progress(&receiver, job_id, "forward-search-workers", 7, 8);
+    assert_progress(&receiver, job_id, "forward-search", 999, 0);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
 fn a_stalled_desktop_does_not_retain_a_solver_counter_history() {
     let (sender, receiver) = gui_event_channel();
     let job_id = GuiJobId::new(5);

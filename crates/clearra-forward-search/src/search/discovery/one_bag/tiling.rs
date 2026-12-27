@@ -12,7 +12,7 @@ use crate::{
         immobility_affects_result, rotation_evidence_affects_result, scoring_edge,
         t_corners_affect_result,
     },
-    ForwardSearchError,
+    ForwardSearchError, ForwardSpinStep,
 };
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -21,6 +21,7 @@ use clearra_core_domain::{
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_scoring::{
     b2b_preservation::{BackToBackPreservationPolicy, BeforeSpinEvidenceDecision},
+    event::SpinDetector,
     profile::{SpinProfile, SpinProfileId},
 };
 use std::sync::OnceLock;
@@ -262,37 +263,64 @@ impl Layout {
                 return true;
             }
             let rows = self.rows;
+            let active = BAG ^ remaining;
             let mut graph = Coverage {
                 available: proof.available,
                 masks: proof.masks,
-                seen: 0,
-                live: 0,
-                active: BAG ^ remaining,
+                seen: [0; 8],
+                live: [0; 8],
+                steps: proof.sequence.len(),
+                active,
             };
-            let has_path = graph.compute(0, 0, &fixed.tiles, &mut |used, b| {
+            let has_path = graph.compute(0, 0, 0, &fixed.tiles, &mut |used, b, pos| {
                 let phase = rows.phase(b);
+                if let Some(goal) = proof.sequence.get(pos) {
+                    let left = active & !used;
+                    let ts = usize::from(
+                        left & (1 << crate::reachability::piece_index(PieceKind::T)) != 0,
+                    );
+                    let rows_left = usize::from(rows.line != 0 && phase & 1 == 0)
+                        + usize::from(rows.upper != 0 && phase & 2 == 0);
+                    if rows_left < goal.rows || !goal.fits_supply(ts, left.count_ones() as usize) {
+                        return (0, 0);
+                    }
+                }
                 let (low, shift) = rows.cut(phase);
                 let physical = |m: u128| (m & low) | ((m >> shift) & !low);
                 let field = physical(b);
                 let support = FULL | (field << 10);
                 let mut test = fixed.allowed[phase] & !used;
                 let mut moves = 0u8;
+                let mut advances = 0u8;
+                let goal = proof.sequence.get(pos).map(|s| s.step);
                 proof.metrics.visited += 1;
                 while test != 0 {
                     let p = test.trailing_zeros() as usize;
                     test &= test - 1;
                     let m = physical(fixed.tiles[p]);
-                    if m & support != 0
-                        && (SUPPORT_ONLY || allows(proof.reach, proof.preserve, field, p, m))
-                    {
+                    if m & support == 0 {
+                        continue;
+                    }
+                    if SUPPORT_ONLY {
                         moves |= 1 << p;
+                    } else if let Some(matched) = transition(
+                        proof.reach,
+                        proof.profile,
+                        proof.preserve,
+                        field,
+                        p,
+                        m,
+                        goal,
+                    ) {
+                        moves |= 1 << p;
+                        advances |= u8::from(matched) << p;
                     }
                 }
                 // A relaxed transition is not a proved lock.
                 if !SUPPORT_ONLY {
                     proof.metrics.locks += u64::from(moves.count_ones());
                 }
-                moves
+                (moves, advances)
             });
             if has_path {
                 for (word, &won) in proof.missing.iter_mut().zip(&proof.masks[0]) {
@@ -329,13 +357,93 @@ struct Fixed {
 struct ProofRun<'a> {
     control: &'a ExecutionControl,
     reach: &'a mut ReachabilityWorkspace,
-    preserve: Option<SpinProfileId>,
+    preserve: bool,
+    profile: SpinProfileId,
+    sequence: &'a [super::Need],
     available: &'a [Missing],
     masks: &'a mut [Missing],
     missing: Missing,
     metrics: &'a mut Metrics,
 }
 
+// None means no legal arrival, Some(true) advances the ordered predicate.
+// The physical occupancy is identical for every arrival of this tile. A
+// matching arrival dominates an unmatched one, even with B2B enabled.
+fn transition(
+    reach: &mut ReachabilityWorkspace,
+    profile: SpinProfileId,
+    preserve: bool,
+    before: u128,
+    p: usize,
+    mask: u128,
+    goal: Option<ForwardSpinStep>,
+) -> Option<bool> {
+    let piece = PIECES[p];
+    let goal = goal.filter(|s| {
+        super::PendingSpin {
+            step: *s,
+            forced: false,
+        }
+        .accepts_piece(piece)
+    });
+    let geometric =
+        |reach: &mut ReachabilityWorkspace| reachable(reach, before, p, mask).then_some(false);
+    if goal.is_none() && (!preserve || !has_line(before | mask)) {
+        return geometric(reach);
+    }
+    let height = reach.height();
+    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
+    let perfect = lines > 0 && after.is_empty();
+    let built = SpinProfile::builtin(profile);
+    let required = preserve
+        && match BackToBackPreservationPolicy::new(built)
+            .before_spin_evidence(piece, lines, perfect)
+        {
+            BeforeSpinEvidenceDecision::Rejects => return None,
+            BeforeSpinEvidenceDecision::Preserves => false,
+            BeforeSpinEvidenceDecision::RequiresSpinEvidence => true,
+        };
+    let goal = goal.filter(|s| s.target().matches_lines(lines));
+    if !required && goal.is_none() {
+        return geometric(reach);
+    }
+    let before = board(before);
+    let required_mask = board(mask);
+    let mut legal = false;
+    for &lock in reach.forward_locks(
+        before,
+        piece,
+        rotation_evidence_affects_result(profile, piece),
+        immobility_affects_result(profile, piece),
+    ) {
+        if lock.mask != required_mask {
+            continue;
+        }
+        let edge = scoring_edge(
+            before,
+            height,
+            piece,
+            lock,
+            lines,
+            perfect,
+            t_corners_affect_result(profile, piece),
+        );
+        let spin = SpinDetector::detect_scoring_edge_with_profile(edge, built);
+        if required && spin.is_none() {
+            continue;
+        }
+        if goal.is_none() {
+            return Some(false);
+        }
+        if spin.is_some_and(|event| goal.unwrap().matches(event)) {
+            return Some(true);
+        }
+        legal = true;
+    }
+    legal.then_some(false)
+}
+
+#[cfg(test)]
 fn allows(
     reach: &mut ReachabilityWorkspace,
     preserve: Option<SpinProfileId>,
@@ -343,44 +451,16 @@ fn allows(
     p: usize,
     mask: u128,
 ) -> bool {
-    let Some(profile) = preserve.filter(|_| has_line(before | mask)) else {
-        return reachable(reach, before, p, mask);
-    };
-    // B2B save depends only on this lock and its immediate clear.
-    // A straight drop proves geometry but cannot prove a required spin.
-    let piece = PIECES[p];
-    let height = reach.height();
-    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
-    let perfect = after.is_empty();
-    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
-    match policy.before_spin_evidence(piece, lines, perfect) {
-        BeforeSpinEvidenceDecision::Rejects => false,
-        BeforeSpinEvidenceDecision::Preserves => reachable(reach, before, p, mask),
-        BeforeSpinEvidenceDecision::RequiresSpinEvidence => {
-            let before = board(before);
-            let required = board(mask);
-            reach
-                .forward_locks(
-                    before,
-                    piece,
-                    rotation_evidence_affects_result(profile, piece),
-                    immobility_affects_result(profile, piece),
-                )
-                .iter()
-                .any(|&lock| {
-                    lock.mask == required
-                        && policy.allows(scoring_edge(
-                            before,
-                            height,
-                            piece,
-                            lock,
-                            lines,
-                            perfect,
-                            t_corners_affect_result(profile, piece),
-                        ))
-                })
-        }
-    }
+    transition(
+        reach,
+        preserve.unwrap_or_default(),
+        preserve.is_some(),
+        before,
+        p,
+        mask,
+        None,
+    )
+    .is_some()
 }
 
 // A[S] is the set of inputs with every member of S among their first
@@ -418,52 +498,63 @@ struct Coverage<'a> {
     available: &'a [Missing],
     masks: &'a mut [Missing],
     active: u8,
-    seen: u128,
-    live: u128,
+    seen: [u128; 8],
+    live: [u128; 8],
+    steps: usize,
 }
 impl Coverage<'_> {
     fn compute(
         &mut self,
         used: u8,
         b: u128,
+        pos: usize,
         tiles: &[u128; 7],
-        choices: &mut impl FnMut(u8, u128) -> u8,
+        choices: &mut impl FnMut(u8, u128, usize) -> (u8, u8),
     ) -> bool {
-        let key = 1u128 << used;
-        if self.seen & key != 0 {
-            return self.live & key != 0;
+        // At most seven events in a one-bag tiling. Never merge different
+        // amounts of progress on an otherwise identical used subset.
+        if ((self.active & !used).count_ones() as usize) < self.steps - pos {
+            return false;
         }
-        self.seen |= key;
-        let i = used as usize;
+        let key = 1u128 << used;
+        if self.seen[pos] & key != 0 {
+            return self.live[pos] & key != 0;
+        }
+        self.seen[pos] |= key;
+        let i = used as usize + pos * 128;
         if used == self.active {
-            self.masks[i] = self.available[i];
-            self.live |= key;
+            self.masks[i] = self.available[used as usize];
+            self.live[pos] |= key;
             return true;
         }
-        let mut successors = choices(used, b) & self.active & !used;
+        let (moves, advances) = choices(used, b, pos);
+        let mut successors = moves & self.active & !used;
         let mut first = true;
         while successors != 0 {
             let bit = successors.isolate_lowest_one();
             successors ^= bit;
             let child = used | bit;
+            let next = pos + usize::from(advances & bit != 0);
+            let slot = child as usize + next * 128;
             if !self.compute(
                 child,
                 b | tiles[bit.trailing_zeros() as usize],
+                next,
                 tiles,
                 choices,
             ) {
                 continue;
             }
             if used.count_ones() >= 5 {
-                self.masks[i] = self.available[i];
-                self.live |= key;
+                self.masks[i] = self.available[used as usize];
+                self.live[pos] |= key;
                 return true;
             }
             if first {
-                self.masks[i] = self.masks[child as usize];
+                self.masks[i] = self.masks[slot];
                 first = false;
             } else {
-                let (lower, higher) = self.masks.split_at_mut(child as usize);
+                let (lower, higher) = self.masks.split_at_mut(slot);
                 for (word, other) in lower[i].iter_mut().zip(&higher[0]) {
                     *word |= *other
                 }
@@ -472,8 +563,8 @@ impl Coverage<'_> {
         if first {
             return false;
         }
-        intersect(&mut self.masks[i], &self.available[i]);
-        self.live |= key;
+        intersect(&mut self.masks[i], &self.available[used as usize]);
+        self.live[pos] |= key;
         true
     }
 }
@@ -485,10 +576,11 @@ pub(super) fn coverage_for_test(bag: &OneBag, active: u8, edges: &[u8; 128]) -> 
         available: bag.available(),
         masks: &mut masks,
         active,
-        seen: 0,
-        live: 0,
+        seen: [0; 8],
+        live: [0; 8],
+        steps: 0,
     };
-    graph.compute(0, 0, &[0; 7], &mut |s, _| edges[s as usize]);
+    graph.compute(0, 0, 0, &[0; 7], &mut |s, _, _| (edges[s as usize], 0));
     masks[0]
 }
 
@@ -507,7 +599,7 @@ pub(super) fn reachable(
 
 pub(in crate::search::discovery) struct Solver {
     layout: Layout,
-    masks: Box<[Missing]>,
+    masks: Vec<Missing>,
     pub(in crate::search::discovery) metrics: Metrics,
 }
 impl Solver {
@@ -517,7 +609,7 @@ impl Solver {
                 at: std::array::from_fn(|_| vec![]),
                 rows: Rows::default(),
             },
-            masks: vec![[0; super::WORDS]; 128].into_boxed_slice(),
+            masks: vec![[0; super::WORDS]; 128],
             metrics: Metrics::default(),
         }
     }
@@ -550,11 +642,25 @@ impl Solver {
         // when the target fits. Limit physical poses, not the virtual frame.
         let limit = ROWS.min(usize::from(reach.height()));
         let physical_mask = (1u128 << (limit * 10)) - 1;
+        if bag.sequence.len() > 7 {
+            return Ok(false);
+        }
+        let sequence = if SUPPORT_ONLY {
+            &[][..]
+        } else {
+            bag.sequence.as_ref()
+        };
+        let slots = (sequence.len() + 1) * 128;
+        if self.masks.len() < slots {
+            self.masks.resize(slots, [0; super::WORDS]);
+        }
         let mut proof = ProofRun {
             control,
             reach,
             available: bag.available(),
-            preserve: bag.preserve,
+            preserve: bag.preserve.is_some(),
+            profile: bag.profile,
+            sequence,
             masks: &mut self.masks,
             missing: OneBag::missing(),
             metrics: &mut self.metrics,
@@ -571,6 +677,13 @@ impl Solver {
         };
         for count in 0..=2 {
             let total = cells + 10 * count;
+            if bag
+                .sequence
+                .first()
+                .is_some_and(|need| count < need.rows || total / 4 < bag.sequence.len())
+            {
+                continue;
+            }
             if total == 0 || total > 28 || total % 4 != 0 || bag.all_locks && total != 28 {
                 continue;
             }

@@ -417,9 +417,12 @@ pub(crate) fn run_native_forward_search(
     }
     match NativeForwardExecutionPlan::for_query(&query, control.parallelism()) {
         NativeForwardExecutionPlan::Serial => on_forward_compute_worker(&control, || {
-            ForwardSearchSession::new(query)?
+            control.report_progress("forward-search-workers", 1, Some(1));
+            let result = ForwardSearchSession::new(query)?
                 .run_to_completion(&control)
-                .map_err(NativeForwardExecutionError::from)
+                .map_err(NativeForwardExecutionError::from);
+            control.report_progress("forward-search-workers", 0, Some(1));
+            result
         }),
         NativeForwardExecutionPlan::Parallel {
             total_workers,
@@ -527,9 +530,29 @@ fn drive_parallel_coordinator(
     control: &ExecutionControl,
 ) -> Result<ForwardSearchReport, NativeForwardExecutionError> {
     let mut previous = ForwardParallelProgress::default();
+    let mut last_workers = None;
     loop {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled.into());
+        }
+        if exchange.report_progress {
+            let active = {
+                let state = exchange
+                    .state
+                    .lock()
+                    .map_err(|_| NativeForwardExecutionError::WorkerPanicked)?;
+                // The owner moves to one worker during setup, production and
+                // reduction. Workers waiting for an issued batch are idle.
+                state.consuming + usize::from(state.owner.is_none())
+            };
+            if last_workers != Some(active) {
+                control.report_progress(
+                    "forward-search-workers",
+                    active as u64,
+                    Some(exchange.workers as u64),
+                );
+                last_workers = Some(active);
+            }
         }
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(WorkerCompletion::Progress) => {
@@ -537,6 +560,7 @@ fn drive_parallel_coordinator(
             }
             Ok(WorkerCompletion::Completed(report, p)) => {
                 report_progress(control, p, &mut previous);
+                control.report_progress("forward-search-workers", 0, Some(exchange.workers as u64));
                 if control.is_cancelled() {
                     return Err(ForwardSearchError::Cancelled.into());
                 }
@@ -1263,6 +1287,16 @@ mod tests {
             .collect();
         assert!(visits.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(visits.last().copied(), Some(report.visited_states()));
+        let recorded = sink.0.lock().unwrap();
+        let workers: Vec<_> = recorded
+            .iter()
+            .filter(|p| p.stage == "forward-search-workers")
+            .collect();
+        assert!(workers
+            .iter()
+            .all(|p| p.total == Some(2) && p.completed <= 2));
+        assert!(workers.iter().any(|p| p.completed > 0));
+        assert_eq!(workers.last().unwrap().completed, 0);
     }
 
     struct CancellingProgressSink {

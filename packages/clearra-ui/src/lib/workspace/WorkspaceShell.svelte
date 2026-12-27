@@ -58,6 +58,10 @@
           step="1"
           value={dimensionValue}
           on:input={(event) => dispatch('dimension', Number((event.currentTarget as HTMLInputElement).value))}
+          on:change={(event) => {
+            const input = event.currentTarget;
+            if (!input.value || !input.validity.valid) input.value = String(dimensionValue);
+          }}
         />
       </label>
     {:else}

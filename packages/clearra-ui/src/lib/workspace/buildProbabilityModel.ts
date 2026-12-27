@@ -1,5 +1,6 @@
 import {
   boardMaskHex,
+  DEFAULT_FIELD_HEIGHT,
   defaultWorkerCount,
   normalizeQueueInput,
   occupiedCellCount,
@@ -94,7 +95,7 @@ export const BUILD_PROBABILITY_PRIMARY_METRIC = Object.freeze({
 export function createDefaultBuildProbabilityRequest(): BuildProbabilityRequest {
   return {
     pinnedSolutionKeys: [],
-    height: 8,
+    height: DEFAULT_FIELD_HEIGHT,
     existingMask: 0n,
     targetMask: 0n,
     queue: '',

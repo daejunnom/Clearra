@@ -3,6 +3,10 @@
 import { JAPANESE_DISCORD_MESSAGES } from "./japanese-i18n-draft.mjs";
 
 export const JAPANESE_VALIDATION_MESSAGES = new Map([
+  ["spin-sequence requires guarantee=build and an enabled spin-profile.", "スピン順序を指定するには構築100%とスピン判定を有効にしてください。"],
+  ["Use comma-separated kind:lines:category steps such as full:2:t,mini:1+:any.", "スピン順序はfull:2:t,mini:1+:anyのように各段階をカンマで区切ってください。"],
+  ["spin-sequence other requires an All-Spin or All-Mini spin-profile.", "T以外のスピンにはAll-SpinまたはAll-Mini系のルールを選んでください。"],
+  ["For guarantee=build, use spin-sequence instead of terminal spin or damage options.", "構築100%では最後のスピンや火力の設定を外し、スピン順序を指定してください。"],
   ["guarantee=build searches the whole board and does not accept height.", "構築100%は盤面全体を探索します。高さの指定を外してください。"],
   ["Enter a Clearra command.", "Clearraのコマンドを入力してください。"],
   ["The command has too many arguments.", "コマンドの引数が多すぎます。"],

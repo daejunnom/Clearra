@@ -1,5 +1,5 @@
 import { recoveryAllMiddleMask, recoveryStageEntries, type RecoveryMiddleStage } from './recoveryStages';
-import { boardMaskHex, normalizeQueueInput, parseBrowserQueueInput, type RuleProfile, type SpinProfile } from './solverWorkspaceModel';
+import { boardMaskHex, DEFAULT_FIELD_HEIGHT, normalizeQueueInput, parseBrowserQueueInput, type RuleProfile, type SpinProfile } from './solverWorkspaceModel';
 import { cliCommandRequestForDesktop, serializeCliCommandArguments } from './cliCommandModel';
 import type { WorkspaceLanguage } from './workspaceI18n';
 import { recoveryResultFrame, recoveryResultMaskForEngine, type RecoveryResultFrame } from './recoveryResultFrame';
@@ -18,7 +18,7 @@ export type RecoveryBuildRequest = {
   solutionProbabilities?: boolean;
 };
 export function createRecoveryBuildRequest(): RecoveryBuildRequest {
-  return { startMask: 0n, middleMask: 0n, resultMask: 0n, height: 8, resultFrame: 'shared', pngRender: false,
+  return { startMask: 0n, middleMask: 0n, resultMask: 0n, height: DEFAULT_FIELD_HEIGHT, resultFrame: 'shared', pngRender: false,
     firstSupply: '', secondSupply: '', maxEarly: 'auto', allowPieceExchange: false,
     holdEnabled: true, preserveB2B: false, useAllLogicalProcessors: false, rule: 'srs-plus', spinProfile: 'all-spin-plus' };
 }

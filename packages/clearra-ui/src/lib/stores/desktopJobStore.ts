@@ -317,6 +317,11 @@ function applyDesktopJobEvent(
       const done = event.done ?? (sameLabel ? state.progressDone : 0);
       const total = event.total ?? (sameLabel ? state.progressTotal : 0);
       const telemetry = mergeNativeSearchProgress(state.progressTelemetry, event.label, event.done, event.total);
+      // Activity has its own bounded sample. Never interpret worker slots
+      // as the current layer, queue progress or completed search nodes.
+      if (event.label === 'forward-search-workers') {
+        return telemetry === state.progressTelemetry ? state : { ...state, progressTelemetry: telemetry };
+      }
       const backendStatus = event.backend_status ?? state.backendStatus;
       const memoryStatus = event.memory_status ?? state.memoryStatus;
       const resourceStatus = event.resource_status ?? state.resourceStatus;

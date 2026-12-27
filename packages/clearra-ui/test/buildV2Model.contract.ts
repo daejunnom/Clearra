@@ -48,7 +48,7 @@ for (const capability of BUILD_V2_CAPABILITIES) {
   } else {
     assert.match(
       command,
-      / --base-mask 0x0000000000000000 --target-mask 0x000000000000000f --height 4 /u
+      / --base-mask 0x0000000000000000 --target-mask 0x000000000000000f --height 8 /u
     );
     assert.equal(optionValue(desktop.arguments, '--target-mask'), '0x000000000000000f');
   }

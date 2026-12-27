@@ -551,6 +551,10 @@ function containsInternalSurface(message) {
 }
 
 const KOREAN_VALIDATION_MESSAGES = new Map([
+  ["spin-sequence requires guarantee=build and an enabled spin-profile.", "스핀 순서는 구축 100%와 스핀 판정이 켜져 있어야 사용할 수 있습니다."],
+  ["Use comma-separated kind:lines:category steps such as full:2:t,mini:1+:any.", "스핀 순서는 full:2:t,mini:1+:any처럼 각 단계를 쉼표로 구분해 주세요."],
+  ["spin-sequence other requires an All-Spin or All-Mini spin-profile.", "T 외 미노의 스핀은 All-Spin 또는 All-Mini 계열을 선택해 주세요."],
+  ["For guarantee=build, use spin-sequence instead of terminal spin or damage options.", "구축 100%의 스핀 조건은 마지막 스핀이나 데미지 옵션 대신 스핀 순서에서 지정해 주세요."],
   ["guarantee=build searches the whole board and does not accept height.", "구축 100%는 보드 전체를 탐색합니다. 높이 옵션을 빼 주세요."],
   ["Enter a Clearra command.", "Clearra 명령어를 입력해 주세요."],
   ["The command has too many arguments.", "명령어 인수가 너무 많습니다."],

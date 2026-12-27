@@ -40,6 +40,7 @@ export type QueueKnowledge = 'oracle' | 'visible-7';
 export type SolverHoldPiece = 'empty' | 'I' | 'O' | 'T' | 'S' | 'Z' | 'J' | 'L';
 
 export const WORKSPACE_PC_MAX_LINES = 24;
+export const DEFAULT_FIELD_HEIGHT = 8;
 
 export type SolverWorkspaceRequest = {
   lines: number;

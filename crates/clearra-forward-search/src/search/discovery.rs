@@ -1,7 +1,11 @@
 //! Discover common post-clear fields. Every universal field has a witness
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
+pub(crate) mod distributed;
 mod one_bag;
+mod spin_sequence;
+use spin_sequence::Need;
+pub(super) use spin_sequence::PendingSpin;
 #[cfg(test)]
 mod p7_profile;
 use super::discovery_target::{cells, FirstLocks, Target};
@@ -204,6 +208,9 @@ struct Engine {
     locks: SeenLockOutcomes,
     // Enabled only after proving the full one-bag universe and rules.
     suffix: Option<one_bag::opening::Suffix>,
+    #[cfg(test)]
+    skip_spin_bounds: bool,
+    sequence: Arc<[Need]>,
     metrics: Metrics,
 }
 impl Engine {
@@ -213,6 +220,9 @@ impl Engine {
                 .map_err(ForwardSearchError::UnsupportedRuleProfile)?,
             locks: Default::default(),
             suffix: None,
+            #[cfg(test)]
+            skip_spin_bounds: false,
+            sequence: Arc::default(),
             metrics: Default::default(),
         })
     }
@@ -226,10 +236,27 @@ impl Engine {
         control: &ExecutionControl,
         actions: &mut Vec<ExpandedAction>,
         target: Option<&Target>,
+        matched: usize,
     ) -> Result<(), ForwardSearchError> {
         self.metrics.visited += 1;
         actions.clear();
         let mut config = plan.config;
+        let pending = self.sequence.get(matched);
+        #[cfg(test)]
+        let pending = pending.filter(|_| !self.skip_spin_bounds);
+        let needed = self.sequence.len() - matched;
+        if pending.is_some_and(|goal| {
+            !goal.possible(config, q, key, needed)
+                || (!config.hold_enabled
+                    && q.len() <= 10
+                    && !spin_sequence::ordered_supply(
+                        &self.sequence[matched..],
+                        &q[key.cursor as usize - 1..],
+                        cells(key.board),
+                    ))
+        }) {
+            return Ok(());
+        }
         // A zero threshold keeps *every* legal lock, including no-clear
         // moves. Test the event before folding equal child states.
         if plan.condition.kind == Kind::Build {
@@ -239,7 +266,9 @@ impl Engine {
         // and either the held piece or the last draw. Plan both orders.
         // With six locks use the matching row of the same plan.
         let mut allowed = None;
-        if target.is_none() && key.cursor >= 6 {
+        // The opening planner only rejects no-clear finishes. When a
+        // clear is still required, the spin preimage is stronger.
+        if target.is_none() && key.cursor >= 6 && pending.is_none_or(|s| s.rows == 0) {
             if let Some(suffix) = self.suffix.as_mut() {
                 allowed = suffix.allowed(
                     key.board,
@@ -263,6 +292,11 @@ impl Engine {
             &mut self.locks,
             target,
             allowed,
+            pending.map(|goal| PendingSpin {
+                step: goal.step,
+                forced: q.len() - key.cursor as usize + 1 + usize::from(key.hold.is_some())
+                    == needed,
+            }),
         )?;
         actions.reverse();
         Ok(())
@@ -275,6 +309,7 @@ struct Walk {
     stack: Vec<Vec<ExpandedAction>>,
     free: Vec<Vec<ExpandedAction>>,
     path: Vec<ForwardPathStep>,
+    progress: Vec<usize>,
     seen: HashSet<(StateKey, u32)>,
     pending: usize,
 }
@@ -295,6 +330,7 @@ impl Walk {
         self.free.append(&mut self.stack);
         self.seen.clear();
         self.path.clear();
+        self.progress.clear();
         self.queue = q;
         let c = plan.config;
         let state = TetrioDamageState::new(c.initial_combo, c.initial_back_to_back);
@@ -307,7 +343,7 @@ impl Walk {
             back_to_back: state.back_to_back(),
         };
         let mut a = self.free.pop().unwrap_or_default();
-        engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
+        engine.expand(plan, &self.queue, key, state, control, &mut a, target, 0)?;
         self.pending = a.len();
         self.stack.push(a);
         Ok(())
@@ -339,7 +375,23 @@ impl Walk {
             | ExpandedAction::Spin { board, step, .. } => (board, step, None),
             _ => unreachable!("discovery consumes raw legal locks"),
         };
-        let hit = plan.accepts(&step, self.path.len() + 1 == self.queue.len())
+        let matched = if engine.sequence.is_empty() {
+            0
+        } else {
+            self.progress.truncate(self.path.len());
+            let mut pos = self.progress.last().copied().unwrap_or(0);
+            if let (Some(need), Some((piece, mini))) = (engine.sequence.get(pos), step.spin()) {
+                pos += usize::from(need.step.matches(SpinEvent::new(
+                    piece,
+                    mini,
+                    step.cleared_lines(),
+                )));
+            }
+            self.progress.push(pos);
+            pos
+        };
+        let hit = matched == engine.sequence.len()
+            && plan.accepts(&step, self.path.len() + 1 == self.queue.len())
             && target.is_none_or(|t| t.pair.contains(&board));
         self.path.push(step);
         if hit && (target.is_some() || plan.config.representative_per_queue) {
@@ -356,18 +408,28 @@ impl Walk {
                     || (a != b && embeds(board, b, left, plan.condition.all_locks))
             });
             // Eviction only causes recomputation. No later event can
-            // distinguish histories with this same state and cumulative damage.
+            // distinguish equal damage histories, or equal build prefixes.
+            // The objectives are mutually exclusive, so reuse this key slot.
             if self.seen.len() >= 65536 {
                 self.seen.clear();
             }
             let score = if plan.condition.kind == Kind::Damage {
                 state.total_damage()
             } else {
-                0
+                matched as u32
             };
             if plausible && self.seen.insert((key, score)) {
                 let mut a = self.free.pop().unwrap_or_default();
-                engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
+                engine.expand(
+                    plan,
+                    &self.queue,
+                    key,
+                    state,
+                    control,
+                    &mut a,
+                    target,
+                    matched,
+                )?;
                 self.pending += a.len();
                 self.stack.push(a);
             }
@@ -396,24 +458,32 @@ struct GroupEntry {
 }
 #[derive(Default)]
 struct Proof {
+    sequence: Arc<[Need]>,
     bag: Option<OneBag>,
     order: Vec<GroupEntry>,
     first: FirstLocks,
 }
 fn compile_proof(
     plan: Plan,
-    source: &ForwardPieceSource,
+    query: &ForwardSearchQuery,
+    sequence: Arc<[Need]>,
     control: &ExecutionControl,
     reach: &mut ReachabilityWorkspace,
 ) -> Result<Arc<Proof>, ForwardSearchError> {
+    let source = query.piece_source();
     let len = source.sequence_len();
     if len > 7 || !(3..=65536).contains(&plan.total) {
-        return Ok(Arc::default());
+        return Ok(Arc::new(Proof {
+            sequence,
+            ..Proof::default()
+        }));
     }
     let mut first = FirstLocks::default();
-    if let Some(bag) = OneBag::compile(plan, source, &mut first, control)? {
+    if let Some(mut bag) = OneBag::compile(plan, source, &mut first, control)? {
+        bag.sequence = Arc::clone(&sequence);
         first.compile(plan.config, reach);
         return Ok(Arc::new(Proof {
+            sequence,
             bag: Some(bag),
             first,
             order: Vec::new(),
@@ -455,6 +525,7 @@ fn compile_proof(
     }
     first.compile(plan.config, reach);
     Ok(Arc::new(Proof {
+        sequence,
         bag: None,
         order: entries,
         first,
@@ -474,14 +545,23 @@ pub(super) struct Discovery {
     completed: Option<ForwardSearchReport>,
 }
 impl Discovery {
+    fn prepare(
+        query: &ForwardSearchQuery,
+        control: &ExecutionControl,
+    ) -> Result<Self, ForwardSearchError> {
+        let mut plan = Plan::new(query, control)?;
+        let sequence = spin_sequence::compile(query);
+        spin_sequence::choose_seed(&mut plan, query.piece_source(), &sequence, control)?;
+        let mut engine = Engine::new(plan)?;
+        let proof = compile_proof(plan, query, sequence, control, &mut engine.reach)?;
+        Ok(Self::with_engine(plan, proof, engine))
+    }
     pub(super) fn new(
         query: &ForwardSearchQuery,
         control: &ExecutionControl,
     ) -> Result<Self, ForwardSearchError> {
-        let plan = Plan::new(query, control)?;
-        let mut engine = Engine::new(plan)?;
-        let proof = compile_proof(plan, query.piece_source(), control, &mut engine.reach)?;
-        let mut d = Self::with_engine(plan, proof, engine);
+        let mut d = Self::prepare(query, control)?;
+        let plan = d.plan;
         d.seed.start(
             query.piece_source().sequence_at(plan.seed_index),
             None,
@@ -495,6 +575,7 @@ impl Discovery {
         Ok(Self::with_engine(plan, proof, Engine::new(plan)?))
     }
     fn with_engine(plan: Plan, proof: Arc<Proof>, mut engine: Engine) -> Self {
+        engine.sequence = Arc::clone(&proof.sequence);
         if proof.bag.is_some() && plan.empty_symmetric() {
             engine.suffix = Some(one_bag::opening::Suffix::new());
         }
@@ -760,6 +841,14 @@ pub fn discover_guaranteed_fields(
         1,
         || Ok(()),
         |_, _| {
+            let sample = |active: usize| {
+                control.report_progress(
+                    "forward-search-workers",
+                    active as u64,
+                    Some(control.parallelism() as u64),
+                );
+            };
+            sample(1);
             let mut d = Discovery::new(&query, control)?;
             let roots: Vec<_> = d
                 .seed
@@ -774,7 +863,9 @@ pub fn discover_guaranteed_fields(
                 Metrics::default(),
                 BTreeMap::<ForwardBoard, (usize, ForwardSearchOutcome)>::new(),
             ));
-            let workers = control.parallelism().min(roots.len()).max(1);
+            // One private job per actual participant, reused across root
+            // claims. Sample active roots independently of possible capacity.
+            let activity = Mutex::new((0usize, 0usize));
             try_for_each_chunk(
                 control,
                 roots.len(),
@@ -783,11 +874,16 @@ pub fn discover_guaranteed_fields(
                 |job, range| {
                     for i in range {
                         let a = roots[i].lock().unwrap().take().unwrap();
-                        job.seed.queue.clone_from(&d.seed.queue);
-                        job.seed.pending = 1;
-                        job.seed.stack.push(vec![a]);
-                        job.seed.seen.clear();
-                        while !job.tick(&query, control)? {}
+                        {
+                            let mut counts = activity.lock().unwrap();
+                            if job.seed.queue.is_empty() {
+                                counts.1 += 1;
+                                job.seed.queue.clone_from(&d.seed.queue);
+                            }
+                            counts.0 += 1;
+                            sample(counts.0);
+                        }
+                        job.run_root(&query, a, control)?;
                         let mut g = gathered.lock().unwrap();
                         g.0.merge(std::mem::take(&mut job.engine.metrics));
                         for (k, v) in std::mem::take(&mut job.fields) {
@@ -802,20 +898,25 @@ pub fn discover_guaranteed_fields(
                                 _ => {}
                             }
                         }
-                        let visited = g.0.visited;
+                        control.report_progress("forward-search", g.0.visited, None);
                         drop(g);
-                        control.report_progress("forward-search", visited, None);
+                        let mut counts = activity.lock().unwrap();
+                        counts.0 -= 1;
+                        sample(counts.0);
                     }
                     Ok(())
                 },
             )
             .map_err(parallel_error)?;
+            sample(1);
+            let workers = activity.into_inner().unwrap().1.max(1);
             let (m, fields) = gathered.into_inner().unwrap();
             d.engine.metrics.merge(m);
             // The merged map already has canonical field order. Move each
             // witness straight into the report without a second tree.
             let values = fields.into_values().map(|(_, outcome)| outcome);
             result.lock().unwrap().replace(d.report(workers, values));
+            sample(0);
             Ok(())
         },
     )
@@ -1171,3 +1272,6 @@ mod tests {
 
 #[cfg(test)]
 mod tests_equivalence;
+
+#[cfg(test)]
+mod spin_tests;

@@ -1,5 +1,6 @@
 import {
   boardMaskHex,
+  DEFAULT_FIELD_HEIGHT,
   trimBoardMask as trimForwardBoardMask,
   normalizeQueueInput,
   parseBrowserQueueInput,
@@ -8,7 +9,7 @@ import {
 } from './solverWorkspaceModel.ts';
 import type { ClearraDesktopCliCommandRequest } from '../host/clearraDesktopHost.ts';
 import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
-import { isValidForwardChain, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
+import { forwardFieldRows, isValidForwardChain, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
 import {
   cliCommandRequestForDesktop,
   serializeCliCommandArguments
@@ -42,8 +43,14 @@ export type ForwardSpinLines =
   | '4+';
 export type ForwardSpinCategory = 'any' | 't' | 'other';
 
+export type ForwardSpinStep = {
+  kind: 'any' | 'full' | 'mini';
+  lines: ForwardSpinLines;
+  category: ForwardSpinCategory;
+};
+
 export type ForwardSearchRequest = (
-  | { tool: 'build-100' }
+  | { tool: 'build-100'; editorRows: number }
   | { tool: Exclude<ForwardTool, 'build-100'>; height: number }
 ) & {
   boardMask: bigint;
@@ -59,6 +66,7 @@ export type ForwardSearchRequest = (
   preserveB2B: boolean;
   spinLines: ForwardSpinLines;
   spinCategory: ForwardSpinCategory;
+  spinSequence: ForwardSpinStep[];
   useAllLogicalProcessors: boolean;
 };
 
@@ -72,7 +80,9 @@ export type ForwardSearchValidationCode =
 
 export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSearchRequest {
   return {
-    ...(tool === 'build-100' ? { tool } : { tool, height: 8 }),
+    ...(tool === 'build-100'
+      ? { tool, editorRows: DEFAULT_FIELD_HEIGHT }
+      : { tool, height: DEFAULT_FIELD_HEIGHT }),
     boardMask: 0n,
     queue: '',
     holdEnabled: true,
@@ -86,13 +96,16 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     preserveB2B: false,
     spinLines: 'any',
     spinCategory: 'any',
+    spinSequence: [],
     useAllLogicalProcessors: false
   };
 }
 
-// Build has no target height. Its editor covers the entire physical board.
+// The build editor may grow to show a selected field. Its size never limits search.
 export function forwardEditorHeight(request: ForwardSearchRequest): number {
-  return request.tool === 'build-100' ? MAX_FORWARD_HEIGHT : request.height;
+  return request.tool === 'build-100'
+    ? Math.max(request.editorRows, forwardFieldRows(request.boardMask))
+    : request.height;
 }
 
 export function normalizeForwardQueue(value: string): string {
@@ -154,7 +167,9 @@ export function buildForwardSearchCommandArguments(
     'clearra',
     request.tool === 'build-100' ? 'damage' : request.tool,
     '--board-mask',
-    boardMaskHex(trimForwardBoardMask(request.boardMask, forwardEditorHeight(request))),
+    boardMaskHex(trimForwardBoardMask(
+      request.boardMask, request.tool === 'build-100' ? MAX_FORWARD_HEIGHT : request.height
+    )),
     ...(request.tool === 'build-100' ? [] : ['--height', String(request.height)]),
     queue?.kind === 'pattern' ? '--patterns' : '--queue',
     queue?.source ?? normalizeForwardQueue(request.queue),
@@ -170,6 +185,13 @@ export function buildForwardSearchCommandArguments(
   if (request.tool === 'build-100') {
     // The shared field engine uses damage as its entry point, without a score target.
     tokens.push('--guarantee', 'build', '--guarantee-depth', 'within', '--initial-b2b', '0');
+    if (request.spinSequence.length) {
+      // T-only profiles hide the piece filter. Keep its draft for switching back.
+      const categories = spinCategoryOptions(request.spinProfile);
+      tokens.push('--spin-sequence', request.spinSequence.map(({ kind, lines, category }) =>
+        [kind, lines, categories.includes(category) ? category : 'any'].join(':')
+      ).join(','));
+    }
   } else if (request.tool === 'damage') {
     if (request.initialCombo > 0) tokens.push('--initial-combo', String(request.initialCombo));
     tokens.push('--initial-b2b', String(request.initialB2B));
