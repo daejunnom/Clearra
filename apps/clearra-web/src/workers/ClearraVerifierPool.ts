@@ -9,6 +9,7 @@ import {
 } from './clearraWasmRuntime';
 import {
   createBrowserDelegationAuthority,
+  DurableDelegationError,
   DurableDelegationAuthority,
   OFFER_ACCEPT_TIMEOUT_MS,
   sha256Hex,
@@ -223,11 +224,12 @@ class VerifierClient {
     private readonly workerFactory: VerifierWorkerFactory,
     private readonly requestStallTimeoutMs: number,
     private readonly finishStallTimeoutMs: number,
-    private readonly delegationAuthority: Promise<DurableDelegationAuthority>,
+    private readonly getDelegationAuthority: () => Promise<DurableDelegationAuthority>,
     private readonly coordinatorId: string,
     private readonly clientId: string,
     private readonly jobId: string,
     private readonly transportProfile: VerifierTransportProfile,
+    private readonly onFirstWork: (client: VerifierClient) => void,
     private readonly onFatalWorkerError: (error: Error) => void
   ) {
     this.requestWatchdogScanIntervalMs = watchdogScanInterval(
@@ -856,7 +858,7 @@ class VerifierClient {
     payload: string | ArrayBuffer,
     memoryBytes: number
   ): Promise<ActiveDelegation> {
-    const authority = await this.delegationAuthority;
+    const authority = await this.getDelegationAuthority();
     const payloadSha256 = await this.transportProfile.measure('payload_hash', operation, () => sha256Hex(payload));
     this.requireWorker(worker);
     const requestSha256 = this.rootRequestSha256 ?? payloadSha256;
@@ -966,6 +968,7 @@ class VerifierClient {
           fencingTokenDecimal
         });
         this.pendingStarts.delete(taskId);
+        if (pending.delegation.operation === 'consume') this.onFirstWork(this);
       })
       .catch((error) => {
         if (this.pendingStarts.get(taskId) !== pending) return;
@@ -1128,7 +1131,7 @@ export class ClearraVerifierPool {
   private failure: Error | null = null;
   private readonly jobId = uniqueDelegationUuid();
   private readonly bootId = uniqueDelegationUuid();
-  private readonly delegationAuthority: Promise<DurableDelegationAuthority>;
+  private delegationAuthority?: Promise<DurableDelegationAuthority>;
   private readonly coordinatorId = `unverified-local-build:${this.bootId}`;
   private nextClientId = 1;
 
@@ -1140,10 +1143,13 @@ export class ClearraVerifierPool {
     private readonly workerFactory: VerifierWorkerFactory = createVerifierWorker,
     options: ClearraVerifierPoolOptions = {}
   ) {
-    this.delegationAuthority = Promise.resolve(
-      options.delegationAuthority ??
-        createBrowserDelegationAuthority(() => Date.now(), this.jobId)
-    );
+    // Serial execution and speculative warmup never publish delegated work.
+    // Open a single journal on first publication, where failures have an owner.
+    // An eager open can otherwise terminate an idle worker before its first job.
+    if (options.delegationAuthority) {
+      this.delegationAuthority = Promise.resolve(options.delegationAuthority);
+      void this.delegationAuthority.catch(() => undefined);
+    }
     this.initializationTimeoutMs = positiveTimeout(
       options.initializationTimeoutMs,
       VERIFIER_INITIALIZATION_TIMEOUT_MS
@@ -1644,16 +1650,57 @@ export class ClearraVerifierPool {
     for (const waiter of this.waiters.splice(0)) waiter.reject(this.failure);
   }
 
+  // A complete batch can fit between two timer samples. On each worker's
+  // first real run grant, take a live snapshot, bounded by the pool size.
+  // Do not report a reservation, an idle initialized worker, or a past peak.
+  private firstWork: ((client: VerifierClient) => void) | null = null;
+  observeFirstWork(sample: () => void): () => void {
+    const seen = new WeakSet<VerifierClient>();
+    const listener = (client: VerifierClient) => {
+      if (seen.has(client)) return;
+      seen.add(client);
+      queueMicrotask(() => {
+        if (this.firstWork === listener) sample();
+      });
+    };
+    this.firstWork = listener;
+    return () => {
+      if (this.firstWork === listener) this.firstWork = null;
+    };
+  }
+
+  private authority(): Promise<DurableDelegationAuthority> {
+    return this.delegationAuthority ??= createBrowserDelegationAuthority(() => Date.now(), this.jobId);
+  }
+
+  // Called before an automatic root plan publishes anything. Only an opening
+  // quota failure can choose serial execution. Corrupt journals, stale owners
+  // and all failures after publication still fail the entire distributed job.
+  async hasJournalCapacity(): Promise<boolean> {
+    const opening = this.authority();
+    try {
+      await opening;
+      return true;
+    } catch (error) {
+      const cause = error instanceof DurableDelegationError && error.code === 'journal-write-failed'
+        ? error.cause : error;
+      if (!(cause instanceof DOMException && cause.name === 'QuotaExceededError')) throw error;
+      if (this.delegationAuthority === opening) this.delegationAuthority = undefined;
+      return false;
+    }
+  }
+
   private createClient(): VerifierClient {
     return new VerifierClient(
       this.workerFactory,
       this.requestStallTimeoutMs,
       this.finishStallTimeoutMs,
-      this.delegationAuthority,
+      () => this.authority(),
       this.coordinatorId,
       String(this.nextClientId++),
       this.jobId,
       this.transportProfile,
+      client => this.firstWork?.(client),
       (error) => { if (this.active) this.fail(error); }
     );
   }

@@ -215,6 +215,17 @@ export class DistributedWasmJobRunner {
     this.coordinatorOwned = true;
     const plan = await this.wasm.distributed_prepare(commandText);
     this.requireActive();
+    if (plan.mode === 'cpu-multi' && plan.rootTaskParallel && plan.verificationRequired &&
+        /(?:^|\s)--auto-workers(?:\s|$)/u.test(commandText)) {
+      const capacity = await this.pool.hasJournalCapacity();
+      this.requireActive();
+      if (!capacity) {
+        return { ...plan, mode: 'serial', workerCount: 1, completionWorkerCount: 1,
+          workerInitialization: null, deferredInitialization: false, verificationRequired: false,
+          rootTaskParallel: false, tilingGeometryParallel: false,
+          fallbackUsed: true, fallbackReason: 'worker-journal-quota-exceeded' };
+      }
+    }
     return plan;
   }
 
@@ -453,6 +464,7 @@ export class DistributedWasmJobRunner {
       );
     };
     const progressTimer = setInterval(emitProgress, PROGRESS_REFRESH_MS);
+    const stopFirstWork = this.pool.observeFirstWork?.(emitProgress);
     try {
       latestProducer = await this.wasm.distributed_progress();
       this.requireActive();
@@ -922,6 +934,7 @@ export class DistributedWasmJobRunner {
           // Coordinator reset remains the final ownership boundary after failure.
         }
       }
+      stopFirstWork?.();
       clearInterval(progressTimer);
       this.releaseCompletedRun();
       await this.cleanupTask;

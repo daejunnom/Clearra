@@ -500,6 +500,36 @@ function delegationAccepted(message: WorkerMessage) {
   };
 }
 
+// A failed storage open must reject an owned initialization, never a warmup
+// or a serial job. No offer or executable message may cross that failure.
+{
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  let opens = 0;
+  const messages: string[] = [];
+  class JournalProbe extends FakeVerifierWorker {
+    override postMessage(message: WorkerMessage) {
+      messages.push(message.type);
+      super.postMessage(message);
+    }
+  }
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    value: { open() { opens++; throw new Error('journal storage unavailable'); } }
+  });
+  const probe = new ClearraVerifierPool(() => new JournalProbe(false) as unknown as Worker);
+  try {
+    await bounded('storage-free prewarm', probe.prewarm(2));
+    assert.equal(opens, 0);
+    await assert.rejects(bounded('owned journal failure', probe.initialize('test', 2)), /journal storage unavailable/);
+    assert.equal(opens, 1);
+    assert.deepEqual(messages, ['prewarm', 'prewarm']);
+  } finally {
+    probe.cancel();
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  }
+}
+
 const streamingWorkers: StreamingVerifierWorker[] = [];
 const streamingPool = new ClearraVerifierPool(() => {
   const worker = new StreamingVerifierWorker(streamingWorkers.length === 0);

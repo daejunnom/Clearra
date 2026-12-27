@@ -88,7 +88,7 @@ export class ClearraProductJobRunner {
         return await distributed.run(commandText, plan, emit, options);
       }
       await distributed.resetPreparedCoordinatorForSerial();
-      const serialProgress = new SerialSearchProgress(serialExecutionProgressEvent(this.jobId));
+      const serialProgress = new SerialSearchProgress(serialExecutionProgressEvent(this.jobId, plan.fallbackReason));
       onEvent(serialProgress.initialEvent);
       const serial = new WasmJobRunner(this.wasm);
       this.activeRunner = serial;
@@ -118,7 +118,7 @@ export class ClearraProductJobRunner {
 
 }
 
-function serialExecutionProgressEvent(jobId: number): Extract<ClearraWasmWorkerEvent, { event: 'progress' }> {
+function serialExecutionProgressEvent(jobId: number, fallbackReason: string | null): Extract<ClearraWasmWorkerEvent, { event: 'progress' }> {
   return {
     schema_version: 1,
     runtime: 'clearra-wasm',
@@ -132,8 +132,8 @@ function serialExecutionProgressEvent(jobId: number): Extract<ClearraWasmWorkerE
       backend_status: {
         backend_requested: 'cpu',
         backend_selected: 'wasm-cpu',
-        fallback_used: false,
-        fallback_reason: null
+        fallback_used: fallbackReason !== null,
+        fallback_reason: fallbackReason
       },
       memory_status: {
         state: 'wasm-computation-scope-active',

@@ -935,6 +935,39 @@ assert.equal(serialSearching.progress.telemetry?.worker_count, 1);
 assert.equal(serialEvents.at(-1)?.event, 'failed', 'serial execution must converge on a terminal event');
 assert.deepEqual(serialAuthority.snapshot().available, sharedCapacity);
 
+// An exhausted browser quota can refuse a new journal even on a tiny field.
+// The automatic plan still owns the same serial lease and emits one worker.
+{
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  let attempts = 0;
+  const events: ClearraWasmWorkerEvent[] = [];
+  const auto = { ...serialWasm,
+    distributed_prepare() { return { ...plan, rootTaskParallel: true }; },
+    distributed_produce() { throw new Error('must not issue a root without durable storage'); }
+  } as unknown as ClearraWasmModule;
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open() {
+    attempts++;
+    throw new DOMException('storage full', 'QuotaExceededError');
+  } } });
+  try {
+    await new ClearraProductJobRunner(auto, 46, 'quota-product-runner', {
+      logicalProcessorCount: 3, webGpuAvailable: false, crossOriginIsolated: false,
+      transferByteCap: 32 * 1024 * 1024
+    }, serialAuthority, 100).run('clearra damage --guarantee build --queue III --auto-workers 2',
+      event => events.push(event));
+    assert.equal(attempts, 1);
+    assert.equal(serialResetCount, 2);
+    const searching = events.find(e => e.event === 'progress' && e.progress.telemetry?.phase === 'searching');
+    assert.ok(searching && searching.event === 'progress');
+    assert.equal(searching.progress.telemetry?.worker_count, 1);
+    assert.equal(searching.progress.backend_status.fallback_reason, 'worker-journal-quota-exceeded');
+    assert.deepEqual(serialAuthority.snapshot().available, sharedCapacity);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'indexedDB', original);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  }
+}
+
 const readyAuthority = new SharedExecutionResourceAuthority(sharedCapacity);
 let readyFinishCount = 0;
 let readyResetCount = 0;

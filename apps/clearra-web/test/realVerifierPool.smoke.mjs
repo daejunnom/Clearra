@@ -373,7 +373,7 @@ async function distributed(text, activated, {
     undefined, undefined, 'auto', activated.synopsis, activated.pack);
   try {
     await runner.acquire();
-    const plan = runner.prepare(text);
+    const plan = await runner.prepare(text);
     assert.equal(plan.mode, 'cpu-multi', 'a serial or ready fallback is not a pool proof');
     assert.equal(plan.workerCount, expectedWorkerCount);
     if (expectedRootTasks) assert.equal(plan.rootTaskParallel, true,
@@ -414,7 +414,7 @@ async function distributed(text, activated, {
 async function guaranteedFieldWorkers() {
   for (const options of [
     '--board-mask 0 --queue III --hold --spin-profile all-mini-plus',
-    '--board-mask 0x3f8 --queue TTT --no-hold --spin-profile t-spin-simple --preserve-b2b --spin-sequence full:1:t,full:0:t'
+    '--board-mask 0x21000a5 --queue TTI --no-hold --spin-profile all-mini-plus --preserve-b2b --spin-sequence mini:0:t,full:0:t'
   ]) {
     const base = `clearra damage --guarantee build --guarantee-depth within --rule srs-plus ${options}`;
     const baseline = await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {});
@@ -432,7 +432,7 @@ async function guaranteedFieldWorkers() {
     });
     const participants = transports.filter((t, i) => t.sent.slice(before[i] ?? 0).includes('consume')).length;
     assert.ok(participants > 0 && participants <= 3);
-    assert.ok(snapshots.length > 0);
+    assert.ok(snapshots.some(s => s.active_workers > 0 && s.exactness.active_workers && s.availability.active_workers));
     assert.ok(snapshots.every(s => s.worker_count === 3 && s.active_workers >= 0 && s.active_workers <= 3));
     assert.deepEqual(actual.forward_guarantee, baseline.search_report.forward_guarantee);
     assert.deepEqual(actual.forward_outcomes, baseline.search_report.forward_outcomes);

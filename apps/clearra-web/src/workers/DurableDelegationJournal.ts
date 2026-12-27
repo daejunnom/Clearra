@@ -1744,7 +1744,7 @@ function transactionCompletion(transaction: IDBTransaction, label: string): Prom
     transaction.oncomplete = () => resolve();
     transaction.onabort = () =>
       reject(
-        new DurableDelegationError('journal-write-failed', `${label} transaction aborted`, {
+        new DurableDelegationError('journal-write-failed', `${label} transaction aborted${transaction.error?.name ? ` (${transaction.error.name})` : ''}`, {
           cause: transaction.error
         })
       );
