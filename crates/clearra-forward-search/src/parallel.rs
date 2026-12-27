@@ -269,6 +269,7 @@ pub struct ForwardParallelWorkerInitialization {
 }
 
 pub struct ForwardParallelWorker {
+    pending_field: Option<u64>,
     fields: Option<Box<FieldPartitions>>,
     initialization: ForwardParallelWorkerInitialization,
     reachability: ReachabilityWorkspace,
@@ -970,6 +971,7 @@ impl ForwardParallelWorker {
             })?;
         Ok(Self {
             fields: None,
+            pending_field: None,
             initialization,
             reachability,
             actions: Vec::new(),
@@ -978,6 +980,103 @@ impl ForwardParallelWorker {
             generated_locks: 0,
             completed_tasks: 0,
         })
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        self.pending_field.is_some()
+    }
+
+    fn require_idle(&self) -> Result<(), ForwardParallelError> {
+        if self.has_pending_work() {
+            return Err(ForwardParallelError::InvalidState(
+                "forward_parallel_field_pending",
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_field(
+        &mut self,
+        id: u64,
+        task: FieldTask,
+        control: &ExecutionControl,
+    ) -> Result<(), ForwardParallelError> {
+        let query =
+            self.initialization
+                .fields
+                .as_deref()
+                .ok_or(ForwardParallelError::InvalidWire(
+                    "forward_parallel_field_task_mismatch",
+                ))?;
+        if self.fields.is_none() {
+            self.fields = Some(Box::new(FieldPartitions::worker(query, control)?));
+        }
+        self.fields.as_mut().unwrap().start(query, task, control)?;
+        self.pending_field = Some(id);
+        Ok(())
+    }
+
+    fn advance_field(
+        &mut self,
+        budget: usize,
+        control: &ExecutionControl,
+    ) -> Result<Option<WireResult>, ForwardParallelError> {
+        let id = self
+            .pending_field
+            .ok_or(ForwardParallelError::InvalidState(
+                "forward_parallel_field_not_started",
+            ))?;
+        let query = self
+            .initialization
+            .fields
+            .as_deref()
+            .expect("field source validated");
+        let Some(report) = self
+            .fields
+            .as_mut()
+            .unwrap()
+            .advance(query, budget, control)?
+        else {
+            return Ok(None);
+        };
+        self.pending_field = None;
+        self.visited_states = self.visited_states.saturating_add(report.visited_states());
+        self.generated_locks = self
+            .generated_locks
+            .saturating_add(report.generated_locks());
+        Ok(Some(WireResult::Field { id, report }))
+    }
+
+    // The coordinator emits exactly one common-field interval per packet.
+    // Keep its rank and scratch local until the complete reply is ready.
+    pub fn consume_slice(
+        &mut self,
+        input: &[u8],
+        control: &ExecutionControl,
+    ) -> Result<Option<(usize, Vec<u8>)>, ForwardParallelError> {
+        if !self.field_roots() {
+            return self.consume(input, control).map(Some);
+        }
+        self.require_idle()?;
+        let mut tasks = decode_tasks(input)?;
+        let Some(WireTask::Field { id, task }) = tasks.pop().filter(|_| tasks.is_empty()) else {
+            return Err(ForwardParallelError::InvalidWire(
+                "forward_parallel_expected_one_field",
+            ));
+        };
+        self.start_field(id, *task, control)?;
+        self.continue_slice(control)
+    }
+
+    pub fn continue_slice(
+        &mut self,
+        control: &ExecutionControl,
+    ) -> Result<Option<(usize, Vec<u8>)>, ForwardParallelError> {
+        let Some(result) = self.advance_field(1024, control)? else {
+            return Ok(None);
+        };
+        self.completed_tasks = self.completed_tasks.saturating_add(1);
+        Ok(Some((1, encode_results(&[result]))))
     }
 
     pub fn consume(
@@ -1013,6 +1112,7 @@ impl ForwardParallelWorker {
         control: &ExecutionControl,
         native: bool,
     ) -> Result<(usize, ForwardParallelResult), ForwardParallelError> {
+        self.require_idle()?;
         let config = self.initialization.config;
         let mut packet_best = 0;
         let count = tasks.len();
@@ -1029,21 +1129,13 @@ impl ForwardParallelWorker {
             }
             let (id, queue, key, damage, fuse_terminal) = match task {
                 WireTask::Field { id, task } => {
-                    let query = self
-                        .initialization
-                        .fields
-                        .as_deref()
-                        .expect("field source validated");
-                    if self.fields.is_none() {
-                        self.fields = Some(Box::new(FieldPartitions::worker(query, control)?));
+                    self.start_field(id, *task, control)?;
+                    loop {
+                        if let Some(result) = self.advance_field(usize::MAX, control)? {
+                            results.push(result);
+                            break;
+                        }
                     }
-                    let report = self.fields.as_mut().unwrap().run(query, *task, control)?;
-                    self.visited_states =
-                        self.visited_states.saturating_add(report.visited_states());
-                    self.generated_locks = self
-                        .generated_locks
-                        .saturating_add(report.generated_locks());
-                    results.push(WireResult::Field { id, report });
                     continue;
                 }
                 WireTask::Expand {
@@ -1165,12 +1257,14 @@ impl ForwardParallelWorker {
     }
 
     pub fn progress(&self) -> ForwardParallelProgress {
+        // Fold live counters into the totals exactly once at completion.
+        let (visited, locks) = self.fields.as_deref().map_or((0, 0), FieldPartitions::work);
         ForwardParallelProgress {
-            visited_states: self.visited_states,
-            generated_locks: self.generated_locks,
+            visited_states: self.visited_states.saturating_add(visited),
+            generated_locks: self.generated_locks.saturating_add(locks),
             tasks_dispatched: 0,
             tasks_completed: self.completed_tasks,
-            outstanding_tasks: 0,
+            outstanding_tasks: usize::from(self.has_pending_work()),
             layer_index: 0,
             layer_count: self
                 .initialization
@@ -2837,6 +2931,58 @@ mod tests {
             kind: crate::ForwardGuaranteeKind::Build,
             all_locks,
         })
+    }
+
+    #[test]
+    fn field_slices_report_live_work_and_one_identical_reply() {
+        let ctl = ExecutionControl::default();
+        let q = field_query(
+            ForwardPieceSource::fixed_queue(vec![
+                PieceKind::T,
+                PieceKind::T,
+                PieceKind::I,
+                PieceKind::O,
+            ]),
+            false,
+            0x21000a5,
+        )
+        .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+        let mut c = ForwardParallelCoordinator::new(q, 3).unwrap();
+        let init = c.worker_initialization();
+        let mut sliced = ForwardParallelWorker::new(&init).unwrap();
+        let mut reference = ForwardParallelWorker::new(&init).unwrap();
+        let mut yields = 0;
+        for done in 0..2 {
+            let (status, bytes) = c.produce(1, &ctl).unwrap();
+            assert_eq!(status, ForwardParallelProduce::Batch);
+            let expected = reference.consume(&bytes, &ctl).unwrap();
+            let mut result = sliced.consume_slice(&bytes, &ctl).unwrap();
+            let mut last = 0;
+            while result.is_none() {
+                yields += 1;
+                let progress = sliced.progress();
+                assert!(progress.visited_states >= last);
+                last = progress.visited_states;
+                assert!(last > 0);
+                assert_eq!(progress.tasks_completed, done);
+                assert!(sliced.has_pending_work());
+                assert!(sliced.consume_slice(&bytes, &ctl).is_err());
+                result = sliced.continue_slice(&ctl).unwrap();
+            }
+            assert!(!sliced.has_pending_work());
+            assert!(sliced.continue_slice(&ctl).is_err());
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(
+                sliced.progress().visited_states,
+                reference.progress().visited_states
+            );
+            assert_eq!(
+                sliced.progress().generated_locks,
+                reference.progress().generated_locks
+            );
+            assert_eq!(sliced.progress().tasks_completed, done + 1);
+        }
+        assert!(yields > 0);
     }
 
     #[test]

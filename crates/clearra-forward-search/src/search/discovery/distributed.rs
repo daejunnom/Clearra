@@ -116,18 +116,34 @@ impl FieldPartitions {
         self.tasks.next()
     }
 
-    pub(crate) fn run(
+    pub(crate) fn start(
         &mut self,
         query: &ForwardSearchQuery,
         task: FieldTask,
         control: &ExecutionControl,
-    ) -> Result<ForwardSearchReport, ForwardSearchError> {
+    ) -> Result<(), ForwardSearchError> {
+        self.job.start_root(query, task, control)
+    }
+
+    pub(crate) fn work(&self) -> (u64, u64) {
+        let m = &self.job.engine.metrics;
+        (m.visited, m.locks)
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        query: &ForwardSearchQuery,
+        budget: usize,
+        control: &ExecutionControl,
+    ) -> Result<Option<ForwardSearchReport>, ForwardSearchError> {
         let job = &mut self.job;
-        job.run_root(query, task, control)?;
+        if !job.advance_root(query, budget, control)? {
+            return Ok(None);
+        }
         let fields = std::mem::take(&mut job.fields);
         let report = job.report(1, fields.into_values());
         job.engine.metrics = Metrics::default();
-        Ok(report)
+        Ok(Some(report))
     }
 
     pub(crate) fn merge(
@@ -176,9 +192,26 @@ impl Discovery {
         control: &ExecutionControl,
     ) -> Result<(), ForwardSearchError> {
         self.start_root(query, task, control)?;
-        while !self.tick(query, control)? {}
+        while !self.advance_root(query, usize::MAX, control)? {}
         Ok(())
     }
+
+    // Yield only between complete discovery ticks. A suspended candidate
+    // keeps its DFS, proof state and caches on the same worker.
+    fn advance_root(
+        &mut self,
+        query: &ForwardSearchQuery,
+        budget: usize,
+        control: &ExecutionControl,
+    ) -> Result<bool, ForwardSearchError> {
+        for _ in 0..budget {
+            if self.tick(query, control)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn start_root(
         &mut self,
         query: &ForwardSearchQuery,

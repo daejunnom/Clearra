@@ -3873,6 +3873,9 @@ impl DistributedVerifier {
                 }
             }
             Self::BuildProbability(verifier) => verifier.finish(),
+            Self::Forward(worker) if worker.has_pending_work() => {
+                Err("forward_worker_finish_pending")
+            }
             Self::Forward(_) => Ok(Vec::new()),
             Self::Setup(_) => Ok(Vec::new()),
             Self::Recovery(worker) => {
@@ -4250,15 +4253,7 @@ impl WasmDistributedVerifierRuntime {
             });
         }
         if let DistributedVerifier::Forward(verifier) = &mut self.verifier {
-            let (candidate_count, partial) =
-                verifier.consume(input, &self.control).map_err(|error| {
-                    distributed_error("E_WASM_DISTRIBUTED_FORWARD_VERIFY", error.reason())
-                })?;
-            return Ok(WasmDistributedVerifierConsume {
-                candidate_count,
-                partial: Some(partial),
-                has_pending_work: false,
-            });
+            return advance_forward_worker(verifier, Some(input), &self.control);
         }
         if let DistributedVerifier::SpinStructure(verifier) = &mut self.verifier {
             let partial = verifier.consume(input, &self.control).map_err(|error| {
@@ -4568,6 +4563,9 @@ impl WasmDistributedVerifierRuntime {
             return self.advance_pending_candidate::<OBSERVE>(on_committed);
         }
         match &mut self.verifier {
+            DistributedVerifier::Forward(verifier) if verifier.has_pending_work() => {
+                advance_forward_worker(verifier, None, &self.control)
+            }
             DistributedVerifier::SpinStructure(verifier) if verifier.has_pending_work() => {
                 let partial = verifier.advance(256, &self.control).map_err(|error| {
                     distributed_error("E_WASM_SPIN_STRUCTURE_VERIFY", error.reason())
@@ -4640,7 +4638,10 @@ impl WasmDistributedVerifierRuntime {
                 distributed_search_error("E_WASM_DISTRIBUTED_VERIFY_FINISH", error)
             });
         }
-        if matches!(self.verifier, DistributedVerifier::Tiling(_)) {
+        if matches!(
+            self.verifier,
+            DistributedVerifier::Tiling(_) | DistributedVerifier::Forward(_)
+        ) {
             self.verifier
                 .finish()
                 .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_VERIFY_FINISH", reason))?;
@@ -4664,14 +4665,8 @@ impl WasmDistributedVerifierRuntime {
             }
             return Ok(Vec::new());
         }
-        if matches!(
-            self.verifier,
-            DistributedVerifier::Forward(_) | DistributedVerifier::Setup(_)
-        ) {
-            if matches!(
-                &self.verifier,
-                DistributedVerifier::Setup(verifier) if verifier.has_pending_work()
-            ) {
+        if let DistributedVerifier::Setup(verifier) = &self.verifier {
+            if verifier.has_pending_work() {
                 return Err(distributed_error(
                     "E_WASM_DISTRIBUTED_STATE",
                     "distributed setup verifier cannot finish with pending work",
@@ -4877,6 +4872,32 @@ fn recovery_progress(
         layer_total: size(value.possible),
         ..WasmDistributedProgress::default()
     }
+}
+
+fn advance_forward_worker(
+    verifier: &mut ForwardParallelWorker,
+    input: Option<&[u8]>,
+    control: &ExecutionControl,
+) -> Result<WasmDistributedVerifierConsume, WasmCommandRuntimeError> {
+    let result = match input {
+        Some(_) if verifier.has_pending_work() => {
+            return Err(distributed_error(
+                "E_WASM_DISTRIBUTED_STATE",
+                "distributed forward verifier still has pending work",
+            ));
+        }
+        Some(batch) => verifier.consume_slice(batch, control),
+        None => verifier.continue_slice(control),
+    }
+    .map_err(|error| distributed_error("E_WASM_DISTRIBUTED_FORWARD_VERIFY", error.reason()))?;
+    // A yielded slice is a heartbeat. Only the final slice owns the receipt.
+    let (candidate_count, partial) =
+        result.map_or((0, None), |(count, bytes)| (count, Some(bytes)));
+    Ok(WasmDistributedVerifierConsume {
+        candidate_count,
+        has_pending_work: partial.is_none(),
+        partial,
+    })
 }
 
 fn advance_setup_worker(
