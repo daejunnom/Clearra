@@ -323,10 +323,11 @@ function optionCases(check, field, target, finder) {
 
   for (const [i, spinProfile] of spins.entries()) {
     const request = { ...forward.createDefaultForwardSearchRequest('build-100'),
-      queue: i % 2 ? 'TI' : 'T[IJ]', spinProfile, rule: rules[i % rules.length],
+      queue: i % 2 ? 'TI' : '[IJ]!', spinProfile, rule: rules[i % rules.length],
       holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2 };
     assert.deepEqual(forward.forwardSearchValidationCodes(request), []);
     const tokens = check('damage', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+    has(tokens, i % 2 ? '--queue' : '--patterns', request.queue);
     has(tokens, '--spin-profile', spinProfile);
     has(tokens, '--hold', request.holdEnabled);
     has(tokens, '--no-hold', !request.holdEnabled);

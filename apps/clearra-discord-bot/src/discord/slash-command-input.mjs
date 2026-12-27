@@ -685,7 +685,10 @@ function forwardSupply(values, tool) {
   const raw = guarantee && !values.has("next") ? "P7" : requiredText(values, "next", 6000);
   // The native forward grammar also permits a single wildcard draw.
   const normalized = raw.replace(/\*(?![!pP\d])/g, "P1").replaceAll("[^]", "[IOTSZJL]");
-  const { source, kind } = parseQueuePatternSource(normalized, { maxLength: normalized.length });
+  const { source, kind } = parseQueuePatternSource(normalized, {
+    maxLength: normalized.length,
+    requireFixedInventory: Boolean(guarantee),
+  });
   const sourceArguments = [kind === "pattern" ? "--patterns" : "--queue", source];
   const representative = onOffValue(values, "representative-per-queue",
     !guarantee && kind === "pattern" && multipleForwardQueues(source));

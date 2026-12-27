@@ -1,6 +1,8 @@
 const STANDARD_PIECES = "IOTSZJL";
 
-export function parseQueuePatternSource(source, { name = "next", maxLength = 2048 } = {}) {
+export function parseQueuePatternSource(source, {
+  name = "next", maxLength = 2048, requireFixedInventory = false,
+} = {}) {
   if (typeof source !== "string") {
     throw new Error(`${name} must be text.`);
   }
@@ -10,9 +12,16 @@ export function parseQueuePatternSource(source, { name = "next", maxLength = 204
     throw new Error(`${name} exceeds the ${maxLength}-character limit.`);
   }
   const normalized = normalizeSfinderPatternForLength(trimmed, name);
-  const lengths = normalized.split(";").map((alternative) => (
-    patternAlternativeLength(alternative, name)
-  ));
+  let firstCounts;
+  const lengths = normalized.split(";").map((alternative) => {
+    const counts = requireFixedInventory ? Array(STANDARD_PIECES.length).fill(0) : null;
+    const length = patternAlternativeLength(alternative, name, counts);
+    if (counts) {
+      firstCounts ??= counts;
+      if (counts.some((count, i) => count !== firstCounts[i])) throw inventoryError(name);
+    }
+    return length;
+  });
   if (lengths.some((length) => length !== lengths[0])) {
     throw new Error(`${name} pattern alternatives must have the same piece count.`);
   }
@@ -65,13 +74,26 @@ function asciiUppercase(character) {
     : character;
 }
 
-function patternAlternativeLength(source, name) {
+function inventoryError(name) {
+  return new Error(`A 100% guarantee requires the same count of each piece in every queue from ${name}.`);
+}
+
+// Independent groups can vary one at a time. Only a complete draw fixes
+// the counts, even when the group is a singleton or a complement.
+function recordGroup(counts, choices, draws, name) {
+  if (!counts) return;
+  if (draws !== choices.length) throw inventoryError(name);
+  for (const piece of choices) counts[STANDARD_PIECES.indexOf(piece)] += 1;
+}
+
+function patternAlternativeLength(source, name, counts) {
   if (!source) throw new Error(`${name} pattern contains an empty alternative.`);
   let count = 0;
   let cursor = 0;
   while (cursor < source.length) {
     const character = source[cursor];
     if (STANDARD_PIECES.includes(character)) {
+      recordGroup(counts, character, 1, name);
       count += 1;
       cursor += 1;
       continue;
@@ -81,6 +103,7 @@ function patternAlternativeLength(source, name) {
       if (parsed.value > 7) {
         throw new Error(`${name} standard-bag draws may not exceed seven pieces per group.`);
       }
+      recordGroup(counts, STANDARD_PIECES, parsed.value, name);
       count += parsed.value;
       cursor = parsed.cursor;
       continue;
@@ -100,24 +123,25 @@ function patternAlternativeLength(source, name) {
         throw new Error(`${name} pattern piece group must leave at least one choice.`);
       }
       cursor = close + 1;
+      let draws = 1;
       if (source[cursor] === "!") {
-        count += groupSize;
+        draws = groupSize;
         cursor += 1;
-        continue;
-      }
-      if (source[cursor] === "P") {
+      } else if (source[cursor] === "P") {
         throw new Error(`${name} pattern has an unexpected bag token after a piece group.`);
+      } else if (/\d/.test(source[cursor] ?? "")) {
+        const parsed = readPatternCount(source, cursor, name);
+        if (parsed.value > groupSize) {
+          throw new Error(`${name} pattern draws more pieces than its group contains.`);
+        }
+        draws = parsed.value;
+        cursor = parsed.cursor;
       }
-      if (!/\d/.test(source[cursor] ?? "")) {
-        count += 1;
-        continue;
+      if (counts) {
+        const choices = [...STANDARD_PIECES].filter((piece) => unique.has(piece) !== complement);
+        recordGroup(counts, choices, draws, name);
       }
-      const parsed = readPatternCount(source, cursor, name);
-      if (parsed.value > groupSize) {
-        throw new Error(`${name} pattern draws more pieces than its group contains.`);
-      }
-      count += parsed.value;
-      cursor = parsed.cursor;
+      count += draws;
       continue;
     }
     throw new Error(`${name} pattern contains unsupported token '${character}'.`);

@@ -3,6 +3,7 @@
 //! one; never reject the descendants of a refuted intermediate board.
 pub(crate) mod distributed;
 mod one_bag;
+mod orders;
 #[cfg(test)]
 mod p7_profile;
 use super::discovery_target::{cells, FirstLocks, Target};
@@ -15,6 +16,7 @@ use clearra_core_domain::{
     parallel_work::{try_for_each_chunk, ParallelWorkError},
 };
 use one_bag::OneBag;
+use orders::Orders;
 use std::sync::{Arc, Mutex};
 
 fn closed(
@@ -271,6 +273,9 @@ struct Walk {
     free: Vec<Vec<ExpandedAction>>,
     path: Vec<ForwardPathStep>,
     seen: HashSet<(StateKey, u32)>,
+    // Only the seed of a complete common-build traversal may discard
+    // work owned by an earlier root (possibly on a different worker).
+    commute_hold: bool,
     pending: usize,
 }
 enum Step {
@@ -307,6 +312,51 @@ impl Walk {
         self.stack.push(a);
         Ok(())
     }
+    // A was stored when B was played. Intervening non-hold locks leave
+    // A in reserve until this swap. Try playing A before B instead.
+    // After an initial store, the earlier order plays straight through.
+    // After a swap it takes the old reserve, then swaps down the chain.
+    // Identical choices can always use the active copy. At the join the
+    // unread suffix and the two available pieces are identical.
+    fn earlier_hold_order(
+        &self,
+        initial: ForwardBoard,
+        step: &ForwardPathStep,
+        reach: &mut ReachabilityWorkspace,
+    ) -> bool {
+        if step.hold_decision() != "swap"
+            || step.cleared_lines() != 0
+            || self.queue.len() - self.path.len() < 3
+        {
+            return false;
+        }
+        let Some(i) = self.path.iter().rposition(|s| s.hold_decision() != "none") else {
+            return false;
+        };
+        let interval = &self.path[i..];
+        if interval.iter().any(|s| s.cleared_lines() != 0) {
+            return false;
+        }
+        let mut before = if i == 0 {
+            initial
+        } else {
+            ForwardBoard::from_words(self.path[i - 1].board_after())
+        };
+        // The final union has no full row, so its subsets cannot clear
+        // either. Check the actual kick table, including for the moved A.
+        // No-clear edges cannot break B2B. An active source precedes every
+        // hold source in DFS order, including across partition boundaries.
+        for lock in std::iter::once(step).chain(interval) {
+            let mask = ForwardBoard::from_words(lock.placement_mask());
+            if !reach.can_replay_lock(before, lock.piece(), mask) {
+                return false;
+            }
+            before = before.union(mask);
+        }
+        debug_assert_eq!(before.words(), step.board_after());
+        true
+    }
+
     fn step(
         &mut self,
         plan: Plan,
@@ -334,6 +384,12 @@ impl Walk {
             | ExpandedAction::Spin { board, step, .. } => (board, step, None),
             _ => unreachable!("discovery consumes raw legal locks"),
         };
+        if self.commute_hold
+            && target.is_none()
+            && self.earlier_hold_order(plan.config.board, &step, &mut engine.reach)
+        {
+            return Ok(Step::Pending);
+        }
         let hit = plan.accepts(&step, self.path.len() + 1 == self.queue.len())
             && target.is_none_or(|t| t.pair.contains(&board));
         self.path.push(step);
@@ -403,83 +459,46 @@ impl Walk {
 type Fields = BTreeMap<ForwardBoard, ForwardSearchOutcome>;
 struct Check {
     target: Target,
+    // Streaming fallback only. Count ranks already proved, excluding seed.
     next: usize,
 }
 
-// Every member can play the projected order by storing the first T and
-// emptying hold at the end. A successful prefix of that order is a proof
-// for the entire group. A different witness proves only its own input.
-struct GroupEntry {
-    index: usize,
-    end: usize,
-    projected: [PieceKind; 7],
+impl Check {
+    fn rank(&self, plan: Plan) -> usize {
+        let offset = self.next + 1;
+        plan.seed_index
+            .checked_sub(offset)
+            .unwrap_or_else(|| plan.total - (offset - plan.seed_index))
+    }
 }
+
 #[derive(Default)]
 struct Proof {
     bag: Option<OneBag>,
-    order: Vec<GroupEntry>,
+    orders: Option<Orders>,
     first: FirstLocks,
 }
+
 fn compile_proof(
     plan: Plan,
     source: &ForwardPieceSource,
     control: &ExecutionControl,
     reach: &mut ReachabilityWorkspace,
 ) -> Result<Arc<Proof>, ForwardSearchError> {
-    let len = source.sequence_len();
-    if len > 7 || !(3..=65536).contains(&plan.total) {
+    if plan.total <= 1 {
         return Ok(Arc::default());
     }
     let mut first = FirstLocks::default();
-    if let Some(bag) = OneBag::compile(plan, source, &mut first, control)? {
-        first.compile(plan.config, reach);
-        return Ok(Arc::new(Proof {
-            bag: Some(bag),
-            first,
-            order: Vec::new(),
-        }));
-    }
-    let mut order = Vec::new();
-    for index in 0..plan.total {
-        if index == plan.seed_index {
-            continue;
-        }
-        if control.is_cancelled() {
-            return Err(ForwardSearchError::Cancelled);
-        }
-        let q = source.sequence_at(index);
-        first.add_input(&q, plan.config.hold_enabled);
-        if !plan.config.hold_enabled {
-            continue;
-        }
-        let mut projected = [PieceKind::I; 7];
-        projected[..len].copy_from_slice(&q);
-        let pos = q.iter().position(|&p| p == PieceKind::T).unwrap_or(len);
-        projected[pos..len].rotate_left(usize::from(pos < len));
-        // Try disparate prefixes early. This is a permutation only:
-        // always compare all projected pieces before skipping an input.
-        let rank = projected
-            .iter()
-            .fold(0u32, |n, &p| n * 7 + u32::from(p.as_ascii() as u8));
-        order.push((rank.wrapping_mul(0x9e3779b9), projected, pos, index));
-    }
-    order.sort_unstable();
-    let mut entries = Vec::with_capacity(order.len());
-    for group in order.chunk_by(|a, b| a.1 == b.1) {
-        let end = entries.len() + group.len();
-        entries.extend(group.iter().map(|&(_, projected, _, index)| GroupEntry {
-            index,
-            end,
-            projected,
-        }));
-    }
+    let bag = OneBag::compile(plan, source, &mut first, control)?;
+    let orders = if bag.is_none() {
+        Orders::compile(plan, source, &mut first, control)?
+    } else {
+        None
+    };
     first.compile(plan.config, reach);
-    Ok(Arc::new(Proof {
-        bag: None,
-        order: entries,
-        first,
-    }))
+    Ok(Arc::new(Proof { bag, orders, first }))
 }
+
 pub(super) struct Discovery {
     plan: Plan,
     engine: Engine,
@@ -487,6 +506,8 @@ pub(super) struct Discovery {
     probe: Walk,
     proof: Arc<Proof>,
     missing: one_bag::Missing,
+    uncovered: Vec<u64>,
+    requirements: Vec<usize>,
     solver: Option<Box<one_bag::tiling::Solver>>,
     check: Option<Check>,
     failed: HashSet<ForwardBoard>,
@@ -528,10 +549,15 @@ impl Discovery {
         Self {
             plan,
             engine,
-            seed: Walk::default(),
+            seed: Walk {
+                commute_hold: plan.condition.kind == Kind::Build && plan.config.hold_enabled,
+                ..Walk::default()
+            },
             probe: Walk::default(),
             proof,
             missing: OneBag::missing(),
+            uncovered: Vec::new(),
+            requirements: Vec::new(),
             solver: None,
             check: None,
             failed: HashSet::new(),
@@ -568,19 +594,20 @@ impl Discovery {
                 Step::Found(_) => {
                     if let Some(bag) = &self.proof.bag {
                         bag.prove(&mut self.missing, &self.probe.path);
-                    } else if let Some(entry) = self.proof.order.get(check.next) {
-                        let path = &self.probe.path;
-                        if path
-                            .iter()
-                            .map(ForwardPathStep::piece)
-                            .eq(entry.projected[..path.len()].iter().copied())
-                        {
-                            check.next = entry.end;
-                        } else {
-                            check.next += 1;
-                        }
+                    } else if let Some(orders) = &self.proof.orders {
+                        orders.prove(
+                            &mut self.uncovered,
+                            self.probe.path.iter().map(ForwardPathStep::piece),
+                            &mut self.requirements,
+                        );
                     } else {
-                        check.next += 1;
+                        let covered = orders::covered_backwards(
+                            query.piece_source(),
+                            check.rank(self.plan),
+                            self.probe.path.len(),
+                            self.plan.config.hold_enabled,
+                        );
+                        check.next = check.next.saturating_add(covered);
                     }
                 }
             }
@@ -650,6 +677,13 @@ impl Discovery {
                     if let Some(bag) = &self.proof.bag {
                         self.missing = OneBag::missing();
                         bag.prove(&mut self.missing, &self.seed.path);
+                    } else if let Some(orders) = &self.proof.orders {
+                        orders.reset(&mut self.uncovered);
+                        orders.prove(
+                            &mut self.uncovered,
+                            self.seed.path.iter().map(ForwardPathStep::piece),
+                            &mut self.requirements,
+                        );
                     }
                     self.check = Some(Check { target, next: 0 });
                 }
@@ -658,16 +692,10 @@ impl Discovery {
         let check = self.check.as_ref().unwrap();
         let next = if let Some(bag) = &self.proof.bag {
             bag.next(&self.missing)
+        } else if let Some(orders) = &self.proof.orders {
+            orders.next(&mut self.uncovered)
         } else if check.next < self.plan.total - 1 {
-            Some(if let Some(entry) = self.proof.order.get(check.next) {
-                entry.index
-            } else {
-                let offset = check.next + 1;
-                self.plan
-                    .seed_index
-                    .checked_sub(offset)
-                    .unwrap_or_else(|| self.plan.total - (offset - self.plan.seed_index))
-            })
+            Some(check.rank(self.plan))
         } else {
             None
         };
@@ -1109,13 +1137,46 @@ mod tests {
         serial
     }
     #[test]
+    fn guarantee_admission_requires_the_same_inventory_on_every_queue() {
+        for (kind, mode) in [
+            (Kind::Build, ForwardSearchMode::MaximumDamage),
+            (Kind::Damage, ForwardSearchMode::DamageAtLeast(1)),
+            (Kind::Spin, ForwardSearchMode::SpinFinder(ForwardSpinTarget::default())),
+        ] {
+            for all in [false, true] {
+                for (input, valid) in [
+                    ("P5", false),
+                    ("P6", false),
+                    ("P6I", false),
+                    ("P7", true),
+                    ("[IOSZ]!", true),
+                    ("[IOSZ]3", false),
+                    ("[IO]![SZ]!", true),
+                    ("OI;OT", false),
+                    ("IIO;IOI", true),
+                    ("IIO;IOO", false),
+                ] {
+                    let q = request(input, 0, mode, kind, all);
+                    let goal = q.guarantee();
+                    assert_eq!(q.clone().with_forward_options(goal, false).is_ok(), valid);
+                    assert_eq!(validate_query(&q).is_ok(), valid, "{input}");
+                    if !valid {
+                        assert!(ForwardSearchSession::new(q.clone()).is_err());
+                        assert!(crate::ForwardParallelCoordinator::new(q, 2).is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn symmetry_requires_both_field_and_entire_queue_universe() {
-        for (pattern, b, mirror, found) in [
-            ("[JL]", 0, "either", true),
-            ("J", 0, "fixed", true),
-            ("[JO]", 0, "fixed", false),
-            ("[JL]", 1, "fixed", false),
-            ("[IO]", 0, "either", false),
+        for (pattern, b, mirror) in [
+            ("[JL]!", 0, "either"),
+            ("J", 0, "fixed"),
+            ("[JO]!", 0, "fixed"),
+            ("[JL]!", 1, "fixed"),
+            ("[IO]!", 0, "either"),
         ] {
             let r = compare(request(
                 pattern,
@@ -1125,7 +1186,8 @@ mod tests {
                 true,
             ));
             assert_eq!(r.guarantee().unwrap().mirror, mirror);
-            assert_eq!(!r.outcomes().is_empty(), found, "{pattern} {b}");
+            // Both orders can place the two pieces side by side on the floor.
+            assert!(!r.outcomes().is_empty(), "{pattern} {b}");
         }
     }
     #[test]
@@ -1195,12 +1257,12 @@ mod tests {
     #[test]
     fn partial_stops_are_distinct_and_real_double_counts() {
         let mode = ForwardSearchMode::MaximumDamage;
-        let within = compare(request("OI;OT", 1, mode, Kind::Build, false));
+        let within = compare(request("OIT;OTI", 1, mode, Kind::Build, false));
         assert!(within.outcomes().iter().any(|o| o.path().len() == 1));
-        assert!(compare(request("OI;OT", 1, mode, Kind::Build, true))
+        assert!(compare(request("OIT;OTI", 1, mode, Kind::Build, true))
             .outcomes()
             .iter()
-            .all(|o| o.path().len() == 2));
+            .all(|o| o.path().len() == 3));
         let full = 0b1111111100u64;
         let fields = compare(request(
             "O",

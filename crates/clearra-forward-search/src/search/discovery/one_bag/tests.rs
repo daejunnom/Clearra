@@ -3,10 +3,11 @@ use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::collections::HashMap;
 
 pub(super) fn compile(pattern: &str, hold: bool) -> Option<OneBag> {
+    let visible = QueuePatternExpression::parse(pattern, 5040).unwrap().prefix(7);
     let query = ForwardSearchQuery::new_with_source(
         Board256Mask::from_words([0; 4]),
         8,
-        ForwardPieceSource::pattern(QueuePatternExpression::parse(pattern, 5040).unwrap()),
+        ForwardPieceSource::pattern(visible),
         hold,
         RuleProfileId::SrsPlus,
         SpinProfileId::AllMiniPlus,
@@ -33,7 +34,9 @@ pub(super) fn compile(pattern: &str, hold: bool) -> Option<OneBag> {
 
 #[test]
 fn equal_cardinality_and_width_do_not_imply_one_bag() {
-    assert!(compile("P6I", true).is_none());
+    // The hidden suffix contributes 5,040 ranks but only one visible order.
+    assert!(compile("IOTSZJLP7", true).is_none());
+    assert!(compile("IIIIIIIP7", true).is_none());
     assert!(compile("P7", false).is_none());
 }
 

@@ -248,6 +248,17 @@ pub(crate) struct ReachabilityWorkspace {
     height: u8,
 }
 
+// A collision shadows all lower cells in its column. This is sufficient
+// only for a physical footprint that is already known to be grounded.
+#[inline]
+pub(crate) fn clear_drop(before: u128, mask: u128) -> bool {
+    let mut shadow = before | (before >> 10);
+    shadow |= shadow >> 20;
+    shadow |= shadow >> 40;
+    shadow |= shadow >> 80;
+    mask & shadow == 0
+}
+
 impl ReachabilityWorkspace {
     pub fn new(height: u8, rule_profile: RuleProfileId) -> Result<Self, &'static str> {
         builtin_kick_profile(rule_profile)?;
@@ -275,6 +286,29 @@ impl ReachabilityWorkspace {
         mask: ForwardBoard,
     ) -> bool {
         self.lock_membership(board, piece, mask, false)
+    }
+
+    /// Replay a physical in-bounds footprint from a prior witness on a
+    /// different board. The new order may have removed its support.
+    pub(crate) fn can_replay_lock(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        mask: ForwardBoard,
+    ) -> bool {
+        let [a, b, c, d] = board.words();
+        let [x, y, z, w] = mask.words();
+        if c | d | z | w == 0 {
+            let before = u128::from(a) | (u128::from(b) << 64);
+            let cells = u128::from(x) | (u128::from(y) << 64);
+            if cells & (1023 | (before << 10)) == 0 {
+                return false;
+            }
+            if clear_drop(before, cells) {
+                return true;
+            }
+        }
+        self.can_lock(board, piece, mask)
     }
 
     /// Does an ordered rotation land on this exact grounded footprint?

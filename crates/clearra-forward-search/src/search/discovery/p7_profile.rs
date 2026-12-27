@@ -71,6 +71,8 @@ fn discovery_prefix<const STEPS: usize>(query: ForwardSearchQuery) {
                 |job, range| {
                     for i in range {
                         job.seed.queue.clone_from(&d.seed.queue);
+                        // A bounded walk does not own all earlier continuations.
+                        job.seed.commute_hold = false;
                         job.seed.pending = 1;
                         job.seed
                             .stack
@@ -117,6 +119,9 @@ fn suffix(
     id: usize,
     cap: u8,
 ) -> Result<Option<u64>, ForwardSearchError> {
+    // This sample deliberately omits earlier branches. Cross-branch
+    // dominance is valid only when those branches are also traversed.
+    job.seed.commute_hold = false;
     job.seed.start(
         query.piece_source().sequence_at(job.plan.seed_index),
         None,
@@ -366,6 +371,8 @@ fn sampled_ctk<const SAMPLE_THROUGH: usize>(
                     let ts = Instant::now();
                     let task = tasks[rank].lock().unwrap().take().unwrap();
                     job.seed.queue.clone_from(&d.seed.queue);
+                    // Earlier permutations can lie outside the sampled prefix.
+                    job.seed.commute_hold = false;
                     job.failed.clear();
                     job.start_root(&query, task, &control)?;
                     if !split {

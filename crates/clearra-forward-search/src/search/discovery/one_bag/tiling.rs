@@ -589,11 +589,8 @@ pub(super) fn reachable(
     piece: usize,
     mask: u128,
 ) -> bool {
-    let mut shadow = before | (before >> 10);
-    shadow |= shadow >> 20;
-    shadow |= shadow >> 40;
-    shadow |= shadow >> 80;
-    mask & shadow == 0 || reach.can_lock(board(before), PIECES[piece], board(mask))
+    crate::reachability::clear_drop(before, mask)
+        || reach.can_lock(board(before), PIECES[piece], board(mask))
 }
 
 pub(in crate::search::discovery) struct Solver {

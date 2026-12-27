@@ -355,6 +355,23 @@ test("forward pattern and common-field choices share slash and text lowering", (
       assert.ok(!common.includes(flag));
     }
     assert.ok(!common.includes("--spin-sequence"));
+    const eventOptions = tool === "spin" ? { lines: "2+" } : { "minimum-damage": 2 };
+    for (const next of ["P7", "*!", "[IOSZ]!", "[IOSZ]4", "[^TJL]!", "I[IO]!;OII", "TTO"]) {
+      assert.doesNotThrow(() => argumentsFor(tool, { next, guarantee: "build" }));
+      assert.doesNotThrow(() => argumentsFor(tool, { next, guarantee: tool, ...eventOptions }));
+    }
+    for (const next of ["P6", "P5", "*", "P7P1", "[IOSZ]3", "[^TJL]2", "OII;OOI"]) {
+      assert.throws(() => argumentsFor(tool, { next, guarantee: "build" }), /same count/);
+      assert.throws(() => argumentsFor(tool, { next, guarantee: tool, ...eventOptions }), /same count/);
+      for (const goal of ["build", tool]) {
+        const required = goal === "damage" ? " --minimum-damage 2" : "";
+        assert.throws(() => parseClearraTextRequest(
+          `$forward ${tool} --field __________ --next ${next} --guarantee ${goal} --guarantee-depth all${required}`,
+          "$", options,
+        ), /same count/);
+      }
+      assert.doesNotThrow(() => argumentsFor(tool, { next }));
+    }
     assert.throws(() => argumentsFor(tool, { guarantee: "build", "spin-sequence": "full:2:t" }));
     assert.throws(() => parseClearraTextRequest(
       `$forward ${tool} --field __________ --guarantee build --spin-sequence full:2:t`, "$", options,
@@ -365,7 +382,7 @@ test("forward pattern and common-field choices share slash and text lowering", (
     ), /height/);
     const target = argumentsFor(tool, {
       next: "[TI]!", guarantee: tool, "guarantee-depth": "all", height: 4,
-      ...(tool === "spin" ? { lines: "2+" } : { "minimum-damage": 2 }),
+      ...eventOptions,
     });
     assert.equal(target[target.indexOf("--height") + 1], "4");
     assert.equal(target[target.indexOf("--guarantee") + 1], tool);

@@ -165,6 +165,50 @@ impl QueuePatternExpression {
         Some(true)
     }
 
+    /// Counts in `PieceKind::STANDARD_TETROMINOES` order when every visible
+    /// queue has the same multiset, including repeated pieces.
+    pub fn fixed_piece_counts(&self) -> Option<[usize; 7]> {
+        fn add(counts: &mut [usize; 7], pieces: &[PieceKind]) {
+            for &piece in pieces {
+                counts[piece as usize] += 1;
+            }
+        }
+
+        let mut counts = [0; 7];
+        match &self.sequences {
+            QueuePatternSequenceStorage::Explicit(sequences) => {
+                let (first, rest) = sequences.split_first()?;
+                add(&mut counts, first);
+                for sequence in rest {
+                    let mut other = [0; 7];
+                    add(&mut other, sequence);
+                    if other != counts {
+                        return None;
+                    }
+                }
+            }
+            QueuePatternSequenceStorage::Factorized(space) => {
+                // Atoms are independent draws without replacement. Any
+                // nonempty proper draw can swap one visible choice for an
+                // omitted choice while holding every other atom fixed.
+                // A prefix can cut an otherwise complete permutation.
+                let mut visible = space.visible_sequence_len;
+                for atom in &space.atoms {
+                    if visible == 0 {
+                        break;
+                    }
+                    let draws = visible.min(atom.draw_count);
+                    if draws != atom.choices.len() {
+                        return None;
+                    }
+                    add(&mut counts, &atom.choices);
+                    visible -= draws;
+                }
+            }
+        }
+        Some(counts)
+    }
+
     pub fn factorized_shape(&self) -> Option<FactorizedQueuePatternShape<'_>> {
         match &self.sequences {
             QueuePatternSequenceStorage::Factorized(space) => {
@@ -1017,6 +1061,57 @@ mod tests {
         FactorizedPatternAtom, FactorizedQueuePatternSpace, QueuePatternExpression,
         QueuePatternParseError, QueuePatternSequenceStorage,
     };
+
+    #[test]
+    fn fixed_piece_counts_respect_multiplicity_and_independent_draws() {
+        let counts = |source| {
+            QueuePatternExpression::parse(source, 0)
+                .unwrap()
+                .fixed_piece_counts()
+        };
+        let iosz = Some([1, 1, 0, 1, 1, 0, 0]);
+        for source in ["[IOSZ]!", "[IOSZ]4", "[^TJL]!", "IOSZ;ZSOI", "[IO]![SZ]!"] {
+            assert_eq!(counts(source), iosz, "{source}");
+        }
+        assert_eq!(counts("IIO;IOI;OII"), Some([2, 1, 0, 0, 0, 0, 0]));
+        for source in ["P5", "P6", "P7P6", "[IOSZ]3", "[IO][IO]", "IIO;IOO", "*"] {
+            assert_eq!(counts(source), None, "{source}");
+        }
+        let long = "IO".repeat(255);
+        assert_eq!(counts(&format!("{long}I;{long}O")), None);
+    }
+
+    #[test]
+    fn fixed_piece_counts_only_use_visible_draws() {
+        let bags = QueuePatternExpression::parse("P7P7", 0).unwrap();
+        assert!(bags.is_factorized());
+        assert_eq!(bags.fixed_piece_counts(), Some([2; 7]));
+        assert_eq!(bags.prefix(7).fixed_piece_counts(), Some([1; 7]));
+        assert_eq!(bags.prefix(8).fixed_piece_counts(), None);
+        let union = QueuePatternExpression::parse("IOT;OIT;IOJ", 0).unwrap();
+        assert_eq!(union.fixed_piece_counts(), None);
+        assert_eq!(union.prefix(2).fixed_piece_counts(), Some([1, 1, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn fixed_piece_counts_match_concrete_prefixes() {
+        for source in ["P7", "P6", "[IJ]!P7", "T[IO]!J", "IOT;OTI"] {
+            let pattern = QueuePatternExpression::parse(source, 0).unwrap();
+            for len in 0..=pattern.sequence_len() {
+                let projected = pattern.prefix(len);
+                let concrete = |index| {
+                    let queue = projected.sequence_at(index);
+                    PieceKind::STANDARD_TETROMINOES
+                        .map(|piece| queue.iter().filter(|&&item| item == piece).count())
+                };
+                let first = concrete(0);
+                let expected = (1..projected.pattern_count())
+                    .all(|index| concrete(index) == first)
+                    .then_some(first);
+                assert_eq!(projected.fixed_piece_counts(), expected, "{source} at {len}");
+            }
+        }
+    }
 
     #[test]
     fn mirror_closure_keeps_draw_order_and_weight() {

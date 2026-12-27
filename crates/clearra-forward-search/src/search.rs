@@ -2130,6 +2130,9 @@ pub(crate) fn validate_query(query: &ForwardSearchQuery) -> Result<(), ForwardSe
     {
         return Err(ForwardSearchError::QueueTooLong);
     }
+    query
+        .validate_guarantee_supply(query.guarantee())
+        .map_err(ForwardSearchError::UnsupportedRuleProfile)?;
     if query.mode().is_ren() {
         if query.initial_combo().is_some() {
             return Err(ForwardSearchError::RenInitialComboUnsupported);

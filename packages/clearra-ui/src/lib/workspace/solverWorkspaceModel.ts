@@ -230,7 +230,10 @@ export type BrowserQueueInput = {
 
 const STANDARD_PIECE_LETTERS = 'IOTSZLJ';
 
-export function parseBrowserQueueInput(value: string): BrowserQueueInput | null {
+export function parseBrowserQueueInput(
+  value: string,
+  supply: 'any' | 'fixed-multiset' = 'any'
+): BrowserQueueInput | null {
   const input = normalizeQueueInput(value);
   if (!input) return null;
 
@@ -241,9 +244,42 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
   let alternativeLength = 0;
   let sequenceLength: number | null = null;
 
+  // Draws are independent. A partial draw admits a substitution even
+  // with every other atom unchanged. Only unions need per-piece counts.
+  const counts = supply === 'fixed-multiset' && input.includes(';')
+    ? new Array<number>(STANDARD_PIECE_LETTERS.length).fill(0)
+    : null;
+  let reference: number[] | null = null;
+
+  function recordDraw(
+    drawCount: number,
+    choiceCount = STANDARD_PIECE_LETTERS.length,
+    listed?: ReadonlySet<string>,
+    complement = false
+  ): boolean {
+    if (supply === 'any') return true;
+    if (drawCount !== choiceCount) return false;
+    if (counts) {
+      for (let i = 0; i < counts.length; i++) {
+        if (!listed || listed.has(STANDARD_PIECE_LETTERS[i]) !== complement) counts[i] += 1;
+      }
+    }
+    return true;
+  }
+
+  function finishAlternative(): boolean {
+    if (!counts) return true;
+    const first = reference ??= counts.slice();
+    const matches = counts.every((count, i) => count === first[i]);
+    counts.fill(0);
+    return matches;
+  }
+
   while (cursor < input.length) {
     const character = input[cursor];
-    if (STANDARD_PIECE_LETTERS.includes(character)) {
+    const piece = STANDARD_PIECE_LETTERS.indexOf(character);
+    if (piece >= 0) {
+      if (counts) counts[piece] += 1;
       canonical += character;
       cursor += 1;
       alternativeHasAtom = true;
@@ -259,6 +295,7 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
       if (cursor === countStart) return null;
       const drawCount = Number(input.slice(countStart, cursor));
       if (!Number.isInteger(drawCount) || drawCount < 1 || drawCount > 7) return null;
+      if (!recordDraw(drawCount)) return null;
       canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
@@ -298,6 +335,7 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
       }
 
       if (!hasExplicitSuffix && input[cursor] === 'P') return null;
+      if (!recordDraw(drawCount, choiceCount, listed, complement)) return null;
       canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
@@ -318,6 +356,7 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
       ) {
         return null;
       }
+      if (!recordDraw(drawCount)) return null;
       canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
@@ -326,7 +365,7 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
     }
 
     if (character === ';') {
-      if (!alternativeHasAtom) return null;
+      if (!alternativeHasAtom || !finishAlternative()) return null;
       if (sequenceLength !== null && sequenceLength !== alternativeLength) return null;
       sequenceLength = alternativeLength;
       canonical += character;
@@ -340,7 +379,7 @@ export function parseBrowserQueueInput(value: string): BrowserQueueInput | null 
     return null;
   }
 
-  if (!alternativeHasAtom) return null;
+  if (!alternativeHasAtom || !finishAlternative()) return null;
   if (sequenceLength !== null && sequenceLength !== alternativeLength) return null;
   return {
     source: canonical,

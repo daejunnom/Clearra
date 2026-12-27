@@ -2811,7 +2811,7 @@ mod tests {
                 true,
                 0,
             ),
-            field_query(pattern("[JL]"), false, 0),
+            field_query(pattern("[JL]!"), false, 0),
             field_query(pattern("[IO]!"), false, 1),
             field_query(pattern("[IOT]!"), true, 0)
                 .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack),
@@ -2891,7 +2891,7 @@ mod tests {
 
     #[test]
     fn field_wire_carries_projected_ranks_without_expanding_p7() {
-        let source = QueuePatternExpression::parse("P7", 5040).unwrap().prefix(4);
+        let source = QueuePatternExpression::parse("[IOSZ]!P7", 0).unwrap().prefix(4);
         let q = field_query(ForwardPieceSource::pattern(source), true, 1)
             .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
         assert!(ForwardParallelCoordinator::is_worthwhile(&q, 9));

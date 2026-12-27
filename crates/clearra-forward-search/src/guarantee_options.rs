@@ -1,6 +1,9 @@
 //! Shared CLI and desktop request rules for forward search.
 
-use crate::{ForwardGuarantee, ForwardGuaranteeKind, ForwardSearchMode, ForwardSearchQuery};
+use crate::{
+    ForwardGuarantee, ForwardGuaranteeKind, ForwardPieceSource, ForwardSearchMode,
+    ForwardSearchQuery,
+};
 
 impl ForwardGuarantee {
     /// The build goal only needs a shared field. The score and spin goals
@@ -37,6 +40,20 @@ impl ForwardGuarantee {
 }
 
 impl ForwardSearchQuery {
+    // This is an admission rule for universal searches, not an inference
+    // about whether two arbitrary queues could share a shorter prefix.
+    pub(crate) fn validate_guarantee_supply(
+        &self,
+        guarantee: Option<ForwardGuarantee>,
+    ) -> Result<(), &'static str> {
+        if let (Some(_), ForwardPieceSource::Pattern(pattern)) = (guarantee, self.piece_source()) {
+            if pattern.fixed_piece_counts().is_none() {
+                return Err("--guarantee requires the same count of each piece in every queue");
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_forward_options(
         self,
         guarantee: Option<ForwardGuarantee>,
@@ -45,6 +62,7 @@ impl ForwardSearchQuery {
         if representative && (guarantee.is_some() || !self.piece_source().is_pattern()) {
             return Err("--representative-per-queue requires --patterns without --guarantee");
         }
+        self.validate_guarantee_supply(guarantee)?;
         Ok(match guarantee {
             Some(goal) => self.with_guarantee(goal),
             None => self.with_representative_per_queue(representative),

@@ -29,7 +29,7 @@ for (const tool of ['damage', 'spin-finder', 'build-100', 'ren'] as const) {
 for (const tool of ['damage', 'spin-finder', 'ren'] as const) {
   const base = createDefaultForwardSearchRequest(tool);
   assert.ok(base.tool === tool);
-  for (const queue of ['P7', 'P7P2', 'P7P7', '[TI]!', 'I'.repeat(65_536) + '[OT]']) {
+  for (const queue of ['P5', 'P6', 'P7', 'P7P2', 'P7P7', '[TI]!', 'I'.repeat(65_536) + '[OT]']) {
     const request = { ...base, queue };
     assert.deepEqual(forwardSearchValidationCodes(request), []);
     const args = buildForwardSearchCommandArguments(request, 9);
@@ -102,6 +102,35 @@ try {
   desktopJobState.set(idleDesktop);
 }
 
+// Only common builds need the same multiplicities in every queue.
+for (const holdEnabled of [false, true]) {
+  for (const preserveB2B of [false, true]) {
+    const base = { ...common, holdEnabled, preserveB2B };
+    for (const queue of [
+      'P5', 'P6', 'P7P4', '*', 'I*', '[IOSZ]', '[IOSZ]3', '[^T]5',
+      'I;O', 'IIO;IOO', 'TI;IT;IJ', '[IOSZ]!;[IOTZ]!', 'P7;P6I'
+    ]) {
+      const request = { ...base, queue };
+      assert.equal(forwardSourcePieceCount(request), null, queue);
+      assert.deepEqual(forwardSearchValidationCodes(request), ['forward_queue_invalid'], queue);
+      assert.throws(() => buildForwardSearchCommand(request, 9), /forward_queue_invalid/);
+      assert.throws(() => forwardSearchRequestForDesktop(request, 'ko', 9), /forward_queue_invalid/);
+    }
+    for (const [queue, length] of [
+      ['[IOSZ]!', 4], ['[iosz]4', 4], ['[^TJL]!', 4], ['[I]', 1], ['[^OTSZLJ]', 1],
+      ['*!', 7], ['P7P7', 14], ['I[IO]!;OII', 3], ['P7;*!;IOTSZLJ', 7],
+      ['[IO]2[TZ]!;IOTZ;[TZIO]!', 4], ['I[IOSZ]!;I[^TJL]4', 5]
+    ] as const) {
+      const request = { ...base, queue };
+      assert.equal(forwardSourcePieceCount(request), length, queue);
+      assert.deepEqual(forwardSearchValidationCodes(request), [], queue);
+      const args = buildForwardSearchCommandArguments(request, 9);
+      assert.equal(args[args.indexOf('--patterns') + 1], queue.toUpperCase());
+      assert.deepEqual(forwardSearchRequestForDesktop(request, 'ko', 9).arguments, args);
+    }
+  }
+}
+
 const short = { ...common, queue: 'I', boardMask: 15n };
 for (const editorRows of [1, 4, 8, 12, 24]) {
   assert.equal(forwardEditorHeight({ ...short, editorRows }), editorRows);
@@ -111,7 +140,7 @@ assert.equal(forwardEditorHeight({ ...short, boardMask: 1n << 120n }), 13);
 assert.equal(forwardEditorHeight({ ...short, boardMask: 1n << 239n }), 24);
 const tallMask = (1n << 239n) | 3n;
 for (const [queue, sourceOption] of [
-  ['TI', '--queue'], ['P7', '--patterns'], ['P7P4', '--patterns'],
+  ['TI', '--queue'], ['P7', '--patterns'], ['P7P7', '--patterns'],
   ['[TJ]!', '--patterns'], ['I'.repeat(65_536), '--queue']
 ] as const) {
   for (const preserveB2B of [true, false]) {

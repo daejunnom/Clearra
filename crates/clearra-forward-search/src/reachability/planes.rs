@@ -680,8 +680,15 @@ mod tests {
                         for (i, &mask) in template.state_masks.iter().enumerate() {
                             if !template.lock_inside_field[i]
                                 || board.intersects_words::<4>(mask)
-                                || !grounded::<4>(&template, board, i)
                             {
+                                continue;
+                            }
+                            assert_eq!(
+                                work.can_replay_lock(board, piece, mask),
+                                expected.contains(&mask),
+                                "replay {height} {piece:?} {rule:?} {board:?} {mask:?}"
+                            );
+                            if !grounded::<4>(&template, board, i) {
                                 continue;
                             }
                             saw_alias |= !seen.insert(mask);

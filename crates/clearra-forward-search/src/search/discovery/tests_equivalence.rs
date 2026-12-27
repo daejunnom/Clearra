@@ -131,9 +131,9 @@ fn repeated_i_builds_reach_twelve_rows_even_with_an_eight_row_input() {
 }
 
 #[test]
-fn projected_hold_prefixes_include_repeated_t_and_nonprojected_witnesses() {
+fn hold_prefixes_include_repeated_t_and_alternative_orders() {
     let base = 15 | (15 << 10);
-    for patterns in ["TIO;ITO;IOT", "IIT;ITT;TIT"] {
+    for patterns in ["TIO;ITO;IOT", "ITT;TIT"] {
         let fields = compare(query(patterns, base, 2, Kind::Build, false), false);
         // Each input can put a horizontal I next to the initial wall.
         assert!(fields.contains(&ForwardBoard::from_words([base | 240, 0, 0, 0])));
@@ -142,7 +142,7 @@ fn projected_hold_prefixes_include_repeated_t_and_nonprojected_witnesses() {
 
 #[test]
 fn mirrored_no_t_inputs_share_final_fields_after_every_lock_is_used() {
-    let fields = compare(query("JO;OJ;LO;OL", 0, 2, Kind::Build, true), true);
+    let fields = compare(query("JL;LJ", 0, 2, Kind::Build, true), true);
     assert!(!fields.is_empty());
     assert!(fields.iter().all(|&field| cells(field) == 8));
 }
@@ -150,12 +150,12 @@ fn mirrored_no_t_inputs_share_final_fields_after_every_lock_is_used() {
 #[test]
 fn preservation_excludes_a_single_but_keeps_a_two_row_perfect_clear() {
     let hole = 0b1111001111;
-    let single = query("OI;IO;OO", hole, 2, Kind::Build, false);
+    let single = query("OI;IO", hole, 2, Kind::Build, false);
     let remnant = ForwardBoard::from_words([0b110000, 0, 0, 0]);
     assert!(compare(single.clone(), true).contains(&remnant));
     let preserve = ForwardLineClearPolicy::PreserveBackToBack;
     assert!(!compare(single.with_line_clear_policy(preserve), true).contains(&remnant));
-    let double = query("OI;IO;OO", hole | (hole << 10), 2, Kind::Damage, false);
+    let double = query("OI;IO", hole | (hole << 10), 2, Kind::Damage, false);
     assert!(compare(double.with_line_clear_policy(preserve), true).contains(&ForwardBoard::EMPTY));
 }
 
@@ -193,6 +193,50 @@ fn a_t_single_matches_both_damage_and_spin_targets() {
                 }
                 Step::End => panic!("lost the IJLOT witness for input {i}"),
             }
+        }
+    }
+}
+
+#[test]
+fn reordered_hold_intervals_preserve_the_earliest_witness_across_roots() {
+    // A bounded physical fixture, including separated placements, stacks
+    // and ordinary clears. Only three rows are open above the floor.
+    let mut floor = ForwardBoard::EMPTY;
+    for y in 0..21 {
+        for x in 1..9 {
+            floor.insert(10 * y + x);
+        }
+    }
+    let ctl = ExecutionControl::default().with_parallelism(3);
+    for policy in [
+        ForwardLineClearPolicy::Any,
+        ForwardLineClearPolicy::PreserveBackToBack,
+    ] {
+        for all_locks in [false, true] {
+            let q = ForwardSearchQuery::new(
+                Board256Mask::from_words(floor.words()),
+                24,
+                vec![PieceKind::O, PieceKind::T, PieceKind::O, PieceKind::O, PieceKind::O],
+                true,
+                RuleProfileId::SrsPlus,
+                SpinProfileId::AllMiniPlus,
+                None,
+                None,
+                ForwardSearchMode::MaximumDamage,
+            )
+            .with_guarantee(ForwardGuarantee {
+                kind: Kind::Build,
+                all_locks,
+            })
+            .with_line_clear_policy(policy);
+            let mut reference = Discovery::new(&q, &ctl).unwrap();
+            reference.seed.commute_hold = false;
+            while !reference.tick(&q, &ctl).unwrap() {}
+            let fields = std::mem::take(&mut reference.fields);
+            let report = reference.report(1, fields.into_values());
+            let parallel = discover_guaranteed_fields(q, &ctl).unwrap();
+            assert_eq!(report.outcomes(), parallel.outcomes());
+            assert_eq!(report.guarantee(), parallel.guarantee());
         }
     }
 }

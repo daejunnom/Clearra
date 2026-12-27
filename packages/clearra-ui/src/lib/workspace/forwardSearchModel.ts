@@ -150,11 +150,16 @@ export function forwardSearchValidationCodes(
   return errors;
 }
 
+function parseForwardSource(request: ForwardSearchRequest) {
+  return parseBrowserQueueInput(request.queue, request.tool === 'build-100' ? 'fixed-multiset' : 'any');
+}
+
 export function buildForwardSearchCommandArguments(
   request: ForwardSearchRequest,
   automaticWorkerLimit?: number
 ): string[] {
-  const queue = parseBrowserQueueInput(request.queue);
+  const queue = parseForwardSource(request);
+  if (request.tool === 'build-100' && !queue) throw new Error('forward_queue_invalid');
   const tokens = [
     'clearra',
     request.tool === 'build-100' ? 'damage' : request.tool,
@@ -215,7 +220,7 @@ export function forwardSearchRequestForDesktop(
 }
 
 export function forwardSourcePieceCount(request: ForwardSearchRequest): number | null {
-  return parseBrowserQueueInput(request.queue)?.sequenceLength ?? null;
+  return parseForwardSource(request)?.sequenceLength ?? null;
 }
 
 export { trimForwardBoardMask };
