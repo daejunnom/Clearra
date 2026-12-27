@@ -1,4 +1,4 @@
-//! Supply tests for no-clear targets before expanding any hold orders.
+//! Supply tests for no-clear and single-clear targets before expanding hold orders.
 //! Cover the topmost remaining cell with one of the 19 distinct shapes.
 //! Each placement lies within 31 consecutive bits below that cell.
 use super::tiling::{self, BAG, BITS, FULL, ROWS};
@@ -143,9 +143,9 @@ impl Catalog {
 // With start height <= 5, the first two locks reach at most row 12
 // (I and a distinct piece), so no peeled tile can be either lock.
 impl Catalog {
-    fn high(&self, low: u128, high: u128, remaining: u8, support: u128, out: &mut Openings) {
+    fn high(&self, low: u128, high: u128, remaining: u8, leaf: &mut impl FnMut(u128, u8)) {
         if high == 0 {
-            self.visit(low, remaining, 0, support, out);
+            leaf(low, remaining);
             return;
         }
         let top = high.ilog2() as usize;
@@ -167,12 +167,20 @@ impl Catalog {
                 (0, m << (start - BITS))
             };
             let p = self.kind[k];
-            out.tiles[p] = 0;
-            self.high(low ^ l, high ^ h, remaining ^ (1 << p), support, out);
+            self.high(low ^ l, high ^ h, remaining ^ (1 << p), leaf);
         }
     }
 }
 pub(super) fn tall(field: ForwardBoard, base: ForwardBoard, mirrored: bool) -> bool {
+    tall_check(field, base, mirrored, None)
+}
+
+fn tall_check(
+    field: ForwardBoard,
+    base: ForwardBoard,
+    mirrored: bool,
+    cache: Option<&mut Prefix>,
+) -> bool {
     if base.occupied_height_10() > 5 {
         return true;
     }
@@ -184,8 +192,34 @@ pub(super) fn tall(field: ForwardBoard, base: ForwardBoard, mirrored: bool) -> b
     }
     let low = (first ^ start) & ((1 << BITS) - 1);
     let high = (first >> BITS) | (u128::from(c) << (128 - BITS)) | (u128::from(d) << (192 - BITS));
+    let c = catalog();
+    // Every tile touching the upper region is too high to be one of
+    // the first two locks. Accumulate starters across ALL possible
+    // ways to cover the upper region before rejecting this field.
+    if let Some(cache) = cache.filter(|_| low.count_ones() + high.count_ones() == 28) {
+        let mut starts = 0;
+        c.high(low, high, BAG, &mut |free, remaining| {
+            debug_assert_eq!(free.count_ones(), 4 * remaining.count_ones());
+            starts |= match remaining.count_ones() {
+                7 => cache.rec::<7>(c, free, remaining),
+                6 => cache.rec::<6>(c, free, remaining),
+                5 => cache.rec::<5>(c, free, remaining),
+                4 => cache.rec::<4>(c, free, remaining),
+                3 => cache.rec::<3>(c, free, remaining),
+                2 => cache.rec::<2>(c, free, remaining),
+                1 => cache.rec::<1>(c, free, remaining),
+                _ => 0,
+            };
+        });
+        if !cache.enough(starts) {
+            return false;
+        }
+    }
     let mut out = Openings::default();
-    catalog().high(low, high, BAG, FULL | (start << 10), &mut out);
+    c.high(low, high, BAG, &mut |free, remaining| {
+        out.tiles.fill(0);
+        c.visit(free, remaining, 0, FULL | (start << 10), &mut out)
+    });
     out.possible(mirrored)
 }
 
@@ -528,7 +562,14 @@ impl Suffix {
         let mirrored = self.first.mirrored;
         let preserve = self.preserve;
         let mut consider = |mask: ForwardBoard, clear: bool| {
-            if clear || tall(field.union(mask), tiling::board(base), mirrored) {
+            if clear
+                || tall_check(
+                    field.union(mask),
+                    tiling::board(base),
+                    mirrored,
+                    Some(&mut self.first),
+                )
+            {
                 self.allowed.push(mask);
             }
         };
@@ -596,6 +637,10 @@ impl Suffix {
         let (left, right) = self.routes[..self.size].split_at_mut(split);
         for x in left {
             for y in &mut *right {
+                // A clearing or unbounded route reads no seventh-lock list.
+                if (x.clear || x.unbounded_last) && (y.clear || y.unbounded_last) {
+                    continue;
+                }
                 if x.mask & y.mask == 0 {
                     let f = b | x.mask | y.mask;
                     let rows = tiling::full_rows(f);
@@ -665,6 +710,130 @@ impl Suffix {
     }
 }
 
+// Reverse one deletion above the packed window. In virtual coordinates a tile
+// lies in at most four rows, or five if it straddles the row already removed.
+// Enumerate only the tile owning the highest remaining cell. A tile crossing
+// the gap cannot be first. Ordinary footprints may always be counted as
+// phase-zero candidates here, since this is only a necessary condition.
+// Four empty sentinel rows let every anchor use the same five-row window.
+const PAD: usize = 4;
+const FRAME_ROWS: usize = crate::FORWARD_BOARD_HEIGHT as usize + PAD;
+
+struct SingleCut {
+    free: [u16; FRAME_ROWS],
+    support: [u16; FRAME_ROWS],
+    cut: usize,
+    starters: u8,
+}
+
+impl SingleCut {
+    fn new(initial: ForwardBoard) -> Self {
+        let mut support = [0; FRAME_ROWS];
+        support[PAD] = FULL as u16;
+        for y in 1..crate::FORWARD_BOARD_HEIGHT {
+            support[PAD + usize::from(y)] = initial.row_10(y - 1);
+        }
+        Self {
+            free: [0; FRAME_ROWS],
+            support,
+            cut: 0,
+            starters: 0,
+        }
+    }
+
+    fn add(&mut self, initial: ForwardBoard, frame: ForwardBoard) {
+        for y in 0..crate::FORWARD_BOARD_HEIGHT {
+            let row = frame.row_10(y);
+            let slot = PAD + usize::from(y);
+            if row == FULL as u16 {
+                self.cut = slot;
+            }
+            self.free[slot] = row ^ initial.row_10(y);
+        }
+        self.collect(catalog(), FRAME_ROWS - 1, BAG, 0);
+    }
+
+    fn collect(&mut self, c: &Catalog, mut y: usize, supply: u8, ground: u8) {
+        while y >= PAD && self.free[y] == 0 {
+            y -= 1;
+        }
+        if y < PAD {
+            // Intermediate stops may leave some pieces unused.
+            self.starters |= ground;
+            return;
+        }
+        let mut window = 0u128;
+        let mut support = 0u128;
+        for i in 0..5 {
+            window |= u128::from(self.free[y - PAD + i]) << (10 * i);
+            support |= u128::from(self.support[y - PAD + i]) << (10 * i);
+        }
+        let gap = y.wrapping_sub(self.cut);
+        let top = window.ilog2() as usize;
+        // Test ordinary masks first. For a post-clear shape crossing
+        // the gap, compact the window and lift the resulting mask back.
+        // Shapes wholly on one side are already covered by the first pass.
+        for after in [false, true] {
+            let (bits, anchor, below) = if after {
+                if !(1..=3).contains(&gap) {
+                    break;
+                }
+                let below = (1u128 << (10 * (4 - gap))) - 1;
+                (
+                    (window & below) | ((window >> 10) & !below),
+                    top - 10,
+                    below,
+                )
+            } else {
+                (window, top, 0)
+            };
+            let mut choices = c.options(bits, supply, anchor);
+            while choices != 0 {
+                let k = choices.trailing_zeros() as usize;
+                choices &= choices - 1;
+                let bit = 1 << c.kind[k];
+                let mut mask = c.masks[anchor][k];
+                if after {
+                    if mask & below == 0 {
+                        continue;
+                    }
+                    mask = (mask & below) | ((mask & !below) << 10);
+                }
+                let starters = if !after && mask & support != 0 {
+                    ground | bit
+                } else {
+                    ground
+                };
+                let rest = window ^ mask;
+                for i in 0..5 {
+                    self.free[y - PAD + i] = ((rest >> (10 * i)) & FULL) as u16;
+                }
+                self.collect(c, y, supply ^ bit, starters);
+                for i in 0..5 {
+                    self.free[y - PAD + i] = ((window >> (10 * i)) & FULL) as u16;
+                }
+                if self.starters.count_ones() >= 6 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// Both orientations, when permitted, are already in Target's frames.
+// If two pieces cannot open any cover, a queue starting with that pair
+// refutes universality even with hold. Passing still requires real walks.
+pub(in crate::search::discovery) fn single_cut_possible(
+    initial: ForwardBoard,
+    frames: &[ForwardBoard],
+) -> bool {
+    let mut run = SingleCut::new(initial);
+    frames.iter().any(|&frame| {
+        run.add(initial, frame);
+        run.starters.count_ones() >= 6
+    })
+}
+
 // Independent checks of the geometric relaxation. The order reference
 // expands all ordered draws instead of using the 21-pair equivalence.
 #[cfg(test)]
@@ -728,6 +897,77 @@ mod tests {
             flags[usize::from(all)] = true;
         }
         assert_eq!(flags, [true; 2]);
+    }
+
+    #[test]
+    fn a_vertical_i_can_cross_any_deleted_row_only_after_the_clear() {
+        // O fills the two holes of the restored row. The isolated I spans
+        // four physical rows, split in every possible way by this gap.
+        for top in [4, 12, 23] {
+            for gap in 1..=3 {
+                let cut = top - gap;
+                let mut initial = ForwardBoard::EMPTY;
+                for x in 2..10 {
+                    initial.insert(10 * cut + x);
+                }
+                // Support O from below without supporting the I.
+                if cut > 1 {
+                    initial.insert(10 * (cut - 2));
+                }
+                let mut frame = initial;
+                for y in [cut - 1, cut] {
+                    frame.insert(10 * y);
+                    frame.insert(10 * y + 1);
+                }
+                for y in top - 4..=top {
+                    if y != cut {
+                        frame.insert(10 * y + 5);
+                    }
+                }
+                let mut run = SingleCut::new(initial);
+                run.add(initial, frame);
+                assert_eq!(run.starters, 1 << piece_index(PieceKind::O));
+            }
+        }
+    }
+
+    #[test]
+    fn high_prefix_cache_agrees_with_all_opening_edges() {
+        let positive = 0x2008_0601_0040_1004_131f_7f9du128;
+        let mut cases = [false; 2];
+        for base in [0, 0x0040_381e_1fc7, 1u128 << 42] {
+            for mirrored in [true, false] {
+                let start = tiling::board(base);
+                let mut cache = Suffix::for_field(base, mirrored, None).first;
+                // 24 lower cells with a detached vertical I. Move it
+                // through the word boundaries and the 12-row boundary.
+                let mut fields = vec![tiling::board(positive), tiling::board(0x07f3_ffef)];
+                let lower = 0x07f3_ffefu128;
+                for y in 8..=20 {
+                    for x in 0..10 {
+                        let mut field = start;
+                        for i in 0..32 {
+                            if lower & (1 << i) != 0 {
+                                field.insert(50 + i);
+                            }
+                        }
+                        for h in y..y + 4 {
+                            field.insert(10 * h + x);
+                        }
+                        fields.push(field);
+                    }
+                }
+                for field in fields {
+                    let expected = tall(field, start, mirrored);
+                    cases[usize::from(expected)] = true;
+                    assert_eq!(
+                        tall_check(field, start, mirrored, Some(&mut cache)),
+                        expected
+                    );
+                }
+            }
+        }
+        assert_eq!(cases, [true; 2]);
     }
 
     #[test]

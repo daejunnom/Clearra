@@ -97,6 +97,23 @@ fn reverse_tilings_agree_with_concrete_hold_walks() {
     ] {
         for field in positives {
             assert_eq!(field.count_ones(), size);
+            // Exercise the fallback filter even on targets which fit the
+            // packed solver. Include six-lock stops and both orientations.
+            let pair = plan.orientations(tiling::board(field));
+            let target = Target::new(pair, plan.config, 7, false);
+            let frames = target.one_clear_frames(plan.config.height);
+            if size == 14 || size == 18 {
+                assert!(opening::single_cut_possible(
+                    plan.config.board,
+                    frames.unwrap()
+                ));
+                // A restored top row would lose part of the target.
+                assert!(target
+                    .one_clear_frames(pair[0].occupied_height_10())
+                    .is_none());
+            } else {
+                assert!(frames.is_none());
+            }
             for input in ["IJLSZOT", "SZIOJLT", "TOJZILS", "LZSIJOT"] {
                 assert!(
                     reaches(plan, &mut engine, &control, field, input),

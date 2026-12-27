@@ -683,6 +683,18 @@ impl Discovery {
                         return Ok(false);
                     }
                     if let Some(bag) = &self.proof.bag {
+                        if target
+                            .one_clear_frames(self.plan.config.height)
+                            .is_some_and(|frames| {
+                                !one_bag::opening::single_cut_possible(
+                                    self.plan.config.board,
+                                    frames,
+                                )
+                            })
+                        {
+                            self.refuted(pair[0]);
+                            return Ok(false);
+                        }
                         self.missing = OneBag::missing();
                         bag.prove(&mut self.missing, &self.seed.path);
                     } else if let Some(orders) = &self.proof.orders {

@@ -163,6 +163,14 @@ impl Target {
         }
     }
 
+    // Only a one-clear target populates before. T-specific masks lack
+    // the reserved T, and lifting a top-row cell would truncate it.
+    // Neither is a complete geometric frame for an exact cover.
+    pub(super) fn one_clear_frames(&self, height: u8) -> Option<&[ForwardBoard]> {
+        (!self.require_t && !self.before.is_empty() && self.pair[0].occupied_height_10() < height)
+            .then_some(&self.before)
+    }
+
     // True if we have already checked every child before scoring.
     pub fn compiled(&self) -> bool {
         self.max_one_clear
