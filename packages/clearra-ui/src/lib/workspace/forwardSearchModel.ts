@@ -43,12 +43,6 @@ export type ForwardSpinLines =
   | '4+';
 export type ForwardSpinCategory = 'any' | 't' | 'other';
 
-export type ForwardSpinStep = {
-  kind: 'any' | 'full' | 'mini';
-  lines: ForwardSpinLines;
-  category: ForwardSpinCategory;
-};
-
 export type ForwardSearchRequest = (
   | { tool: 'build-100'; editorRows: number }
   | { tool: Exclude<ForwardTool, 'build-100'>; height: number }
@@ -66,7 +60,6 @@ export type ForwardSearchRequest = (
   preserveB2B: boolean;
   spinLines: ForwardSpinLines;
   spinCategory: ForwardSpinCategory;
-  spinSequence: ForwardSpinStep[];
   useAllLogicalProcessors: boolean;
 };
 
@@ -96,7 +89,6 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     preserveB2B: false,
     spinLines: 'any',
     spinCategory: 'any',
-    spinSequence: [],
     useAllLogicalProcessors: false
   };
 }
@@ -185,13 +177,6 @@ export function buildForwardSearchCommandArguments(
   if (request.tool === 'build-100') {
     // The shared field engine uses damage as its entry point, without a score target.
     tokens.push('--guarantee', 'build', '--guarantee-depth', 'within', '--initial-b2b', '0');
-    if (request.spinSequence.length) {
-      // T-only profiles hide the piece filter. Keep its draft for switching back.
-      const categories = spinCategoryOptions(request.spinProfile);
-      tokens.push('--spin-sequence', request.spinSequence.map(({ kind, lines, category }) =>
-        [kind, lines, categories.includes(category) ? category : 'any'].join(':')
-      ).join(','));
-    }
   } else if (request.tool === 'damage') {
     if (request.initialCombo > 0) tokens.push('--initial-combo', String(request.initialCombo));
     tokens.push('--initial-b2b', String(request.initialB2B));

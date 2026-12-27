@@ -2,9 +2,7 @@
 //! The task body is a complete first step plus child state (if any), not
 //! the lossy compact action used when a parent can reconstruct the board.
 use super::*;
-use crate::{
-    ForwardGuarantee, ForwardGuaranteeKind, ForwardPieceSource, ForwardSpinKind, ForwardSpinStep,
-};
+use crate::{ForwardGuarantee, ForwardGuaranteeKind, ForwardPieceSource};
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 
@@ -28,15 +26,6 @@ pub(super) fn encode_source(output: &mut Vec<u8>, query: &ForwardSearchQuery) {
             put_u32(output, expr.source().len() as u32);
             output.extend_from_slice(expr.source().as_bytes());
         }
-    }
-    put_u32(output, query.spin_sequence().len() as u32);
-    for step in query.spin_sequence() {
-        output.push(match step.kind() {
-            ForwardSpinKind::Any => 0,
-            ForwardSpinKind::Full => 1,
-            ForwardSpinKind::Mini => 2,
-        });
-        encode_spin_target(output, step.target());
     }
 }
 
@@ -70,17 +59,6 @@ pub(super) fn decode_source(
     } else {
         ForwardPieceSource::FixedQueue(decode_piece_vec(reader)?)
     };
-    let count = reader.collection_count(3)?;
-    let mut steps = Vec::with_capacity(count);
-    for _ in 0..count {
-        let kind = match reader.u8()? {
-            0 => ForwardSpinKind::Any,
-            1 => ForwardSpinKind::Full,
-            2 => ForwardSpinKind::Mini,
-            _ => return Err(invalid),
-        };
-        steps.push(ForwardSpinStep::new(kind, decode_spin_target(reader)?));
-    }
     let query = ForwardSearchQuery::new_with_source(
         Board256Mask::from_words(c.board.words()),
         c.height,
@@ -93,14 +71,14 @@ pub(super) fn decode_source(
         c.mode,
     )
     .with_line_clear_policy(c.line_clear_policy)
-    .with_guarantee(ForwardGuarantee { kind, all_locks })
-    .with_spin_sequence(steps);
+    .with_guarantee(ForwardGuarantee { kind, all_locks });
     validate_query(&query)?;
     Ok(query)
 }
 
-pub(super) fn encode_root(output: &mut Vec<u8>, action: &ExpandedAction) {
-    match action {
+pub(super) fn encode_root(output: &mut Vec<u8>, task: &FieldTask) {
+    output.extend_from_slice(&[task.part, task.parts]);
+    match &task.action {
         ExpandedAction::Child {
             key,
             damage_state,
@@ -119,8 +97,16 @@ pub(super) fn encode_root(output: &mut Vec<u8>, action: &ExpandedAction) {
     }
 }
 
-pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<ExpandedAction, ForwardParallelError> {
-    Ok(if reader.bool()? {
+pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<FieldTask, ForwardParallelError> {
+    let part = reader.u8()?;
+    let parts = reader.u8()?;
+    let child = reader.bool()?;
+    if part >= parts || (!child && parts != 1) {
+        return Err(ForwardParallelError::InvalidWire(
+            "forward_field_partition_invalid",
+        ));
+    }
+    let action = if child {
         let (key, damage_state) = decode_state(reader)?;
         let step = decode_step(reader)?;
         if key.board.words() != step.board_after()
@@ -142,5 +128,10 @@ pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<ExpandedAction, For
             total_damage: step.total_damage(),
             step,
         }
+    };
+    Ok(FieldTask {
+        action,
+        part,
+        parts,
     })
 }

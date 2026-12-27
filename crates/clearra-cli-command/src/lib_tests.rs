@@ -3789,94 +3789,12 @@ fn build_guarantees_use_the_whole_board_across_cli_web_and_desktop() {
 }
 
 #[test]
-fn build_spin_sequence_survives_cli_web_and_desktop_lowering_in_order() {
-    use clearra_forward_search::{ForwardSpinKind, ForwardSpinStep, ForwardSpinTarget};
-
-    let expected = [
-        ForwardSpinStep::new(
-            ForwardSpinKind::Full,
-            ForwardSpinTarget::new(Some(2), ForwardSpinCategory::T),
-        ),
-        ForwardSpinStep::new(
-            ForwardSpinKind::Mini,
-            ForwardSpinTarget::at_least(1, ForwardSpinCategory::Other),
-        ),
-        ForwardSpinStep::new(ForwardSpinKind::Any, ForwardSpinTarget::default()),
-        ForwardSpinStep::new(
-            ForwardSpinKind::Mini,
-            ForwardSpinTarget::new(Some(0), ForwardSpinCategory::Any),
-        ),
-    ];
+fn common_field_requests_reject_removed_ordered_spin_option_on_every_host() {
     for family in ["damage", "spin-finder"] {
-        let source = format!(
-            "clearra {family} --patterns P7 --spin-sequence full:2:t,mini:1+:other,any:any:any,mini:0:any \
-             --spin-profile all-mini-plus --guarantee build --preserve-b2b"
-        );
+        let source =
+            format!("clearra {family} --patterns P7 --guarantee build --spin-sequence full:2:t");
         for parsed in forward_host_requests(&source) {
-            let request = parsed.unwrap().to_app_request().unwrap();
-            let query = match request.command() {
-                AppCommand::Damage(command) => command.query(),
-                AppCommand::SpinFinder(command) => command.query(),
-                _ => panic!("expected forward command"),
-            };
-            assert_eq!(query.spin_sequence(), expected);
-            assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
-            assert_eq!(
-                query.line_clear_policy(),
-                clearra_forward_search::ForwardLineClearPolicy::PreserveBackToBack
-            );
-        }
-        for step in forward_contract_values(family, "spin-sequence") {
-            let source = format!("clearra {family} --guarantee build --spin-sequence {step}");
-            for parsed in forward_host_requests(&source) {
-                assert_eq!(
-                    parsed
-                        .unwrap()
-                        .forward_search_query()
-                        .unwrap()
-                        .spin_sequence()
-                        .len(),
-                    step.split(',').count()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn build_spin_sequence_invalid_or_inapplicable_steps_fail_closed() {
-    for invalid in [
-        "damage --queue T --spin-sequence full:1:t",
-        "damage --minimum-damage 1 --guarantee damage --spin-sequence any:any:any",
-        "damage --guarantee build --minimum-damage 1 --spin-sequence full:1:t",
-        "spin-finder --guarantee spin --spin-sequence mini:1:t",
-        "spin-finder --guarantee build --lines 1 --spin-sequence full:1:t",
-        "spin-finder --guarantee build --spin-sequence mini:1:other",
-        "damage --guarantee build --spin-profile disabled --spin-sequence full:1:t",
-        "damage --guarantee build --spin-sequence full:1:t --spin-sequence mini:2:t",
-        "ren --queue T --spin-sequence full:1:t",
-    ] {
-        for parsed in forward_host_requests(&format!("clearra {invalid}")) {
-            assert!(parsed.is_err(), "{invalid}");
-        }
-    }
-    for step in [
-        "",
-        "spin:1:t",
-        "mini:0+:any",
-        "full:5:t",
-        "full:01:t",
-        "full:1:z",
-        "full:1",
-        "any::any",
-        "any:any:any:",
-        ",mini:1:t",
-        "mini:1:t,",
-        "mini:1:t,,full:1:t",
-    ] {
-        let source = format!("clearra damage --guarantee build --spin-sequence {step}");
-        for parsed in forward_host_requests(&source) {
-            assert!(parsed.is_err(), "{step}");
+            assert!(parsed.is_err(), "{source}");
         }
     }
 }

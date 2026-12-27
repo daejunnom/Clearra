@@ -1,13 +1,99 @@
-//! The web host uses independent Wasm memories. Send a legal first lock
-//! once, then reuse each worker's proof, reachability cache and failed set.
-//! Every root checks the full source, never a subset of the requested queues.
+//! A field task owns a contiguous part of the seed's DFS order. It checks
+//! the complete source against each candidate, never a subset of the queues.
 use super::*;
 
-pub(crate) struct FieldPartitions(Discovery);
+pub(crate) struct FieldTask {
+    pub(crate) action: ExpandedAction,
+    pub(crate) part: u8,
+    pub(crate) parts: u8,
+}
+
+// Shard long continuations without materializing their children on the
+// coordinating thread. These are scheduling choices only: every second
+// lock is owned by exactly one part, regardless of the number of locks.
+pub(super) fn field_tasks(
+    roots: Vec<ExpandedAction>,
+    queue_len: usize,
+    workers: usize,
+) -> Vec<FieldTask> {
+    let parts = if queue_len >= 5 && workers > 1 {
+        workers
+            .saturating_mul(if queue_len >= 7 { 6 } else { 2 })
+            .min(64) as u8
+    } else {
+        1
+    };
+    let mut tasks = Vec::with_capacity(roots.len() * usize::from(parts));
+    for action in roots.into_iter().rev() {
+        if let ExpandedAction::Child {
+            key,
+            damage_state,
+            step,
+        } = &action
+        {
+            for part in 0..parts - 1 {
+                tasks.push(FieldTask {
+                    action: ExpandedAction::Child {
+                        key: *key,
+                        damage_state: *damage_state,
+                        step: step.clone(),
+                    },
+                    part,
+                    parts,
+                });
+            }
+            tasks.push(FieldTask {
+                action,
+                part: parts - 1,
+                parts,
+            });
+        } else {
+            tasks.push(FieldTask {
+                action,
+                part: 0,
+                parts: 1,
+            });
+        }
+    }
+    tasks
+}
+
+// A packet already contains only its first witness for each canonical
+// board. The public ID is assigned by report() after reduction, so the
+// same slot can carry its packet's DFS rank until then.
+pub(super) fn merge_field(
+    fields: &mut Fields,
+    rank: u64,
+    key: ForwardBoard,
+    mut outcome: ForwardSearchOutcome,
+) {
+    use std::collections::btree_map::Entry;
+    outcome.assign_id(rank);
+    match fields.entry(key) {
+        Entry::Vacant(e) => {
+            e.insert(outcome);
+        }
+        Entry::Occupied(mut e) if rank < e.get().id() => {
+            e.insert(outcome);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) struct FieldPartitions {
+    job: Discovery,
+    tasks: std::vec::IntoIter<FieldTask>,
+}
 
 impl FieldPartitions {
-    pub(crate) fn coordinator(query: &ForwardSearchQuery) -> Result<Self, ForwardSearchError> {
-        Ok(Self(Discovery::new(query, &ExecutionControl::default())?))
+    pub(crate) fn coordinator(
+        query: &ForwardSearchQuery,
+        workers: usize,
+    ) -> Result<Self, ForwardSearchError> {
+        let mut job = Discovery::new(query, &ExecutionControl::default())?;
+        let roots = job.seed.stack.pop().expect("started field walk");
+        let tasks = field_tasks(roots, job.seed.queue.len(), workers).into_iter();
+        Ok(Self { job, tasks })
     }
 
     pub(crate) fn worker(
@@ -16,39 +102,41 @@ impl FieldPartitions {
     ) -> Result<Self, ForwardSearchError> {
         let mut job = Discovery::prepare(query, control)?;
         job.seed.queue = query.piece_source().sequence_at(job.plan.seed_index);
-        Ok(Self(job))
+        Ok(Self {
+            job,
+            tasks: Vec::new().into_iter(),
+        })
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.0.seed.stack.last().map_or(0, Vec::len)
+        self.tasks.len()
     }
 
-    pub(crate) fn next(&mut self) -> Option<ExpandedAction> {
-        self.0.seed.stack.last_mut()?.pop()
+    pub(crate) fn next(&mut self) -> Option<FieldTask> {
+        self.tasks.next()
     }
 
     pub(crate) fn run(
         &mut self,
         query: &ForwardSearchQuery,
-        action: ExpandedAction,
+        task: FieldTask,
         control: &ExecutionControl,
     ) -> Result<ForwardSearchReport, ForwardSearchError> {
-        let job = &mut self.0;
-        job.run_root(query, action, control)?;
+        let job = &mut self.job;
+        job.run_root(query, task, control)?;
         let fields = std::mem::take(&mut job.fields);
         let report = job.report(1, fields.into_values());
         job.engine.metrics = Metrics::default();
         Ok(report)
     }
 
-    // The coordinator retires packets in DFS seed order. Keep the first
-    // witness per (possibly mirrored) board, just like the serial walk.
     pub(crate) fn merge(
         &mut self,
+        rank: u64,
         mut report: ForwardSearchReport,
         control: &ExecutionControl,
     ) -> Result<(), ForwardSearchError> {
-        let job = &mut self.0;
+        let job = &mut self.job;
         let plan = job.plan;
         job.engine.metrics.merge(Metrics {
             visited: report.visited_states(),
@@ -69,14 +157,14 @@ impl FieldPartitions {
                 ));
             }
             let key = plan.orientations(ForwardBoard::from_words(outcome.final_board()))[0];
-            job.fields.entry(key).or_insert(outcome);
+            merge_field(&mut job.fields, rank, key, outcome);
         }
         Ok(())
     }
 
     pub(crate) fn finish(&mut self, workers: usize) -> ForwardSearchReport {
-        let fields = std::mem::take(&mut self.0.fields);
-        self.0.report(workers, fields.into_values())
+        let fields = std::mem::take(&mut self.job.fields);
+        self.job.report(workers, fields.into_values())
     }
 }
 
@@ -84,16 +172,48 @@ impl Discovery {
     pub(super) fn run_root(
         &mut self,
         query: &ForwardSearchQuery,
-        action: ExpandedAction,
+        task: FieldTask,
         control: &ExecutionControl,
     ) -> Result<(), ForwardSearchError> {
+        self.start_root(query, task, control)?;
+        while !self.tick(query, control)? {}
+        Ok(())
+    }
+    pub(super) fn start_root(
+        &mut self,
+        query: &ForwardSearchQuery,
+        task: FieldTask,
+        control: &ExecutionControl,
+    ) -> Result<(), ForwardSearchError> {
+        if control.is_cancelled() {
+            return Err(ForwardSearchError::Cancelled);
+        }
         self.seed.pending = 1;
         let mut root = self.seed.free.pop().unwrap_or_default();
         root.clear();
-        root.push(action);
+        root.push(task.action);
         self.seed.stack.push(root);
         self.seed.seen.clear();
-        while !self.tick(query, control)? {}
+        if task.parts > 1 {
+            // Only the first part checks a successful first-lock prefix.
+            // Others still reconstruct the same path and child states.
+            if task.part == 0 {
+                self.tick(query, control)?;
+            } else {
+                self.seed.step(self.plan, None, &mut self.engine, control)?;
+            }
+            if let Some(actions) = self.seed.stack.get_mut(1) {
+                // The DFS pops from the back, so the earliest part owns
+                // the high end. Give any remainder to the first parts.
+                let n = actions.len();
+                let parts = usize::from(task.parts);
+                let offset = |i: usize| n / parts * i + (n % parts).min(i);
+                let part = usize::from(task.part);
+                actions.truncate(n - offset(part));
+                actions.drain(..n - offset(part + 1));
+                self.seed.pending = actions.len();
+            }
+        }
         Ok(())
     }
 }

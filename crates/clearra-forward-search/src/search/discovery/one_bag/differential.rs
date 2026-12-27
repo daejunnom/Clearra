@@ -179,3 +179,73 @@ fn tall_build_covers_every_concrete_queue() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run the concrete P7 walks in release mode")]
+fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
+    use ForwardLineClearPolicy::{Any, PreserveBackToBack as Save};
+    let control = ExecutionControl::default();
+    // ctk3_w0kCQBhw_OGBAwS4_Q. I lies on the left tower, then O and T on I.
+    let base = 0x40381e1fc7_u128;
+    let raised = base | (rows(&[15, 31, 11]) << 30);
+    // I clears rows 0 and 2. O must then span original rows 1 and 3.
+    let split = rows(&[0x3fe, 0x300, 0x3fe, 0x380]);
+    let compacted = rows(&[0x33f, 0x397]);
+    let mut solver = tiling::Solver::new();
+    for (initial, field, policy, input, expected) in [
+        (base, raised, Any, "IOTJLSZ", true),
+        (base, raised, Any, "JSZLOIT", false),
+        (split, compacted, Any, "IOTJLSZ", true),
+        (split, compacted, Save, "IOTJLSZ", false),
+        (rows(&[0x3fe; 4]), rows(&[31, 11]), Save, "IOTJLSZ", true),
+    ] {
+        let query = ForwardSearchQuery::new_with_source(
+            Board256Mask::from_words([initial as u64, 0, 0, 0]),
+            crate::FORWARD_BOARD_HEIGHT,
+            ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap()),
+            true,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::Disabled,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        )
+        .with_line_clear_policy(policy)
+        .with_guarantee(ForwardGuarantee {
+            kind: Kind::Build,
+            all_locks: false,
+        });
+        let plan = Plan::new(&query, &control).unwrap();
+        assert!(!plan.mirror);
+        let mut engine = Engine::new(plan).unwrap();
+        assert_eq!(reaches(plan, &mut engine, &control, field, input), expected);
+        let mut bag = OneBag::compile(
+            plan,
+            query.piece_source(),
+            &mut FirstLocks::default(),
+            &control,
+        )
+        .unwrap()
+        .unwrap();
+        // Replicate one input across the supply mask to compare individual
+        // witnesses even when the full P7 intersection rejects the target.
+        let mut ready = [[0; 7]; 6];
+        for (i, step) in ready.iter_mut().enumerate() {
+            for p in input.chars().take(i + 2) {
+                step[piece_index(PieceKind::from_ascii(p).unwrap())] = u64::MAX;
+            }
+        }
+        bag.ready.fill(ready);
+        assert_eq!(
+            bag.frame(tiling::board(field), field.count_ones() as usize),
+            Some(field)
+        );
+        assert_eq!(
+            solver
+                .accepts(&bag, &mut engine.reach, field, &control)
+                .unwrap(),
+            expected,
+            "{initial:x} -> {field:x} {policy:?} {input}"
+        );
+    }
+}

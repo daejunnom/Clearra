@@ -355,25 +355,10 @@ test("forward pattern and common-field choices share slash and text lowering", (
       assert.ok(!common.includes(flag));
     }
     assert.ok(!common.includes("--spin-sequence"));
-    const steps = "full:2:t,mini:1+:other,any:any:any,mini:0:t";
-    const sequence = argumentsFor(tool, {
-      guarantee: "build", "spin-profile": "all-mini-plus",
-      "spin-sequence": steps, "preserve-b2b": "on",
-    });
-    assert.equal(sequence[sequence.indexOf("--spin-sequence") + 1], steps);
-    assert.ok(sequence.includes("--preserve-b2b"));
-    assert.ok(!sequence.includes("--height"));
-    for (const invalid of [
-      { next: "T", "spin-sequence": "mini:1:t" },
-      { guarantee: "build", "spin-profile": "t-spins", "spin-sequence": steps },
-      { guarantee: "build", "spin-sequence": "full:1:any,mini:0+:t" },
-      { guarantee: "build", "spin-sequence": "full:1:" },
-      { guarantee: "build", "spin-sequence": "mini:1:t," },
-      { guarantee: "build", "spin-sequence": "full:1:t:any" },
-      { guarantee: "build", "spin-sequence": "spin:1:any" },
-    ]) {
-      assert.throws(() => argumentsFor(tool, invalid));
-    }
+    assert.throws(() => argumentsFor(tool, { guarantee: "build", "spin-sequence": "full:2:t" }));
+    assert.throws(() => parseClearraTextRequest(
+      `$forward ${tool} --field __________ --guarantee build --spin-sequence full:2:t`, "$", options,
+    ));
     assert.throws(() => argumentsFor(tool, { height: 8, guarantee: "build" }), /height/);
     assert.throws(() => parseClearraTextRequest(
       `$forward ${tool} --field __________ --guarantee build --height 8`, "$", options,

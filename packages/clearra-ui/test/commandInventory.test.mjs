@@ -321,17 +321,15 @@ function optionCases(check, field, target, finder) {
     }
   }
 
-  for (const [i, lines] of lineFilters.entries()) {
-    const kind = ['any', 'full', 'mini'][i % 3];
-    const spinProfile = spins[i % spins.length];
-    const category = spinProfile.startsWith('t-') ? 'any' : i % 2 ? 't' : 'other';
+  for (const [i, spinProfile] of spins.entries()) {
     const request = { ...forward.createDefaultForwardSearchRequest('build-100'),
       queue: i % 2 ? 'TI' : 'T[IJ]', spinProfile, rule: rules[i % rules.length],
-      holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2,
-      spinSequence: [{ kind, lines, category }, { kind: 'mini', lines: '0', category: 'any' }] };
+      holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2 };
     assert.deepEqual(forward.forwardSearchValidationCodes(request), []);
     const tokens = check('damage', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
-    has(tokens, '--spin-sequence', `${kind}:${lines}:${category},mini:0:any`);
+    has(tokens, '--spin-profile', spinProfile);
+    has(tokens, '--hold', request.holdEnabled);
+    has(tokens, '--no-hold', !request.holdEnabled);
     has(tokens, '--guarantee', 'build');
     has(tokens, '--preserve-b2b', request.preserveB2B);
     has(tokens, '--height', false);

@@ -1727,7 +1727,6 @@ pub(crate) fn expand_search_node(
         seen_lock_outcomes,
         None,
         None,
-        None,
     )
 }
 
@@ -1777,7 +1776,6 @@ fn expand_locks<const DISCOVER: bool>(
     seen_lock_outcomes: &mut SeenLockOutcomes,
     target: Option<&discovery_target::Target>,
     allowed_masks: Option<&[ForwardBoard]>,
-    sequence: Option<discovery::PendingSpin>,
 ) -> Result<u64, ForwardSearchError> {
     actions.clear();
     let mut generated_locks = 0_u64;
@@ -1802,7 +1800,6 @@ fn expand_locks<const DISCOVER: bool>(
     // requires the original rotation evidence and immobility tests.
     let geometry_only = DISCOVER
         && target.is_some()
-        && sequence.is_none()
         && unconstrained
         && config.line_clear_policy == ForwardLineClearPolicy::Any;
     if spin_search
@@ -1826,9 +1823,6 @@ fn expand_locks<const DISCOVER: bool>(
     for source in placement_sources(config.hold_enabled, queue, key) {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
-        }
-        if DISCOVER && sequence.is_some_and(|s| s.forced && !s.accepts_piece(source.piece)) {
-            continue;
         }
         *seen_lock_outcomes = SeenLockOutcomes::default();
         let retain_rotation_evidence =
@@ -1893,12 +1887,6 @@ fn expand_locks<const DISCOVER: bool>(
             let placed = key.board.union_for_height(lock.mask, config.height);
             let (board_after, cleared_rows, cleared_lines) =
                 place_and_clear(10, config.height, placed);
-            if DISCOVER
-                && sequence
-                    .is_some_and(|s| s.forced && !s.step.target().matches_lines(cleared_lines))
-            {
-                continue;
-            }
             if needs_clear && cleared_lines == 0 {
                 continue;
             }
@@ -1941,11 +1929,6 @@ fn expand_locks<const DISCOVER: bool>(
             let spin = needs_exact_spin_confirmation
                 .then(|| SpinDetector::detect_scoring_edge_with_profile(edge, spin_profile))
                 .flatten();
-            if DISCOVER
-                && sequence.is_some_and(|s| s.forced && !spin.is_some_and(|e| s.step.matches(e)))
-            {
-                continue;
-            }
             if preservation_requires_spin && spin.is_none() {
                 continue;
             }
@@ -2140,19 +2123,6 @@ pub(crate) fn validate_query(query: &ForwardSearchQuery) -> Result<(), ForwardSe
         || u32::try_from(query.piece_source().pattern_count()).is_err()
     {
         return Err(ForwardSearchError::QueueTooLong);
-    }
-    if !query.spin_sequence().is_empty() {
-        if !matches!(
-            query.guarantee().map(|g| g.kind),
-            Some(crate::ForwardGuaranteeKind::Build)
-        ) {
-            return Err(ForwardSearchError::UnsupportedRuleProfile(
-                "spin sequence requires a build guarantee",
-            ));
-        }
-        if query.spin_profile() == SpinProfileId::Disabled {
-            return Err(ForwardSearchError::SpinProfileDisabled);
-        }
     }
     if query.mode().is_ren() {
         if query.initial_combo().is_some() {

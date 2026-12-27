@@ -7,8 +7,7 @@ import {
   forwardSourcePieceCount,
   forwardSearchValidationCodes,
   forwardSearchRequestForDesktop,
-  MAX_FORWARD_QUEUE_PIECES,
-  type ForwardSpinStep
+  MAX_FORWARD_QUEUE_PIECES
 } from '../src/lib/workspace/forwardSearchModel.ts';
 
 assert.equal(MAX_FORWARD_QUEUE_PIECES, 0xffff_ffff);
@@ -92,33 +91,4 @@ for (const [queue, sourceOption] of [
       assert.ok(!args.includes(flag));
     }
   }
-}
-
-const spinSequence: ForwardSpinStep[] = [
-  { kind: 'full', lines: '1', category: 'any' },
-  { kind: 'mini', lines: '2+', category: 't' },
-  { kind: 'any', lines: '0', category: 'other' }
-];
-for (const preserveB2B of [false, true]) {
-  for (const holdEnabled of [false, true]) {
-    for (const queue of ['TTI', 'P7']) {
-      const request = { ...common, queue, holdEnabled, preserveB2B, spinSequence };
-      const args = buildForwardSearchCommandArguments(request, 9);
-      assert.equal(args[args.indexOf('--spin-sequence') + 1], 'full:1:any,mini:2+:t,any:0:other');
-      assert.equal(args.includes('--height'), false);
-      assert.equal(args.includes('--hold'), holdEnabled);
-      assert.equal(args.includes('--preserve-b2b'), preserveB2B);
-      assert.deepEqual(forwardSearchRequestForDesktop(request, 'ko', 9).arguments, args);
-      assert.equal(buildForwardSearchCommand(request, 9), args.join(' '));
-      assert.ok(buildForwardSearchCommand({ ...request, spinSequence: spinSequence.slice().reverse() })
-        .includes('--spin-sequence any:0:other,mini:2+:t,full:1:any'));
-      assert.ok(buildForwardSearchCommand({ ...request, spinProfile: 't-spins-plus' })
-        .includes('--spin-sequence full:1:any,mini:2+:any,any:0:any'));
-      assert.equal(buildForwardSearchCommandArguments({ ...request, spinSequence: [] }).includes('--spin-sequence'), false);
-    }
-  }
-}
-for (const tool of ['damage', 'spin-finder', 'ren'] as const) {
-  const request = { ...createDefaultForwardSearchRequest(tool), queue: 'I', spinSequence };
-  assert.equal(buildForwardSearchCommandArguments(request).includes('--spin-sequence'), false);
 }

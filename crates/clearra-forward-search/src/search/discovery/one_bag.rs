@@ -13,10 +13,11 @@ pub(super) type Missing = [u64; WORDS];
 
 pub(super) struct OneBag {
     indices: Vec<usize>,
+    initial: ForwardBoard,
+    reflected: bool,
+    start_cells: usize,
     all_locks: bool,
     preserve: Option<SpinProfileId>,
-    profile: SpinProfileId,
-    pub(super) sequence: Arc<[Need]>,
     subsets: std::sync::OnceLock<Box<[Missing]>>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
@@ -69,14 +70,28 @@ impl OneBag {
         }
         Ok(Some(Self {
             indices,
+            initial: plan.config.board,
+            reflected: plan.mirror,
+            start_cells: cells(plan.config.board),
             ready,
             all_locks: plan.condition.all_locks,
             preserve: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
                 .then_some(plan.config.spin_profile),
-            profile: plan.config.spin_profile,
-            sequence: Arc::default(),
             subsets: Default::default(),
         }))
+    }
+
+    pub(super) fn impossible_size(&self, end: usize) -> bool {
+        // With 3..5 locks and no clear, +12/+16/+20 cannot be reached
+        // another way in seven locks. Subtract the invariant initial
+        // coloring on each side before applying the supply contradiction.
+        matches!(end.checked_sub(self.start_cells), Some(12 | 16 | 20))
+            || self.start_cells == 0 && impossible(end)
+    }
+
+    pub(super) fn possible_above_frame(&self, board: ForwardBoard, end: usize) -> bool {
+        !matches!(end.checked_sub(self.start_cells), Some(24 | 28))
+            || opening::tall(board, self.initial, self.reflected)
     }
 
     pub(super) fn missing() -> Missing {

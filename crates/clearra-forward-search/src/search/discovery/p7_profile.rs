@@ -9,8 +9,12 @@ fn query() -> ForwardSearchQuery {
 }
 
 fn query_for(rule: RuleProfileId) -> ForwardSearchQuery {
+    query_on(rule, 0)
+}
+
+fn query_on(rule: RuleProfileId, initial: u64) -> ForwardSearchQuery {
     ForwardSearchQuery::new_with_source(
-        Board256Mask::from_words([0; 4]),
+        Board256Mask::from_words([initial, 0, 0, 0]),
         crate::FORWARD_BOARD_HEIGHT,
         ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap()),
         true,
@@ -29,8 +33,16 @@ fn query_for(rule: RuleProfileId) -> ForwardSearchQuery {
 #[test]
 #[ignore = "time under the search benchmark supervisor in release mode"]
 fn empty_p7_discovery_prefix() {
-    const STEPS: usize = 2_000;
-    let query = query();
+    discovery_prefix::<2000>(query());
+}
+
+#[test]
+#[ignore = "time under the search benchmark supervisor in release mode"]
+fn prefilled_p7_discovery_prefix() {
+    discovery_prefix::<2400>(ctk_query());
+}
+
+fn discovery_prefix<const STEPS: usize>(query: ForwardSearchQuery) {
     let control = ExecutionControl::default().with_parallelism(9);
     try_for_each_chunk(
         &control,
@@ -250,6 +262,164 @@ fn empty_p7_generation() {
                     "cap={cap} prefixes={prefixes} ticks={ticks} hits={hits} tall={tall} max_height={max_height} elapsed={:?}",
                     start.elapsed()
                 );
+            }
+            Ok::<_, ForwardSearchError>(())
+        },
+    )
+    .unwrap();
+}
+
+// ctk3_w0kCQBhw_OGBAwS4_Q
+fn ctk_query() -> ForwardSearchQuery {
+    query_on(RuleProfileId::SrsPlus, 0x40381e1fc7)
+}
+
+// Exercise all first/second locks, select a deterministic continuation
+// at each of locks 3..5, then exhaust 6..7. Never interrupt a proof.
+#[test]
+#[ignore = "time under the search benchmark supervisor in release mode"]
+fn ctk_tail() {
+    sampled_ctk(&[false, true, true, false], false);
+}
+
+#[test]
+#[ignore = "replay the sampled common fields with the forward verifier in release mode"]
+fn ctk_forward_replay() {
+    sampled_ctk(&[true], true);
+}
+
+fn sampled_ctk(schedules: &[bool], recheck: bool) {
+    let query = ctk_query();
+    let control = ExecutionControl::default().with_parallelism(9);
+    let mut expected = None;
+    for &split in schedules {
+        let mut d = Discovery::new(&query, &control).unwrap();
+        let tasks: Vec<_> =
+            distributed::field_tasks(d.seed.stack.pop().unwrap(), 7, if split { 9 } else { 1 })
+                .into_iter()
+                .map(|a| Mutex::new(Some(a)))
+                .collect();
+        // Second locks, all sampled steps after lock one, busy time, last claim, witnesses.
+        let stats = Mutex::new((
+            0,
+            0,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            Fields::new(),
+        ));
+        let start = Instant::now();
+        try_for_each_chunk(
+            &control,
+            tasks.len(),
+            1,
+            || Discovery::empty(d.plan, Arc::clone(&d.proof)),
+            |job, range| {
+                for rank in range {
+                    let ts = Instant::now();
+                    let task = tasks[rank].lock().unwrap().take().unwrap();
+                    job.seed.queue.clone_from(&d.seed.queue);
+                    job.failed.clear();
+                    job.start_root(&query, task, &control)?;
+                    if !split {
+                        job.tick(&query, &control)?;
+                    }
+                    let mut steps = 0usize;
+                    let mut second_locks = 0usize;
+                    loop {
+                        if job.check.is_none() {
+                            let depth = job.seed.stack.len();
+                            if let Some(actions) =
+                                job.seed.stack.last_mut().filter(|a| !a.is_empty())
+                            {
+                                if depth == 2 {
+                                    job.seed.seen.clear();
+                                    job.failed.clear();
+                                    second_locks += 1;
+                                } else if (3..=5).contains(&depth) {
+                                    job.seed.pending -= actions.len() - 1;
+                                    let mid = actions.swap_remove(actions.len() / 2);
+                                    actions.clear();
+                                    actions.push(mid);
+                                }
+                                steps += 1;
+                            }
+                        }
+                        if job.tick(&query, &control)? {
+                            break;
+                        }
+                    }
+                    let mut stats = stats.lock().unwrap();
+                    stats.0 += second_locks;
+                    stats.1 += steps;
+                    stats.2 += ts.elapsed();
+                    stats.3 = stats.3.max(ts.duration_since(start));
+                    for (key, outcome) in std::mem::take(&mut job.fields) {
+                        distributed::merge_field(&mut stats.4, rank as u64, key, outcome);
+                    }
+                }
+                Ok::<_, ForwardSearchError>(())
+            },
+        )
+        .unwrap();
+        let wall = start.elapsed();
+        let (second_locks, steps, busy, last, fields) = stats.into_inner().unwrap();
+        eprintln!("tasks {} second_locks {second_locks} steps {steps} fields {} wall {wall:?} tail {:?} utilization {:.1}%",tasks.len(),fields.len(),wall-last,100.*busy.as_secs_f64()/9./wall.as_secs_f64());
+        if recheck {
+            forward_recheck(&query, &d, fields.keys().copied().collect(), &control);
+            eprintln!("rechecked {}", fields.len());
+        }
+        assert_eq!(second_locks, 1268);
+        assert_eq!(fields.len(), 489);
+        let result = (
+            second_locks,
+            steps,
+            d.report(9, fields.into_values()).outcomes().to_vec(),
+        );
+        assert_eq!(&result, expected.get_or_insert_with(|| result.clone()));
+    }
+}
+
+// Independent confirmation against forward walks. Reuse only the order
+// of an actual witness to discharge queues with the same playable order.
+fn forward_recheck(
+    query: &ForwardSearchQuery,
+    d: &Discovery,
+    keys: Vec<ForwardBoard>,
+    control: &ExecutionControl,
+) {
+    try_for_each_chunk(
+        control,
+        keys.len(),
+        1,
+        || Discovery::empty(d.plan, Arc::clone(&d.proof)),
+        |job, range| {
+            for index in range {
+                let key = keys[index];
+                let bag = job.proof.bag.as_ref().unwrap();
+                let target = Target::new(job.plan.orientations(key), job.plan.config, 7, false);
+                let mut missing = OneBag::missing();
+                while let Some(i) = bag.next(&missing) {
+                    job.probe.start(
+                        query.piece_source().sequence_at(i),
+                        Some(&target),
+                        job.plan,
+                        &mut job.engine,
+                        control,
+                    )?;
+                    loop {
+                        match job
+                            .probe
+                            .step(job.plan, Some(&target), &mut job.engine, control)?
+                        {
+                            Step::Found(_) => {
+                                bag.prove(&mut missing, &job.probe.path);
+                                break;
+                            }
+                            Step::Pending => {}
+                            Step::End => panic!("unproved board {:?} queue {i}", key.words()),
+                        }
+                    }
+                }
             }
             Ok::<_, ForwardSearchError>(())
         },

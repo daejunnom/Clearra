@@ -1057,7 +1057,6 @@ function forwardOptions(tool) {
       [["100% build", "build"], [`100% ${tool}`, tool]]),
     choiceOption("guarantee-depth", "Match common fields after any lock or only after the last lock",
       [["Any lock (default)", "within"], ["Last lock", "all"]]),
-    stringOption("spin-sequence", "Ordered spins for guarantee=build, e.g. full:2:t,mini:1+:any", false, 6000),
     representative,
   ];
 }
@@ -1359,9 +1358,9 @@ function syntax(entry, locale = "en") {
       case "build-v2-supplied":
         return `/${path} solution-format:<ctk3|fumen> solution-document:<색상 supplied-solution 문서> (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
       case "forward-spin-v2":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [spin-sequence:<full:2:t,mini:1+:any>] [representative-per-queue:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
       case "forward-damage-v2":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [spin-sequence:<full:2:t,mini:1+:any>] [representative-per-queue:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
       case "forward-ren-v1":
         return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [representative-per-queue:<on|off>]`;
       case "setup-v2":
@@ -1412,9 +1411,9 @@ function syntax(entry, locale = "en") {
     case "build-v2-supplied":
       return `/${path} solution-format:<ctk3|fumen> solution-document:<colored supplied-solution document> (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
     case "forward-spin-v2":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [spin-sequence:<full:2:t,mini:1+:any>] [representative-per-queue:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
     case "forward-damage-v2":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [spin-sequence:<full:2:t,mini:1+:any>] [representative-per-queue:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
     case "forward-ren-v1":
       return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [representative-per-queue:<on|off>]`;
     case "setup-v2":
@@ -1542,7 +1541,6 @@ function inputHelp(entry, locale = "en") {
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
         "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
         "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.",
-        "With `guarantee=build`, `spin-sequence=full:2:t,mini:1+:any` requires both spins in order on every queue. Other locks may intervene.",
         "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.",
         "`hold`, `spin-profile`, terminal `lines`, `spin-category`, initial combo/B2B, and B2B preservation are independent named options. `other` is valid with every All-Spin(+) and All-Mini(+) profile.",
         nativeKickHelp,
@@ -1552,7 +1550,6 @@ function inputHelp(entry, locale = "en") {
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
         "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
         "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.",
-        "With `guarantee=build`, `spin-sequence=full:2:t,mini:1+:any` requires both spins in order on every queue. Other locks may intervene.",
         "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.",
         "Damage defaults to `spin-profile=all-mini-plus`, `hold=on`, and maximum mode. `damage-mode=at-least` requires `minimum-damage`; maximum mode rejects it.",
         "Initial combo/B2B and B2B preservation are named, result-affecting options.",
@@ -1731,7 +1728,6 @@ function koreanInputHelp(entry) {
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 정확한 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8이고 입력 필드를 잘라낼 수 없습니다.`,
         "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
         "`guarantee=build`는 보드 전체에서 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. `height`는 생략하세요. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다.",
-        "`guarantee=build`에서 `spin-sequence=full:2:t,mini:1+:any`를 지정하면 모든 큐에서 T 스핀 더블 이후 미니 스핀으로 1줄 이상 지워야 합니다. 중간에 다른 미노를 배치해도 됩니다.",
         "`guarantee=spin`은 모든 큐에서 공통 필드를 완성하는 배치가 선택한 스핀 조건을 만족해야 합니다.",
         "`hold`, `spin-profile`, 마지막 스핀의 `lines`, `spin-category`, 초기 콤보/B2B, B2B 보존은 각각 명명 옵션입니다. `other`는 모든 All-Spin(+)·All-Mini(+) 프로필에서 사용할 수 있습니다.",
         nativeKickHelp,
@@ -1741,7 +1737,6 @@ function koreanInputHelp(entry) {
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8입니다.`,
         "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
         "`guarantee=build`는 보드 전체에서 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. `height`는 생략하세요. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다.",
-        "`guarantee=build`에서 `spin-sequence=full:2:t,mini:1+:any`를 지정하면 모든 큐에서 T 스핀 더블 이후 미니 스핀으로 1줄 이상 지워야 합니다. 중간에 다른 미노를 배치해도 됩니다.",
         "`guarantee=damage`는 모든 큐에서 공통 필드에 도달할 때 양수로 지정한 `minimum-damage` 이상의 데미지를 요구합니다.",
         "기본값은 `spin-profile=all-mini-plus`, `hold=on`, 최대 피해 모드입니다. `damage-mode=at-least`에는 `minimum-damage`가 필요합니다.",
         "초기 콤보/B2B와 B2B 보존도 각각 명명 옵션입니다.",
@@ -2495,7 +2490,6 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   "post-cycle-borrow": "다음-회차-차용",
   "guarantee": "공통필드",
   "guarantee-depth": "공통필드-시점",
-  "spin-sequence": "스핀-순서",
   "representative-per-queue": "큐별-대표",
   "damage-mode": "대미지-모드",
   "minimum-damage": "최소-대미지",
@@ -2719,7 +2713,6 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "post-cycle-borrow": "다음 가방에서 미노 하나를 빌리도록 허용합니다",
   "guarantee": "모든 큐에서 만들 수 있는 필드를 찾습니다. 큐마다 목표 달성을 요구할 수 있으며 기본 입력은 P7입니다.",
   "guarantee-depth": "임의 배치 직후 또는 마지막 배치 직후에만 공통 필드를 찾습니다",
-  "spin-sequence": "구축 100%에 필요한 스핀 순서 (예시 full:2:t,mini:1+:any)",
   "representative-per-queue": "일반 탐색에서 큐가 여러 개면 기본적으로 큐당 대표 결과 하나를 남깁니다",
   "damage-mode": "최대 피해 또는 최소 피해 임계값 탐색을 선택합니다",
   "minimum-damage": "최소 피해 임계값 모드에서 요구하는 피해량입니다",

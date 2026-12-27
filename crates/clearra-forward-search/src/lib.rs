@@ -43,8 +43,8 @@ pub use parallel::{
 };
 pub use query::{
     ForwardGuarantee, ForwardGuaranteeKind, ForwardLineClearPolicy, ForwardPieceSource,
-    ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory, ForwardSpinKind,
-    ForwardSpinLineRequirement, ForwardSpinStep, ForwardSpinTarget,
+    ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement,
+    ForwardSpinTarget,
 };
 pub use result::{
     ForwardGuaranteeReport, ForwardPathStep, ForwardSearchOutcome, ForwardSearchReport,

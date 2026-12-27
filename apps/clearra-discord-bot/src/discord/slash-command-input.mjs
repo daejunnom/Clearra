@@ -57,7 +57,6 @@ const DAMAGE_SPIN_PROFILES = new Set([
 const FORWARD_SPIN_LINES = new Set([
   "any", "0", "1", "2", "3", "4", "1+", "2+", "3+", "4+",
 ]);
-const FORWARD_SPIN_KINDS = new Set(["any", "full", "mini"]);
 const FORWARD_SPIN_CATEGORIES = new Set(["any", "t", "other"]);
 const PC_SCORE_PROFILES = new Set(["tetrio", "guideline", "jstris-ultra"]);
 const NATIVE_KICKTABLES = new Set(["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"]);
@@ -735,30 +734,11 @@ function forwardBoardArguments(values, guarantee) {
   return [...board, "--height", String(height)];
 }
 
-function forwardBuildSpinSequence(values, guarantee, profile, allPieceProfile) {
-  const sequence = optionalText(values, "spin-sequence", 6000);
-  if (sequence === null) return [];
-  if (guarantee !== "build" || profile === "disabled") {
-    throw new Error("spin-sequence requires guarantee=build and an enabled spin-profile.");
-  }
-  for (const step of sequence.split(",")) {
-    const [kind, lines, category, extra] = step.split(":");
-    if (extra !== undefined || !FORWARD_SPIN_KINDS.has(kind) ||
-        !FORWARD_SPIN_LINES.has(lines) || !FORWARD_SPIN_CATEGORIES.has(category)) {
-      throw new Error("Use comma-separated kind:lines:category steps such as full:2:t,mini:1+:any.");
-    }
-    if (category === "other" && !allPieceProfile) {
-      throw new Error("spin-sequence other requires an All-Spin or All-Mini spin-profile.");
-    }
-  }
-  return ["--spin-sequence", sequence];
-}
-
 function forwardSearchArguments(command, values, spinFinder) {
   const { sourceArguments, guarantee } = forwardSupply(values, spinFinder ? "spin" : "damage");
   if (guarantee === "build" && ["lines", "spin-category", "minimum-damage", "damage-mode"]
       .some((name) => values.has(name))) {
-    throw new Error("For guarantee=build, use spin-sequence instead of terminal spin or damage options.");
+    throw new Error("To require a spin or damage on every queue, select guarantee=spin or guarantee=damage.");
   }
   const hold = onOffValue(values, "hold", true);
 
@@ -821,7 +801,6 @@ function forwardSearchArguments(command, values, spinFinder) {
     ...command.argvPrefix,
     ...forwardBoardArguments(values, guarantee),
     ...sourceArguments,
-    ...forwardBuildSpinSequence(values, guarantee, profile, allPieceProfile),
     hold ? "--hold" : "--no-hold",
     "--spin-profile",
     profile,

@@ -2830,7 +2830,6 @@ fn parse_forward_command(
     let mut piece_source: Option<ForwardPieceSource> = None;
     let mut guarantee_kind = None;
     let mut guarantee_depth = None;
-    let mut spin_sequence = None;
     let mut representative = false;
     let mut hold_enabled = true;
     let mut rule = RuleProfileId::SrsPlus;
@@ -2847,7 +2846,6 @@ fn parse_forward_command(
     let mut minimum_damage = None;
     let mut target_lines = ForwardSpinLineRequirement::Any;
     let mut target_category = ForwardSpinCategory::Any;
-    let mut terminal_spin_filter = false;
     let mut workers = None;
     let mut automatic_worker_limit = None;
     let mut use_all_logical_processors = false;
@@ -2906,11 +2904,10 @@ fn parse_forward_command(
                     ForwardPieceSource::pattern(expression),
                 )?;
             }
-            option @ ("--guarantee" | "--guarantee-depth" | "--spin-sequence") if !ren => {
+            option @ ("--guarantee" | "--guarantee-depth") if !ren => {
                 let slot = match option {
                     "--guarantee" => &mut guarantee_kind,
-                    "--guarantee-depth" => &mut guarantee_depth,
-                    _ => &mut spin_sequence,
+                    _ => &mut guarantee_depth,
                 };
                 if slot
                     .replace(next_value(tokens, &mut cursor, option)?)
@@ -2986,39 +2983,50 @@ fn parse_forward_command(
                 })?);
             }
             "--lines" if spin_finder => {
-                terminal_spin_filter = true;
                 let value = next_value(tokens, &mut cursor, "--lines")?;
-                target_lines = ForwardSpinLineRequirement::parse_option(value)
-                    .or_else(|| {
-                        // Keep spin-finder's historical case and numeric spellings.
-                        if value.eq_ignore_ascii_case("any") {
-                            return Some(ForwardSpinLineRequirement::Any);
-                        }
-                        let (digits, suffix) = value
-                            .strip_suffix('+')
-                            .map_or((value, ""), |digits| (digits, "+"));
-                        let number = digits.parse::<u8>().ok()?;
-                        ForwardSpinLineRequirement::parse_option(&format!("{number}{suffix}"))
-                    })
-                    .ok_or_else(|| {
+                target_lines = if value.eq_ignore_ascii_case("any") {
+                    ForwardSpinLineRequirement::Any
+                } else {
+                    let (line_text, at_least) = value
+                        .strip_suffix('+')
+                        .map_or((value, false), |minimum| (minimum, true));
+                    let lines = line_text.parse::<u8>().map_err(|_| {
                         WebCommandError::new(
                             WebCommandErrorCode::InvalidValue,
-                            "spin-finder --lines must be any, 0..4, or 1+..4+",
+                            format!("invalid --lines value '{value}'"),
                         )
                     })?;
+                    if lines > 4 {
+                        return Err(WebCommandError::new(
+                            WebCommandErrorCode::InvalidValue,
+                            "spin-finder --lines must be any, 0..4, or 1+..4+",
+                        ));
+                    }
+                    if at_least && lines == 0 {
+                        return Err(WebCommandError::new(
+                            WebCommandErrorCode::InvalidValue,
+                            "spin-finder --lines at-least form must be 1+ through 4+",
+                        ));
+                    }
+                    if at_least {
+                        ForwardSpinLineRequirement::AtLeast(lines)
+                    } else {
+                        ForwardSpinLineRequirement::Exact(lines)
+                    }
+                };
             }
             "--spin-category" if spin_finder => {
-                terminal_spin_filter = true;
                 let value = next_value(tokens, &mut cursor, "--spin-category")?;
                 target_category = match value.to_ascii_lowercase().as_str() {
-                    "t-piece" => ForwardSpinCategory::T,
-                    "non-t" => ForwardSpinCategory::Other,
-                    name => ForwardSpinCategory::parse_option(name).ok_or_else(|| {
-                        WebCommandError::new(
+                    "any" => ForwardSpinCategory::Any,
+                    "t" | "t-piece" => ForwardSpinCategory::T,
+                    "other" | "non-t" => ForwardSpinCategory::Other,
+                    _ => {
+                        return Err(WebCommandError::new(
                             WebCommandErrorCode::InvalidValue,
                             format!("invalid --spin-category value '{value}'"),
-                        )
-                    })?,
+                        ));
+                    }
                 };
             }
             "--workers" => {
@@ -3050,12 +3058,6 @@ fn parse_forward_command(
                 ));
             }
         }
-    }
-    if spin_sequence.is_some() && (minimum_damage.is_some() || terminal_spin_filter) {
-        return Err(WebCommandError::new(
-            WebCommandErrorCode::InvalidValue,
-            "--spin-sequence cannot be combined with --minimum-damage, --lines or --spin-category",
-        ));
     }
     if spin_finder && spin_profile == SpinProfileId::Disabled {
         return Err(WebCommandError::new(
@@ -3114,7 +3116,6 @@ fn parse_forward_command(
     )
     .with_line_clear_policy(line_clear_policy)
     .with_forward_options(guarantee, representative)
-    .and_then(|query| query.with_spin_sequence_option(spin_sequence))
     .map_err(invalid)?;
     validate_worker_options(
         workers,

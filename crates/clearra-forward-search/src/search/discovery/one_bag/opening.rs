@@ -93,7 +93,7 @@ impl Catalog {
             & self.fits[2][c as usize]
             & self.fits[3][d as usize]
     }
-    fn visit(&self, free: u128, remaining: u8, ground: u8, out: &mut Openings) {
+    fn visit(&self, free: u128, remaining: u8, ground: u8, support: u128, out: &mut Openings) {
         if free == 0 {
             out.first |= ground;
             // First two tiles must coexist in a single complete tiling.
@@ -126,25 +126,84 @@ impl Catalog {
             self.visit(
                 free ^ mask,
                 remaining ^ bit,
-                if mask & FULL != 0 {
+                if mask & support != 0 {
                     ground | bit
                 } else {
                     ground
                 },
+                support,
                 out,
             )
         }
     }
 }
+// Above the packed window keep peeling exact tiles off the highest
+// occupied cell. Only a four-row window can contain each such tile.
+// With start height <= 5, the first two locks reach at most row 12
+// (I and a distinct piece), so no peeled tile can be either lock.
+impl Catalog {
+    fn high(&self, low: u128, high: u128, remaining: u8, support: u128, out: &mut Openings) {
+        if high == 0 {
+            self.visit(low, remaining, 0, support, out);
+            return;
+        }
+        let top = high.ilog2() as usize;
+        let start = BITS + (top / 10) * 10 - 30;
+        let relative = 30 + top % 10;
+        let window = if start < BITS {
+            (low >> start) | (high << (BITS - start))
+        } else {
+            high >> (start - BITS)
+        };
+        let mut options = self.options(window, remaining, relative);
+        while options != 0 {
+            let k = options.trailing_zeros() as usize;
+            options &= options - 1;
+            let m = self.masks[relative][k];
+            let (l, h) = if start < BITS {
+                ((m << start) & ((1 << BITS) - 1), m >> (BITS - start))
+            } else {
+                (0, m << (start - BITS))
+            };
+            let p = self.kind[k];
+            out.tiles[p] = 0;
+            self.high(low ^ l, high ^ h, remaining ^ (1 << p), support, out);
+        }
+    }
+}
+pub(super) fn tall(field: ForwardBoard, base: ForwardBoard, mirrored: bool) -> bool {
+    if base.occupied_height_10() > 5 {
+        return true;
+    }
+    let start = tiling::packed(base);
+    let [a, b, c, d] = field.words();
+    let first = u128::from(a) | (u128::from(b) << 64);
+    if first & start != start {
+        return false;
+    }
+    let low = (first ^ start) & ((1 << BITS) - 1);
+    let high = (first >> BITS) | (u128::from(c) << (128 - BITS)) | (u128::from(d) << (192 - BITS));
+    let mut out = Openings::default();
+    catalog().high(low, high, BAG, FULL | (start << 10), &mut out);
+    out.possible(mirrored)
+}
+
 impl Openings {
-    fn possible(&self) -> bool {
+    fn possible(&self, mirrored: bool) -> bool {
         let reflect = |bits: u8| catalog().reflected[bits as usize];
-        let first = self.first | reflect(self.first);
+        let first = if mirrored {
+            self.first | reflect(self.first)
+        } else {
+            self.first
+        };
         if first.count_ones() < 6 {
             return false;
         }
-        let edges: [u8; 7] =
-            std::array::from_fn(|i| self.second[i] | reflect(self.second[MIRROR[i]]));
+        let edges: [u8; 7] = if mirrored {
+            std::array::from_fn(|i| self.second[i] | reflect(self.second[MIRROR[i]]))
+        } else {
+            self.second
+        };
         // With a,b drawn first and c third, the two locks must be
         // ab, ba, ac or bc. If neither ab nor ba is possible, every
         // other identity c must therefore occur after a or b.
@@ -165,9 +224,12 @@ impl Openings {
 /// Forgetting movement and support after lock two only adds edges.
 pub(in crate::search::discovery) fn possible(field: u128) -> bool {
     debug_assert!(matches!(field.count_ones(), 24 | 28) && field >> BITS == 0);
+    from_board(field, 0, true)
+}
+pub(super) fn from_board(free: u128, base: u128, mirrored: bool) -> bool {
     let mut out = Openings::default();
-    catalog().visit(field, BAG, 0, &mut out);
-    out.possible()
+    catalog().visit(free, BAG, 0, FULL | (base << 10), &mut out);
+    out.possible(mirrored)
 }
 
 // Which pieces can start any exact cover of this residual mask?
@@ -431,7 +493,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(o.possible(), all);
+            assert_eq!(o.possible(true), all);
             flags[usize::from(all)] = true;
         }
         assert_eq!(flags, [true; 2]);

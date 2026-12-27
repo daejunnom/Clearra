@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -18,7 +21,7 @@ use crate::{
         compare_canonical_outcomes, ForwardPathStep, ForwardSearchOutcome, ForwardSearchReport,
         ForwardSpinGroup,
     },
-    search::discovery::distributed::FieldPartitions,
+    search::discovery::distributed::{FieldPartitions, FieldTask},
     search::{
         expand_search_node, validate_query, ExpandedAction, ForwardQueueSession,
         ForwardSearchConfig, ForwardSearchError, SeenLockOutcomes, StateKey,
@@ -30,9 +33,9 @@ mod field_wire;
 const INIT_MAGIC: u32 = u32::from_le_bytes(*b"FWIN");
 const TASK_MAGIC: u32 = u32::from_le_bytes(*b"FWTK");
 const RESULT_MAGIC: u32 = u32::from_le_bytes(*b"FWRS");
-// v13 carries field-discovery roots, ordered spin predicates and both the
-// physical and canonical rotation in complete witness records.
-const WIRE_VERSION: u32 = 13;
+// v14 partitions a field root by second-lock DFS range. A rank belongs
+// to exactly one range and no longer depends on the order of completion.
+const WIRE_VERSION: u32 = 14;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
@@ -130,7 +133,7 @@ enum CoordinatorState {
     Fields {
         source: Arc<ForwardSearchQuery>,
         partitions: Box<FieldPartitions>,
-        pending: PendingTasks,
+        pending: BTreeSet<u64>,
     },
     Fixed(FixedCoordinator),
     Pattern(PatternCoordinator),
@@ -198,7 +201,7 @@ impl PatternCoordinator {
 enum WireTask {
     Field {
         id: u64,
-        action: Box<ExpandedAction>,
+        task: Box<FieldTask>,
     },
     Expand {
         id: u64,
@@ -314,9 +317,9 @@ impl ForwardParallelCoordinator {
         let config = ForwardSearchConfig::from_query(&query);
         let state = if query.guarantee().is_some() {
             CoordinatorState::Fields {
-                partitions: Box::new(FieldPartitions::coordinator(&query)?),
+                partitions: Box::new(FieldPartitions::coordinator(&query, worker_count)?),
                 source: Arc::new(query),
-                pending: PendingTasks::new(),
+                pending: BTreeSet::new(),
             }
         } else if query.piece_source().is_pattern() {
             let layered = !(config.representative_per_queue
@@ -519,13 +522,13 @@ impl ForwardParallelCoordinator {
                 pending,
                 ..
             } => {
-                if let Some(action) = partitions.next() {
+                if let Some(task) = partitions.next() {
                     let id = self.next_task_id;
                     self.next_task_id += 1;
-                    pending.push_back((id as usize - 1, None));
+                    pending.insert(id);
                     tasks.push(WireTask::Field {
                         id,
-                        action: Box::new(action),
+                        task: Box::new(task),
                     });
                 } else if pending.is_empty() {
                     return Ok((
@@ -652,6 +655,42 @@ impl ForwardParallelCoordinator {
             return Err(ForwardSearchError::Cancelled.into());
         }
         let count = results.len();
+        // Field ranks are immutable. A slow earlier subtree cannot block
+        // retirement or consume the dispatch window of the other workers.
+        if let CoordinatorState::Fields {
+            partitions,
+            pending,
+            ..
+        } = &mut self.state
+        {
+            for result in results {
+                if control.is_cancelled() {
+                    return Err(ForwardSearchError::Cancelled.into());
+                }
+                let WireResult::Field { id, report } = result else {
+                    return Err(ForwardParallelError::InvalidWire(
+                        "forward_parallel_result_kind_mismatch",
+                    ));
+                };
+                if !pending.remove(&id) {
+                    return Err(ForwardParallelError::InvalidState(
+                        "forward_parallel_task_not_pending",
+                    ));
+                }
+                self.progress.visited_states = self
+                    .progress
+                    .visited_states
+                    .saturating_add(report.visited_states());
+                self.progress.generated_locks = self
+                    .progress
+                    .generated_locks
+                    .saturating_add(report.generated_locks());
+                partitions.merge(id, report, control)?;
+                self.progress.tasks_completed += 1;
+            }
+            self.progress.outstanding_tasks = pending.len();
+            return Ok(count);
+        }
         let first = self.next_absorb_task_id;
         let pending = self.pending_mut();
         for result in results {
@@ -685,7 +724,7 @@ impl ForwardParallelCoordinator {
 
     fn pending_mut(&mut self) -> &mut PendingTasks {
         match &mut self.state {
-            CoordinatorState::Fields { pending, .. } => pending,
+            CoordinatorState::Fields { .. } => unreachable!("field tasks retire independently"),
             CoordinatorState::Fixed(fixed) => &mut fixed.pending,
             CoordinatorState::Pattern(pattern) => &mut pattern.pending,
         }
@@ -698,17 +737,6 @@ impl ForwardParallelCoordinator {
         control: &ExecutionControl,
     ) -> Result<(), ForwardParallelError> {
         match (&mut self.state, result) {
-            (CoordinatorState::Fields { partitions, .. }, WireResult::Field { report, .. }) => {
-                self.progress.visited_states = self
-                    .progress
-                    .visited_states
-                    .saturating_add(report.visited_states());
-                self.progress.generated_locks = self
-                    .progress
-                    .generated_locks
-                    .saturating_add(report.generated_locks());
-                partitions.merge(report, control)?;
-            }
             (
                 CoordinatorState::Fixed(fixed),
                 WireResult::Expansion {
@@ -1000,7 +1028,7 @@ impl ForwardParallelWorker {
                 ));
             }
             let (id, queue, key, damage, fuse_terminal) = match task {
-                WireTask::Field { id, action } => {
+                WireTask::Field { id, task } => {
                     let query = self
                         .initialization
                         .fields
@@ -1009,7 +1037,7 @@ impl ForwardParallelWorker {
                     if self.fields.is_none() {
                         self.fields = Some(Box::new(FieldPartitions::worker(query, control)?));
                     }
-                    let report = self.fields.as_mut().unwrap().run(query, *action, control)?;
+                    let report = self.fields.as_mut().unwrap().run(query, *task, control)?;
                     self.visited_states =
                         self.visited_states.saturating_add(report.visited_states());
                     self.generated_locks = self
@@ -1453,10 +1481,10 @@ fn encode_tasks(tasks: &[WireTask]) -> Vec<u8> {
     put_u32(&mut output, tasks.len() as u32);
     for task in tasks {
         match task {
-            WireTask::Field { id, action } => {
+            WireTask::Field { id, task } => {
                 output.push(3);
                 put_u64(&mut output, *id);
-                field_wire::encode_root(&mut output, action);
+                field_wire::encode_root(&mut output, task);
             }
             WireTask::Expand {
                 id,
@@ -1512,7 +1540,7 @@ fn decode_tasks(input: &[u8]) -> Result<Vec<WireTask>, ForwardParallelError> {
         tasks.push(match tag {
             3 => WireTask::Field {
                 id,
-                action: Box::new(field_wire::decode_root(&mut reader)?),
+                task: Box::new(field_wire::decode_root(&mut reader)?),
             },
             1 => WireTask::Pattern {
                 id,
@@ -2693,9 +2721,7 @@ mod tests {
             field_query(pattern("[IO]!"), false, 1),
             field_query(pattern("[IOT]!"), true, 0)
                 .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack),
-            field_query(pattern("TI"), false, 0b1110001111 | (0b1111011111 << 10))
-                .with_spin_sequence_option(Some("any:0:t"))
-                .unwrap(),
+            field_query(pattern("TI"), false, 0b1110001111 | (0b1111011111 << 10)),
         ] {
             let serial = run_serial(q.clone());
             let parallel = run_parallel(q, 3);
@@ -2706,7 +2732,7 @@ mod tests {
     }
 
     #[test]
-    fn field_roots_preserve_positive_ordered_spins_and_native_activity() {
+    fn field_roots_preserve_b2b_witnesses_and_native_activity() {
         use clearra_core_domain::execution_cancellation::{ExecutionProgress, ProgressSink};
         use std::sync::Mutex;
         #[derive(Default)]
@@ -2743,9 +2769,7 @@ mod tests {
             kind: crate::ForwardGuaranteeKind::Build,
             all_locks: false,
         })
-        .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack)
-        .with_spin_sequence_option(Some("full:1:t,full:0:t"))
-        .unwrap();
+        .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
         let samples = Arc::new(Samples::default());
         let control = ExecutionControl::default()
             .with_parallelism(9)
@@ -2772,12 +2796,10 @@ mod tests {
     }
 
     #[test]
-    fn field_wire_carries_projected_ranks_and_spin_order_without_expanding_p7() {
+    fn field_wire_carries_projected_ranks_without_expanding_p7() {
         let source = QueuePatternExpression::parse("P7", 5040).unwrap().prefix(4);
         let q = field_query(ForwardPieceSource::pattern(source), true, 1)
-            .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack)
-            .with_spin_sequence_option(Some("mini:1:t,full:2+:other,any:any:any"))
-            .unwrap();
+            .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
         assert!(ForwardParallelCoordinator::is_worthwhile(&q, 9));
         assert!(!ForwardParallelCoordinator::is_worthwhile(&q, 1));
         let coordinator = ForwardParallelCoordinator::new(q.clone(), 9).unwrap();
@@ -2787,6 +2809,116 @@ mod tests {
         let worker = ForwardParallelWorker::new(&init).unwrap();
         assert_eq!(worker.initialization.fields.as_deref(), Some(&q));
         assert!(ForwardParallelWorker::new(&init[..init.len() - 1]).is_err());
+    }
+
+    fn split_field_query(all_locks: bool) -> ForwardSearchQuery {
+        // Leave three open rows above a floor with single-cell side
+        // gaps. The O fits one layer and five locks can clear two lines.
+        // Many DFS partitions therefore reach the same final field.
+        let mut floor = [0_u64; 4];
+        for y in 0..21 {
+            for x in 1..9 {
+                let i = y * 10 + x;
+                floor[i / 64] |= 1 << (i % 64);
+            }
+        }
+        ForwardSearchQuery::new(
+            Board256Mask::from_words(floor),
+            24,
+            vec![PieceKind::O; 5],
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        )
+        .with_guarantee(crate::ForwardGuarantee {
+            kind: crate::ForwardGuaranteeKind::Build,
+            all_locks,
+        })
+    }
+
+    #[test]
+    fn split_fields_keep_prefix_and_final_witnesses() {
+        let control = ExecutionControl::default().with_parallelism(9);
+        for all_locks in [false, true] {
+            let q = split_field_query(all_locks);
+            let serial = run_serial(q.clone());
+            assert_eq!(
+                serial.outcomes().iter().any(|o| o.path().len() == 1),
+                !all_locks
+            );
+            assert!(serial.outcomes().iter().any(|o| o.path().len() == 5));
+            let native = crate::discover_guaranteed_fields(q.clone(), &control).unwrap();
+            let wire = run_parallel(q, 3);
+            for parallel in [native, wire] {
+                assert_eq!(parallel.guarantee(), serial.guarantee());
+                assert_eq!(parallel.outcomes(), serial.outcomes());
+            }
+        }
+    }
+
+    #[test]
+    fn slow_first_field_does_not_block_dispatch_or_change_witness_order() {
+        let q = split_field_query(false);
+        let serial = run_serial(q.clone());
+        let control = ExecutionControl::default();
+        let roots = ForwardParallelCoordinator::new(q.clone(), 1)
+            .unwrap()
+            .progress()
+            .layer_total;
+        let mut c = ForwardParallelCoordinator::new(q, 2).unwrap();
+        let mut worker = ForwardParallelWorker::new(&c.worker_initialization()).unwrap();
+        let total = c.progress().layer_total;
+        assert!(total > roots && total > c.max_outstanding_tasks);
+        let mut window = VecDeque::new();
+        for _ in 0..c.max_outstanding_tasks {
+            let (status, bytes) = c.produce(1, &control).unwrap();
+            assert_eq!(status, ForwardParallelProduce::Batch);
+            window.push_back(bytes);
+        }
+        assert!(c.waiting_for_field_results());
+        assert_eq!(
+            c.produce(1, &control).unwrap().0,
+            ForwardParallelProduce::Pending
+        );
+        let slow = window.pop_front().unwrap();
+        let (count, partial) = worker
+            .consume(&window.pop_back().unwrap(), &control)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(c.absorb(&partial, &control), Ok(1));
+        assert!(!c.waiting_for_field_results());
+        assert_eq!(c.progress().layer_done, 1);
+        assert!(c.absorb(&partial, &control).is_err());
+        // Dispatch and retire every other packet while rank 1 is held.
+        while c.progress().tasks_dispatched < total as u64 {
+            let (status, bytes) = c.produce(1, &control).unwrap();
+            assert_eq!(status, ForwardParallelProduce::Batch);
+            let (_, partial) = worker.consume(&bytes, &control).unwrap();
+            c.absorb(&partial, &control).unwrap();
+        }
+        for bytes in window.into_iter().rev() {
+            let (_, partial) = worker.consume(&bytes, &control).unwrap();
+            c.absorb(&partial, &control).unwrap();
+        }
+        assert_eq!(c.progress().outstanding_tasks, 1);
+        assert_eq!(c.progress().layer_done, total - 1);
+        let (_, last) = worker.consume(&slow, &control).unwrap();
+        let token = ExecutionCancellationToken::new();
+        token.handle().cancel();
+        assert_eq!(
+            c.absorb(&last, &ExecutionControl::new(token)),
+            Err(ForwardSearchError::Cancelled.into())
+        );
+        assert_eq!(c.progress().outstanding_tasks, 1);
+        c.absorb(&last, &control).unwrap();
+        assert_eq!(
+            c.produce(1, &control).unwrap().0,
+            ForwardParallelProduce::Completed
+        );
+        assert_eq!(c.finish(2).unwrap().outcomes(), serial.outcomes());
     }
 
     fn assert_exact_equivalence(query: ForwardSearchQuery) {

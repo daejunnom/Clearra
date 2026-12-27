@@ -414,7 +414,9 @@ async function distributed(text, activated, {
 async function guaranteedFieldWorkers() {
   for (const options of [
     '--board-mask 0 --queue III --hold --spin-profile all-mini-plus',
-    '--board-mask 0x21000a5 --queue TTI --no-hold --spin-profile all-mini-plus --preserve-b2b --spin-sequence mini:0:t,full:0:t'
+    '--board-mask 0x21000a5 --queue TTI --no-hold --spin-profile all-mini-plus --preserve-b2b',
+    // Three open rows. Force second-lock partitioning and overlapping witnesses.
+    '--board-mask 0x1fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe --queue OOOOO --no-hold --spin-profile all-mini-plus'
   ]) {
     const base = `clearra damage --guarantee build --guarantee-depth within --rule srs-plus ${options}`;
     const baseline = await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {});

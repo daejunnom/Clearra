@@ -307,11 +307,6 @@ function loweringSamples() {
     { name: "failed-count", value: 17 },
   ]));
 
-  const spinBuild = [
-    { name: "field", value: EMPTY_FIELD },
-    { name: "guarantee", value: "build" },
-    { name: "spin-sequence", value: "full:2:t,mini:1+:any" },
-  ];
   const setup = slashArguments("/setup joint", setupOptions());
   const setupBuild = slashArguments("/setup build", [
     { name: "remaining", value: "IOT" },
@@ -324,12 +319,10 @@ function loweringSamples() {
     ["pc", [pcPath, pcScore, pcScoreMinimals, pcTiling, pcFailed]],
     ["setup", [setup, setupBuild, setupPc]],
     ["forward-damage", [
-      slashArguments("/forward damage", spinBuild),
       slashArguments("/forward damage", forwardDamageOptions([{ name: "next", value: "P7" }])),
       slashArguments("/forward damage", forwardDamageOptions([{ name: "guarantee", value: "damage" }])),
     ]],
     ["forward-spin", [
-      slashArguments("/forward spin", spinBuild),
       slashArguments("/forward spin", forwardSpinOptions([{ name: "next", value: "P7" }])),
       slashArguments("/forward spin", forwardSpinOptions([{ name: "guarantee", value: "spin" }])),
     ]],

@@ -1,13 +1,13 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import type { ForwardSpinStep } from './forwardSearchModel';
+  import type { ForwardSpinCategory, ForwardSpinLines } from './forwardSearchModel';
   import { workspaceMessage, type WorkspaceLanguage } from './workspaceI18n';
 
   export let language: WorkspaceLanguage;
-  export let lines: ForwardSpinStep['lines'];
-  export let category: ForwardSpinStep['category'];
+  export let lines: ForwardSpinLines;
+  export let category: ForwardSpinCategory;
   export let showCategory: boolean;
-  const dispatch = createEventDispatcher<{ change: Pick<ForwardSpinStep, 'lines' | 'category'> }>();
+  const dispatch = createEventDispatcher<{ change: { lines: ForwardSpinLines; category: ForwardSpinCategory } }>();
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
 </script>
 
@@ -15,7 +15,7 @@
   <label class="workspace-field">
     <span>{label('spinLines')}</span>
     <select value={lines} on:change={(event) => dispatch('change', {
-      lines: event.currentTarget.value as ForwardSpinStep['lines'], category
+      lines: event.currentTarget.value as ForwardSpinLines, category
     })}>
       <option value="any">{label('any')}</option>
       {#each [0, 1, 2, 3, 4] as count}
@@ -30,7 +30,7 @@
     <label class="workspace-field">
       <span>{label('spinPieceGroup')}</span>
       <select value={category} on:change={(event) => dispatch('change', {
-        lines, category: event.currentTarget.value as ForwardSpinStep['category']
+        lines, category: event.currentTarget.value as ForwardSpinCategory
       })}>
         <option value="any">{label('any')}</option>
         <option value="t">T</option>

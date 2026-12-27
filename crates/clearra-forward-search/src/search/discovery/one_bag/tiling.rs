@@ -1,4 +1,4 @@
-//! Reverse an empty-field P7 build target including intermediate clears.
+//! Reverse a P7 build target including prefilled cells and intermediate clears.
 //! The final occupancy alone does not specify when a line disappeared.
 //! Insert the deleted rows back into the target. A subset of a fixed
 //! tiling determines both occupancy and which rows have disappeared.
@@ -12,7 +12,7 @@ use crate::{
         immobility_affects_result, rotation_evidence_affects_result, scoring_edge,
         t_corners_affect_result,
     },
-    ForwardSearchError, ForwardSpinStep,
+    ForwardSearchError,
 };
 use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
@@ -21,7 +21,6 @@ use clearra_core_domain::{
 use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 use clearra_scoring::{
     b2b_preservation::{BackToBackPreservationPolicy, BeforeSpinEvidenceDecision},
-    event::SpinDetector,
     profile::{SpinProfile, SpinProfileId},
 };
 use std::sync::OnceLock;
@@ -170,41 +169,94 @@ impl Pose {
     }
 }
 
+// A packed proof is used only when every possible restoration fits.
+// Other boards retain the unrestricted physical queue verifier.
+const MAX_DELETIONS: usize = 4;
+impl OneBag {
+    pub(in crate::search::discovery) fn frame(
+        &self,
+        field: ForwardBoard,
+        end: usize,
+    ) -> Option<u128> {
+        if self.initial.is_empty() {
+            return frame(field, end);
+        }
+        // 4k = end + 10d - start. The size bound alone can overcount
+        // deletions by one when its parity disagrees with this identity.
+        let slack = (self.start_cells + 28).checked_sub(end)?;
+        let max = (slack / 10).checked_sub(usize::from(slack % 10 % 4 != 0))?;
+        let height = usize::from(
+            self.initial
+                .occupied_height_10()
+                .max(field.occupied_height_10()),
+        );
+        if max > MAX_DELETIONS || height + max > ROWS || has_line(packed(self.initial)) {
+            return None;
+        }
+        Some(packed(field))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Tile {
     mask: u128,
     piece: usize,
-    phases: u8,
+    phases: u16,
 }
 
-// Bits 0 and 1 of a phase indicate which of the two adjacent rows have
-// disappeared. With a single row only 0 and 1 occur. The virtual frame
-// has space for two additional rows, even at the top of the field.
+// Each bit names a deleted virtual row. Keep the original cells in
+// every subset and remove only rows already full at that subset.
+// A tile may span a gap precisely after that row has disappeared.
 #[derive(Clone, Copy, Default)]
 struct Rows {
-    low: u128,
-    line: u128,
-    upper: u128,
+    lines: [u128; MAX_DELETIONS],
+    count: usize,
 }
 impl Rows {
-    fn new(y: usize, count: usize) -> Self {
-        Self {
-            low: (1u128 << (10 * y)) - 1,
-            line: if count >= 1 { FULL << (10 * y) } else { 0 },
-            upper: if count == 2 { FULL << (10 * y + 10) } else { 0 },
+    fn new(mut selected: u16) -> Self {
+        let mut rows = Self::default();
+        while selected != 0 {
+            rows.lines[rows.count] = FULL << (10 * selected.trailing_zeros());
+            rows.count += 1;
+            selected &= selected - 1;
         }
+        rows
     }
     fn phase(self, b: u128) -> usize {
-        usize::from(self.line != 0 && b & self.line == self.line)
-            | (usize::from(self.upper != 0 && b & self.upper == self.upper) << 1)
-    }
-    fn cut(self, phase: usize) -> (u128, u32) {
-        match phase {
-            1 => (self.low, 10),
-            2 => (self.low | self.line, 10),
-            3 => (self.low, 20),
-            _ => (u128::MAX, 0),
+        let mut phase = 0;
+        for i in 0..self.count {
+            let line = self.lines[i];
+            phase |= usize::from(b & line == line) << i;
         }
+        phase
+    }
+    #[inline]
+    fn project(self, mut b: u128, mut phase: usize) -> u128 {
+        // Cut from the top down, leaving lower row numbers unchanged.
+        while phase != 0 {
+            let i = phase.ilog2() as usize;
+            phase ^= 1 << i;
+            let low = self.lines[i].isolate_lowest_one() - 1;
+            b = (b & low) | ((b >> 10) & !low);
+        }
+        b
+    }
+    #[inline]
+    fn lift(self, mut b: u128, mut phase: usize) -> u128 {
+        while phase != 0 {
+            let i = phase.trailing_zeros() as usize;
+            phase &= phase - 1;
+            let low = self.lines[i].isolate_lowest_one() - 1;
+            b = (b & low) | ((b & !low) << 10);
+        }
+        b
+    }
+    fn restore(self, field: u128) -> u128 {
+        let mut b = self.lift(field, (1 << self.count) - 1);
+        for &line in &self.lines[..self.count] {
+            b |= line;
+        }
+        b
     }
 }
 struct Layout {
@@ -212,22 +264,21 @@ struct Layout {
     rows: Rows,
 }
 impl Layout {
-    fn prepare(&mut self, field: u128, y: usize, count: usize, physical_mask: u128) -> u128 {
-        for list in &mut self.at {
-            list.clear()
+    fn prepare(&mut self, free: u128, rows: Rows, physical_mask: u128) {
+        // Only these high-cell buckets can be consulted by tile().
+        let mut used = free;
+        while used != 0 {
+            self.at[used.trailing_zeros() as usize].clear();
+            used &= used - 1;
         }
-        self.rows = Rows::new(y, count);
-        let rows = self.rows;
-        let frame =
-            (field & rows.low) | ((field & !rows.low) << (10 * count)) | rows.line | rows.upper;
+        self.rows = rows;
         let pieces = catalog();
-        for phase in 0..(1usize << count) {
-            let (low, shift) = rows.cut(phase);
-            let physical = (frame & low) | ((frame >> shift) & !low);
+        for phase in 0..(1usize << rows.count) {
+            let physical = rows.project(free, phase);
             for (piece, variants) in pieces.iter().enumerate() {
                 for &pose in variants {
                     pose.contained(physical & physical_mask, |m| {
-                        let mask = (m & low) | ((m & !low) << shift);
+                        let mask = rows.lift(m, phase);
                         let list = &mut self.at[mask.ilog2() as usize];
                         if phase != 0 {
                             if let Some(tile) =
@@ -246,7 +297,6 @@ impl Layout {
                 }
             }
         }
-        frame
     }
 
     // Cover the highest remaining cell. It must be the highest cell
@@ -263,64 +313,36 @@ impl Layout {
                 return true;
             }
             let rows = self.rows;
-            let active = BAG ^ remaining;
             let mut graph = Coverage {
                 available: proof.available,
                 masks: proof.masks,
-                seen: [0; 8],
-                live: [0; 8],
-                steps: proof.sequence.len(),
-                active,
+                seen: 0,
+                live: 0,
+                active: BAG ^ remaining,
             };
-            let has_path = graph.compute(0, 0, 0, &fixed.tiles, &mut |used, b, pos| {
+            let has_path = graph.compute(0, proof.base, &fixed.tiles, &mut |used, b| {
                 let phase = rows.phase(b);
-                if let Some(goal) = proof.sequence.get(pos) {
-                    let left = active & !used;
-                    let ts = usize::from(
-                        left & (1 << crate::reachability::piece_index(PieceKind::T)) != 0,
-                    );
-                    let rows_left = usize::from(rows.line != 0 && phase & 1 == 0)
-                        + usize::from(rows.upper != 0 && phase & 2 == 0);
-                    if rows_left < goal.rows || !goal.fits_supply(ts, left.count_ones() as usize) {
-                        return (0, 0);
-                    }
-                }
-                let (low, shift) = rows.cut(phase);
-                let physical = |m: u128| (m & low) | ((m >> shift) & !low);
+                let physical = |m: u128| rows.project(m, phase);
                 let field = physical(b);
                 let support = FULL | (field << 10);
                 let mut test = fixed.allowed[phase] & !used;
                 let mut moves = 0u8;
-                let mut advances = 0u8;
-                let goal = proof.sequence.get(pos).map(|s| s.step);
                 proof.metrics.visited += 1;
                 while test != 0 {
                     let p = test.trailing_zeros() as usize;
                     test &= test - 1;
                     let m = physical(fixed.tiles[p]);
-                    if m & support == 0 {
-                        continue;
-                    }
-                    if SUPPORT_ONLY {
+                    if m & support != 0
+                        && (SUPPORT_ONLY || allows(proof.reach, proof.preserve, field, p, m))
+                    {
                         moves |= 1 << p;
-                    } else if let Some(matched) = transition(
-                        proof.reach,
-                        proof.profile,
-                        proof.preserve,
-                        field,
-                        p,
-                        m,
-                        goal,
-                    ) {
-                        moves |= 1 << p;
-                        advances |= u8::from(matched) << p;
                     }
                 }
                 // A relaxed transition is not a proved lock.
                 if !SUPPORT_ONLY {
                     proof.metrics.locks += u64::from(moves.count_ones());
                 }
-                (moves, advances)
+                moves
             });
             if has_path {
                 for (word, &won) in proof.missing.iter_mut().zip(&proof.masks[0]) {
@@ -334,10 +356,10 @@ impl Layout {
             if remaining & bit != 0 && tile.mask & !free == 0 {
                 fixed.tiles[tile.piece] = tile.mask;
                 let old = fixed.allowed;
-                for (phase, allowed) in fixed.allowed.iter_mut().enumerate() {
-                    if tile.phases & (1 << phase) != 0 {
-                        *allowed |= bit
-                    }
+                let mut phases = tile.phases;
+                while phases != 0 {
+                    fixed.allowed[phases.trailing_zeros() as usize] |= bit;
+                    phases &= phases - 1;
                 }
                 if self.tile::<SUPPORT_ONLY>(free ^ tile.mask, remaining ^ bit, fixed, proof) {
                     return true;
@@ -352,98 +374,19 @@ impl Layout {
 #[derive(Default)]
 struct Fixed {
     tiles: [u128; 7],
-    allowed: [u8; 4],
+    allowed: [u8; 1 << MAX_DELETIONS],
 }
 struct ProofRun<'a> {
+    base: u128,
     control: &'a ExecutionControl,
     reach: &'a mut ReachabilityWorkspace,
-    preserve: bool,
-    profile: SpinProfileId,
-    sequence: &'a [super::Need],
+    preserve: Option<SpinProfileId>,
     available: &'a [Missing],
     masks: &'a mut [Missing],
     missing: Missing,
     metrics: &'a mut Metrics,
 }
 
-// None means no legal arrival, Some(true) advances the ordered predicate.
-// The physical occupancy is identical for every arrival of this tile. A
-// matching arrival dominates an unmatched one, even with B2B enabled.
-fn transition(
-    reach: &mut ReachabilityWorkspace,
-    profile: SpinProfileId,
-    preserve: bool,
-    before: u128,
-    p: usize,
-    mask: u128,
-    goal: Option<ForwardSpinStep>,
-) -> Option<bool> {
-    let piece = PIECES[p];
-    let goal = goal.filter(|s| {
-        super::PendingSpin {
-            step: *s,
-            forced: false,
-        }
-        .accepts_piece(piece)
-    });
-    let geometric =
-        |reach: &mut ReachabilityWorkspace| reachable(reach, before, p, mask).then_some(false);
-    if goal.is_none() && (!preserve || !has_line(before | mask)) {
-        return geometric(reach);
-    }
-    let height = reach.height();
-    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
-    let perfect = lines > 0 && after.is_empty();
-    let built = SpinProfile::builtin(profile);
-    let required = preserve
-        && match BackToBackPreservationPolicy::new(built)
-            .before_spin_evidence(piece, lines, perfect)
-        {
-            BeforeSpinEvidenceDecision::Rejects => return None,
-            BeforeSpinEvidenceDecision::Preserves => false,
-            BeforeSpinEvidenceDecision::RequiresSpinEvidence => true,
-        };
-    let goal = goal.filter(|s| s.target().matches_lines(lines));
-    if !required && goal.is_none() {
-        return geometric(reach);
-    }
-    let before = board(before);
-    let required_mask = board(mask);
-    let mut legal = false;
-    for &lock in reach.forward_locks(
-        before,
-        piece,
-        rotation_evidence_affects_result(profile, piece),
-        immobility_affects_result(profile, piece),
-    ) {
-        if lock.mask != required_mask {
-            continue;
-        }
-        let edge = scoring_edge(
-            before,
-            height,
-            piece,
-            lock,
-            lines,
-            perfect,
-            t_corners_affect_result(profile, piece),
-        );
-        let spin = SpinDetector::detect_scoring_edge_with_profile(edge, built);
-        if required && spin.is_none() {
-            continue;
-        }
-        if goal.is_none() {
-            return Some(false);
-        }
-        if spin.is_some_and(|event| goal.unwrap().matches(event)) {
-            return Some(true);
-        }
-        legal = true;
-    }
-    legal.then_some(false)
-}
-
-#[cfg(test)]
 fn allows(
     reach: &mut ReachabilityWorkspace,
     preserve: Option<SpinProfileId>,
@@ -451,16 +394,44 @@ fn allows(
     p: usize,
     mask: u128,
 ) -> bool {
-    transition(
-        reach,
-        preserve.unwrap_or_default(),
-        preserve.is_some(),
-        before,
-        p,
-        mask,
-        None,
-    )
-    .is_some()
+    let Some(profile) = preserve.filter(|_| has_line(before | mask)) else {
+        return reachable(reach, before, p, mask);
+    };
+    // B2B save depends only on this lock and its immediate clear.
+    // A straight drop proves geometry but cannot prove a required spin.
+    let piece = PIECES[p];
+    let height = reach.height();
+    let (after, _, lines) = crate::board::place_and_clear(10, height, board(before | mask));
+    let perfect = after.is_empty();
+    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+    match policy.before_spin_evidence(piece, lines, perfect) {
+        BeforeSpinEvidenceDecision::Rejects => false,
+        BeforeSpinEvidenceDecision::Preserves => reachable(reach, before, p, mask),
+        BeforeSpinEvidenceDecision::RequiresSpinEvidence => {
+            let before = board(before);
+            let required = board(mask);
+            reach
+                .forward_locks(
+                    before,
+                    piece,
+                    rotation_evidence_affects_result(profile, piece),
+                    immobility_affects_result(profile, piece),
+                )
+                .iter()
+                .any(|&lock| {
+                    lock.mask == required
+                        && policy.allows(scoring_edge(
+                            before,
+                            height,
+                            piece,
+                            lock,
+                            lines,
+                            perfect,
+                            t_corners_affect_result(profile, piece),
+                        ))
+                })
+        }
+    }
 }
 
 // A[S] is the set of inputs with every member of S among their first
@@ -498,63 +469,52 @@ struct Coverage<'a> {
     available: &'a [Missing],
     masks: &'a mut [Missing],
     active: u8,
-    seen: [u128; 8],
-    live: [u128; 8],
-    steps: usize,
+    seen: u128,
+    live: u128,
 }
 impl Coverage<'_> {
     fn compute(
         &mut self,
         used: u8,
         b: u128,
-        pos: usize,
         tiles: &[u128; 7],
-        choices: &mut impl FnMut(u8, u128, usize) -> (u8, u8),
+        choices: &mut impl FnMut(u8, u128) -> u8,
     ) -> bool {
-        // At most seven events in a one-bag tiling. Never merge different
-        // amounts of progress on an otherwise identical used subset.
-        if ((self.active & !used).count_ones() as usize) < self.steps - pos {
-            return false;
-        }
         let key = 1u128 << used;
-        if self.seen[pos] & key != 0 {
-            return self.live[pos] & key != 0;
+        if self.seen & key != 0 {
+            return self.live & key != 0;
         }
-        self.seen[pos] |= key;
-        let i = used as usize + pos * 128;
+        self.seen |= key;
+        let i = used as usize;
         if used == self.active {
-            self.masks[i] = self.available[used as usize];
-            self.live[pos] |= key;
+            self.masks[i] = self.available[i];
+            self.live |= key;
             return true;
         }
-        let (moves, advances) = choices(used, b, pos);
-        let mut successors = moves & self.active & !used;
+        let mut successors = choices(used, b) & self.active & !used;
         let mut first = true;
         while successors != 0 {
             let bit = successors.isolate_lowest_one();
             successors ^= bit;
             let child = used | bit;
-            let next = pos + usize::from(advances & bit != 0);
-            let slot = child as usize + next * 128;
             if !self.compute(
                 child,
                 b | tiles[bit.trailing_zeros() as usize],
-                next,
                 tiles,
                 choices,
             ) {
                 continue;
             }
             if used.count_ones() >= 5 {
-                self.masks[i] = self.available[used as usize];
-                self.live[pos] |= key;
+                self.masks[i] = self.available[i];
+                self.live |= key;
                 return true;
             }
             if first {
-                self.masks[i] = self.masks[slot];
+                self.masks[i] = self.masks[child as usize];
                 first = false;
             } else {
-                let (lower, higher) = self.masks.split_at_mut(slot);
+                let (lower, higher) = self.masks.split_at_mut(child as usize);
                 for (word, other) in lower[i].iter_mut().zip(&higher[0]) {
                     *word |= *other
                 }
@@ -563,8 +523,8 @@ impl Coverage<'_> {
         if first {
             return false;
         }
-        intersect(&mut self.masks[i], &self.available[used as usize]);
-        self.live[pos] |= key;
+        intersect(&mut self.masks[i], &self.available[i]);
+        self.live |= key;
         true
     }
 }
@@ -576,11 +536,10 @@ pub(super) fn coverage_for_test(bag: &OneBag, active: u8, edges: &[u8; 128]) -> 
         available: bag.available(),
         masks: &mut masks,
         active,
-        seen: [0; 8],
-        live: [0; 8],
-        steps: 0,
+        seen: 0,
+        live: 0,
     };
-    graph.compute(0, 0, 0, &[0; 7], &mut |s, _, _| (edges[s as usize], 0));
+    graph.compute(0, 0, &[0; 7], &mut |s, _| edges[s as usize]);
     masks[0]
 }
 
@@ -599,7 +558,7 @@ pub(super) fn reachable(
 
 pub(in crate::search::discovery) struct Solver {
     layout: Layout,
-    masks: Vec<Missing>,
+    masks: Box<[Missing]>,
     pub(in crate::search::discovery) metrics: Metrics,
 }
 impl Solver {
@@ -609,7 +568,7 @@ impl Solver {
                 at: std::array::from_fn(|_| vec![]),
                 rows: Rows::default(),
             },
-            masks: vec![[0; super::WORDS]; 128],
+            masks: vec![[0; super::WORDS]; 128].into_boxed_slice(),
             metrics: Metrics::default(),
         }
     }
@@ -623,10 +582,21 @@ impl Solver {
         // Large no-clear targets frequently fail on support and supply
         // alone. Ignoring obstacles adds edges, so this pass can only
         // refute a target. Never carry relaxed witnesses into the proof.
-        if matches!(field.count_ones(), 24 | 28)
-            && !self.check::<true>(bag, reach, field, control)?
-        {
-            return Ok(false);
+        if matches!(
+            (field.count_ones() as usize).checked_sub(bag.start_cells),
+            Some(24 | 28)
+        ) {
+            if !bag.initial.is_empty() {
+                let start = packed(bag.initial);
+                if field & start != start
+                    || !super::opening::from_board(field ^ start, start, bag.reflected)
+                {
+                    return Ok(false);
+                }
+            }
+            if !self.check::<true>(bag, reach, field, control)? {
+                return Ok(false);
+            }
         }
         self.check::<false>(bag, reach, field, control)
     }
@@ -642,73 +612,74 @@ impl Solver {
         // when the target fits. Limit physical poses, not the virtual frame.
         let limit = ROWS.min(usize::from(reach.height()));
         let physical_mask = (1u128 << (limit * 10)) - 1;
-        if bag.sequence.len() > 7 {
-            return Ok(false);
-        }
-        let sequence = if SUPPORT_ONLY {
-            &[][..]
-        } else {
-            bag.sequence.as_ref()
-        };
-        let slots = (sequence.len() + 1) * 128;
-        if self.masks.len() < slots {
-            self.masks.resize(slots, [0; super::WORDS]);
-        }
+        let start = packed(bag.initial);
         let mut proof = ProofRun {
+            base: start,
             control,
             reach,
             available: bag.available(),
-            preserve: bag.preserve.is_some(),
-            profile: bag.profile,
-            sequence,
+            preserve: bag.preserve,
             masks: &mut self.masks,
             missing: OneBag::missing(),
             metrics: &mut self.metrics,
         };
-        let other = mirror(field);
-        // |F|=4k-10d. With two clears the deleted rows are adjacent:
-        // nonadjacent sections of all seven pieces supply at most 19
-        // cells (pair::separated_limit). The lower row cannot float above
-        // a gap above the target. The upper one may be a new sky row.
-        let height = if field == 0 {
+        let other = if bag.reflected { mirror(field) } else { field };
+        let occupied = field | start;
+        let height = if occupied == 0 {
             0
         } else {
-            field.ilog2() as usize / 10 + 1
+            occupied.ilog2() as usize / 10 + 1
         };
-        for count in 0..=2 {
-            let total = cells + 10 * count;
-            if bag
-                .sequence
-                .first()
-                .is_some_and(|need| count < need.rows || total / 4 < bag.sequence.len())
-            {
+        // Every occupied virtual row above the starting stack has support
+        // below it. At most d additional rows can lie above max(h_F,h_B).
+        // Empty starts alone admit the adjacent-two-deletions theorem.
+        let max = if start == 0 { 2 } else { MAX_DELETIONS };
+        for count in 0..=max {
+            let Some(total) = (cells + 10 * count).checked_sub(bag.start_cells) else {
                 continue;
-            }
+            };
             if total == 0 || total > 28 || total % 4 != 0 || bag.all_locks && total != 28 {
                 continue;
             }
-            let last = if count == 0 { 0 } else { height.min(limit - 1) };
-            for y in 0..=last {
+            let mut selected = (1u16 << count) - 1;
+            let top = 1u16 << (height + count);
+            while selected < top {
+                let rows = Rows::new(selected);
                 for side in [field, other] {
                     if control.is_cancelled() {
                         return Err(ForwardSearchError::Cancelled);
                     }
-                    let frame = self.layout.prepare(side, y, count, physical_mask);
-                    let done = self.layout.tile::<SUPPORT_ONLY>(
-                        frame,
-                        BAG,
-                        &mut Fixed::default(),
-                        &mut proof,
-                    );
-                    if control.is_cancelled() {
-                        return Err(ForwardSearchError::Cancelled);
-                    }
-                    if done {
-                        return Ok(true);
+                    let frame = rows.restore(side);
+                    if frame & start == start {
+                        let free = frame ^ start;
+                        self.layout.prepare(free, rows, physical_mask);
+                        let done = self.layout.tile::<SUPPORT_ONLY>(
+                            free,
+                            BAG,
+                            &mut Fixed::default(),
+                            &mut proof,
+                        );
+                        if control.is_cancelled() {
+                            return Err(ForwardSearchError::Cancelled);
+                        }
+                        if done {
+                            return Ok(true);
+                        }
                     }
                     if field == other {
                         break;
                     }
+                }
+                if count == 0 {
+                    break;
+                }
+                if start == 0 {
+                    selected <<= 1;
+                } else {
+                    // Next subset of the same cardinality (Gosper).
+                    let unit = selected.isolate_lowest_one();
+                    let next = selected + unit;
+                    selected = next | (((next ^ selected) >> 2) / unit);
                 }
             }
         }

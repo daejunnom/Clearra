@@ -166,17 +166,15 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
 配置済みの操作の採点は既定で1ワーカーを使用します。ネイティブ版では並列採点は未対応です。"#
         }
         ProductHelpTopic::Damage => {
-            r#"使い方: clearra damage --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|damage] [--guarantee-depth within|all] [--spin-sequence KIND:LINES:CATEGORY,...] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
+            r#"使い方: clearra damage --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|damage] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
 既定のスピンプロファイルはall-mini-plusです。--minimum-damageを指定すると指定値以上を検索し、省略すると最大攻撃力の結果を返します。
 --guarantee buildは盤面全体を対象に、すべてのミノ順で構築できる共通盤面を列挙します。この場合は--heightを指定できません。--guarantee damageでは、さらに各ミノ順で正の--minimum-damageを満たす必要があります。--guaranteeの既定入力はP7です。深さwithinでは途中の達成を許可し、allではすべてのミノを固定します。
---guarantee buildで--spin-sequence full:2:t,mini:1+:anyを指定すると、各順で指定した順番にスピンが必要です。間に別の配置を挟めます。各項目はfull|mini|any、0..4|1+..4+|any、t|other|anyです。
 通常の--patterns検索で--representative-per-queueを指定すると、成功したミノ順ごとに代表手順を1つ残します。"#
         }
         ProductHelpTopic::SpinFinder => {
-            r#"使い方: clearra spin-finder --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|spin] [--guarantee-depth within|all] [--spin-sequence KIND:LINES:CATEGORY,...] [--representative-per-queue] [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
+            r#"使い方: clearra spin-finder --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|spin] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
 既定のスピンプロファイルはt-spinsです。--spin-category otherにはall-spinまたはall-miniのプロファイルが必要です。
 --guarantee buildは盤面全体を対象に、すべてのミノ順で構築できる共通盤面を列挙します。この場合は--heightを指定できません。--guarantee spinでは、さらに各ミノ順で指定したスピンを達成する必要があります。--guaranteeの既定入力はP7です。深さwithinでは途中の達成を許可し、allではすべてのミノを固定します。
---guarantee buildで--spin-sequence full:2:t,mini:1+:anyを指定すると、各順で指定した順番にスピンが必要です。間に別の配置を挟めます。各項目はfull|mini|any、0..4|1+..4+|any、t|other|anyです。
 通常の--patterns検索で--representative-per-queueを指定すると、成功したミノ順ごとに代表手順を1つ残します。"#
         }
         ProductHelpTopic::Ren => {

@@ -56,7 +56,6 @@ forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--hei
 forward-damage	source	enum	fixed|pattern	both|empty	-	-	named	/forward damage	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
 forward-damage	guarantee	enum	build|damage	spin	-	-	named	/forward damage	guarantee	--guarantee	common-post-clear-field	damage-requires-positive-minimum
 forward-damage	guarantee-depth	enum	within|all	invalid	within	within	named	/forward damage	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
-forward-damage	spin-sequence	sequence	full:2:t|mini:1+:any,full:0:t|any:any:any|full:4+:any	mini:0+:t|full:5:any|full:1	-	-	named	/forward damage	spin-sequence	--spin-sequence	ordered-spin-events-on-each-witness	requires-guarantee=build-and-enabled-spin-profile
 forward-damage	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward damage	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-damage	hold	boolean	off|on	invalid	on	on	named	/forward damage	hold	--hold|--no-hold	direct-hold-policy	none
 forward-damage	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward damage	kicktable	--rule	direct-built-in-profile	none
@@ -72,7 +71,6 @@ forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	
 forward-spin	source	enum	fixed|pattern	both|empty	-	-	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
 forward-spin	guarantee	enum	build|spin	damage	-	-	named	/forward spin	guarantee	--guarantee	common-post-clear-field	spin-requires-terminal-event
 forward-spin	guarantee-depth	enum	within|all	invalid	within	within	named	/forward spin	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
-forward-spin	spin-sequence	sequence	full:2:t|mini:1+:any,full:0:t|any:any:any|full:4+:any	mini:0+:t|full:5:any|full:1	-	-	named	/forward spin	spin-sequence	--spin-sequence	ordered-spin-events-on-each-witness	requires-guarantee=build-and-enabled-spin-profile
 forward-spin	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward spin	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-spin	hold	boolean	off|on	invalid	on	on	named	/forward spin	hold	--hold|--no-hold	direct-hold-policy	none
 forward-spin	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward spin	kicktable	--rule	direct-built-in-profile	none
