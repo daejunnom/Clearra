@@ -722,4 +722,5 @@ fn empty_p7_unbalanced_fields() {
     });
 }
 mod balanced;
+mod census;
 mod floor;

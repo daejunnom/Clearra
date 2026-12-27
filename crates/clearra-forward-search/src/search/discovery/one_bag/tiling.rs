@@ -88,11 +88,27 @@ pub(super) fn has_line(bits: u128) -> bool {
 // Enumerate only grounded poses. Straight drops are certified by an
 // unobstructed column shadow. Every other pose needs actual SRS+ reachability.
 #[inline]
-pub(super) fn placements(poses: &[Pose], before: u128, mut visit: impl FnMut(u128)) {
+pub(super) fn placements(poses: &[Pose], before: u128, visit: impl FnMut(u128)) {
+    supported(poses, before, 0, visit)
+}
+
+// A bit in `old_support` forbids the corresponding contact. With
+// FULL | (earlier << 10) this enumerates just the newly supported poses.
+#[inline]
+pub(super) fn supported(
+    poses: &[Pose],
+    before: u128,
+    old_support: u128,
+    mut visit: impl FnMut(u128),
+) {
     for pose in poses {
         let [x, y, z] = pose.offsets;
         let free = !(before | (before >> x) | (before >> y) | (before >> z)) & pose.anchors;
         let mut grounded = free & !(free << 10);
+        if old_support != 0 {
+            grounded &=
+                !(old_support | (old_support >> x) | (old_support >> y) | (old_support >> z));
+        }
         while grounded != 0 {
             let offset = grounded.trailing_zeros() - pose.cells.trailing_zeros();
             grounded &= grounded - 1;

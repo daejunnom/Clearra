@@ -204,7 +204,7 @@ struct Engine {
     reach: ReachabilityWorkspace,
     locks: SeenLockOutcomes,
     // Enabled only after proving the full one-bag universe and rules.
-    last_masks: Option<Vec<ForwardBoard>>,
+    suffix: Option<one_bag::opening::Suffix>,
     metrics: Metrics,
 }
 impl Engine {
@@ -213,7 +213,7 @@ impl Engine {
             reach: ReachabilityWorkspace::new(plan.config.height, plan.config.rule_profile)
                 .map_err(ForwardSearchError::UnsupportedRuleProfile)?,
             locks: Default::default(),
-            last_masks: None,
+            suffix: None,
             metrics: Default::default(),
         })
     }
@@ -236,19 +236,24 @@ impl Engine {
         if plan.condition.kind == Kind::Build {
             config.mode = ForwardSearchMode::DamageAtLeast(0);
         }
-        // Six locks with no clear. All 28-cell outcomes must be
-        // supportable from every initial triple. A clear can still
-        // lead to another family, so retain every potential clear.
+        // Five locks without a clear leave exactly the active piece
+        // and either the held piece or the last draw. Plan both orders.
+        // With six locks use the matching row of the same plan.
         let mut allowed = None;
-        if target.is_none() && key.hold.is_none() && key.cursor == 7 {
-            if let Some(masks) = self.last_masks.as_mut() {
+        if target.is_none() && key.cursor >= 6 {
+            if let Some(suffix) = self.suffix.as_mut() {
                 let before = one_bag::tiling::packed(key.board);
-                if before.count_ones() == 24 {
-                    one_bag::opening::last(before, key.active, masks);
-                    if masks.is_empty() {
-                        return Ok(());
-                    }
-                    allowed = Some(masks.as_slice());
+                allowed = match before.count_ones() {
+                    20 => Some(suffix.prepare(
+                        before,
+                        [key.active, key.hold.unwrap_or(q[6])],
+                        !plan.condition.all_locks,
+                    )),
+                    24 => suffix.last(before),
+                    _ => None,
+                };
+                if allowed.is_some_and(|masks| masks.is_empty()) {
+                    return Ok(());
                 }
             }
         }
@@ -495,7 +500,7 @@ impl Discovery {
     }
     fn with_engine(plan: Plan, proof: Arc<Proof>, mut engine: Engine) -> Self {
         if proof.bag.is_some() && plan.supports_tiling() {
-            engine.last_masks = Some(Vec::new());
+            engine.suffix = Some(one_bag::opening::Suffix::new());
         }
         Self {
             plan,
@@ -572,10 +577,9 @@ impl Discovery {
                     }
                     // This rejects only the current stop. Its seventh-lock
                     // children are already scheduled independently.
-                    if self.engine.last_masks.is_some()
-                        && cells(b) == 24
-                        && !one_bag::opening::possible(one_bag::tiling::packed(b))
-                    {
+                    if self.engine.suffix.as_ref().is_some_and(|suffix| {
+                        cells(b) == 24 && !suffix.stop(one_bag::tiling::packed(b))
+                    }) {
                         self.refuted(pair[0]);
                         return Ok(false);
                     }
@@ -588,7 +592,7 @@ impl Discovery {
                     // On the no-clear path a compatible first pair was
                     // already proved in a complete tiling. A floor
                     // placement on empty is always a straight drop.
-                    if !(self.engine.last_masks.is_some() && matches!(cells(b), 24 | 28))
+                    if !(self.engine.suffix.is_some() && matches!(cells(b), 24 | 28))
                         && !self.proof.first.possible(&target)
                     {
                         return Ok(false);

@@ -164,18 +164,177 @@ pub(in crate::search::discovery) fn possible(field: u128) -> bool {
     catalog().visit(field, BAG, 0, &mut out);
     out.possible()
 }
-pub(in crate::search::discovery) fn last(
-    before: u128,
-    piece: PieceKind,
-    out: &mut Vec<ForwardBoard>,
-) {
-    out.clear();
-    tiling::placements(&tiling::catalog()[piece_index(piece)], before, |m| {
-        let f = before | m;
-        if tiling::has_line(f) || possible(f) {
-            out.push(tiling::board(m))
+
+// Which pieces can start any exact cover of this residual mask?
+// Bit 7 records a nonempty set of covers even with no grounded piece.
+// Include all remaining identities in each key. Eviction can only cost work.
+pub(super) struct Prefix {
+    entries: Vec<u128>,
+}
+impl Prefix {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: vec![0; 4096],
         }
-    })
+    }
+    // Specialize on depth to remove bottom-level cache probes.
+    #[inline(always)]
+    fn rec<const D: usize>(&mut self, c: &Catalog, free: u128, r: u8) -> u8 {
+        let top = free.ilog2() as usize;
+        let mut choices = c.options(free, r, top);
+        if D == 1 {
+            return if choices == 0 {
+                0
+            } else {
+                128 | if free & FULL != 0 { r } else { 0 }
+            };
+        }
+        if choices == 0 {
+            return 0;
+        }
+        let key = (free | ((r as u128) << 80)) << 8;
+        let idx = (((free as u64 ^ (free >> 35) as u64 ^ r as u64)
+            .wrapping_mul(0x9e3779b97f4a7c15))
+            >> 52) as usize;
+        if (2..=5).contains(&D) {
+            let v = self.entries[idx];
+            if v & !255 == key {
+                return v as u8;
+            }
+        }
+        let mut found = 0;
+        while choices != 0 {
+            let k = choices.trailing_zeros() as usize;
+            choices &= choices - 1;
+            let bit = 1u8 << c.kind[k];
+            let m = c.masks[top][k];
+            let b = free ^ m;
+            let s = r ^ bit;
+            let f = match D {
+                7 => self.rec::<6>(c, b, s),
+                6 => self.rec::<5>(c, b, s),
+                5 => self.rec::<4>(c, b, s),
+                4 => self.rec::<3>(c, b, s),
+                3 => self.rec::<2>(c, b, s),
+                2 => self.rec::<1>(c, b, s),
+                _ => unreachable!(),
+            };
+            found |= f;
+            if f != 0 && m & FULL != 0 {
+                found |= bit;
+            }
+        }
+        if (2..=5).contains(&D) {
+            self.entries[idx] = key | found as u128;
+        }
+        found
+    }
+    pub(super) fn first(&mut self, f: u128) -> bool {
+        debug_assert_eq!(f.count_ones(), 28);
+        let c = catalog();
+        let g = self.rec::<7>(c, f, BAG) & BAG;
+        (g | c.reflected[g as usize]).count_ones() >= 6
+    }
+}
+
+// The depth-first seed finishes both orders of this suffix before
+// returning to another five-lock field. Keep the reverse edges locally.
+#[derive(Default)]
+struct Route {
+    mask: u128,
+    clear: bool,
+    stop: bool,
+    last: Vec<ForwardBoard>,
+}
+pub(in crate::search::discovery) struct Suffix {
+    first: Prefix,
+    before: u128,
+    allowed: Vec<ForwardBoard>,
+    routes: Vec<Route>,
+    size: usize,
+}
+impl Suffix {
+    pub(in crate::search::discovery) fn new() -> Self {
+        Self {
+            first: Prefix::new(),
+            before: 0,
+            allowed: Vec::new(),
+            routes: Vec::new(),
+            size: 0,
+        }
+    }
+    // Check the two suffix orders together, before scoring sixth locks.
+    // If both poses are already grounded their union is order independent
+    // until a clear. Otherwise the second must acquire its support from
+    // the first. Actual SRS+ movement is still evaluated in each order.
+    pub(in crate::search::discovery) fn prepare(
+        &mut self,
+        b: u128,
+        pieces: [PieceKind; 2],
+        within: bool,
+    ) -> &[ForwardBoard] {
+        self.size = 0;
+        self.before = b;
+        self.allowed.clear();
+        let [a, z] = pieces.map(|p| &tiling::catalog()[piece_index(p)]);
+        let mut split = 0;
+        for (side, poses) in [a, z].into_iter().enumerate() {
+            if side == 1 {
+                split = self.size;
+            }
+            tiling::placements(poses, b, |m| {
+                if self.size == self.routes.len() {
+                    self.routes.push(Route::default())
+                }
+                let r = &mut self.routes[self.size];
+                self.size += 1;
+                r.mask = m;
+                r.clear = tiling::has_line(b | m);
+                r.stop = r.clear || within && possible(b | m);
+                r.last.clear();
+            })
+        }
+        let cache = &mut self.first;
+        let mut useful = |f| tiling::has_line(f) || cache.first(f) && possible(f);
+        let (left, right) = self.routes[..self.size].split_at_mut(split);
+        for x in left {
+            for y in &mut *right {
+                if x.mask & y.mask == 0 && useful(b | x.mask | y.mask) {
+                    if !x.clear {
+                        x.last.push(tiling::board(y.mask));
+                    }
+                    if !y.clear {
+                        y.last.push(tiling::board(x.mask));
+                    }
+                }
+            }
+        }
+        for (i, r) in self.routes[..self.size].iter_mut().enumerate() {
+            if !r.clear {
+                let next = b | r.mask;
+                tiling::supported(if i < split { z } else { a }, next, FULL | (b << 10), |m| {
+                    if useful(next | m) {
+                        r.last.push(tiling::board(m));
+                    }
+                });
+            }
+            if r.stop || !r.last.is_empty() {
+                self.allowed.push(tiling::board(r.mask));
+            }
+        }
+        &self.allowed
+    }
+    fn route(&self, f: u128) -> Option<&Route> {
+        self.routes[..self.size]
+            .iter()
+            .find(|r| self.before | r.mask == f)
+    }
+    pub(in crate::search::discovery) fn stop(&self, f: u128) -> bool {
+        self.route(f).map_or_else(|| possible(f), |r| r.stop)
+    }
+    pub(in crate::search::discovery) fn last(&self, f: u128) -> Option<&[ForwardBoard]> {
+        self.route(f).map(|r| r.last.as_slice())
+    }
 }
 
 // Independent checks of the geometric relaxation. The order reference
@@ -241,5 +400,77 @@ mod tests {
             flags[usize::from(all)] = true;
         }
         assert_eq!(flags, [true; 2]);
+    }
+
+    #[test]
+    fn both_suffix_orders_match_direct_expansion() {
+        let mut check = Suffix::new();
+        let mut coverage = [false; 5];
+        let mut rng = 29319u64;
+        for i in 0..84 {
+            // Cycle through all 21 unordered pairs. Generate independent
+            // supported five-lock prefixes without requiring an SRS path.
+            let a = i % 7;
+            let b = (a + 1 + (i / 7) % 3) % 7;
+            let mut before = 0;
+            for p in (0..7).filter(|&p| p != a && p != b) {
+                let mut options = vec![];
+                tiling::placements(&tiling::catalog()[p], before, |m| {
+                    if !tiling::has_line(before | m) {
+                        options.push(m)
+                    }
+                });
+                if options.is_empty() {
+                    break;
+                }
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                before |= options[(rng >> 32) as usize % options.len()];
+            }
+            if before.count_ones() != 20 {
+                continue;
+            }
+            let within = i < 42;
+            let allowed = check
+                .prepare(before, [tiling::PIECES[a], tiling::PIECES[b]], within)
+                .to_vec();
+            let mut total = 0;
+            for (p, q) in [(a, b), (b, a)] {
+                tiling::placements(&tiling::catalog()[p], before, |m| {
+                    let f = before | m;
+                    let has = allowed.contains(&tiling::board(m));
+                    total += usize::from(has);
+                    if tiling::has_line(f) {
+                        coverage[0] = true;
+                        assert!(has);
+                        return;
+                    }
+                    let stop = within && possible(f);
+                    assert_eq!(check.stop(f), stop);
+                    let last = check.last(f).unwrap();
+                    let mut n = 0;
+                    tiling::placements(&tiling::catalog()[q], f, |v| {
+                        let full = f | v;
+                        let clears = tiling::has_line(full);
+                        let accept = clears || possible(full);
+                        if accept {
+                            n += 1;
+                            coverage[if clears {
+                                1
+                            } else if v & (FULL | (before << 10)) == 0 {
+                                2
+                            } else {
+                                3
+                            }] = true;
+                        }
+                        assert_eq!(last.contains(&tiling::board(v)), accept);
+                    });
+                    assert_eq!(last.len(), n);
+                    assert_eq!(has, stop || n > 0);
+                    coverage[4] |= !has;
+                });
+            }
+            assert_eq!(total, allowed.len());
+        }
+        assert_eq!(coverage, [true; 5]);
     }
 }

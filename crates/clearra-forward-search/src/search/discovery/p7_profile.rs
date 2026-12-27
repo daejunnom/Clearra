@@ -114,7 +114,10 @@ fn suffix(
     for depth in 0..5 {
         let top = job.seed.stack.last_mut().unwrap();
         if depth != 0 {
-            top.retain(|a|matches!(a,ExpandedAction::Child{key,step,..} if step.cleared_lines()==0&&key.board.occupied_height_10()<=cap));
+            top.retain(|a| {
+                matches!(a, ExpandedAction::Child { key, step, .. }
+                    if step.cleared_lines() == 0 && key.board.occupied_height_10() <= cap)
+            });
         }
         if top.is_empty() {
             return Ok(None);
@@ -150,7 +153,7 @@ fn pruning_keeps_stops_clears_and_exact_witnesses() {
     let q = query();
     let mut fast = Discovery::new(&q, &ctl).unwrap();
     let mut reference = Discovery::empty(fast.plan, Arc::clone(&fast.proof)).unwrap();
-    assert!(reference.engine.last_masks.take().is_some());
+    assert!(reference.engine.suffix.take().is_some());
     let mut fewer = false;
     for (id, cap, cnt) in [(1000, 8, 28), (1015, 8, 24), (1023, 8, 18), (2537, 4, 8)] {
         let a = suffix(&mut fast, &q, &ctl, id, cap).unwrap().unwrap();
@@ -197,6 +200,12 @@ fn empty_p7_generation() {
                 )
                 .map_err(parallel_error)?;
                 let [prefixes, ticks, hits] = total.into_inner().unwrap();
+                let expected = if cap == 8 {
+                    (3328, 9137)
+                } else {
+                    (3327, 40237)
+                };
+                assert_eq!((prefixes, hits), expected);
                 eprintln!(
                     "cap={cap} prefixes={prefixes} ticks={ticks} hits={hits} elapsed={:?}",
                     start.elapsed()
