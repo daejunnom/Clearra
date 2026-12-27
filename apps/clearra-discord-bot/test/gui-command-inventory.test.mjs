@@ -62,6 +62,16 @@ function inputFor(command) {
   return command.rootName === "pc" ? { field, next: "IIOOO", lines: 2 } : inputs[command.input];
 }
 
+// Exercise each option in a request where its prerequisites hold. Keep
+// the ordinary fixed-queue fixtures above for the command-level tests.
+function choiceInput(command, name, value) {
+  const params = { ...inputFor(command), [name]: value };
+  if (name === "representative-per-queue") params.next = "[TI]";
+  if (name === "guarantee-depth") params.guarantee = "build";
+  if (name === "guarantee" && value === "damage") params["minimum-damage"] = 1;
+  return params;
+}
+
 const commands = slashCommandCatalog.flatMap(root => Object.values(root.subcommands ?? {}));
 
 test("every GUI command has one registered path and one result authority", () => {
@@ -139,18 +149,18 @@ test("all registered on/off controls have identical slash and text semantics", (
   let checked = 0;
   for (const command of commands) {
     const path = command.rootName + " " + command.subcommand;
-    const input = inputFor(command);
     for (const option of command.registration.options) {
       const values = option.choices?.map(({ value }) => value);
       if (!values?.includes("on") || !values.includes("off")) continue;
       const results = [];
       for (const value of ["on", "off"]) {
-        const options = Object.entries(input).filter(([key]) => key !== option.name).map(([name, value]) => ({ name, value }));
-        const raw = buildSlashCommandArguments(command, [...options, { name: option.name, value }]);
+        const input = choiceInput(command, option.name, value);
+        const options = Object.entries(input).map(([name, value]) => ({ name, value }));
+        const raw = buildSlashCommandArguments(command, options);
         const argv = prepareClearraArguments(raw, execution);
-        const parameters = options.map(({ name, value }) => `--${name} ${value}`).join(" ");
         for (const separator of [" ", "="]) {
-          const text = "$" + path + " " + parameters + " --" + option.name + separator + value;
+          const parameters = options.map(({ name, value }) => `--${name}${separator}${value}`).join(" ");
+          const text = "$" + path + " " + parameters;
           assert.deepEqual(parseClearraTextRequest(text, "$", execution).arguments_, argv, text);
         }
         results.push(argv);
@@ -159,7 +169,7 @@ test("all registered on/off controls have identical slash and text semantics", (
       assert.notDeepEqual(...results, path + " " + option.name);
     }
   }
-  assert.equal(checked, 36);
+  assert.equal(checked, 42);
 });
 
 test("every registered choice reaches the same worker argv through text and slash", () => {
@@ -167,10 +177,9 @@ test("every registered choice reaches the same worker argv through text and slas
   let checked = 0;
   for (const command of commands) {
     const path = command.rootName + " " + command.subcommand;
-    const input = inputFor(command);
     for (const { name, choices } of command.registration.options) {
       for (const { value } of choices ?? []) {
-        const params = { ...input, [name]: value };
+        const params = choiceInput(command, name, value);
         if (name === "spin-profile" && !/^(forward|spin-|pc-score)/u.test(command.input)) {
           params["preserve-b2b"] = "on";
         }
@@ -201,7 +210,7 @@ test("every registered choice reaches the same worker argv through text and slas
       }
     }
   }
-  assert.equal(checked, 679);
+  assert.equal(checked, 690);
 });
 
 test("field-based minimum solutions and masked Build cover share the same request at all heights", () => {
