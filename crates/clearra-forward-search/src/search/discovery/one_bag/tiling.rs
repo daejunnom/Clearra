@@ -75,6 +75,32 @@ pub(super) fn poses(piece: PieceKind) -> Vec<Pose> {
     result
 }
 
+pub(super) fn catalog() -> &'static [Vec<Pose>; 7] {
+    static POSES: OnceLock<[Vec<Pose>; 7]> = OnceLock::new();
+    POSES.get_or_init(|| PIECES.map(poses))
+}
+#[inline]
+pub(super) fn has_line(bits: u128) -> bool {
+    let pairs = bits & (bits >> 1);
+    let fours = pairs & (pairs >> 2);
+    fours & (fours >> 4) & (pairs >> 8) & COLUMN != 0
+}
+// Enumerate only grounded poses. Straight drops are certified by an
+// unobstructed column shadow. Every other pose needs actual SRS+ reachability.
+#[inline]
+pub(super) fn placements(poses: &[Pose], before: u128, mut visit: impl FnMut(u128)) {
+    for pose in poses {
+        let [x, y, z] = pose.offsets;
+        let free = !(before | (before >> x) | (before >> y) | (before >> z)) & pose.anchors;
+        let mut grounded = free & !(free << 10);
+        while grounded != 0 {
+            let offset = grounded.trailing_zeros() - pose.cells.trailing_zeros();
+            grounded &= grounded - 1;
+            visit(pose.cells << offset);
+        }
+    }
+}
+
 pub(super) fn intersect(left: &mut Missing, right: &Missing) {
     for (a, b) in left.iter_mut().zip(right) {
         *a &= *b;
@@ -82,7 +108,7 @@ pub(super) fn intersect(left: &mut Missing, right: &Missing) {
 }
 
 impl Pose {
-    fn contained(self, field: u128, mut add: impl FnMut(u128)) {
+    pub(super) fn contained(self, field: u128, mut add: impl FnMut(u128)) {
         let [i, j, k] = self.offsets;
         let mut anchors = field & (field >> i) & (field >> j) & (field >> k) & self.anchors;
         while anchors != 0 {
@@ -136,7 +162,6 @@ struct Layout {
 }
 impl Layout {
     fn prepare(&mut self, field: u128, y: usize, count: usize) -> u128 {
-        static POSES: OnceLock<[Vec<Pose>; 7]> = OnceLock::new();
         for list in &mut self.at {
             list.clear()
         }
@@ -144,7 +169,7 @@ impl Layout {
         let rows = self.rows;
         let frame =
             (field & rows.low) | ((field & !rows.low) << (10 * count)) | rows.line | rows.upper;
-        let pieces = POSES.get_or_init(|| PIECES.map(poses));
+        let pieces = catalog();
         for phase in 0..(1usize << count) {
             let (low, shift) = rows.cut(phase);
             let physical = (frame & low) | ((frame >> shift) & !low);

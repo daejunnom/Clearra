@@ -23,7 +23,8 @@ use std::{
 };
 
 use super::tiling::{
-    board, intersect, mirror, packed, poses, reachable, Pose, BAG, COLUMN, FULL, PIECES,
+    board, has_line, intersect, mirror, packed, placements, poses, reachable, Pose, BAG, FULL,
+    PIECES,
 };
 fn canonical(bits: u128) -> u128 {
     bits.min(mirror(bits))
@@ -31,29 +32,11 @@ fn canonical(bits: u128) -> u128 {
 // Most speculative placements do not fill a row. Only compact actual clears.
 #[inline]
 fn compact(bits: u128) -> (u128, u8) {
-    let pairs = bits & (bits >> 1);
-    let fours = pairs & (pairs >> 2);
-    if fours & (fours >> 4) & (pairs >> 8) & COLUMN == 0 {
+    if !has_line(bits) {
         return (bits, 0);
     }
     let (after, _, count) = place_and_clear(10, 8, board(bits));
     (packed(after), count)
-}
-
-// Enumerate only grounded poses. Straight drops are certified by an
-// unobstructed column shadow. Every other pose needs actual SRS+ reachability.
-#[inline]
-fn placements(poses: &[Pose], before: u128, mut visit: impl FnMut(u128)) {
-    for pose in poses {
-        let [x, y, z] = pose.offsets;
-        let free = !(before | (before >> x) | (before >> y) | (before >> z)) & pose.anchors;
-        let mut grounded = free & !(free << 10);
-        while grounded != 0 {
-            let offset = grounded.trailing_zeros() - pose.cells.trailing_zeros();
-            grounded &= grounded - 1;
-            visit(pose.cells << offset);
-        }
-    }
 }
 
 // Minimum pieces needed to tile a ten-bit row gap with distinct horizontal
@@ -527,6 +510,16 @@ impl<const K: usize, const LINES: u8> Sweep<'_, K, LINES> {
                         return;
                     }
                     let field = canonical(after);
+                    // In the single-seed no-clear proof, reject impossible
+                    // openings before collecting masks. Multi-seed controls
+                    // still run their original, independent intersection.
+                    if LINES == 0
+                        && self.next.is_none()
+                        && self.previous.is_none()
+                        && !super::opening::possible(field)
+                    {
+                        return;
+                    }
                     let h = hash(field);
                     if self.previous.is_some_and(|b| !b.allows(h))
                         || !reachable(&mut worker.reach, before, p, mask)
@@ -651,6 +644,9 @@ fn reverse(control: &ExecutionControl, bag: &OneBag, fields: &[u128]) -> Vec<u12
             let mut part = Vec::new();
             for &field in &fields[range] {
                 if solver.accepts(bag, reach, field, control).unwrap() {
+                    if matches!(field.count_ones(), 24 | 28) {
+                        assert!(super::opening::possible(field));
+                    }
                     part.push(field);
                 }
             }
@@ -705,6 +701,24 @@ fn empty_p7_low_fields() {
         let seven = verified::<7, 0>(control, 4, &["OISZJLT", "SZJLTIO", "JLOITZS", "TOZILJS"]);
         assert_eq!(seven.len(), 245216);
         assert_eq!(checksum(&seven), 0xbccb3ddb1382812f22fde44da8c75983);
+    });
+}
+// With unequal checkerboard counts this target contains T. In a
+// T-last input the sixth lock must therefore be T. The preceding
+// five choices are unrestricted. One such input suffices to generate
+// a superset, the reverse proof still checks the full P7 universe.
+#[test]
+#[ignore = "exhaustive unbalanced P7 search, use a supervised release build"]
+fn empty_p7_unbalanced_fields() {
+    supervised(|control| {
+        let fields = verified::<6, 0>(control, 8, &["OIJLSZT"]);
+        assert_eq!(fields.len(), 947_395);
+        assert_eq!(checksum(&fields), 0x67d676496d79d339d008fd94b8735fed);
+        let mut counts = [0usize; 8];
+        for field in fields {
+            counts[field.ilog2() as usize / 10] += 1;
+        }
+        assert_eq!(counts, [0, 0, 979, 198_667, 459_151, 274_779, 13_512, 307]);
     });
 }
 mod balanced;

@@ -1726,6 +1726,7 @@ pub(crate) fn expand_search_node(
         actions,
         seen_lock_outcomes,
         None,
+        None,
     )
 }
 
@@ -1742,6 +1743,7 @@ fn expand_locks<const DISCOVER: bool>(
     actions: &mut Vec<ExpandedAction>,
     seen_lock_outcomes: &mut SeenLockOutcomes,
     target: Option<&discovery_target::Target>,
+    allowed_masks: Option<&[ForwardBoard]>,
 ) -> Result<u64, ForwardSearchError> {
     actions.clear();
     let mut generated_locks = 0_u64;
@@ -1838,6 +1840,9 @@ fn expand_locks<const DISCOVER: bool>(
                     ForwardSearchMode::MaximumRen => true,
                 };
         for lock in locks.iter().copied() {
+            if DISCOVER && allowed_masks.is_some_and(|masks| !masks.contains(&lock.mask)) {
+                continue;
+            }
             if needs_rotation && !lock.evidence.last_action_was_rotation() {
                 continue;
             }

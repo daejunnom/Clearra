@@ -98,6 +98,13 @@ impl Plan {
         }
         Ok(plan)
     }
+    fn supports_tiling(self) -> bool {
+        self.mirror
+            && self.config.board.is_empty()
+            && self.config.height == 8
+            && self.config.rule_profile == RuleProfileId::SrsPlus
+            && self.config.line_clear_policy == ForwardLineClearPolicy::Any
+    }
     fn reverse(self, board: ForwardBoard) -> ForwardBoard {
         ForwardBoard::from_mask(
             Board256Mask::from_words(board.words())
@@ -196,6 +203,8 @@ impl Metrics {
 struct Engine {
     reach: ReachabilityWorkspace,
     locks: SeenLockOutcomes,
+    // Enabled only after proving the full one-bag universe and rules.
+    last_masks: Option<Vec<ForwardBoard>>,
     metrics: Metrics,
 }
 impl Engine {
@@ -204,6 +213,7 @@ impl Engine {
             reach: ReachabilityWorkspace::new(plan.config.height, plan.config.rule_profile)
                 .map_err(ForwardSearchError::UnsupportedRuleProfile)?,
             locks: Default::default(),
+            last_masks: None,
             metrics: Default::default(),
         })
     }
@@ -226,6 +236,22 @@ impl Engine {
         if plan.condition.kind == Kind::Build {
             config.mode = ForwardSearchMode::DamageAtLeast(0);
         }
+        // Six locks with no clear. All 28-cell outcomes must be
+        // supportable from every initial triple. A clear can still
+        // lead to another family, so retain every potential clear.
+        let mut allowed = None;
+        if target.is_none() && key.hold.is_none() && key.cursor == 7 {
+            if let Some(masks) = self.last_masks.as_mut() {
+                let before = one_bag::tiling::packed(key.board);
+                if before.count_ones() == 24 {
+                    one_bag::opening::last(before, key.active, masks);
+                    if masks.is_empty() {
+                        return Ok(());
+                    }
+                    allowed = Some(masks.as_slice());
+                }
+            }
+        }
         self.metrics.locks += expand_locks::<true>(
             config,
             q,
@@ -236,6 +262,7 @@ impl Engine {
             actions,
             &mut self.locks,
             target,
+            allowed,
         )?;
         actions.reverse();
         Ok(())
@@ -451,8 +478,9 @@ impl Discovery {
         control: &ExecutionControl,
     ) -> Result<Self, ForwardSearchError> {
         let plan = Plan::new(query, control)?;
-        let mut d = Self::empty(plan, Arc::default())?;
-        d.proof = compile_proof(plan, query.piece_source(), control, &mut d.engine.reach)?;
+        let mut engine = Engine::new(plan)?;
+        let proof = compile_proof(plan, query.piece_source(), control, &mut engine.reach)?;
+        let mut d = Self::with_engine(plan, proof, engine);
         d.seed.start(
             query.piece_source().sequence_at(plan.seed_index),
             None,
@@ -463,9 +491,15 @@ impl Discovery {
         Ok(d)
     }
     fn empty(plan: Plan, proof: Arc<Proof>) -> Result<Self, ForwardSearchError> {
-        Ok(Self {
+        Ok(Self::with_engine(plan, proof, Engine::new(plan)?))
+    }
+    fn with_engine(plan: Plan, proof: Arc<Proof>, mut engine: Engine) -> Self {
+        if proof.bag.is_some() && plan.supports_tiling() {
+            engine.last_masks = Some(Vec::new());
+        }
+        Self {
             plan,
-            engine: Engine::new(plan)?,
+            engine,
             seed: Walk::default(),
             probe: Walk::default(),
             proof,
@@ -474,7 +508,7 @@ impl Discovery {
             check: None,
             failed: HashSet::new(),
             fields: Fields::new(),
-        })
+        }
     }
     fn refuted(&mut self, key: ForwardBoard) {
         if self.failed.len() >= 65536 {
@@ -536,26 +570,32 @@ impl Discovery {
                     if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
                         return Ok(false);
                     }
+                    // This rejects only the current stop. Its seventh-lock
+                    // children are already scheduled independently.
+                    if self.engine.last_masks.is_some()
+                        && cells(b) == 24
+                        && !one_bag::opening::possible(one_bag::tiling::packed(b))
+                    {
+                        self.refuted(pair[0]);
+                        return Ok(false);
+                    }
                     let target = Target::new(
                         pair,
                         self.plan.config,
                         self.seed.queue.len(),
                         self.plan.condition.kind == Kind::Damage,
                     );
-                    if !self.proof.first.possible(&target) {
+                    // On the no-clear path a compatible first pair was
+                    // already proved in a complete tiling. A floor
+                    // placement on empty is always a straight drop.
+                    if !(self.engine.last_masks.is_some() && matches!(cells(b), 24 | 28))
+                        && !self.proof.first.possible(&target)
+                    {
                         return Ok(false);
                     }
                     if let Some(bag) = &self.proof.bag {
-                        let c = self.plan.config;
-                        // Combine all eligible stopping depths before
-                        // testing universality. Keep the original seed path
-                        // as the product witness, including all score events.
-                        if self.plan.mirror
-                            && c.height == 8
-                            && c.board.is_empty()
-                            && c.rule_profile == RuleProfileId::SrsPlus
-                            && c.line_clear_policy == ForwardLineClearPolicy::Any
-                        {
+                        // The seed path retains every original score event.
+                        if self.plan.supports_tiling() {
                             let solver = self
                                 .solver
                                 .get_or_insert_with(|| Box::new(one_bag::tiling::Solver::new()));

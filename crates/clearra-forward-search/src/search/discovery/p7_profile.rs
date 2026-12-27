@@ -4,11 +4,8 @@ use super::*;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::time::Instant;
 
-#[test]
-#[ignore = "time under the search benchmark supervisor in release mode"]
-fn empty_p7_discovery_prefix() {
-    const STEPS: usize = 2_000;
-    let query = ForwardSearchQuery::new_with_source(
+fn query() -> ForwardSearchQuery {
+    ForwardSearchQuery::new_with_source(
         Board256Mask::from_words([0; 4]),
         8,
         ForwardPieceSource::pattern(QueuePatternExpression::parse("P7", 5040).unwrap()),
@@ -22,7 +19,14 @@ fn empty_p7_discovery_prefix() {
     .with_guarantee(ForwardGuarantee {
         kind: Kind::Build,
         all_locks: false,
-    });
+    })
+}
+
+#[test]
+#[ignore = "time under the search benchmark supervisor in release mode"]
+fn empty_p7_discovery_prefix() {
+    const STEPS: usize = 2_000;
+    let query = query();
     let control = ExecutionControl::default().with_parallelism(9);
     try_for_each_chunk(
         &control,
@@ -82,6 +86,122 @@ fn empty_p7_discovery_prefix() {
                 roots.len() * STEPS,
                 start.elapsed()
             );
+            Ok::<_, ForwardSearchError>(())
+        },
+    )
+    .unwrap();
+}
+
+// Work is keyed by a five-lock prefix, not by tick count. After pruning
+// one tick can skip a whole terminal layer. Limit only the prefix height.
+fn suffix(
+    job: &mut Discovery,
+    query: &ForwardSearchQuery,
+    control: &ExecutionControl,
+    id: usize,
+    cap: u8,
+) -> Result<Option<u64>, ForwardSearchError> {
+    job.seed.start(
+        query.piece_source().sequence_at(job.plan.seed_index),
+        None,
+        job.plan,
+        &mut job.engine,
+        control,
+    )?;
+    job.failed.clear();
+    job.fields.clear();
+    let mut gen = (id as u64 + 19193).wrapping_mul(0x9e3779b97f4a7c15);
+    for depth in 0..5 {
+        let top = job.seed.stack.last_mut().unwrap();
+        if depth != 0 {
+            top.retain(|a|matches!(a,ExpandedAction::Child{key,step,..} if step.cleared_lines()==0&&key.board.occupied_height_10()<=cap));
+        }
+        if top.is_empty() {
+            return Ok(None);
+        }
+        gen = gen.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let i = if depth == 0 {
+            id % top.len()
+        } else {
+            ((gen >> 32) as usize) % top.len()
+        };
+        let chosen = top.swap_remove(i);
+        top.clear();
+        top.push(chosen);
+        job.seed.pending = 1;
+        if depth < 4 {
+            job.seed.step(job.plan, None, &mut job.engine, control)?;
+        }
+    }
+    let mut ticks = 0;
+    while !job.tick(query, control)? {
+        ticks += 1
+    }
+    Ok(Some(ticks))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release comparison with unrestricted terminal generation"
+)]
+fn pruning_keeps_stops_clears_and_exact_witnesses() {
+    let ctl = ExecutionControl::default();
+    let q = query();
+    let mut fast = Discovery::new(&q, &ctl).unwrap();
+    let mut reference = Discovery::empty(fast.plan, Arc::clone(&fast.proof)).unwrap();
+    assert!(reference.engine.last_masks.take().is_some());
+    let mut fewer = false;
+    for (id, cap, cnt) in [(1000, 8, 28), (1015, 8, 24), (1023, 8, 18), (2537, 4, 8)] {
+        let a = suffix(&mut fast, &q, &ctl, id, cap).unwrap().unwrap();
+        let b = suffix(&mut reference, &q, &ctl, id, cap).unwrap().unwrap();
+        assert!(fast.fields.keys().any(|&k| cells(k) == cnt), "{id}");
+        assert_eq!(fast.fields, reference.fields, "prefix {id}");
+        assert!(a <= b);
+        fewer |= a < b;
+    }
+    assert!(fewer);
+}
+#[test]
+#[ignore = "complete sampled P7 suffixes, use a supervised release build"]
+fn empty_p7_generation() {
+    let ctl = ExecutionControl::default().with_parallelism(9);
+    let q = query();
+    try_for_each_chunk(
+        &ctl,
+        1,
+        1,
+        || Ok(()),
+        |_, _| {
+            let d = Discovery::new(&q, &ctl)?;
+            let n = d.seed.stack[0].len() * 128;
+            for cap in [8, 4] {
+                let total = Mutex::new([0u64; 3]);
+                let start = Instant::now();
+                try_for_each_chunk(
+                    &ctl,
+                    n,
+                    1,
+                    || Discovery::empty(d.plan, Arc::clone(&d.proof)),
+                    |job, range| {
+                        for id in range {
+                            if let Some(ticks) = suffix(job, &q, &ctl, id, cap)? {
+                                let mut v = total.lock().unwrap();
+                                v[0] += 1;
+                                v[1] += ticks;
+                                v[2] += job.fields.len() as u64;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(parallel_error)?;
+                let [prefixes, ticks, hits] = total.into_inner().unwrap();
+                eprintln!(
+                    "cap={cap} prefixes={prefixes} ticks={ticks} hits={hits} elapsed={:?}",
+                    start.elapsed()
+                );
+            }
             Ok::<_, ForwardSearchError>(())
         },
     )

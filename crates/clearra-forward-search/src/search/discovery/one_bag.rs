@@ -3,6 +3,7 @@
 //! draws. Both remaining choices are playable. Swapping the first two
 //! draws preserves this invariant, including the release from hold.
 use super::*;
+pub(super) mod opening;
 pub(super) mod tiling;
 use crate::reachability::piece_index;
 
