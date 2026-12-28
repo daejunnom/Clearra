@@ -3,8 +3,9 @@
 //! reversal belongs exclusively to Hydra's external keys. No edge IDs,
 //! scores or traces are part of a ZPCDAG10 file.
 //!
-//! An incomplete partition is an approved positive snapshot (kind 3).
+//! An incomplete set of certified positives is a snapshot (kind 3).
 //! A missing word there says nothing about its physical feasibility.
+//! Prefix and suffix files carry intermediate constraints, not live facts.
 //! Only a certified exhaustive partition may be marked live (kind 0).
 //! For a split bundle use one nonempty input per (ply, cleared rows),
 //! recording that scope outside the file, as in muse918's known.csv.
@@ -14,8 +15,15 @@ use super::compact_exact_u64_map::{ExactU64MemoMap, ExactU64MemoStorage};
 
 const BITS: usize = 60;
 const MAGIC: &[u8; 8] = b"ZPCDAG10";
-const LIVE: u8 = 0;
-const SNAPSHOT: u8 = 3;
+pub(super) const LIVE: u8 = 0;
+pub(super) const PREFIX: u8 = 1;
+pub(super) const SUFFIX: u8 = 2;
+pub(super) const SNAPSHOT: u8 = 3;
+pub(super) const PROVISIONAL_SUFFIX: u8 = 6;
+
+fn valid_kind(kind: u8) -> bool {
+    matches!(kind, LIVE | PREFIX | SUFFIX | SNAPSHOT | PROVISIONAL_SUFFIX)
+}
 
 fn crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
@@ -212,6 +220,82 @@ fn sorted_words(boards: &[u64], order: &[u8]) -> Vec<u64> {
     words
 }
 
+/// The 10*c mandatory ones are the most significant bits in an ordered
+/// word. Consecutive groups of h-c bits then describe columns from left
+/// to right. Output shards can therefore be split on a column boundary,
+/// without changing the physical representation or the encoded bit order.
+pub(super) struct LayerOrder {
+    order: Box<[u8]>,
+    forward: Box<Shuffle>,
+    inverse: Box<Shuffle>,
+    rows: u32,
+}
+
+impl LayerOrder {
+    pub(super) fn new(height: u8, clears: usize) -> Self {
+        assert!(clears <= usize::from(height));
+        let order: Box<[u8]> = match height {
+            4 => Box::new(order::<40>(clears)),
+            6 => Box::new(order::<BITS>(clears)),
+            _ => panic!("unsupported Hydra height"),
+        };
+        let last = order.len() - 1;
+        let mut inverse = [0u8; BITS];
+        for (i, &bit) in order.iter().enumerate() {
+            inverse[last - usize::from(bit)] = (last - i) as u8;
+        }
+        Self {
+            forward: Box::new(shuffle_table(&order)),
+            inverse: Box::new(shuffle_table(&inverse[..order.len()])),
+            order,
+            rows: (1u32 << clears) - 1,
+        }
+    }
+
+    #[inline]
+    pub(super) fn word(&self, board: u64) -> u64 {
+        assert_eq!(board >> self.order.len(), 0, "reserved board bits");
+        shuffle(board, &self.forward)
+    }
+
+    #[inline]
+    pub(super) fn board(&self, word: u64) -> u64 {
+        assert_eq!(word >> self.order.len(), 0, "reserved ordered bits");
+        shuffle(word, &self.inverse)
+    }
+
+    /// Required before reusing a decoded word stream under this permutation.
+    pub(super) fn matches(&self, dag: &Dag) -> bool {
+        self.order == dag.order
+    }
+
+    /// Consume one nonempty (ply, cleared rows, prefix) shard in one
+    /// pass. Only distinct DAG nodes and the compressed output survive
+    /// the scan. The manifest owns the extent of the prefix.
+    pub(super) fn encode_sorted(
+        &self,
+        ply: usize,
+        first: bool,
+        kind: u8,
+        words: impl IntoIterator<Item = u64>,
+    ) -> Vec<u8> {
+        assert!(ply <= self.order.len() / 4 && valid_kind(kind));
+        let mut counts = [0u64; 16];
+        let checked = words.into_iter().inspect(|&word| {
+            let board = self.board(word);
+            assert_eq!(word.count_ones() as usize, 4 * ply, "wrong ply");
+            assert_eq!(
+                u32::from(super::grounded_cut::full_rows_10(board)),
+                self.rows,
+                "wrong cleared rows"
+            );
+            counts[ply] += 1;
+        });
+        let levels = build(self.order.len(), checked);
+        encode_dag(&self.order, counts, first, kind, levels)
+    }
+}
+
 fn intern(level: &mut ExactU64MemoMap, low: u32, high: u32) -> u32 {
     let pair = (u64::from(low) << 32) | u64::from(high);
     if let Some(&hit) = level.get(&pair) {
@@ -227,18 +311,25 @@ fn intern(level: &mut ExactU64MemoMap, low: u32, high: u32) -> u32 {
 // of height <=d on the old path. Each sibling waiting at d becomes the
 // low child when its matching high branch closes. A common singleton
 // suffix can be shared immediately instead of walking all its bits.
-fn build<const N: usize>(words: &[u64]) -> Vec<ExactU64MemoMap> {
-    let mut levels: Vec<_> = (0..N)
+fn build(bits: usize, words: impl IntoIterator<Item = u64>) -> Vec<ExactU64MemoMap> {
+    let mut words = words.into_iter().peekable();
+    let shortcut = words
+        .size_hint()
+        .1
+        .unwrap_or(1 << 16)
+        .max(1)
+        .ilog2()
+        .min(16) as usize;
+    let mut levels: Vec<_> = (0..bits)
         .map(|_| ExactU64MemoMap::new(ExactU64MemoStorage::Compact))
         .collect();
-    let shortcut = 16.min(words.len().ilog2() as usize);
     let mut cache = vec![0u32; 2 << shortcut];
     cache[1] = 1;
     let mut sibling = [0u32; BITS + 1];
-    let mut previous = N;
-    for (i, &word) in words.iter().enumerate() {
-        let next = words.get(i + 1).copied().unwrap_or(1 << N);
-        assert!(word < next, "duplicate membership word");
+    let mut previous = bits;
+    while let Some(word) = words.next() {
+        let next = words.peek().copied().unwrap_or(1 << bits);
+        assert!(word < next, "membership words must strictly increase");
         let boundary = (word ^ next).ilog2() as usize;
         let single = previous.min(boundary).min(shortcut);
         let mut j = single;
@@ -262,25 +353,25 @@ fn build<const N: usize>(words: &[u64]) -> Vec<ExactU64MemoMap> {
         sibling[boundary] = node;
         previous = boundary;
     }
-    assert_eq!(sibling[N], 1);
+    assert_eq!(sibling[bits], 1, "missing DAG root");
     levels
 }
 
 // Renumber *after* reduction. Canonical order depends only on the
 // children and the weight residue, never hash table iteration order.
 fn encode_levels(w: &mut Writer, levels: Vec<ExactU64MemoMap>) {
-    let mut prev = vec![(0u32, 0usize), (1, 0)];
+    let mut prev = vec![(0u32, 0u8), (1, 0)];
     let mut width = [1u64, 0, 0, 0];
     for level in levels {
-        let mut next = vec![(0u32, 0usize); level.len() + 1];
+        let mut next = vec![(0u32, 0u8); level.len() + 1];
         let mut groups: [Vec<(u64, u32)>; 12] = std::array::from_fn(|_| Vec::new());
         level
             .try_visit_entries::<()>(|key, id| {
                 let (l, lr) = prev[(key >> 32) as usize];
                 let (h, hr) = prev[key as u32 as usize];
-                let r = if l != 0 { lr } else { (hr + 1) % 4 };
+                let r = usize::from(if l != 0 { lr } else { (hr + 1) % 4 });
                 let q = (r + 3) % 4;
-                assert!(h == 0 || hr == q);
+                assert!(h == 0 || usize::from(hr) == q);
                 let (class, value) = match (l, h) {
                     (0, _) => (1, u64::from(h - 1)),
                     (_, 0) => (0, u64::from(l - 1)),
@@ -310,7 +401,7 @@ fn encode_levels(w: &mut Writer, levels: Vec<ExactU64MemoMap>) {
                 for &(v, id) in items.iter() {
                     assert!(v < cap);
                     sizes[r] += 1;
-                    next[id as usize] = (sizes[r] as u32, r);
+                    next[id as usize] = (sizes[r] as u32, r as u8);
                 }
                 w.interpolative(items, 0, cap);
             }
@@ -337,7 +428,6 @@ fn encode_fields<const N: usize>(boards: &[u64], first: bool, complete: bool) ->
     }
     assert!(!boards.is_empty());
     let mut counts = [0u64; 16];
-    let mut layers = 0u16;
     let mut clears = boards[0].trailing_ones() / 10;
     for &b in boards {
         assert_eq!(b >> N, 0, "a field has {N} bits");
@@ -351,26 +441,41 @@ fn encode_fields<const N: usize>(boards: &[u64], first: bool, complete: bool) ->
         assert!(bits.is_multiple_of(4));
         let k = (bits / 4) as usize;
         counts[k] += 1;
-        layers |= 1 << k;
     }
+    let order = order::<N>(clears as usize);
+    let levels = build(N, sorted_words(boards, &order));
+    encode_dag(
+        &order,
+        counts,
+        first,
+        if complete { LIVE } else { SNAPSHOT },
+        levels,
+    )
+}
+
+fn encode_dag(
+    order: &[u8],
+    counts: [u64; 16],
+    first: bool,
+    kind: u8,
+    levels: Vec<ExactU64MemoMap>,
+) -> Vec<u8> {
+    let layers = counts
+        .iter()
+        .enumerate()
+        .fold(0u16, |mask, (k, &n)| mask | (u16::from(n != 0) << k));
     let mut w = Writer::default();
     w.bytes.extend_from_slice(MAGIC);
-    w.bytes.extend([
-        (N / 10) as u8,
-        0,
-        u8::from(first),
-        if complete { LIVE } else { SNAPSHOT },
-    ]);
+    w.bytes
+        .extend([(order.len() / 10) as u8, 0, u8::from(first), kind]);
     w.bytes.extend(layers.to_le_bytes());
     for n in counts {
         w.var(n);
     }
-    let order = order::<N>(clears as usize);
-    for &bit in &order {
+    for &bit in order {
         w.put(u64::from(bit), 6);
     }
     w.pad();
-    let levels = build::<N>(&sorted_words(boards, &order));
     encode_levels(&mut w, levels);
     w.pad();
     let crc = crc32(&w.bytes);
@@ -425,7 +530,7 @@ impl Dag {
         assert_eq!(&input[..8], MAGIC);
         assert!(matches!(input[8], 4 | 6) && input[9] == 0 && input[10] <= 1);
         let bits = usize::from(input[8]) * 10;
-        assert!(matches!(input[11], LIVE | SNAPSHOT));
+        assert!(valid_kind(input[11]));
         let layers = u16::from_le_bytes([input[12], input[13]]);
         let mut rd = Reader {
             bytes: input,
@@ -446,6 +551,8 @@ impl Dag {
         rd.pad();
         let mut levels = Vec::with_capacity(bits);
         let mut width = [1u64, 0, 0, 0];
+        let single = layers.count_ones() == 1;
+        let mut packed = vec![0u64, 1 << 6];
         let mut prev = vec![[0u64; 16]; 2];
         prev[1][0] = 1;
         for j in 1..=bits {
@@ -481,28 +588,56 @@ impl Dag {
                     });
                 }
             }
-            // The low child retains residue r, the high child has r-1.
-            // Taking its one-edge increments floor(weight/4) only at r=0.
-            let mut next = vec![[0u64; 16]; children.len()];
-            let mut at = 1;
-            for (r, size) in sizes.iter().enumerate() {
-                let carry = usize::from(r == 0);
-                for _ in 0..*size {
-                    let [a, b] = children[at];
-                    let (low, high) = (&prev[a as usize], &prev[b as usize]);
-                    next[at][0] = low[0] + if carry == 0 { high[0] } else { 0 };
-                    for k in 1..=j / 4 {
-                        next[at][k] = low[k] + high[k - carry];
-                    }
-                    at += 1;
+            if single {
+                // Every path reaching the same node can combine with
+                // every accepted suffix. At one fixed ply, those suffixes
+                // must have equal weight. C(60,30) < 2^57 leaves six
+                // spare bits for that weight, even at the widest level.
+                let mut next = Vec::with_capacity(children.len());
+                next.push(0);
+                for &[a, b] in &children[1..] {
+                    let (lo, hi) = (packed[a as usize], packed[b as usize]);
+                    assert!(
+                        lo == 0 || hi == 0 || (lo & 63) == ((hi + 1) & 63),
+                        "inconsistent single-ply suffix weights"
+                    );
+                    let weight = if lo == 0 { hi + 1 } else { lo } & 63;
+                    next.push((lo & !63) + (hi & !63) + weight);
                 }
+                packed = next;
+            } else {
+                // The low child retains residue r, the high child has r-1.
+                // Taking its one-edge increments floor(weight/4) only at r=0.
+                let mut next = vec![[0u64; 16]; children.len()];
+                let mut at = 1;
+                for (r, size) in sizes.iter().enumerate() {
+                    let carry = usize::from(r == 0);
+                    for _ in 0..*size {
+                        let [a, b] = children[at];
+                        let (low, high) = (&prev[a as usize], &prev[b as usize]);
+                        next[at][0] = low[0] + if carry == 0 { high[0] } else { 0 };
+                        for k in 1..=j / 4 {
+                            next[at][k] = low[k] + high[k - carry];
+                        }
+                        at += 1;
+                    }
+                }
+                prev = next;
             }
-            prev = next;
             width = sizes;
             levels.push(children);
         }
         assert_eq!(width, [1, 0, 0, 0]);
-        assert_eq!(prev[1], expected, "wrong ply counts");
+        if single {
+            assert_eq!(
+                packed[1] & 63,
+                u64::from(layers.trailing_zeros()) * 4,
+                "wrong ply"
+            );
+            assert_eq!(packed[1] >> 6, total, "wrong ply count");
+        } else {
+            assert_eq!(prev[1], expected, "wrong ply counts");
+        }
         rd.pad();
         assert_eq!(rd.pos, input.len() * 8);
         levels.reverse();
@@ -528,6 +663,73 @@ impl Dag {
     }
     pub(super) fn plies(&self) -> u16 {
         self.plies
+    }
+    pub(super) fn fields(&self) -> u64 {
+        self.fields
+    }
+
+    /// Emit stored fields in the file's variable order. Only pending
+    /// high branches need a stack entry. Each visited prefix is walked
+    /// once, even when millions of words have that prefix in common.
+    fn walk<const BOARD: bool>(&self, prefix: u64, bits: usize) -> impl Iterator<Item = u64> + '_ {
+        let n = self.order.len();
+        assert!(bits <= n && prefix >> bits == 0, "invalid DAG prefix");
+        let bit = move |i: usize| {
+            1u64 << if BOARD {
+                usize::from(self.order[i])
+            } else {
+                n - 1 - i
+            }
+        };
+        let mut start = 0;
+        let mut id = 1u32;
+        for i in 0..bits {
+            let high = (prefix >> (bits - i - 1)) & 1 != 0;
+            id = self.levels[i][id as usize][usize::from(high)];
+            if id == 0 {
+                break;
+            }
+            if high {
+                start |= bit(i);
+            }
+        }
+        let mut stack = Vec::new();
+        let mut head = (id != 0).then_some((start, bits, id));
+        std::iter::from_fn(move || {
+            let (mut field, at, mut node) = head.take().or_else(|| stack.pop())?;
+            for i in at..n {
+                let [lo, hi] = self.levels[i][node as usize];
+                if lo == 0 {
+                    field |= bit(i);
+                    node = hi;
+                } else {
+                    if hi != 0 {
+                        stack.push((field | bit(i), i + 1, hi));
+                    }
+                    node = lo;
+                }
+            }
+            debug_assert_eq!(node, 1);
+            Some(field)
+        })
+    }
+
+    pub(super) fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.walk::<false>(0, 0)
+    }
+
+    pub(super) fn boards(&self) -> impl Iterator<Item = u64> + '_ {
+        self.boards_with_prefix(0, 0)
+    }
+
+    /// The low `bits` bits of `prefix` are the most significant bits
+    /// of the ordered word, including its mandatory one bits.
+    pub(super) fn boards_with_prefix(
+        &self,
+        prefix: u64,
+        bits: usize,
+    ) -> impl Iterator<Item = u64> + '_ {
+        self.walk::<true>(prefix, bits)
     }
 
     /// Scope includes the clear count supplied by the external manifest.
@@ -780,4 +982,101 @@ fn muse_four_jump_matches_scalar_with_reserved_bits() {
         assert_eq!(dag.contains(field), dag.contains_scalar(field));
         assert!(!dag.contains(field | 1 << 40));
     }
+}
+
+#[test]
+fn muse_streamed_shards_reproduce_the_canonical_codec() {
+    for height in [4u8, 6] {
+        for cleared in 0..=usize::from(height) {
+            let order = LayerOrder::new(height, cleared);
+            let active = usize::from(height) - cleared;
+            let bottom = (1u64 << (10 * cleared)) - 1;
+            let prefix = bottom << (10 * active);
+            assert_eq!(order.word(bottom), prefix);
+            for y in 0..active {
+                for x in 0..10 {
+                    let board = bottom | (1 << (10 * (y + cleared) + x));
+                    let word = prefix | (1 << (10 * active - 1 - active * x - y));
+                    assert_eq!(order.word(board), word);
+                    assert_eq!(order.board(word), board);
+                }
+            }
+            // Select a single legal weight even if ten times the clear
+            // count is not divisible by four.
+            let weight = if active == 0 {
+                0
+            } else {
+                4 - (10 * cleared) % 4
+            };
+            let ply = (10 * cleared + weight) / 4;
+            let mut boards = (0u64..1 << (10 * active).min(14))
+                .filter(|v| v.count_ones() as usize == weight)
+                .map(|v| bottom | (v << (10 * cleared)))
+                .collect::<Vec<_>>();
+            boards.sort_unstable_by_key(|&b| order.word(b));
+            let words: Vec<_> = boards.iter().map(|&b| order.word(b)).collect();
+            let first = height == 6;
+            let expected = if first {
+                encode(&boards, true)
+            } else {
+                encode_four(&boards, false)
+            };
+            // from_fn deliberately supplies neither a length nor rewind.
+            let mut input = words.iter().copied();
+            let bytes = order.encode_sorted(ply, first, LIVE, std::iter::from_fn(|| input.next()));
+            assert_eq!(bytes, expected);
+            let dag = Dag::decode(&bytes);
+            assert!(order.matches(&dag));
+            assert_eq!(dag.fields(), boards.len() as u64);
+            assert!(dag.is_complete(ply));
+            assert!(dag.words().eq(words.iter().copied()));
+            assert!(dag.boards().eq(boards.iter().copied()));
+            let extra = (active * 10).min(4);
+            let parts = (0..1 << extra)
+                .flat_map(|v| dag.boards_with_prefix((bottom << extra) | v, 10 * cleared + extra));
+            assert!(parts.eq(boards.iter().copied()));
+            assert!(dag
+                .boards_with_prefix(words[0], 10 * usize::from(height))
+                .eq([boards[0]]));
+        }
+    }
+}
+
+#[test]
+fn muse_intermediate_kinds_do_not_certify_live_coverage() {
+    let order = LayerOrder::new(6, 0);
+    let word = order.word(15);
+    for kind in [PREFIX, SUFFIX, SNAPSHOT, PROVISIONAL_SUFFIX] {
+        let dag = Dag::decode(&order.encode_sorted(1, true, kind, [word]));
+        assert_eq!(dag.kind(), kind);
+        assert!(!dag.is_complete(1));
+        assert!(dag.contains(15));
+        assert!(!LayerOrder::new(6, 1).matches(&dag));
+    }
+}
+
+#[test]
+#[should_panic(expected = "strictly increase")]
+fn muse_stream_rejects_duplicate_keys() {
+    let order = LayerOrder::new(6, 0);
+    order.encode_sorted(1, true, LIVE, [order.word(15); 2]);
+}
+
+#[test]
+#[should_panic(expected = "wrong cleared rows")]
+fn muse_stream_rejects_mixed_clear_counts() {
+    let order = LayerOrder::new(6, 0);
+    order.encode_sorted(5, true, LIVE, [order.word((1 << 20) - 1)]);
+}
+
+#[test]
+#[should_panic(expected = "wrong ply")]
+fn muse_stream_rejects_wrong_ply_even_with_valid_crc() {
+    let mut bytes = encode(&[15], true);
+    bytes[12] = 1 << 2;
+    bytes[15] = 0;
+    bytes[16] = 1;
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend(crc32(&bytes).to_le_bytes());
+    Dag::decode(&bytes);
 }

@@ -5,7 +5,7 @@ use super::*;
 use std::sync::atomic::AtomicU64;
 pub(super) struct Rows {
     pub(super) physical: Vec<u32>,
-    remaining: Vec<u64>,
+    pub(super) remaining: Vec<u64>,
     paired: usize,
 }
 impl Rows {
@@ -46,150 +46,15 @@ impl Rows {
     }
 }
 
-// Each pair of rows becomes ten consecutive bits. Only 2L and 4L are
-// legal here. Never truncate a six-row graph to these dense indices.
-const STRIP: u64 = 31 * (((1u64 << 40) - 1) / FLOOR);
-#[inline(always)]
-fn pack(x: u64) -> usize {
-    let x = x & STRIP;
-    let y = (x | (x >> 5)) & ((1023 << 20) | 1023);
-    ((y | (y >> 10)) & 0xfffff) as usize
-}
-struct Side {
-    code: Vec<u32>,
-    counts: [usize; 21],
-}
-impl Side {
-    // This dense implementation is for the small-height benchmark.
-    // Off-strip support and arbitrary timing of local row removals are
-    // allowed, so every global history has a path in this projection.
-    fn compile(g: &Graph, side: u32) -> Vec<Self> {
-        assert!(g.height <= 4);
-        let mut seed = vec![false; 1usize << (5 * g.height)];
-        seed[0] = true;
-        let mut result = vec![];
-        for c in 0..=g.height {
-            let h = g.height - c;
-            let mut tiles = vec![];
-            for (idx, list) in g.by_cell.iter().enumerate() {
-                for &(t, _) in list {
-                    if idx != t.trailing_zeros() as usize || t & !low(h) != 0 {
-                        continue;
-                    }
-                    let a = pack(t >> side);
-                    if a == 0 {
-                        continue;
-                    }
-                    let support = if a.count_ones() < 4 || a & 31 != 0 {
-                        0
-                    } else {
-                        (a >> 5) & !a
-                    };
-                    tiles.push((a, support));
-                }
-            }
-            tiles.sort_unstable();
-            tiles.dedup();
-            // Lift each future lock back across its previously deleted
-            // rows. These gapped skeletons partition the unoccupied cells.
-            // Intersecting with this strip preserves disjointness even
-            // when the partner strip makes a different choice.
-            let mut suffix = vec![Vec::new(); 5 * h as usize];
-            for &row in &g.projected.remaining {
-                if row & !low(h) == 0 {
-                    let a = pack(row >> side);
-                    if a != 0 {
-                        suffix[a.trailing_zeros() as usize].push(a);
-                    }
-                }
-            }
-            for v in &mut suffix {
-                v.sort_unstable();
-                v.dedup();
-            }
-            let n = seed.len();
-            let mut fill = vec![false; n];
-            fill[0] = true;
-            let mut below = vec![false; n >> 5];
-            for b in 0..n {
-                if b != 0 {
-                    fill[b] = suffix[b.trailing_zeros() as usize]
-                        .iter()
-                        .any(|&t| b & t == t && fill[b ^ t]);
-                }
-                if !seed[b] {
-                    continue;
-                }
-                for &(t, s) in &tiles {
-                    if b & t == 0 && (s == 0 || b & s != 0) {
-                        seed[b | t] = true;
-                    }
-                }
-                for y in 0..h {
-                    let row = 31 << (5 * y);
-                    if b & row == row {
-                        let lo = (1 << (5 * y)) - 1;
-                        below[(b & lo) | ((b >> 5) & !lo)] = true;
-                    }
-                }
-            }
-            let mut code = vec![0u32; n];
-            let mut counts = [0usize; 21];
-            for b in 0..n {
-                if seed[b] && fill[n - 1 - b] {
-                    let k = b.count_ones() as usize;
-                    counts[k] += 1;
-                    code[b] = counts[k] as u32;
-                }
-            }
-            result.push(Self { code, counts });
-            seed = below;
-        }
-        result
-    }
-}
-
-// A projected field has exactly n active cells. The left weight selects
-// a rectangle of compatible ranks. Within a plane these never collide.
+use super::strips::{Domain, Space};
 struct Plane<'a> {
-    a: &'a [u32],
-    b: &'a [u32],
-    spans: [(usize, usize); 21],
+    rank: Space<'a>,
     bits: Vec<AtomicU64>,
 }
-impl<'a> Plane<'a> {
-    fn new(a: &'a Side, b: &'a Side, n: usize) -> Self {
-        let mut len = 0;
-        let spans = std::array::from_fn(|i| {
-            let width = n
-                .checked_sub(i)
-                .and_then(|j| b.counts.get(j))
-                .copied()
-                .unwrap_or(0);
-            let start = len;
-            len += a.counts[i] * width;
-            (start, width)
-        });
-        Self {
-            a: &a.code,
-            b: &b.code,
-            spans,
-            bits: (0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-        }
-    }
+impl Plane<'_> {
     #[inline(always)]
     fn index(&self, board: u64) -> Option<usize> {
-        let left = pack(board);
-        let a = self.a[left];
-        if a == 0 {
-            return None;
-        }
-        let b = self.b[pack(board >> 5)];
-        if b == 0 {
-            return None;
-        }
-        let (start, width) = self.spans[left.count_ones() as usize];
-        Some(start + (a as usize - 1) * width + (b as usize - 1))
+        self.rank.index(board)
     }
     #[inline(always)]
     fn has(&self, i: usize) -> bool {
@@ -201,26 +66,16 @@ impl<'a> Plane<'a> {
         self.bits[i >> 6].fetch_or(mask, Ordering::Relaxed) & mask == 0
     }
 }
-struct Domain {
-    left: Vec<Side>,
-    right: Vec<Side>,
-}
-impl Domain {
-    fn new(g: &Graph) -> Self {
-        Self {
-            left: Side::compile(g, 0),
-            right: Side::compile(g, 5),
-        }
-    }
-    fn planes(&self, k: usize) -> Vec<Plane<'_>> {
-        self.left
-            .iter()
-            .zip(&self.right)
-            .enumerate()
-            .take_while(|(c, _)| 10 * c <= 4 * k)
-            .map(|(c, (a, b))| Plane::new(a, b, k * 4 - c * 10))
-            .collect()
-    }
+fn planes(domain: &Domain, k: usize) -> Vec<Plane<'_>> {
+    (0..=k * 4 / 10)
+        .map(|c| {
+            let rank = domain.space(k, c);
+            let bits = (0..rank.len().div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect();
+            Plane { rank, bits }
+        })
+        .collect()
 }
 #[derive(Default)]
 struct Batch {
@@ -273,10 +128,42 @@ fn gather<T>(
     total
 }
 
+// A field preceding its first clear still contains all four cells of
+// each placed tile. Every occupied cell has an orthogonal neighbour.
+// This is not a valid rejection test after a row has split a tile.
+#[inline(always)]
+pub(super) fn isolated(b: u64) -> bool {
+    let l = low(6) / FLOOR;
+    let adjacent = (b << 10) | (b >> 10) | ((b >> 1) & !(l << 9)) | ((b << 1) & !l);
+    b & !adjacent != 0
+}
+
+// Keep the initiating thread out of the computation, including the
+// small tail. Dispatch the largest slices first.
+pub(super) fn sort_layers(layers: &mut [Vec<u64>], workers: usize) {
+    let mut tasks = layers
+        .iter_mut()
+        .filter(|v| v.len() > 1)
+        .collect::<Vec<_>>();
+    tasks.sort_unstable_by_key(|t| t.len());
+    let n = workers.min(tasks.len());
+    let queue = std::sync::Mutex::new(tasks);
+    std::thread::scope(|scope| {
+        for _ in 0..n {
+            scope.spawn(|| loop {
+                let task = queue.lock().unwrap().pop();
+                let Some(v) = task else {
+                    break;
+                };
+                v.sort_unstable();
+            });
+        }
+    });
+}
 pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
     assert!(matches!(g.height, 2 | 4) && workers > 0);
     let start = Instant::now();
-    let domain = Domain::new(g);
+    let domain = Domain::new(g, workers);
     let choices = Choices::new(g);
     let top = usize::from(g.height) * 10 / 4;
     let mut layers = vec![Vec::new(); top + 1];
@@ -285,16 +172,14 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
         "DOMAIN paired={} total={} heights={:?} ms={}",
         g.projected.paired,
         g.projected.remaining.len(),
-        domain
-            .left
-            .iter()
-            .map(|x| x.counts.iter().sum::<usize>())
+        (0..=g.height as usize)
+            .map(|i| domain.counts(i).iter().sum::<usize>())
             .collect::<Vec<_>>(),
         start.elapsed().as_millis()
     );
     for k in (0..top).rev() {
         let t = Instant::now();
-        let planes = domain.planes(k);
+        let planes = planes(&domain, k);
         let mut pass = gather(
             &layers[k + 1],
             workers,
@@ -305,6 +190,9 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
                         return false;
                     };
                     local.trials += 1;
+                    if old == 0 && isolated(parent) {
+                        return false;
+                    }
                     let Some(id) = plane.index(parent >> (10 * old)) else {
                         return false;
                     };
@@ -345,7 +233,7 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
     // certified layer. A legal suffix from a reachable parent is live.
     for k in 1..=top {
         let t = Instant::now();
-        let planes = domain.planes(k - 1);
+        let planes = planes(&domain, k - 1);
         let mark = |chunk: &[u64]| {
             for &key in chunk {
                 let c = cleared(key) as usize;
@@ -356,12 +244,8 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
         };
         let previous = &layers[k - 1];
         std::thread::scope(|scope| {
-            let mut blocks = previous.chunks(previous.len().div_ceil(workers).max(16384));
-            if let Some(first) = blocks.next() {
-                for chunk in blocks {
-                    scope.spawn(move || mark(chunk));
-                }
-                mark(first);
+            for chunk in previous.chunks(previous.len().div_ceil(workers).max(16384)) {
+                scope.spawn(move || mark(chunk));
             }
         });
         let pass = gather(
@@ -404,9 +288,7 @@ fn geometry_hydra_projection() {
     let g = Graph::new(4, first);
     let mut layers = project(&g, workers);
     let compute = start.elapsed();
-    for l in &mut layers {
-        l.sort_unstable();
-    }
+    sort_layers(&mut layers, workers);
     let sorted = start.elapsed();
     if std::env::var_os("CLEARRA_PROJECT_WRITE_LAYERS").is_some() {
         // Same intermediate live-layer representation as the independent
@@ -501,4 +383,33 @@ fn projection_preserves_every_catalog_mask_and_physical_site() {
         physical.sort_unstable();
         assert_eq!(physical, sites);
     }
+}
+
+#[test]
+#[ignore = "measure the 6L occupancy domain before allocating a rank window"]
+fn hydra_measure_domain() {
+    let (workers, _) = super::membership::config();
+    let time = Instant::now();
+    let g = Graph::new(6, true);
+    let domain = Domain::new(&g, workers);
+    for c in 0..=6 {
+        let mut rows = Vec::new();
+        for k in (10usize * c).div_ceil(4)..=15 {
+            let space = domain.space(k, c);
+            let n = space.len();
+            if n > 0 {
+                for i in (0..n).step_by((n / 8192).max(1)).chain([n - 1]) {
+                    let b = space.board(i);
+                    assert_eq!(b.count_ones() as usize, k * 4 - 10 * c);
+                    assert_eq!(space.index(b), Some(i));
+                }
+            }
+            rows.push((k, n));
+        }
+        eprintln!(
+            "PLAN c={c} half={} counts={rows:?}",
+            domain.counts(c).iter().sum::<usize>()
+        );
+    }
+    eprintln!("DOMAIN workers={workers} ms={}", time.elapsed().as_millis());
 }

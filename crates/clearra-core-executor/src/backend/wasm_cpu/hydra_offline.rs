@@ -221,8 +221,20 @@ impl Graph {
     // The caller can reject absent, redundant or out-of-scope fields
     // before paying for ordered rotation kicks.
     #[inline]
-    fn predecessors(&self, b: u64, mut take: impl FnMut(u64, u8, Lock<'_>) -> bool) -> bool {
+    fn predecessors(&self, b: u64, take: impl FnMut(u64, u8, Lock<'_>) -> bool) -> bool {
+        self.predecessors_for(b, |_| true, take)
+    }
+    #[inline]
+    fn predecessors_for(
+        &self,
+        b: u64,
+        accepts: impl Fn(u8) -> bool,
+        mut take: impl FnMut(u64, u8, Lock<'_>) -> bool,
+    ) -> bool {
         for recipe in &self.undo[usize::from(cleared(b))] {
+            if !accepts(recipe.old) {
+                continue;
+            }
             let mut filled = recipe.rows;
             for (n, &mask) in recipe.mapping.iter().enumerate() {
                 filled |= (b & mask) >> (10 * n);
@@ -560,3 +572,9 @@ mod one_clear;
 
 #[path = "hydra_projection.rs"]
 mod projection;
+
+#[path = "hydra_strips.rs"]
+mod strips;
+
+#[path = "hydra_stream.rs"]
+mod stream;
