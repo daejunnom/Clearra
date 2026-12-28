@@ -111,6 +111,197 @@ impl Window {
     }
 }
 
+// A row restoration never mixes columns. For all right halves below one
+// left prefix, the same projected lock has one parent left half. Its rank
+// interval is exact in the relaxed product. We may reject a window only
+// when it misses that entire interval, even at a cut through a strip.
+const LEFT: u64 = 31 * (((1u64 << 60) - 1) / FLOOR);
+struct Route<'a> {
+    g: &'a Graph,
+    rank: Space<'a>,
+    recipes: Vec<&'a Restore>,
+    order: LayerOrder,
+    bits: usize,
+    tail: usize,
+}
+impl<'a> Route<'a> {
+    fn new(g: &'a Graph, rank: Space<'a>, old: usize, child: usize) -> Self {
+        let tail = 5 * (g.height as usize - child);
+        Self {
+            g,
+            rank,
+            recipes: g.undo[child]
+                .iter()
+                .filter(|r| r.old as usize == old)
+                .collect(),
+            order: LayerOrder::new(g.height, child),
+            bits: 10 * child + tail,
+            tail,
+        }
+    }
+    // Right-only anchors all use the same unmodified left strip.
+    // For a crossing tile, test just the cells in the known half.
+    fn project(
+        &self,
+        r: &Restore,
+        prefix: u64,
+        mut accepts: impl FnMut(std::ops::Range<usize>) -> bool,
+        mut take: impl FnMut(usize, u64),
+    ) {
+        let shift = 10 * r.old;
+        let filled = r.fill(prefix) | !LEFT;
+        let left = filled & LEFT;
+        let right = self
+            .rank
+            .left_range(left >> shift)
+            .is_some_and(&mut accepts);
+        for &(kind, anchors) in &r.tiles {
+            let t = &self.g.shapes[kind];
+            // All shapes are normalized to the leftmost occupied column.
+            let mut sites = t.contained(anchors & LEFT, filled);
+            let mut ok = if right { anchors & !LEFT } else { 0 };
+            while sites != 0 {
+                let i = sites.trailing_zeros();
+                sites &= sites - 1;
+                let tile = t.mask << i;
+                let parent = left ^ (tile & LEFT);
+                if tile & !LEFT == 0 && tile & FLOOR == 0 && (tile >> 10) & parent == 0 {
+                    continue;
+                }
+                if self
+                    .rank
+                    .left_range(parent >> shift)
+                    .is_some_and(&mut accepts)
+                {
+                    ok |= 1 << i;
+                }
+            }
+            if ok != 0 {
+                take(kind, ok);
+            }
+        }
+    }
+    fn targets(&self, d: &Dag, win: usize, dst: &mut [u64]) {
+        assert!(self.order.matches(d));
+        for prefix in d.board_prefixes(self.bits) {
+            for &r in &self.recipes {
+                self.project(
+                    r,
+                    prefix,
+                    |span| {
+                        for i in span.start / win..=(span.end - 1) / win {
+                            dst[i / 64] |= 1 << (i % 64);
+                        }
+                        false
+                    },
+                    |_, _| unreachable!(),
+                );
+            }
+        }
+    }
+    fn visit(&self, d: &Dag, w: &Window, mut take: impl FnMut(u64, u8, Lock<'_>) -> bool) {
+        assert!(self.order.matches(d));
+        let mut masks: Vec<_> = self.recipes.iter().map(|_| Vec::new()).collect();
+        let mut active = Vec::new();
+        for prefix in d.board_prefixes(self.bits) {
+            active.clear();
+            for (j, &r) in self.recipes.iter().enumerate() {
+                let tiles = &mut masks[j];
+                tiles.clear();
+                self.project(
+                    r,
+                    prefix,
+                    |s| s.start < w.end && s.end > w.first,
+                    |kind, sites| tiles.push((kind, sites)),
+                );
+                if !tiles.is_empty() {
+                    active.push(j);
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let key = self.order.word(prefix) >> self.tail;
+            for b in d.boards_with_prefix(key, self.bits) {
+                for &j in &active {
+                    if self.g.undo_tiles(b, self.recipes[j], &masks[j], &mut take) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One bit per (input shard, destination window). No per-vertex routing
+// array, and no sidecar file to become stale on restart.
+struct Routed<'a> {
+    child: Cell,
+    route: Route<'a>,
+    rows: String,
+    lines: Vec<usize>,
+    stride: usize,
+    reach: Vec<u64>,
+}
+impl<'a> Routed<'a> {
+    fn new(job: &'a Job, id: Cell, child: Cell) -> Self {
+        let route = Route::new(&job.g, job.space(id), id.c, child.c);
+        let rows = job.index(child);
+        let lines: Vec<usize> = rows.match_indices('\n').map(|(i, _)| i + 1).collect();
+        let stride = route.rank.len().div_ceil(job.window).div_ceil(64);
+        let mut result = Self {
+            child,
+            route,
+            rows,
+            lines,
+            stride,
+            reach: vec![],
+        };
+        let count = result.lines.len() - 1;
+        let mut reach = vec![0; stride * count];
+        std::thread::scope(|scope| {
+            for (i, block) in reach
+                .chunks_mut(count.div_ceil(job.workers).max(1) * stride)
+                .enumerate()
+            {
+                let start = i * count.div_ceil(job.workers);
+                let plan = &result;
+                scope.spawn(move || {
+                    for (j, slot) in block.chunks_mut(stride).enumerate() {
+                        let d = job.checked(child, plan.line(start + j));
+                        plan.route.targets(&d, job.window, slot);
+                    }
+                });
+            }
+        });
+        result.reach = reach;
+        result
+    }
+    fn line(&self, i: usize) -> &str {
+        &self.rows[self.lines[i]..self.lines[i + 1] - 1]
+    }
+    fn visit(&self, job: &Job, w: &Window, take: &(impl Fn(u64, u8, Lock<'_>) -> bool + Sync)) {
+        let target = w.first / job.window;
+        let next = AtomicUsize::new(0);
+        let count = self.lines.len() - 1;
+        std::thread::scope(|scope| {
+            for _ in 0..job.workers.min(count) {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    if self.reach[i * self.stride + target / 64] & (1 << (target % 64)) == 0 {
+                        continue;
+                    }
+                    let d = job.checked(self.child, self.line(i));
+                    self.route.visit(&d, w, take);
+                });
+            }
+        });
+    }
+}
+
 struct Job {
     g: Graph,
     domain: Domain,
@@ -181,15 +372,28 @@ impl Job {
         );
         d
     }
-    fn scan(&self, id: Cell, mut f: impl FnMut(Dag)) {
+    fn index(&self, id: Cell) -> String {
         let body = fs::read_to_string(self.root(id).join("index.tsv")).unwrap();
         let (signature, rows) = body.split_once('\n').unwrap();
         assert_eq!(
             signature,
             format!("{} {}", id.key(), digest(rows.as_bytes()))
         );
-        for line in rows.lines() {
-            f(self.checked(id, line))
+        assert!(rows.is_empty() || rows.ends_with('\n'));
+        body
+    }
+    fn scan(&self, id: Cell, f: impl FnMut(Dag)) {
+        self.scan_range(id, 0, usize::MAX, f)
+    }
+    fn scan_range(&self, id: Cell, lo: usize, hi: usize, mut f: impl FnMut(Dag)) {
+        for line in self.index(id).lines().skip(1) {
+            let mut fields = line.rsplit('\t');
+            let end = fields.next().unwrap().parse::<usize>().unwrap();
+            let start = fields.next().unwrap().parse::<usize>().unwrap();
+            assert!(start < end && end <= self.space(id).len());
+            if start < hi && lo < end {
+                f(self.checked(id, line))
+            }
         }
     }
     fn commit(&self, id: Cell) {
@@ -476,6 +680,18 @@ impl Job {
             return;
         }
         let rank = self.space(id);
+        let next = k + 1;
+        let children = || (c..=(c + 4).min(4 * next / 10)).map(|j| self.source(next, j));
+        let routes = if rank.len() > self.window
+            && 4 * k != 10 * c
+            && 4 * k != 10 * self.g.height as usize
+        {
+            children()
+                .map(|child| Routed::new(self, id, child))
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
         self.compute(id, |w| {
             if 4 * k == 10 * c {
                 // At nonzero k this is a terminal. A first PC at any such
@@ -486,40 +702,37 @@ impl Job {
             if 4 * k == 10 * self.g.height as usize {
                 return;
             }
-            let next = k + 1;
-            for j in c..=(c + 4).min(4 * next / 10) {
-                let child = self.source(next, j);
-                self.scan(child, |d| {
-                    self.work(
-                        &d,
-                        || (),
-                        |_, b| {
-                            self.g.predecessors_for(
-                                b,
-                                |old| old as usize == c,
-                                |p, _, lock| {
-                                    if (c == 0 && projection::isolated(p))
-                                        || (c != 0 && !compact_rows(p))
-                                    {
-                                        return false;
-                                    }
-                                    let Some(i) = rank.index(p >> (10 * c)) else {
-                                        return false;
-                                    };
-                                    let Some((word, mask)) = w.slot(i) else {
-                                        return false;
-                                    };
-                                    if word.load(Ordering::Relaxed) & mask == 0
-                                        && lock.reachable(&self.g, p)
-                                    {
-                                        word.fetch_or(mask, Ordering::Relaxed);
-                                    }
-                                    false
-                                },
-                            );
-                        },
-                    );
-                });
+            let take = |p: u64, _: u8, lock: Lock<'_>| {
+                if (c == 0 && projection::isolated(p)) || (c != 0 && !compact_rows(p)) {
+                    return false;
+                }
+                let Some(i) = rank.index(p >> (10 * c)) else {
+                    return false;
+                };
+                let Some((word, mask)) = w.slot(i) else {
+                    return false;
+                };
+                if word.load(Ordering::Relaxed) & mask == 0 && lock.reachable(&self.g, p) {
+                    word.fetch_or(mask, Ordering::Relaxed);
+                }
+                false
+            };
+            if routes.is_empty() {
+                for child in children() {
+                    self.scan(child, |d| {
+                        self.work(
+                            &d,
+                            || (),
+                            |_, b| {
+                                self.g.predecessors_for(b, |old| old as usize == c, take);
+                            },
+                        );
+                    });
+                }
+            } else {
+                for route in &routes {
+                    route.visit(self, w, &take);
+                }
             }
         });
     }
@@ -540,7 +753,7 @@ impl Job {
                 let parents = self.space(prev);
                 for (lo, hi) in self.range(prev) {
                     let bits = Window::new(lo, hi);
-                    self.scan(prev, |d| {
+                    self.scan_range(prev, lo, hi, |d| {
                         self.work(
                             &d,
                             || (),
@@ -552,7 +765,7 @@ impl Job {
                             },
                         );
                     });
-                    self.scan(candidates, |d| {
+                    self.scan_range(candidates, w.first, w.end, |d| {
                         self.work(&d, SupportTable::new, |memo, b| {
                             let i = rank.index(b >> (10 * c)).unwrap();
                             if w.slot(i).is_none() || w.has(i) {
@@ -577,7 +790,7 @@ impl Job {
                 }
             }
             if include_zero {
-                self.scan(candidates, |d| {
+                self.scan_range(candidates, w.first, w.end, |d| {
                     self.work(&d, SupportTable::new, |memo, b| {
                         let i = rank.index(b >> (10 * c)).unwrap();
                         if w.slot(i).is_some() && self.zero_parent(b, memo) {
@@ -676,4 +889,87 @@ fn hydra_generate_stream() {
         assert_eq!(total, control.fields());
         eprintln!("QUALIFIED {total} distinct fields match the independent four-row reference");
     }
+}
+
+#[test]
+fn routed_preimages_equal_the_unsplit_restore_relation() {
+    let g = Graph::new(4, true);
+    let domain = Domain::new(&g, 1);
+    let mut comparisons = 0;
+    let mut boundary = false;
+    let mut crossed = false;
+    let mut skipped = false;
+    // Exercise non-row-aligned cuts, some splitting a single left rank.
+    for (k, c, child) in [
+        (3, 0, 0),
+        (4, 0, 1),
+        (4, 1, 1),
+        (4, 1, 2),
+        (7, 1, 2),
+        (9, 0, 4),
+        (9, 2, 4),
+    ] {
+        let input = domain.space(k + 1, child);
+        let route = Route::new(&g, domain.space(k, c), c, child);
+        let n = route.rank.len();
+        let step = n.div_ceil(19).div_ceil(64) * 64;
+        assert!(step > 0);
+        let order = &route.order;
+        let mut words = (0..input.len())
+            .step_by(input.len().div_ceil(151).max(1))
+            .map(|i| (input.board(i) << (10 * child)) | low(child as u8))
+            .filter(|&b| {
+                cleared(b) as usize == child
+                    && (child..4).all(|j| b & (FLOOR << (10 * j)) != FLOOR << (10 * j))
+            })
+            .map(|b| order.word(b))
+            .collect::<Vec<_>>();
+        assert!(!words.is_empty());
+        words.sort_unstable();
+        let d = Dag::decode(&order.encode_sorted(k + 1, true, LIVE, words));
+        let mut dst = vec![0; n.div_ceil(step).div_ceil(64)];
+        route.targets(&d, step, &mut dst);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        let mut key = |p: u64, l: Lock<'_>| {
+            let id = route.rank.index(p >> (10 * c))?;
+            let tile = l.shape.mask << l.anchor;
+            let left = (p >> (10 * c)) & LEFT;
+            let span = route.rank.left_range(left).unwrap();
+            assert!(span.contains(&id));
+            boundary |= span.start / step != (span.end - 1) / step;
+            crossed |= tile & LEFT != 0 && tile & !LEFT != 0;
+            Some((id, tile, l.obstructed, l.reachable(&g, p)))
+        };
+        for b in d.boards() {
+            g.predecessors_for(
+                b,
+                |old| old as usize == c,
+                |p, _, l| {
+                    expected.extend(key(p, l));
+                    false
+                },
+            );
+        }
+        for (i, lo) in (0..n).step_by(step).enumerate() {
+            if dst[i / 64] & (1 << (i % 64)) == 0 {
+                skipped = true;
+                continue;
+            }
+            let w = Window::new(lo, n.min(lo + step));
+            route.visit(&d, &w, |p, _, l| {
+                actual.extend(key(p, l).filter(|q| w.slot(q.0).is_some()));
+                false
+            });
+        }
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "k={k}, c={c}, child={child}");
+        assert!(actual == expected);
+        comparisons += actual.len();
+    }
+    assert!(
+        comparisons > 100 && boundary && crossed && skipped,
+        "{comparisons} {boundary} {crossed} {skipped}"
+    );
 }

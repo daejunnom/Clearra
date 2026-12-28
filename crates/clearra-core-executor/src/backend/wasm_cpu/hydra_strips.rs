@@ -431,6 +431,18 @@ impl Space<'_> {
         let (start, width) = self.spans[(board & (31 * COLUMN)).count_ones() as usize];
         Some(start + a * width + b)
     }
+    // Each left strip owns all compatible right ranks consecutively.
+    // Sites whose ranges touch a window boundary must go to both sides.
+    #[inline]
+    pub(super) fn left_range(&self, left: u64) -> Option<std::ops::Range<usize>> {
+        debug_assert_eq!(left & !(31 * COLUMN), 0);
+        let (start, width) = self.spans[left.count_ones() as usize];
+        if width == 0 {
+            return None;
+        }
+        let first = start + self.side.rank(left, false)? * width;
+        Some(first..first + width)
+    }
     pub(super) fn board(&self, index: usize) -> u64 {
         assert!(index < self.len);
         let i = self.spans.partition_point(|&(start, _)| start <= index) - 1;

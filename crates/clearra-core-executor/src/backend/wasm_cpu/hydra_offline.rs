@@ -60,6 +60,24 @@ struct Restore {
     mapping: [u64; 5],
     tiles: Vec<(usize, u64)>,
 }
+impl Restore {
+    #[inline(always)]
+    fn fill(&self, b: u64) -> u64 {
+        let mut filled = self.rows;
+        for (n, &mask) in self.mapping.iter().enumerate() {
+            filled |= (b & mask) >> (10 * n);
+        }
+
+        filled
+    }
+}
+impl Tile {
+    #[inline(always)]
+    fn contained(&self, anchors: u64, filled: u64) -> u64 {
+        let [w, x, y, z] = self.offsets;
+        anchors & (filled >> w) & (filled >> x) & (filled >> y) & (filled >> z)
+    }
+}
 struct Graph {
     height: u8,
     first: bool,
@@ -235,47 +253,55 @@ impl Graph {
             if !accepts(recipe.old) {
                 continue;
             }
-            let mut filled = recipe.rows;
-            for (n, &mask) in recipe.mapping.iter().enumerate() {
-                filled |= (b & mask) >> (10 * n);
+            if self.undo_tiles(b, recipe, &recipe.tiles, &mut take) {
+                return true;
             }
-            let above = super::reachability::vertical_shadow(filled, 10) >> 10;
-            for &(kind, anchors) in &recipe.tiles {
-                let t = &self.shapes[kind];
-                let [w, x, y, z] = t.offsets;
-                let mut sites =
-                    anchors & (filled >> w) & (filled >> x) & (filled >> y) & (filled >> z);
-                while sites != 0 {
-                    let i = sites.trailing_zeros();
-                    sites &= sites - 1;
-                    let tile = t.mask << i;
-                    let parent = filled ^ tile;
-                    if tile & FLOOR == 0 && (tile >> 10) & parent == 0 {
-                        continue;
-                    }
-                    if self.first && parent != 0 && empty(parent) {
-                        continue;
-                    }
-                    // The highest cell of a tile in each column has no
-                    // tile cell above it. Its shadow query is therefore
-                    // identical on filled and on the restored parent.
-                    let roof = tile & !(tile >> 10);
-                    debug_assert_eq!(
-                        above & roof != 0,
-                        super::reachability::vertical_shadow(parent, 10) & tile != 0
-                    );
-                    debug_assert_eq!(add(parent, tile), b);
-                    if take(
-                        parent,
-                        recipe.old,
-                        Lock {
-                            shape: t,
-                            anchor: i,
-                            obstructed: above & roof != 0,
-                        },
-                    ) {
-                        return true;
-                    }
+        }
+        false
+    }
+    #[inline]
+    fn undo_tiles(
+        &self,
+        b: u64,
+        recipe: &Restore,
+        tiles: &[(usize, u64)],
+        mut take: impl FnMut(u64, u8, Lock<'_>) -> bool,
+    ) -> bool {
+        let filled = recipe.fill(b);
+        let above = super::reachability::vertical_shadow(filled, 10) >> 10;
+        for &(kind, anchors) in tiles {
+            let t = &self.shapes[kind];
+            let mut sites = t.contained(anchors, filled);
+            while sites != 0 {
+                let i = sites.trailing_zeros();
+                sites &= sites - 1;
+                let tile = t.mask << i;
+                let parent = filled ^ tile;
+                if tile & FLOOR == 0 && (tile >> 10) & parent == 0 {
+                    continue;
+                }
+                if self.first && parent != 0 && empty(parent) {
+                    continue;
+                }
+                // The highest cell of a tile in each column has no
+                // tile cell above it. Its shadow query is therefore
+                // identical on filled and on the restored parent.
+                let roof = tile & !(tile >> 10);
+                debug_assert_eq!(
+                    above & roof != 0,
+                    super::reachability::vertical_shadow(parent, 10) & tile != 0
+                );
+                debug_assert_eq!(add(parent, tile), b);
+                if take(
+                    parent,
+                    recipe.old,
+                    Lock {
+                        shape: t,
+                        anchor: i,
+                        obstructed: above & roof != 0,
+                    },
+                ) {
+                    return true;
                 }
             }
         }

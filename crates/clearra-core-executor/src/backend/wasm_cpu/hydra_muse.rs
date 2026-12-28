@@ -671,9 +671,17 @@ impl Dag {
     /// Emit stored fields in the file's variable order. Only pending
     /// high branches need a stack entry. Each visited prefix is walked
     /// once, even when millions of words have that prefix in common.
-    fn walk<const BOARD: bool>(&self, prefix: u64, bits: usize) -> impl Iterator<Item = u64> + '_ {
+    fn walk<const BOARD: bool>(
+        &self,
+        prefix: u64,
+        bits: usize,
+        end: usize,
+    ) -> impl Iterator<Item = u64> + '_ {
         let n = self.order.len();
-        assert!(bits <= n && prefix >> bits == 0, "invalid DAG prefix");
+        assert!(
+            bits <= end && end <= n && prefix >> bits == 0,
+            "invalid DAG prefix"
+        );
         let bit = move |i: usize| {
             1u64 << if BOARD {
                 usize::from(self.order[i])
@@ -697,7 +705,7 @@ impl Dag {
         let mut head = (id != 0).then_some((start, bits, id));
         std::iter::from_fn(move || {
             let (mut field, at, mut node) = head.take().or_else(|| stack.pop())?;
-            for i in at..n {
+            for i in at..end {
                 let [lo, hi] = self.levels[i][node as usize];
                 if lo == 0 {
                     field |= bit(i);
@@ -709,13 +717,13 @@ impl Dag {
                     node = lo;
                 }
             }
-            debug_assert_eq!(node, 1);
+            debug_assert!(end != n || node == 1);
             Some(field)
         })
     }
 
     pub(super) fn words(&self) -> impl Iterator<Item = u64> + '_ {
-        self.walk::<false>(0, 0)
+        self.walk::<false>(0, 0, self.order.len())
     }
 
     pub(super) fn boards(&self) -> impl Iterator<Item = u64> + '_ {
@@ -729,7 +737,13 @@ impl Dag {
         prefix: u64,
         bits: usize,
     ) -> impl Iterator<Item = u64> + '_ {
-        self.walk::<true>(prefix, bits)
+        self.walk::<true>(prefix, bits, self.order.len())
+    }
+
+    /// Distinct physical prefixes only. Stop at the cut without
+    /// expanding the right subgraph, even for a shared suffix.
+    pub(super) fn board_prefixes(&self, bits: usize) -> impl Iterator<Item = u64> + '_ {
+        self.walk::<true>(0, 0, bits)
     }
 
     /// Scope includes the clear count supplied by the external manifest.
