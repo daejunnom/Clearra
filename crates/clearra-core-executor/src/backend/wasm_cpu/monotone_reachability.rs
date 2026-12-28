@@ -479,6 +479,56 @@ impl MonotoneOCapability {
         Some(Self { _private: () })
     }
 
+    /// Each bit is one parent. Reverse one downward step by retaining
+    /// its x, then close each horizontal free component by two sweeps.
+    /// The prefix relation already checked ground and common footprint.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub fn grounded_lanes(
+        &self,
+        width: u8,
+        height: u8,
+        occupied: &[u64; 64],
+        lanes: u64,
+        x: i8,
+        y: i8,
+    ) -> Option<u64> {
+        if !(2..=10).contains(&width)
+            || !(1..=6).contains(&height)
+            || !(0..width as i8 - 1).contains(&x)
+            || !(0..height as i8).contains(&y)
+        {
+            return None;
+        }
+        let w = usize::from(width);
+        let mut incoming = [0u64; 9];
+        incoming[x as usize] = lanes;
+        let mut free = [0u64; 9];
+        let mut result = 0;
+        for row in y as usize..usize::from(height) {
+            let start = row * w;
+            let top = start + w;
+            let mut left = 0;
+            let mut blocked = occupied[start] | occupied.get(top).copied().unwrap_or(0);
+            result = 0;
+            for col in 0..w - 1 {
+                let next =
+                    occupied[start + col + 1] | occupied.get(top + col + 1).copied().unwrap_or(0);
+                free[col] = !(blocked | next);
+                left = (incoming[col] | left) & free[col];
+                incoming[col] = left;
+                result |= left;
+                blocked = next;
+            }
+            if result == 0 {
+                break;
+            }
+            for col in (0..w - 2).rev() {
+                incoming[col] |= incoming[col + 1] & free[col];
+            }
+        }
+        Some(result)
+    }
+
     /// Return an exact lock answer and an occupancy-invariance certificate.
     /// Invalid dimensions/poses are Unknown (`None`), not negative pruning.
     /// All four normalized rotations share this physical result by admission.
@@ -671,6 +721,48 @@ mod tests {
         KickTableProfileId::Jstris180,
         KickTableProfileId::NoKick,
     ];
+
+    #[cfg(feature = "placement-dependency-pc")]
+    #[test]
+    fn packed_grounded_o_matches_scalar_across_widths_and_lane_boundaries() {
+        let capability = MonotoneOCapability::for_profile(KickTableProfileId::SrsPlus).unwrap();
+        let mut seed = 0x37dd_9524_ade0_c3f1_u64;
+        for w in 2_u8..=10 {
+            for h in 2_u8..=6 {
+                let field = (1_u64 << (w * h)) - 1;
+                for x in 0..w - 1 {
+                    for y in 0..h - 1 {
+                        let cell = 1_u64 << (x + y * w);
+                        let target = (cell * 3) | ((cell * 3) << w);
+                        let mut planes = [0; 64];
+                        let mut expected = 0;
+                        for lane in 0..64 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            let support = if y == 0 { 0 } else { cell >> w };
+                            let board = ((seed & seed.rotate_left(23)) & field & !target) | support;
+                            for (index, plane) in planes.iter_mut().enumerate() {
+                                *plane |= ((board >> index) & 1) << lane;
+                            }
+                            let reachable = capability
+                                .lock_reachable(w, h, board, RotationState::Zero, x as i8, y as i8)
+                                .unwrap()
+                                .reachable;
+                            expected |= u64::from(reachable) << lane;
+                        }
+                        for lanes in [1, u64::MAX >> 1, u64::MAX, 0x8421_8421_8421_8421] {
+                            assert_eq!(
+                                capability.grounded_lanes(w, h, &planes, lanes, x as i8, y as i8,),
+                                Some(expected & lanes),
+                                "w={w} h={h} x={x} y={y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn ordered_kick_interval_requires_both_prior_blockers_on_minimum() {

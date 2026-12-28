@@ -38,13 +38,7 @@ impl Occupancy for u64 {
     const SINGLE: bool = true;
 
     fn vertical_shadow(&self, width: u8) -> u64 {
-        // Valid compact targets have at most six rows. Project each
-        // occupied cell onto every lower cell of its column once.
-        let mut shadow = *self;
-        for shift in [width, 2 * width, 4 * width] {
-            shadow |= shadow >> shift;
-        }
-        shadow
+        super::vertical_shadow(*self, width)
     }
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool {
         work.plane_validation_terms += 1;
@@ -61,14 +55,12 @@ impl Occupancy for u64 {
 
 impl Occupancy for [u64; WORD_BITS] {
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool {
-        for (cell, &owners) in self.iter().enumerate() {
-            work.plane_validation_terms += 1;
-            let allowed = if cell < area { lanes } else { 0 };
-            if owners & !allowed != 0 {
-                return false;
-            }
-        }
-        true
+        // OR reduces the invariant over a whole range: every owner
+        // belongs to a live lane, and the sky contains no owners.
+        let (board, sky) = self.split_at(area);
+        let union = |words: &[u64]| words.iter().fold(0_u64, |a, &b| a | b);
+        work.plane_validation_terms += self.len() as u64;
+        union(board) & !lanes == 0 && union(sky) == 0
     }
 
     #[inline]

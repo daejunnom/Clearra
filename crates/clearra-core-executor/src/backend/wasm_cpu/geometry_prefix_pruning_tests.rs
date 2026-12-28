@@ -969,7 +969,8 @@ fn p1p7p7_completed_subtree_diagnostic() {
             },
             "lazy_membership": {
                 "checked":lazy_checked, "elapsed_ms":lazy_time.as_secs_f64()*1000.0,
-                "prefixes":lazy_work.represented_prefixes, "reverse_queries":lazy_work.target_operations
+                "prefixes":lazy_work.represented_prefixes, "reverse_queries":lazy_work.target_operations,
+                "projected_locks":lazy_work.projected_locks, "reverse_calls":lazy_work.pose.attempted_relations
             },
             "reference": {
                 "enabled":cross_check, "elapsed_ms":reference_time.as_secs_f64()*1000.0,

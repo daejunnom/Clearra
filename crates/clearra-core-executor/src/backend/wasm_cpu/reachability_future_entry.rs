@@ -140,6 +140,22 @@ impl SourceCache {
     }
 }
 
+/// Failure for this parent is distinct from failure in every later frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum EntryStatus {
+    Unknown,
+    BlockedNow,
+    BlockedForever,
+}
+
+/// Offsets into the append-only source table. Only retained for the
+/// lifetime of a single candidate with a fixed catalog and kick profile.
+#[derive(Clone, Copy)]
+pub(in super::super) struct BoundEntry {
+    start: u32,
+    end: u32,
+}
+
 impl ReachabilityWorkspace {
     pub(in super::super) fn future_blocked(
         &mut self,
@@ -149,8 +165,18 @@ impl ReachabilityWorkspace {
         board: u64,
         deleted: u16,
     ) -> bool {
+        self.bind_entry(catalog, row).is_some_and(|entry| {
+            self.entry_status(entry, cut, board, deleted, false) == EntryStatus::BlockedForever
+        })
+    }
+
+    pub(in super::super) fn bind_entry(
+        &mut self,
+        catalog: &GeometryCatalog,
+        row: u32,
+    ) -> Option<BoundEntry> {
         if self.local_import.is_some() {
-            return false;
+            return None;
         }
         let index = row as usize;
         if self
@@ -160,22 +186,53 @@ impl ReachabilityWorkspace {
             .is_none_or(Option::is_none)
             && self.compile_sources(catalog, row).is_none()
         {
-            return false;
+            return None;
         }
-        let Some(entry) = &self.future_sources.entries[index] else {
-            return false;
-        };
+        let entry = self.future_sources.entries[index].as_ref()?;
         // A row number only indexes the cache. Compare the full piece,
         // cells, rotation, anchor and gap data in case a workspace is reused.
         if entry.profile != self.kick_profile_id
             || entry.poses[..entry.count] != *catalog.realizations(row)
         {
-            return false;
+            return None;
+        }
+        // SOURCES bounds both offsets, including the exclusive end.
+        Some(BoundEntry {
+            start: entry.range.start as u32,
+            end: entry.range.end as u32,
+        })
+    }
+
+    #[inline]
+    pub(in super::super) fn entry_status(
+        &self,
+        entry: BoundEntry,
+        cut: &FutureEntry,
+        board: u64,
+        deleted: u16,
+        now: bool,
+    ) -> EntryStatus {
+        let sources = &self.future_sources.sources[entry.start as usize..entry.end as usize];
+        // In this frame all owners forced by cleared rows are already
+        // present. Defer the more expensive future-owner predicate until
+        // every source in the current frame has been ruled out.
+        if now {
+            let current = 1_u64 << deleted;
+            if sources
+                .iter()
+                .any(|s| s.frames & current != 0 && s.empty & board == 0)
+            {
+                return EntryStatus::Unknown;
+            }
         }
         let future = cut.allowed & supersets(deleted);
-        !self.future_sources.sources[entry.range.clone()]
-            .iter()
-            .any(|&s| cut.permits(s, board, future))
+        if !sources.iter().any(|&s| cut.permits(s, board, future)) {
+            EntryStatus::BlockedForever
+        } else if now {
+            EntryStatus::BlockedNow
+        } else {
+            EntryStatus::Unknown
+        }
     }
 
     #[cold]

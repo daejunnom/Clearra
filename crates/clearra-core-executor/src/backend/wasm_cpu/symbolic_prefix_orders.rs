@@ -10,6 +10,8 @@ use clearra_rules::kicks::KickTableProfileId;
 
 use crate::performance::{ExecutorSearchStage, SearchStageSpan};
 
+#[path = "symbolic_prefix_movement.rs"]
+mod movement;
 #[path = "symbolic_prefix_source_pruning.rs"]
 mod source_pruning;
 #[cfg(feature = "placement-dependency-pc")]
@@ -230,6 +232,7 @@ mod experiment_modes {
                 frame_owner: !LEGACY_UPPER.with(Cell::get),
                 catalog_static_guards: table.as_deref(),
                 experiment_subsumption: true,
+                movement: false,
                 source_constraint: None,
             })
         })
@@ -264,6 +267,7 @@ struct PrefixCompileOptions<'a> {
     frame_owner: bool,
     catalog_static_guards: Option<&'a CatalogStaticGuards>,
     experiment_subsumption: bool,
+    movement: bool,
     source_constraint: Option<SourcePrefixConstraint>,
 }
 
@@ -559,6 +563,7 @@ impl SymbolicPrefixOrders {
                 frame_owner: true,
                 catalog_static_guards: None,
                 experiment_subsumption: false,
+                movement: movement::enabled(),
                 source_constraint,
             },
             expected_final_board,
@@ -785,6 +790,7 @@ impl SymbolicPrefixOrders {
                     geometry: &geometry,
                     domain: &domain,
                     surviving: &surviving_by_operation,
+                    movement: options.movement,
                     frames_by_word: &frames_by_word,
                 }
                 .resolve(&mut permitted_parents, workspace, control, work)?;
@@ -1022,17 +1028,14 @@ impl CatalogStaticGuard {
     fn owners(&self, operation: usize, placements: &[u64]) -> (u16, u16) {
         let mut supporting = 0_u16;
         let mut blocking = 0_u16;
+        let support = if self.static_ground { 0 } else { self.support };
+        let corridor = if self.static_block { 0 } else { self.corridor };
         for (owner, &cells) in placements.iter().enumerate() {
-            if owner != operation {
-                if !self.static_ground && cells & self.support != 0 {
-                    supporting |= 1 << owner;
-                }
-                if !self.static_block && cells & self.corridor != 0 {
-                    blocking |= 1 << owner;
-                }
-            }
+            supporting |= u16::from(cells & support != 0) << owner;
+            blocking |= u16::from(cells & corridor != 0) << owner;
         }
-        (supporting, blocking)
+        let others = !(1_u16 << operation);
+        (supporting & others, blocking & others)
     }
 
     fn compile(
@@ -1402,6 +1405,7 @@ struct PackedFrameQueries<'a> {
     candidate: &'a GeometryCandidate,
     geometry: &'a CandidateGeometry,
     domain: &'a PrefixDomain,
+    movement: bool,
     surviving: &'a [[u64; MAX_PREFIX_WORDS]; MAX_OPERATIONS],
     frames_by_word: &'a [[u64; MAX_FRAMES]; MAX_PREFIX_WORDS],
 }
@@ -1414,7 +1418,7 @@ impl PackedFrameQueries<'_> {
         control: &ExecutionControl,
         work: &mut SymbolicPrefixWork,
     ) -> Result<bool, SymbolicPrefixRefusal> {
-        use SymbolicPrefixRefusal::{Cancelled, InconsistentProjection, RelationLimit};
+        use SymbolicPrefixRefusal::{Cancelled, InconsistentProjection};
         // Intersect each original frame partition with live unknown edges.
         // Different original row masks never share a pose proof.
         let mut live_frames = 0_u64;
@@ -1451,17 +1455,40 @@ impl PackedFrameQueries<'_> {
             let (initial, placements) = self.geometry.symbolic_frame(deleted as u16);
             for (operation, &row) in self.candidate.row_ids().iter().enumerate() {
                 let mut selected = [0; MAX_PREFIX_WORDS];
-                let mut any = false;
+                let mut active_words = 0_u64;
                 for word in set_bit_indices(words_by_frame[deleted]) {
                     selected[word] =
                         self.surviving[operation][word] & self.frames_by_word[word][deleted];
-                    any |= selected[word] != 0;
+                    active_words |= u64::from(selected[word] != 0) << word;
                 }
-                if !any {
+                if active_words == 0 {
                     continue;
                 }
                 work.upper_reloaded_placements += 1;
                 let locks = target_locks(self.catalog, row, deleted as u16)?;
+                // If one source word suffices, its subset numbers already
+                // label independent parents. Keep holes in that word and
+                // avoid both gather and scatter.
+                if self.movement && active_words.is_power_of_two() {
+                    let word = active_words.trailing_zeros() as usize;
+                    let lanes = selected[word];
+                    let proved = movement::resolve(
+                        self.catalog,
+                        self.geometry.pieces()[operation],
+                        &locks,
+                        initial,
+                        &placements[..self.geometry.pieces().len()],
+                        &self.domain.word_owners(word),
+                        lanes,
+                        true,
+                        workspace,
+                        control,
+                        work,
+                    )?;
+                    proved_all &= proved == lanes;
+                    permitted[operation][word] |= proved;
+                    continue;
+                }
                 while selected[..self.domain.word_count()]
                     .iter()
                     .any(|&lanes| lanes != 0)
@@ -1470,26 +1497,19 @@ impl PackedFrameQueries<'_> {
                         .ok_or(InconsistentProjection)?;
                     work.packed_segments += batch.segment_count();
                     let lanes = batch.valid_lanes();
-                    let occupied = occupancy_planes(
+                    let proved = movement::resolve(
+                        self.catalog,
+                        self.geometry.pieces()[operation],
+                        &locks,
                         initial,
                         &placements[..self.geometry.pieces().len()],
                         &batch.packed_owners(self.domain),
                         lanes,
+                        self.movement,
+                        workspace,
+                        control,
                         work,
-                    );
-                    work.target_operations += 1;
-                    let proved = workspace
-                        .compile_prefix_target_lanes_from_planes(
-                            self.catalog,
-                            self.geometry.pieces()[operation],
-                            &occupied,
-                            lanes,
-                            &locks,
-                            control,
-                            &mut work.pose,
-                        )
-                        .map_err(map_relation_error)?
-                        .ok_or(RelationLimit)?;
+                    )?;
                     proved_all &= proved == lanes;
                     if !batch.scatter(proved, &mut permitted[operation]) {
                         return Err(InconsistentProjection);
@@ -1690,7 +1710,7 @@ mod tests {
                     .unwrap();
             let rows = placements.map(|(piece, cells)| catalog.skeleton_id(piece, cells).unwrap());
             let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
-            let run = |reuse_upper| {
+            let run = |reuse_upper, movement| {
                 let mut work = SymbolicPrefixWork::default();
                 let orders = SymbolicPrefixOrders::compile_with_options(
                     &catalog,
@@ -1708,6 +1728,7 @@ mod tests {
                         frame_owner: true,
                         catalog_static_guards: None,
                         experiment_subsumption: false,
+                        movement,
                         source_constraint: None,
                     },
                     0,
@@ -1719,8 +1740,14 @@ mod tests {
                     PrefixRelation::Sparse(_) => panic!("small relation must stay packed"),
                 }
             };
-            let (reference, baseline) = run(false);
-            let (actual, work) = run(true);
+            let (reference, baseline) = run(false, false);
+            let (actual, work) = run(true, false);
+            let (optimized, optimized_work) = run(true, true);
+            assert!(optimized == reference);
+            assert_eq!(
+                optimized_work.upper_remaining_unknown_edges,
+                baseline.upper_remaining_unknown_edges
+            );
             assert!(actual == reference);
             assert_eq!(actual.active_prefixes[0].count_ones(), expected_live);
             assert_eq!(
@@ -1734,6 +1761,11 @@ mod tests {
             if placements[1] == (O, high << 8) {
                 assert!(work.pose.completed_relations > 0);
                 assert!(work.composition_words > 0);
+                // The O row proof can reject the sealed parent without
+                // calling the general solver. Closure must still run.
+                assert!(optimized_work.composition_words > 0);
+                #[cfg(all(feature = "placement-dependency-pc", not(feature = "local-search-ab")))]
+                assert_eq!(optimized_work.pose.completed_relations, 0);
             } else {
                 assert_eq!(work.composition_words, 0);
             }

@@ -27,7 +27,7 @@ use crate::conditioned_reachability::ConditionedReachabilityEntryPose;
 #[path = "reachability_future_entry.rs"]
 mod future_entry;
 #[cfg(feature = "placement-dependency-pc")]
-pub(super) use future_entry::FutureEntry;
+pub(super) use future_entry::{BoundEntry, EntryStatus, FutureEntry};
 
 #[path = "reachability_local_relation.rs"]
 mod local_relation;
@@ -2113,17 +2113,8 @@ impl ReachabilityWorkspace {
         )
     }
 
-    /// The sparse Boolean relation has already grounded this O target.
-    /// Its realizations share one footprint. Only the verified built-in
-    /// profiles where every O rotation preserves that footprint can
-    /// replace the ordered reverse search with horizontal row closure.
     #[cfg(feature = "placement-dependency-pc")]
-    pub(super) fn sparse_o_entry(
-        &self,
-        catalog: &GeometryCatalog,
-        board: u64,
-        lock: &InstantiatedRealization,
-    ) -> Option<bool> {
+    fn prefix_o_capability(&self) -> Option<&'static monotone_reachability::MonotoneOCapability> {
         if self.has_local_import() {
             return None;
         }
@@ -2136,9 +2127,39 @@ impl ReachabilityWorkspace {
                 return None;
             }
         }
-        let capability =
-            monotone_reachability::MonotoneOCapability::for_profile(self.kick_profile_id)?;
-        let result = capability.lock_reachable(
+        monotone_reachability::MonotoneOCapability::for_profile(self.kick_profile_id)
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn packed_o_entry(
+        &self,
+        catalog: &GeometryCatalog,
+        occupied: &[u64; 64],
+        lanes: u64,
+        lock: &InstantiatedRealization,
+    ) -> Option<u64> {
+        self.prefix_o_capability()?.grounded_lanes(
+            catalog.width(),
+            catalog.height(),
+            occupied,
+            lanes,
+            lock.x,
+            lock.lock_y,
+        )
+    }
+
+    /// The sparse Boolean relation has already grounded this O target.
+    /// Its realizations share one footprint. Only the verified built-in
+    /// profiles where every O rotation preserves that footprint can
+    /// replace the ordered reverse search with horizontal row closure.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn sparse_o_entry(
+        &self,
+        catalog: &GeometryCatalog,
+        board: u64,
+        lock: &InstantiatedRealization,
+    ) -> Option<bool> {
+        let result = self.prefix_o_capability()?.lock_reachable(
             catalog.width(),
             catalog.height(),
             board,
@@ -3452,6 +3473,24 @@ fn first_successful_kick(
         .iter()
         .find(|&&target| board & template.state_masks[usize::from(target)] == 0)
         .copied()
+}
+
+#[cfg(any(
+    test,
+    feature = "placement-dependency-pc",
+    all(
+        feature = "local-search-ab",
+        feature = "parallel",
+        not(target_family = "wasm")
+    )
+))]
+#[inline]
+pub(super) fn vertical_shadow(mut board: u64, width: u8) -> u64 {
+    // The compact dependency domain spans at most six rows.
+    for shift in [width, 2 * width, 4 * width] {
+        board |= board >> shift;
+    }
+    board
 }
 
 #[inline]

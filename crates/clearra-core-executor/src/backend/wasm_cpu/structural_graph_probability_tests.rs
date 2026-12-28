@@ -23,6 +23,10 @@ use crate::conditioned_local_relation::LocalRelationRowFrame;
 use crate::reachability_reference::reference_spawn_lock_anchors;
 use crate::{CoreExecutionResult, WasmCpuSearchBackend};
 
+#[cfg(feature = "placement-dependency-pc")]
+#[path = "movement_condition_relation_tests.rs"]
+mod movement_condition_relation_tests;
+
 static PRODUCT_LOCK: Mutex<()> = Mutex::new(());
 
 fn product_guard() -> MutexGuard<'static, ()> {

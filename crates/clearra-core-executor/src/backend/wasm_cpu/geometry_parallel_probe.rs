@@ -160,6 +160,8 @@ fn parallel_completed_subtree_probe() {
             "collect_ms":ms("wasm.parallel.packed_rows.collect"),
             "finalize_ms":ms("wasm.parallel.packed_rows.finalize"),
             "work_ms":ms("wasm.parallel.work_and_wait"),"merge_ms":ms("wasm.parallel.merge"),
+            "upper_ms":ms("wasm.candidate.strict_prefix.upper"),"reverse_ms":ms("wasm.candidate.strict_prefix.reverse"),
+            "lazy_ms":ms("wasm.candidate.lazy_membership"),
             "lazy_calls":metric("wasm.candidate.lazy_membership").map_or(0,|s|s.invocation_count),
             "lazy_states":items("wasm.candidate.lazy_subsets"),"lazy_reverse":items("wasm.candidate.lazy_reverse"),
             "retained_slots_bytes":result.usize_field("parallel_handoff_result_slots_bytes"),

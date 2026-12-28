@@ -6,14 +6,14 @@ use super::super::{
     grounded_cut::{full_rows_10, original_row_support, Inventory},
     placement_poset::ValidatedPlacements,
     prefix_dependency::DependencyCatalog,
-    reachability::FutureEntry,
+    reachability::{BoundEntry, EntryStatus, FutureEntry},
     MAX_BOARD64_PIECES,
 };
 use super::{
-    map_relation_error, occupancy_planes, set_bit_indices, CandidateGeometry, CatalogStaticGuard,
-    ExecutionControl, ExecutorSearchStage, GeometryCandidate, GeometryCatalog, LockStatus,
-    PieceKind, PieceOrderLanguageCache, ReachabilityWorkspace, SearchStageSpan,
-    SymbolicPrefixRefusal, SymbolicPrefixWork, WasmExactSearchError, MAX_FRAMES,
+    map_relation_error, set_bit_indices, CandidateGeometry, CatalogStaticGuard, ExecutionControl,
+    ExecutorSearchStage, GeometryCandidate, GeometryCatalog, LockStatus, PieceKind,
+    PieceOrderLanguageCache, ReachabilityWorkspace, SearchStageSpan, SymbolicPrefixRefusal,
+    SymbolicPrefixWork, WasmExactSearchError, MAX_FRAMES,
 };
 use SymbolicPrefixRefusal::{Cancelled, InconsistentProjection, RelationLimit};
 
@@ -30,10 +30,9 @@ pub(super) struct SparseRelation {
 #[derive(Default)]
 struct Frame {
     available: u16,
-    static_ground: u16,
-    static_block: u16,
-    supporting: [u16; MAX_BOARD64_PIECES],
-    blocking: [u16; MAX_BOARD64_PIECES],
+    // Low half: supported targets. High half: obstructed targets.
+    fixed: u32,
+    effects: [u32; MAX_BOARD64_PIECES],
 }
 
 impl Frame {
@@ -62,13 +61,18 @@ impl Frame {
                 LockStatus::Valid => work.projected_locks += 1,
             }
             frame.available |= 1 << op;
-            if guard.static_ground {
-                frame.static_ground |= 1 << op;
+            let bit = 1_u32 << op;
+            frame.fixed |= u32::from(guard.static_ground) * bit;
+            frame.fixed |= u32::from(guard.static_block) * (bit << 16);
+            // Transpose the placement predicates once. A prefix then
+            // needs one OR per placed owner for every target together.
+            // A placed owner cannot be a pending target, so self
+            // contributions disappear when we intersect with pending.
+            for (effect, cells) in frame.effects.iter_mut().zip(placements) {
+                let support = u32::from(cells & guard.support != 0);
+                let block = u32::from(cells & guard.corridor != 0);
+                *effect |= (support | (block << 16)) << op;
             }
-            if guard.static_block {
-                frame.static_block |= 1 << op;
-            }
-            (frame.supporting[op], frame.blocking[op]) = guard.owners(op, placements);
         }
         Ok(frame)
     }
@@ -83,24 +87,15 @@ impl Frame {
         if let Some(inventory) = inventory {
             pending = inventory.permitted(subset, pending);
         }
-        let mut possible = 0;
-        let mut unknown = 0;
-        while pending != 0 {
-            let op = pending.trailing_zeros() as usize;
-            let bit = 1 << op;
-            pending &= pending - 1;
-            work.concrete_guards += 1;
-            if self.static_ground & bit == 0 && subset & self.supporting[op] == 0 {
-                work.ungrounded_rejections += 1;
-                continue;
-            }
-            possible |= bit;
-            if self.static_block & bit != 0 || subset & self.blocking[op] != 0 {
-                unknown |= bit;
-            } else {
-                work.harddrop_certificates += 1;
-            }
+        let mut effects = self.fixed;
+        for owner in set_bit_indices(u64::from(subset)) {
+            effects |= self.effects[owner];
         }
+        let possible = pending & effects as u16;
+        let unknown = possible & (effects >> 16) as u16;
+        work.concrete_guards += pending.count_ones() as usize;
+        work.ungrounded_rejections += (pending ^ possible).count_ones() as usize;
+        work.harddrop_certificates += (possible ^ unknown).count_ones() as usize;
         (possible, unknown)
     }
 }
@@ -181,6 +176,8 @@ fn blocked_before_search(
 /// from each immediate parent. No path, row or rank is retained.
 struct Membership<'a> {
     future: Option<FutureEntry>,
+    entries: [Option<BoundEntry>; MAX_BOARD64_PIECES],
+    movement: bool,
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
     geometry: &'a ValidatedPlacements,
@@ -219,6 +216,8 @@ pub(super) fn has_order(
     }
     Membership {
         future,
+        entries: [None; MAX_BOARD64_PIECES],
+        movement: super::movement::enabled(),
         catalog,
         candidate,
         geometry,
@@ -259,15 +258,11 @@ impl Membership<'_> {
                 super::super::extended_board::ExtendedBoard::from_words([board, 0, 0, 0]),
             ) as u16
         };
-        let (support, mut shadow) = original_row_support(board, deleted, width);
+        let (support, live) = original_row_support(board, deleted, width);
         // Compacting the live rows preserves strict vertical order. Spread
         // each live cell down its original column, skipping no intervening
         // height. The target is unplaced and disjoint from the board.
-        let mut shift = width;
-        while shift < u64::BITS {
-            shadow |= shadow >> shift;
-            shift *= 2;
-        }
+        let shadow = super::super::reachability::vertical_shadow(live, self.catalog.width());
         let pending = self.full & !(subset | blocked);
         debug_assert_eq!(
             pending,
@@ -299,14 +294,24 @@ impl Membership<'_> {
                 // Reject this whole subset only if no entry can ever
                 // exist, even after further clears and extra blockers.
                 if let Some(cut) = &self.future {
-                    if self.workspace.future_blocked(
-                        self.catalog,
-                        self.candidate.row_ids()[op],
-                        cut,
-                        board,
-                        deleted,
-                    ) {
-                        return Ok(false);
+                    // Each operation always uses the same catalog row in
+                    // this traversal. Validate aliases once on first use.
+                    let entry = self.entries[op].or_else(|| {
+                        let bound = self
+                            .workspace
+                            .bind_entry(self.catalog, self.candidate.row_ids()[op]);
+                        self.entries[op] = bound;
+                        bound
+                    });
+                    if let Some(entry) = entry {
+                        match self
+                            .workspace
+                            .entry_status(entry, cut, board, deleted, self.movement)
+                        {
+                            EntryStatus::BlockedForever => return Ok(false),
+                            EntryStatus::BlockedNow => continue,
+                            EntryStatus::Unknown => {}
+                        }
                     }
                 }
                 obstructed |= bit;
@@ -326,10 +331,12 @@ impl Membership<'_> {
             // eliminates *all* approaches to this child. A successful
             // completion alone never authorizes the obstructed move.
             if self.suffix_first {
-                if self.suffix(child, next, op, blocked)? && self.can_enter(board, deleted, op)? {
+                if self.suffix(child, next, op, blocked)?
+                    && self.can_enter(board, deleted, op, shadow)?
+                {
                     return Ok(true);
                 }
-            } else if self.can_enter(board, deleted, op)?
+            } else if self.can_enter(board, deleted, op, shadow)?
                 && self.suffix(child, next, op, blocked)?
             {
                 return Ok(true);
@@ -371,10 +378,21 @@ impl Membership<'_> {
         board: u64,
         deleted: u16,
         op: usize,
+        shadow: u64,
     ) -> Result<bool, SymbolicPrefixRefusal> {
+        self.work.target_operations += 1;
+        if self.movement
+            && super::movement::can_slide(
+                self.catalog.width(),
+                self.geometry.cells[op],
+                board,
+                shadow,
+            )
+        {
+            return Ok(true);
+        }
         let locks = super::target_locks(self.catalog, self.candidate.row_ids()[op], deleted)?;
         let board = compact_board(board, deleted, u32::from(self.catalog.width()));
-        self.work.target_operations += 1;
         self.work.projected_locks += 1;
         let piece = self.geometry.pieces()[op];
         if piece == PieceKind::O {
@@ -551,26 +569,19 @@ impl SparseRelation {
                         break;
                     }
                     let active = u64::MAX >> (64 - lanes);
-                    let occupied = occupancy_planes(
+                    let allowed = super::movement::resolve(
+                        catalog,
+                        geometry.pieces()[op],
+                        &locks,
                         initial,
                         &placements[..geometry.pieces().len()],
                         &owners,
                         active,
+                        super::movement::enabled(),
+                        workspace,
+                        control,
                         work,
-                    );
-                    work.target_operations += 1;
-                    let allowed = workspace
-                        .compile_prefix_target_lanes_from_planes(
-                            catalog,
-                            geometry.pieces()[op],
-                            &occupied,
-                            active,
-                            &locks,
-                            control,
-                            &mut work.pose,
-                        )
-                        .map_err(map_relation_error)?
-                        .ok_or(RelationLimit)?;
+                    )?;
                     for lane in set_bit_indices(active & !allowed) {
                         relation.outgoing[usize::from(parents[lane])] &= !(1 << op);
                         changed = true;

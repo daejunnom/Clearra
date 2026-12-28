@@ -60,6 +60,15 @@ fn future_entry_rejects_sealed_o_only_when_roof_cannot_clear_first() {
     let lid = id(PieceKind::I, roof);
     let open = FutureEntry::from_rows(&catalog, &[target, side, lid]);
     assert!(!w.future_blocked(&catalog, target, &open, wall | roof, 0));
+    let binding = w.bind_entry(&catalog, target).unwrap();
+    assert_eq!(
+        w.entry_status(binding, &open, wall | roof, 0, true),
+        super::EntryStatus::BlockedNow
+    );
+    assert_eq!(
+        w.entry_status(binding, &open, wall | (1023 << 20), 4, true),
+        super::EntryStatus::Unknown
+    );
 
     // The split O must fill row 2, but it needs row 1 gone first. Row 1
     // includes the target, so the roof must still be present at entry.
