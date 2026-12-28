@@ -1,7 +1,7 @@
 //! Entry witnesses for grounded, obstructed Boolean targets. A vertical
 //! descent at a different x followed by translations at the lock height
 //! uses no rotation, so no kick (including an earlier kick) needs testing.
-//! Missing a witness leaves the original exact query fully intact.
+//! The remaining parents use the exact horizontal component closure.
 
 use super::{
     harddrop_path_mask, map_relation_error, occupancy_planes, occupied_by_any, ExecutionControl,
@@ -127,7 +127,7 @@ pub(super) fn resolve(
     }
     #[cfg(feature = "placement-dependency-pc")]
     if movement && lanes.is_power_of_two() {
-        // Reuse the scalar occupancy and ordered-kick solver. Expanding
+        // Reuse the scalar occupancy and component closure. Expanding
         // a singleton to 64 planes would only repeat one placement bit.
         let mut board = initial;
         for (&mask, &present) in placements.iter().zip(owners) {

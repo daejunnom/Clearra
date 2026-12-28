@@ -55,6 +55,9 @@ pub(super) mod static_influence;
 #[cfg(test)]
 #[path = "reachability_global_kick_pruning_tests.rs"]
 mod global_kick_pruning_tests;
+#[cfg(all(test, feature = "placement-dependency-pc"))]
+#[path = "pc_movement_oracle_tests.rs"]
+mod pc_movement_oracle_tests;
 #[cfg(test)]
 #[path = "reachability_peer_tests.rs"]
 mod peer_tests;
@@ -2108,6 +2111,20 @@ impl ReachabilityWorkspace {
         work: &mut PrefixPoseWork,
     ) -> Result<Option<u64>, super::WasmExactSearchError> {
         let (template, scratch) = self.prefix_target_workspace(catalog, piece, control)?;
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            symbolic_target::packed_target(
+                template,
+                piece_index(piece),
+                occupied,
+                lanes,
+                locks,
+                control,
+                work,
+                scratch,
+            )
+        }
+        #[cfg(not(feature = "placement-dependency-pc"))]
         symbolic_target::compile_prefix_target::<true>(
             template, occupied, lanes, locks, control, work, scratch,
         )
@@ -2182,7 +2199,6 @@ impl ReachabilityWorkspace {
         work: &mut PrefixPoseWork,
     ) -> Result<Option<bool>, super::WasmExactSearchError> {
         let (template, scratch) = self.prefix_target_workspace(catalog, piece, control)?;
-        #[cfg(feature = "local-search-ab")]
         {
             let slots = ReverseScratch::entry_slots(catalog.width(), catalog.height());
             if slots != (0, 0) {
@@ -2277,7 +2293,7 @@ impl ReachabilityWorkspace {
         {
             self.future_sources = future_entry::SourceCache::default();
         }
-        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+        #[cfg(feature = "placement-dependency-pc")]
         self.symbolic_reverse_scratch.clear_entries();
         #[cfg(any(test, feature = "local-search-ab"))]
         {

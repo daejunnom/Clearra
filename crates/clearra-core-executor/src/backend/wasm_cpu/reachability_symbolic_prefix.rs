@@ -24,6 +24,8 @@ pub(in super::super) struct PrefixPoseWork {
     pub attempted_relations: u64,
     pub completed_relations: u64,
     pub lane_boards: u64,
+    #[cfg(feature = "placement-dependency-pc")]
+    pub reused_lanes: u64,
     #[cfg(test)]
     pub occupied_cell_marks: u64,
     pub plane_validation_terms: u64,

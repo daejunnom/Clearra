@@ -1084,7 +1084,9 @@ mod run {
             }
         });
         let mut process_configuration = json!({
-            "CLEARRA_AB_SONIC_DROP": std::env::var("CLEARRA_AB_SONIC_DROP").ok(),
+            "CLEARRA_AB_MOVEMENT": std::env::var("CLEARRA_AB_MOVEMENT").ok(),
+            "CLEARRA_AB_ENTRY_GUARD": std::env::var("CLEARRA_AB_ENTRY_GUARD").ok(),
+            "CLEARRA_AB_ENTRY_MEMO": std::env::var("CLEARRA_AB_ENTRY_MEMO").ok(),
             "CLEARRA_AB_FIRST_CLEAR_ONLY": std::env::var("CLEARRA_AB_FIRST_CLEAR_ONLY").ok(),
             "CLEARRA_AB_NO_PACKED_WORKER_ROWS": std::env::var("CLEARRA_AB_NO_PACKED_WORKER_ROWS").ok(),
             "CLEARRA_AB_PRODUCT_OUTPUT": std::env::var("CLEARRA_AB_PRODUCT_OUTPUT").ok(),

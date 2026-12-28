@@ -1,4 +1,4 @@
-//! Exact reverse Boolean reachability for the realizations of one operation.
+//! Boolean component closure for the realizations of one operation.
 //!
 //! Each lane is one immutable board and uses the template's real forward
 //! transition semantics. Reaching a sky seed proves that lane. Only a fully
@@ -20,7 +20,7 @@ const MAX_POSES: usize = u16::MAX as usize;
 const CANCEL_INTERVAL: usize = 64;
 
 // A sparse membership query already has one compact board. Keep the
-// reverse traversal and its kick priority identical for both layouts.
+// component rules and their kick priority identical for both layouts.
 pub(super) trait Occupancy {
     const SINGLE: bool = false;
     fn vertical_shadow(&self, _width: u8) -> u64 {
@@ -85,7 +85,7 @@ struct Pose {
 // tilings and deletion frames. Cache only the Boolean on the *physical*
 // board, with the immutable rule and dimensions pinned by the workspace.
 // Hash collisions evict an answer; they cannot authorize a hit.
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[cfg(feature = "placement-dependency-pc")]
 #[derive(Clone, Copy, Default)]
 struct ScalarEntry {
     board: u64,
@@ -93,7 +93,7 @@ struct ScalarEntry {
     poses: u64,
 }
 
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[cfg(feature = "placement-dependency-pc")]
 impl ScalarEntry {
     // Low bit is reserved for a complete answer. Encode the exact sequence
     // of up to four (rotation,x,y) seeds, including its length and kind.
@@ -122,6 +122,10 @@ impl ScalarEntry {
         })
     }
 
+    fn bucket(self, count: usize) -> usize {
+        (self.poses.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize & (count - 1)
+    }
+
     fn lookup(self, key: Self, observed: u64) -> Option<bool> {
         ((self.board ^ key.board) & observed == 0
             && self.footprint == key.footprint
@@ -133,13 +137,19 @@ impl ScalarEntry {
 // Record the cells needed to reproduce each collision result, including
 // the earlier targets of ordered kicks. Free tests require every cell
 // empty, while one occupied cell suffices to reproduce a collision.
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+// Given identical target aliases and an obstructed corridor, agreement
+// on these literals reproduces the first branch and, inductively, every
+// following branch. This covers both reached and exhausted components.
+// The fixed rule, dimensions and imported authority belong to the worker.
+// Never publish a cancelled or refused computation.
+#[cfg(feature = "placement-dependency-pc")]
 struct GuardedBoard {
+    width: u8,
     board: u64,
     observed: std::cell::Cell<u64>,
 }
 
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[cfg(feature = "placement-dependency-pc")]
 impl GuardedBoard {
     #[inline]
     fn clear(&self, cells: u64) -> bool {
@@ -147,20 +157,20 @@ impl GuardedBoard {
         let required = if hit == 0 {
             cells
         } else {
-            hit & hit.wrapping_neg()
+            hit.isolate_lowest_one()
         };
         self.observed.set(self.observed.get() | required);
         hit == 0
     }
 }
 
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[cfg(feature = "placement-dependency-pc")]
 impl Occupancy for GuardedBoard {
     const SINGLE: bool = true;
     #[inline]
     fn vertical_clear(&self, cells: u64, _: u64) -> bool {
         // Transpose the shadow query to the entire upward corridor.
-        self.clear(super::harddrop_path_mask(cells, 10))
+        self.clear(super::harddrop_path_mask(cells, self.width))
     }
     fn valid(&self, area: usize, lanes: u64, work: &mut PrefixPoseWork) -> bool {
         self.board.valid(area, lanes, work)
@@ -172,7 +182,7 @@ impl Occupancy for GuardedBoard {
     }
 }
 
-#[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+#[cfg(feature = "placement-dependency-pc")]
 #[derive(Clone, Copy, Default)]
 struct EntryGuard {
     // observed & board must stay occupied, observed & !board must stay empty.
@@ -188,41 +198,50 @@ pub(super) struct ReverseScratch {
     pose_bits: Vec<u64>,
     poses: Vec<Pose>,
     queue: VecDeque<u16>,
-    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[cfg(all(feature = "placement-dependency-pc", feature = "local-search-ab"))]
     entry_memo: Vec<ScalarEntry>,
-    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[cfg(feature = "placement-dependency-pc")]
     guards: Vec<[EntryGuard; 2]>,
 }
 
 impl ReverseScratch {
-    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn clear_entries(&mut self) {
-        self.entry_memo = Vec::new();
+        #[cfg(feature = "local-search-ab")]
+        {
+            self.entry_memo = Vec::new();
+        }
         self.guards = Vec::new();
     }
 
-    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[cfg(feature = "placement-dependency-pc")]
     pub(super) fn entry_slots(width: u8, height: u8) -> (usize, usize) {
-        if (width, height) != (10, 6) {
+        if !(1..=10).contains(&width) || !(1..=6).contains(&height) {
             return (0, 0);
         }
-        static SLOTS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-        *SLOTS.get_or_init(|| {
-            let slots = |name, count| {
-                if std::env::var(name).as_deref() == Ok("1") {
-                    count
-                } else {
-                    0
-                }
-            };
-            (
-                slots("CLEARRA_AB_ENTRY_MEMO", 1 << 13),
-                slots("CLEARRA_AB_ENTRY_GUARD", 1 << 10),
-            )
-        })
+        // Two physical certificates per bucket. At most 64 KiB per
+        // worker, allocated only on the first nontrivial scalar query.
+        let buckets = (usize::from(width) * usize::from(height) * 16).next_power_of_two();
+        #[cfg(feature = "local-search-ab")]
+        {
+            static SLOTS: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+            let &(capacity, guards) = SLOTS.get_or_init(|| {
+                (
+                    if std::env::var("CLEARRA_AB_ENTRY_MEMO").as_deref() == Ok("1") {
+                        1 << 13
+                    } else {
+                        0
+                    },
+                    std::env::var("CLEARRA_AB_ENTRY_GUARD").as_deref() != Ok("0"),
+                )
+            });
+            (capacity, if guards { buckets } else { 0 })
+        }
+        #[cfg(not(feature = "local-search-ab"))]
+        (0, buckets)
     }
 
-    #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+    #[cfg(feature = "placement-dependency-pc")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn memoized_entry(
         &mut self,
@@ -237,8 +256,14 @@ impl ReverseScratch {
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
-        // Allocation failure and out-of-domain inputs keep the exact traversal.
-        let key = ScalarEntry::key(piece, board, locks);
+        // Capacity refusal skips sharing. Both paths evaluate the same closure.
+        let key = ScalarEntry::key(piece, board, locks).filter(|_| {
+            let area = usize::from(template.width) * usize::from(template.height);
+            area < 64 && board >> area == 0
+        });
+        #[cfg(not(feature = "local-search-ab"))]
+        let _ = capacity;
+        #[cfg(feature = "local-search-ab")]
         let exact = key.filter(|_| capacity != 0).and_then(|key| {
             if self.entry_memo.is_empty() {
                 self.entry_memo.try_reserve_exact(capacity).ok()?;
@@ -249,31 +274,30 @@ impl ReverseScratch {
                 & (self.entry_memo.len() - 1);
             Some((slot, key))
         });
+        #[cfg(feature = "local-search-ab")]
         if let Some((slot, key)) = exact {
             if let Some(answer) = self.entry_memo[slot].lookup(key, u64::MAX) {
+                work.reused_lanes += 1;
                 return Ok(Some(answer));
             }
         }
-        let guarded = key
-            .filter(|_| {
-                buckets != 0 && (template.width, template.height) == (10, 6) && board >> 60 == 0
-            })
-            .and_then(|key| {
-                if self.guards.is_empty() {
-                    self.guards.try_reserve_exact(buckets).ok()?;
-                    self.guards.resize(buckets, [EntryGuard::default(); 2]);
-                }
-                let slot = (key.poses.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
-                    & (self.guards.len() - 1);
-                Some((slot, key))
-            });
+        let guarded = key.filter(|_| buckets != 0).and_then(|key| {
+            if self.guards.is_empty() {
+                self.guards.try_reserve_exact(buckets).ok()?;
+                self.guards.resize(buckets, [EntryGuard::default(); 2]);
+            }
+            let slot = key.bucket(self.guards.len());
+            Some((slot, key))
+        });
         let reached = if let Some((slot, mut key)) = guarded {
             for previous in self.guards[slot] {
                 if let Some(answer) = previous.entry.lookup(key, previous.observed) {
+                    work.reused_lanes += 1;
                     return Ok(Some(answer));
                 }
             }
             let input = GuardedBoard {
+                width: template.width,
                 board,
                 observed: std::cell::Cell::new(0),
             };
@@ -284,7 +308,8 @@ impl ReverseScratch {
                 self.guards[slot] = [
                     EntryGuard {
                         entry: key,
-                        observed: input.observed.get(),
+                        observed: input.observed.get()
+                            & ((1u64 << (template.width * template.height)) - 1),
                     },
                     self.guards[slot][0],
                 ];
@@ -293,6 +318,7 @@ impl ReverseScratch {
         } else {
             compile_prefix_target::<true>(template, &board, 1, locks, control, work, self)?
         };
+        #[cfg(feature = "local-search-ab")]
         if let (Some((slot, mut key)), Some(bit)) = (exact, reached) {
             key.poses |= bit;
             self.entry_memo[slot] = key;
@@ -300,18 +326,60 @@ impl ReverseScratch {
         Ok(reached.map(|bit| bit != 0))
     }
 
+    /// A certificate is a conjunction of cell literals. Match it on all
+    /// parent lanes at once, retaining the original bit positions. Only
+    /// physical movement transfers between tilings, never a suffix or
+    /// a queue result. The caller has bound the same poses and rule table.
+    #[cfg(feature = "placement-dependency-pc")]
+    fn apply_guards(
+        &self,
+        piece: usize,
+        locks: &[InstantiatedRealization],
+        occupied: &[u64; 64],
+        pending: &mut u64,
+    ) -> u64 {
+        if self.guards.is_empty() {
+            return 0;
+        }
+        let Some(key) = ScalarEntry::key(piece, 0, locks) else {
+            return 0;
+        };
+        let mut reached = 0;
+        for guard in &self.guards[key.bucket(self.guards.len())] {
+            let Some(success) = guard.entry.lookup(key, 0) else {
+                continue;
+            };
+            let mut cells = guard.observed;
+            let mut matching = *pending;
+            while cells != 0 && matching != 0 {
+                let index = cells.trailing_zeros();
+                let value = 0_u64.wrapping_sub((guard.entry.board >> index) & 1);
+                matching &= !(occupied[index as usize] ^ value);
+                cells &= cells - 1;
+            }
+            if success {
+                reached |= matching;
+            }
+            *pending &= !matching;
+            if *pending == 0 {
+                break;
+            }
+        }
+        reached
+    }
+
     pub(super) fn checked_retained_upper_bound(
         states: u128,
         width: u8,
         height: u8,
     ) -> Option<u128> {
-        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
+        #[cfg(feature = "placement-dependency-pc")]
         let extra = {
             let (exact, guards) = Self::entry_slots(width, height);
             exact * core::mem::size_of::<ScalarEntry>()
                 + guards * core::mem::size_of::<[EntryGuard; 2]>()
         };
-        #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
+        #[cfg(not(feature = "placement-dependency-pc"))]
         let extra = {
             let _ = (width, height);
             0
@@ -328,10 +396,11 @@ impl ReverseScratch {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        #[cfg(all(feature = "local-search-ab", feature = "placement-dependency-pc"))]
-        let extra = self.entry_memo.capacity() * core::mem::size_of::<ScalarEntry>()
-            + self.guards.capacity() * core::mem::size_of::<[EntryGuard; 2]>();
-        #[cfg(not(all(feature = "local-search-ab", feature = "placement-dependency-pc")))]
+        #[cfg(feature = "placement-dependency-pc")]
+        let extra = self.guards.capacity() * core::mem::size_of::<[EntryGuard; 2]>();
+        #[cfg(all(feature = "placement-dependency-pc", feature = "local-search-ab"))]
+        let extra = extra + self.entry_memo.capacity() * core::mem::size_of::<ScalarEntry>();
+        #[cfg(not(feature = "placement-dependency-pc"))]
         let extra = 0;
         extra
             + self.poses.capacity() * core::mem::size_of::<Pose>()
@@ -466,76 +535,6 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
         }
     }
 
-    // A horizontal or first-success kick predecessor is already free and
-    // has a legal continuation to the requested lock in each input lane.
-    // Test the whole vertical run here, before examining further edges.
-    // A sky exit proves a forward drop plus that continuation. A blocker
-    // only stops this shortcut. The ordinary queue still visits every
-    // intermediate height for lateral moves and kicks.
-    #[inline]
-    fn discover<const SONIC: bool, const GROUND_FIRST: bool>(
-        &mut self,
-        template: &ReachabilityTemplate,
-        index: usize,
-        lanes: u64,
-        work: &mut PrefixPoseWork,
-    ) -> u64 {
-        if !SONIC {
-            self.enqueue(index, lanes, false);
-            return 0;
-        }
-        let unseen = lanes & !self.visited(index);
-        if unseen == 0 {
-            return 0;
-        }
-        let mut vertical = unseen;
-        let mut pose = index;
-        // Every valid pose has the same horizontal footprint as its
-        // vertical translations. The compact template admits every pose
-        // above the field as a sky seed. Keep blocked poses in the queue
-        // so every intermediate-height slide and kick remains reachable.
-        if B::SINGLE {
-            work.translation_terms += 1;
-            vertical = u64::from(
-                self.occupied
-                    .vertical_clear(template.state_masks[index], self.shadow),
-            );
-        }
-        while !B::SINGLE && vertical != 0 && !template.is_sky_seed(pose) {
-            // Translation slot zero reverses an ordinary downward step.
-            let next = template.reverse_translation_sources[pose][0];
-            if next == INVALID_STATE_INDEX {
-                vertical = 0;
-                break;
-            }
-            work.translation_terms += 1;
-            pose = usize::from(next);
-            // An enqueued pose on this lane already failed its vertical
-            // probe, or inherited that fact along free down edges.
-            vertical &= self.free(template, pose, work) & !self.scratch.poses[pose].visited;
-        }
-        let blocked = unseen & !vertical;
-        if blocked != 0 {
-            // A grounded predecessor can be the landing of a sonic drop.
-            // Prefer it without splitting a mixed word or requeueing an
-            // existing pose. Airborne predecessors stay in the same search.
-            let priority = GROUND_FIRST
-                && !self.scratch.queue.is_empty()
-                && (B::SINGLE || self.scratch.poses[index].pending == 0)
-                && {
-                    let down = template.translation_targets[index][0];
-                    if down == INVALID_STATE_INDEX {
-                        true
-                    } else {
-                        work.ground_terms += 1;
-                        blocked & !self.free(template, usize::from(down), work) != 0
-                    }
-                };
-            self.enqueue(index, blocked, priority);
-        }
-        vertical
-    }
-
     fn pop(&mut self) -> Option<(usize, u64)> {
         let current = usize::from(self.scratch.queue.pop_front()?);
         let pending = if B::SINGLE {
@@ -545,6 +544,37 @@ impl<B: Occupancy> ReverseRelation<'_, B> {
         };
         Some((current, pending))
     }
+}
+
+#[cfg(feature = "placement-dependency-pc")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn packed_target(
+    template: &ReachabilityTemplate,
+    piece: usize,
+    occupied: &[u64; 64],
+    lanes: u64,
+    locks: &[InstantiatedRealization],
+    control: &ExecutionControl,
+    work: &mut PrefixPoseWork,
+    scratch: &mut ReverseScratch,
+) -> Result<Option<u64>, WasmExactSearchError> {
+    let Some((mut relation, seeds)) =
+        bind_target::<_, true>(template, occupied, lanes, locks, control, work, scratch)?
+    else {
+        return Ok(None);
+    };
+    let mut reached = relation
+        .scratch
+        .apply_guards(piece, locks, occupied, &mut relation.lanes);
+    work.reused_lanes += u64::from((lanes ^ relation.lanes).count_ones());
+    if relation.lanes != 0 {
+        reached |= relation.close::<true>(template, seeds, control, work)?;
+    }
+    if control.is_cancelled() {
+        return Err(WasmExactSearchError::Cancelled);
+    }
+    work.completed_relations += 1;
+    Ok(Some(reached))
 }
 
 /// BLOCKED reuses a preceding harddrop_path_mask check on every input
@@ -558,39 +588,32 @@ pub(super) fn compile_prefix_target<const BLOCKED: bool>(
     work: &mut PrefixPoseWork,
     scratch: &mut ReverseScratch,
 ) -> Result<Option<u64>, WasmExactSearchError> {
-    #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
-    {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        match *MODE.get_or_init(|| match std::env::var("CLEARRA_AB_SONIC_DROP").as_deref() {
-            Ok("0") => 0,
-            Ok("1") => 1,
-            _ => 2,
-        }) {
-            0 => {
-                return reverse_target::<false, false, false>(
-                    template, occupied, lanes, locks, control, work, scratch,
-                )
-            }
-            1 => {
-                return reverse_target::<true, false, BLOCKED>(
-                    template, occupied, lanes, locks, control, work, scratch,
-                )
-            }
-            _ => (),
-        }
+    let Some((mut relation, seeds)) =
+        bind_target::<_, BLOCKED>(template, occupied, lanes, locks, control, work, scratch)?
+    else {
+        return Ok(None);
+    };
+    let reached = relation.close::<BLOCKED>(template, seeds, control, work)?;
+    if control.is_cancelled() {
+        return Err(WasmExactSearchError::Cancelled);
     }
-    reverse_target::<true, true, BLOCKED>(template, occupied, lanes, locks, control, work, scratch)
+    work.completed_relations += 1;
+    Ok(Some(reached))
 }
 
-fn reverse_target<const SONIC: bool, const GROUND_FIRST: bool, const BLOCKED: bool>(
+type Seeds = [Option<(usize, bool)>; 4];
+type BoundTarget<'a, B> = (ReverseRelation<'a, B>, Seeds);
+
+#[inline]
+fn bind_target<'a, B: Occupancy, const BLOCKED: bool>(
     template: &ReachabilityTemplate,
-    occupied: &impl Occupancy,
+    occupied: &'a B,
     lanes: u64,
     locks: &[InstantiatedRealization],
     control: &ExecutionControl,
     work: &mut PrefixPoseWork,
-    scratch: &mut ReverseScratch,
-) -> Result<Option<u64>, WasmExactSearchError> {
+    scratch: &'a mut ReverseScratch,
+) -> Result<Option<BoundTarget<'a, B>>, WasmExactSearchError> {
     let check = || {
         if control.is_cancelled() {
             Err(WasmExactSearchError::Cancelled)
@@ -660,154 +683,21 @@ fn reverse_target<const SONIC: bool, const GROUND_FIRST: bool, const BLOCKED: bo
         debug_assert_eq!(clear, 0, "unobstructed lane in blocked target batch");
     }
     work.lane_boards += u64::from(lanes.count_ones());
-    let Some(mut relation) = scratch.start(occupied, lanes, state_count, template.width, work)
-    else {
+    let Some(relation) = scratch.start(occupied, lanes, state_count, template.width, work) else {
         check()?;
         return Ok(None);
     };
-    let mut unresolved = 0_u64;
-    let mut reached = 0_u64;
-    for (seed, is_floor) in seeds.into_iter().flatten() {
-        let mut grounded = relation.free(template, seed, work);
-        let down = template.translation_targets[seed][0];
-        if grounded != 0 && !is_floor && down != INVALID_STATE_INDEX {
-            work.ground_terms += 1;
-            grounded &= !relation.free(template, usize::from(down), work);
-        }
-        unresolved |= grounded;
-        if BLOCKED {
-            // Realizations were checked against exactly the same footprint.
-            // This proof applies only to seeds. A lateral move or ordered
-            // kick may still enter from an unobstructed column.
-            relation.enqueue(seed, grounded, false);
-        } else {
-            reached |= relation.discover::<SONIC, false>(template, seed, grounded & !reached, work);
-        }
-    }
-    unresolved &= !reached;
-
-    let mut worklist_pops = 0_usize;
-    let maximum_pops = state_count * lanes.count_ones() as usize;
-    let mut action_terms = 0_u64;
-    while unresolved != 0 {
-        let Some((current, pending)) = relation.pop() else {
-            // A lane with no incoming edge from outside its grounded
-            // seeds ends here after just those seeds. Above, lateral and
-            // ordered kick predecessors include airborne poses, so there
-            // is no additional soft-drop search to perform.
-            break;
-        };
-        if worklist_pops.is_multiple_of(CANCEL_INTERVAL) {
-            check()?;
-        }
-        worklist_pops += 1;
-        // Each enqueue contributes at least one previously unseen pose/lane.
-        // This is a termination invariant, not an empirical work cutoff.
-        debug_assert!(worklist_pops <= maximum_pops);
-        work.worklist_pops += 1;
-        let mut delta = pending & unresolved;
-        if delta == 0 {
-            continue;
-        }
-        work.reached_pose_lanes += u64::from(delta.count_ones());
-        if !SONIC && template.is_sky_seed(current) {
-            reached |= delta;
-            unresolved &= !delta;
-            continue;
-        }
-        // A free upward step inherits its parent's failed vertical probe.
-        // Otherwise the same sky path followed by one down step would
-        // have resolved the parent. Queue the step for nonvertical edges.
-        // The local reference instead probes at every pop.
-        let [above, left, right] = template.reverse_translation_sources[current];
-        if above != INVALID_STATE_INDEX {
-            let above = usize::from(above);
-            work.translation_terms += 1;
-            let first = delta & relation.free(template, above, work);
-            let mut vertical = first;
-            let mut pose = above;
-            while !SONIC && vertical != 0 {
-                if template.is_sky_seed(pose) {
-                    reached |= vertical;
-                    unresolved &= !vertical;
-                    delta &= !vertical;
-                    break;
-                }
-                let next = template.reverse_translation_sources[pose][0];
-                if next == INVALID_STATE_INDEX {
-                    break;
-                }
-                work.translation_terms += 1;
-                pose = usize::from(next);
-                vertical &= relation.free(template, pose, work);
-            }
-            if delta == 0 {
-                continue;
-            }
-            relation.enqueue(above, first & delta, false);
-        }
-        for source in [left, right] {
-            if source != INVALID_STATE_INDEX {
-                action_terms += 1;
-                work.translation_terms += 1;
-                let source = usize::from(source);
-                let added = delta & relation.free(template, source, work);
-                let proved =
-                    relation.discover::<SONIC, GROUND_FIRST>(template, source, added, work);
-                reached |= proved;
-                unresolved &= !proved;
-                delta &= !proved;
-                if delta == 0 {
-                    break;
-                }
-            }
-        }
-        if delta == 0 {
-            continue;
-        }
-        let start = template.reverse_rotation_offsets[current] as usize;
-        let end = template.reverse_rotation_offsets[current + 1] as usize;
-        for &rotation in &template.reverse_rotation_sources[start..end] {
-            action_terms += 1;
-            if action_terms.is_multiple_of(CANCEL_INTERVAL as u64) {
-                check()?;
-            }
-            work.ordered_kick_terms += 1;
-            let source = usize::from(rotation.source);
-            // Each visited source already has a path to this operation
-            // on that lane. Its kick priority cannot add a new path here.
-            let mut added =
-                delta & relation.free(template, source, work) & !relation.visited(source);
-            if added == 0 {
-                continue;
-            }
-            for &prior in super::reverse_rotation_prior_targets(template, rotation) {
-                if added == 0 {
-                    break;
-                }
-                action_terms += 1;
-                if action_terms.is_multiple_of(CANCEL_INTERVAL as u64) {
-                    check()?;
-                }
-                work.ordered_kick_terms += 1;
-                // Current is already known free. Any earlier free target
-                // wins, even if that earlier pose was already visited.
-                added &= !relation.free(template, usize::from(prior), work);
-            }
-            let proved = relation.discover::<SONIC, GROUND_FIRST>(template, source, added, work);
-            reached |= proved;
-            unresolved &= !proved;
-            delta &= !proved;
-            if delta == 0 {
-                break;
-            }
-        }
-    }
-
-    check()?;
-    work.completed_relations += 1;
-    Ok(Some(reached))
+    Ok(Some((relation, seeds)))
 }
+
+#[path = "pc_movement_closure.rs"]
+mod closure;
+
+#[cfg(test)]
+#[path = "pc_movement_reference.rs"]
+mod reference;
+#[cfg(test)]
+use reference::reverse_target;
 
 #[cfg(test)]
 mod tests {

@@ -40,9 +40,9 @@ fn fixed_membership_probe() {
     let create = std::env::var("CLEARRA_PROBE_CREATE").as_deref() == Ok("1");
     if create {
         // Create the reference in a fresh process with movement reuse off.
-        assert_ne!(
+        assert_eq!(
             std::env::var("CLEARRA_AB_ENTRY_GUARD").as_deref(),
-            Ok("1"),
+            Ok("0"),
             "disable entry guards for the reference"
         );
         assert_eq!(
@@ -134,6 +134,7 @@ fn fixed_membership_probe() {
     let mut verifier = Verifier::new(&problem, &catalog, budget);
     let mut results = Vec::with_capacity(candidates.len());
     let costs = std::env::var("CLEARRA_PROBE_COSTS").as_deref() == Ok("1");
+    let mut earlier_candidates = 0u64;
     let mut buckets: [OutcomeCost; 3] = Default::default();
     let time = Instant::now();
     if costs {
@@ -143,6 +144,11 @@ fn fixed_membership_probe() {
             let start = Instant::now();
             let result = verifier.verify(c);
             let ns = start.elapsed().as_nanos();
+            // A lower bound: if this candidate wrote no new physical
+            // proof then every hit must come from an earlier candidate.
+            if before.pose.attempted_relations == verifier.work.pose.attempted_relations {
+                earlier_candidates += verifier.work.pose.reused_lanes - before.pose.reused_lanes;
+            }
             let [cut, failed, success] = &mut buckets;
             let bucket = if pruned != verifier.pruned {
                 cut
@@ -192,6 +198,7 @@ fn fixed_membership_probe() {
         eprintln!(
             "COSTS {}",
             serde_json::json!({
+                "hits_from_prior_candidates_lower_bound": earlier_candidates,
                 "case": name, "cut_failure": cut.report(), "exact_failure": failed.report(),
                 "success": success.report(),
             })
@@ -205,6 +212,9 @@ fn fixed_membership_probe() {
             "pruned": pruned, "states": work.represented_prefixes,
             "guards": work.concrete_guards, "queries": work.target_operations,
             "reverse": work.pose.attempted_relations,
+            "reuse_hits": work.pose.reused_lanes,
+            "frontier": work.pose.worklist_pops, "kick_terms": work.pose.ordered_kick_terms,
+            "pose_lanes": work.pose.reached_pose_lanes,
             "hash": format!("{:x}", Sha256::digest(&results)),
         })
     );
