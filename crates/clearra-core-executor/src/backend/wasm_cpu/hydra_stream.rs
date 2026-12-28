@@ -415,6 +415,53 @@ impl Job {
             }
         }
     }
+    // Lower bound from a certified positive subset, upper bound from
+    // all legal edges from the certified prior ply. Equality closes a
+    // slice without assuming a negative answer from a snapshot.
+    fn close_first_clear(&self, base: &Path) {
+        let id = Cell::live(3, 1);
+        let prev = Cell::live(2, 0);
+        let path = base.join("snapshot/k03-c1.dag");
+        if self.g.height != 6 || self.done(id) || !self.done(prev) || !path.exists() {
+            return;
+        }
+        let data = fs::read(path).unwrap();
+        assert_eq!(
+            digest(&data),
+            "ab1deefbeecb1e02928ae2716924eb3fc28a018710fce404c026104f084bff37"
+        );
+        let witnesses = Dag::decode(&data);
+        let rank = self.space(id);
+        let possible = Window::new(0, rank.len());
+        self.scan(prev, |d| {
+            self.work(&d, Vec::new, |out, b| {
+                out.clear();
+                for p in 0..7 {
+                    self.g.children(b, p, out);
+                }
+                for &child in out.iter().filter(|&&v| cleared(v) == 1) {
+                    if let Some(i) = rank.index(child >> 10) {
+                        possible.mark(i);
+                    }
+                }
+            });
+        });
+        let certified = witnesses.boards().all(|b| {
+            cleared(b) == 1
+                && b.count_ones() == 12
+                && rank.index(b >> 10).is_some_and(|i| possible.has(i))
+        });
+        if certified && possible.pop() as u64 == witnesses.fields() {
+            self.compute(id, |w| {
+                for b in witnesses.boards() {
+                    let i = rank.index(b >> 10).unwrap();
+                    if w.slot(i).is_some() {
+                        w.mark(i);
+                    }
+                }
+            });
+        }
+    }
     fn source(&self, k: usize, c: usize) -> Cell {
         let live = Cell::live(k, c);
         if self.done(live) {
@@ -451,11 +498,9 @@ impl Job {
                                 b,
                                 |old| old as usize == c,
                                 |p, _, lock| {
-                                    if if c == 0 {
-                                        projection::isolated(p)
-                                    } else {
-                                        !compact_rows(p)
-                                    } {
+                                    if (c == 0 && projection::isolated(p))
+                                        || (c != 0 && !compact_rows(p))
+                                    {
                                         return false;
                                     }
                                     let Some(i) = rank.index(p >> (10 * c)) else {
@@ -604,7 +649,10 @@ fn hydra_generate_stream() {
         base.join("stream"),
         if h == 4 { 1 << 25 } else { WINDOW },
     );
-    job.import(&base);
+    // The released proof bundle uses a different column order for
+    // k11-c4 from the scratch encoder. Its byte digest is authoritative.
+    job.import(&base.join("delivery"));
+    job.close_first_clear(&base.join("delivery"));
     job.run();
     if h == 4 {
         let bytes = fs::read(base.join("first4.dag")).unwrap();
