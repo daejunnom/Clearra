@@ -51,6 +51,12 @@ mod geometry_projection;
 mod geometry_separator;
 #[cfg(test)]
 mod graph_probability_integration_tests;
+#[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
+mod hydra_moves;
+#[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
+mod hydra_offline;
+#[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
+mod hydra_writer;
 mod inverse_projection;
 mod kick_profiles;
 mod operation_dependencies;
