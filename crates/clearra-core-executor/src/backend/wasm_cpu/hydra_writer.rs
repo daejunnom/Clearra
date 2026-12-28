@@ -19,7 +19,7 @@ const BLOCK: usize = 4096;
 
 // A format conversion only. A reflected position keeps its own vertex.
 #[inline]
-fn external(mut key: u64) -> u64 {
+pub(super) fn external(mut key: u64) -> u64 {
     let mut out = 0;
     for shift in [0, 10, 20, 30, 40, 50] {
         out |= ((key & 1023).reverse_bits() >> 54) << shift;

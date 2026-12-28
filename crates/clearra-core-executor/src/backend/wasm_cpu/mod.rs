@@ -54,6 +54,8 @@ mod graph_probability_integration_tests;
 #[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
 mod hydra_moves;
 #[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
+mod hydra_muse;
+#[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
 mod hydra_offline;
 #[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
 mod hydra_writer;

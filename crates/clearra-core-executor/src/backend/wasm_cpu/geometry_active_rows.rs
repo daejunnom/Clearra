@@ -20,7 +20,7 @@ pub(super) struct ActiveRows {
 
 impl ActiveRows {
     fn prepare(catalog: &GeometryCatalog) -> Option<Self> {
-        // The upper 24 bits of each support counter must fit every row.
+        // Keep the existing compact-catalog admission bound.
         let n = catalog.skeleton_count();
         if n == 0 || n > u32::MAX as usize >> 8 {
             return None;
@@ -95,12 +95,27 @@ impl ActiveRows {
         level.allowed = allowed;
         level.support.clear();
         let words = level.active.len();
-        level.active.copy_from_slice(&parent.active);
         let incidence = |i: usize| &self.incidence[i * words..(i + 1) * words];
-        for (base, mut removed) in [
-            (0, parent.remaining ^ remaining),
-            (64, u64::from(parent.allowed ^ allowed)),
-        ] {
+        let mut cells = parent.remaining ^ remaining;
+        // The common descent removes a tetromino. Compute its union of
+        // conflicts directly, in one pass over the incidence bitmaps.
+        if cells.count_ones() == 4 {
+            let mut next = || {
+                let index = cells.trailing_zeros() as usize;
+                cells &= cells - 1;
+                incidence(index)
+            };
+            let [a, b, c, d] = std::array::from_fn(|_| next());
+            let exclusions = a.iter().zip(b).zip(c).zip(d);
+            for ((target, &source), (((&w, &x), &y), &z)) in
+                level.active.iter_mut().zip(&parent.active).zip(exclusions)
+            {
+                *target = source & !(w | x | y | z);
+            }
+        } else {
+            level.active.copy_from_slice(&parent.active);
+        }
+        for (base, mut removed) in [(0, cells), (64, u64::from(parent.allowed ^ allowed))] {
             while removed != 0 {
                 let index = base + removed.trailing_zeros() as usize;
                 removed &= removed - 1;
@@ -110,54 +125,64 @@ impl ActiveRows {
             }
         }
 
-        // Count in the high bits, OR the permitted pieces into the low byte.
+        // Cell multiplicities determine the pivot. Only its surviving
+        // rows are needed for the piece mask, in the ordered pass below.
         let mut support = [0u32; 64];
         for (i, &word) in level.active.iter().enumerate() {
             let mut set = word;
             while set != 0 {
                 let id = i * 64 + set.trailing_zeros() as usize;
                 set &= set - 1;
-                let (cells, kind) = self.rows[id];
+                let (cells, _) = self.rows[id];
                 for cell in cells {
-                    let value = &mut support[usize::from(cell)];
-                    *value = (*value + 256) | u32::from(kind);
+                    support[usize::from(cell)] += 1;
                 }
             }
         }
         let mut result = DomainPropagation::empty();
         result.pivot_support_count = usize::MAX;
+        let mut kind_cell = None;
         let mut rest = remaining;
         while rest != 0 {
             let cell = rest.trailing_zeros() as usize;
             rest &= rest - 1;
-            let count = (support[cell] >> 8) as usize;
+            let count = support[cell] as usize;
             if count < result.pivot_support_count {
                 result.pivot_cell = cell as u8;
                 result.pivot_required_cells = 1 << cell;
                 result.pivot_support_count = count;
                 if count == 0 {
-                    return Some((DomainStatus::Empty, result));
+                    // The reference preserves the previous positive pivot
+                    // mask even when the next cell has no owner.
+                    break;
                 }
-                result.pivot_piece_mask = support[cell] as u8;
+                kind_cell = Some(cell);
             }
         }
         // Catalog support is ordered by row ID. Preserve this order even
         // when returning to a parent after a sibling has been compiled.
+        let Some(kind_cell) = kind_cell else {
+            return Some((DomainStatus::Empty, result));
+        };
         level.support.try_reserve(result.pivot_support_count).ok()?;
-        for (i, (&active, &pivot)) in level
-            .active
-            .iter()
-            .zip(incidence(usize::from(result.pivot_cell)))
-            .enumerate()
-        {
+        for (i, (&active, &pivot)) in level.active.iter().zip(incidence(kind_cell)).enumerate() {
             let mut set = active & pivot;
             while set != 0 {
-                level.support.push((i * 64) as u32 + set.trailing_zeros());
+                let id = i * 64 + set.trailing_zeros() as usize;
+                result.pivot_piece_mask |= self.rows[id].1;
+                if result.pivot_support_count > 0 {
+                    level.support.push(id as u32);
+                }
                 set &= set - 1;
             }
         }
         debug_assert_eq!(level.support.len(), result.pivot_support_count);
-        Some((DomainStatus::Supported, result))
+        let status = if result.pivot_support_count == 0 {
+            DomainStatus::Empty
+        } else {
+            DomainStatus::Supported
+        };
+        Some((status, result))
     }
 
     // Reuse this exact minimum-domain result for component analysis.

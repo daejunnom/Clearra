@@ -235,20 +235,34 @@ impl ProjectionCatalog {
         })
     }
 
-    fn project_residual(&self, cells: u64) -> ResidualProjection {
-        // Count a whole column at once. Row gaps have already been
-        // projected into original cells in the immutable catalog.
-        let checker_delta = (cells & self.checker_even).count_ones() as i8
+    #[inline]
+    fn residual_residues(&self, cells: u64) -> (i8, u8) {
+        let checker = (cells & self.checker_even).count_ones() as i8
             - (cells & !self.checker_even).count_ones() as i8;
-        let mut signature = 0_u64;
-        let mut column_mod_four_residue = 0_u8;
+        // x mod 4 needs only bits 0 and 1 of x. Replicate the two
+        // width-bit row patterns at the starts of all rows. The copies
+        // are disjoint, so the multiplication has no carries between
+        // rows and wrapping discards only cells above the board.
+        let row = u64::MAX >> (64 - self.width);
+        let ones = self.first_column.wrapping_mul(row & 0xaaaa_aaaa_aaaa_aaaa);
+        let twos = self.first_column.wrapping_mul(row & 0xcccc_cccc_cccc_cccc);
+        let residue = (cells & ones).count_ones() + 2 * (cells & twos).count_ones();
+        (checker, (residue & 3) as u8)
+    }
+
+    fn column_signature(&self, cells: u64) -> u64 {
+        let mut signature = 0;
         for x in 0..self.width {
             let count = (cells & (self.first_column << x)).count_ones();
             signature += u64::from(count) << (x * self.bits_per_column);
-            column_mod_four_residue = (column_mod_four_residue + x * (count as u8 & 3)) & 3;
         }
+        signature
+    }
+
+    fn project_residual(&self, cells: u64) -> ResidualProjection {
+        let (checker_delta, column_mod_four_residue) = self.residual_residues(cells);
         ResidualProjection {
-            signature,
+            signature: self.column_signature(cells),
             checker_delta,
             column_mod_four_residue,
         }
@@ -310,7 +324,7 @@ impl ProjectionCatalog {
             )
     }
 
-    fn cheap_bounds_allow(&self, counts: [u8; 7], demand: u64) -> bool {
+    fn cheap_bounds_allow(&self, counts: [u8; 7], signature: impl FnOnce() -> u64) -> bool {
         // With every minimum zero, a lower bound on the upper capacity
         // covering the entire height proves every actual column fits.
         if let Some(floor) = self.column_capacity_floor {
@@ -323,6 +337,7 @@ impl ProjectionCatalog {
                 return true;
             }
         }
+        let demand = signature();
         for x in 0..self.width as usize {
             let requested =
                 ((demand >> (x * self.bits_per_column as usize)) & self.column_value_mask) as u16;
@@ -415,26 +430,39 @@ impl ProjectionCatalog {
     }
 
     fn cheap_counts_may_match(&self, counts: [u8; 7], demand: ResidualProjection) -> bool {
+        self.cheap_counts_with_signature(
+            counts,
+            demand.checker_delta,
+            demand.column_mod_four_residue,
+            || demand.signature,
+        )
+    }
+
+    #[inline]
+    fn cheap_counts_with_signature(
+        &self,
+        counts: [u8; 7],
+        checker_delta: i8,
+        column_mod_four_residue: u8,
+        signature: impl FnOnce() -> u64,
+    ) -> bool {
         if crate::search_prune_policy::additive_parity_enabled() {
-            if demand.checker_delta % 2 != 0 {
+            if checker_delta % 2 != 0 {
                 return false;
             }
             if let Some(domain) = self.column_checker_domain(counts) {
-                let checker_bit = i16::from(demand.checker_delta.div_euclid(2) + CHECKER_OFFSET);
+                let checker_bit = i16::from(checker_delta.div_euclid(2) + CHECKER_OFFSET);
                 if !(0..128).contains(&checker_bit)
-                    || domain[usize::from(demand.column_mod_four_residue)]
-                        & (1_u128 << checker_bit as u32)
+                    || domain[usize::from(column_mod_four_residue)] & (1_u128 << checker_bit as u32)
                         == 0
                 {
                     return false;
                 }
-            } else if self.column_mod_four_domain(counts) & (1_u8 << demand.column_mod_four_residue)
-                == 0
-            {
+            } else if self.column_mod_four_domain(counts) & (1_u8 << column_mod_four_residue) == 0 {
                 return false;
             }
         }
-        self.cheap_bounds_allow(counts, demand.signature)
+        self.cheap_bounds_allow(counts, signature)
     }
 
     fn add_projection(&self, left: u64, right: u64) -> Option<u64> {
@@ -547,8 +575,11 @@ impl ProjectionReachabilityCache {
         used_counts: [u8; 7],
         remaining: u64,
     ) -> bool {
-        let demand = catalog.project_residual(remaining);
-        if crate::search_prune_policy::additive_parity_enabled() && demand.checker_delta % 2 != 0 {
+        let (checker_delta, residue) = catalog.residual_residues(remaining);
+        // Materialize at most once for all compatible inventories, and
+        // only if the capacity certificate needs explicit column demand.
+        let mut signature = None;
+        if crate::search_prune_policy::additive_parity_enabled() && checker_delta % 2 != 0 {
             return true;
         }
         let mut saw_target = false;
@@ -559,7 +590,9 @@ impl ProjectionReachabilityCache {
             }
             saw_target = true;
             let residual_counts = core::array::from_fn(|piece| counts[piece] - used_counts[piece]);
-            if catalog.cheap_counts_may_match(residual_counts, demand) {
+            if catalog.cheap_counts_with_signature(residual_counts, checker_delta, residue, || {
+                *signature.get_or_insert_with(|| catalog.column_signature(remaining))
+            }) {
                 return false;
             }
         }
@@ -1020,7 +1053,7 @@ mod tests {
         let demand_cells = 0b1111_u64;
         let demand = catalog.project_residual(demand_cells);
 
-        assert!(catalog.cheap_bounds_allow(counts(PieceKind::I, 1), demand.signature));
+        assert!(catalog.cheap_bounds_allow(counts(PieceKind::I, 1), || demand.signature));
         assert_eq!(
             catalog.column_mod_four_domain(counts(PieceKind::I, 1)),
             0b0001
@@ -1058,6 +1091,31 @@ mod tests {
                 assert_eq!(convolve_mod_four(domain, options), expected);
             }
         }
+    }
+
+    #[test]
+    fn compact_residues_cover_every_width_and_partial_top_row() {
+        for width in 1..=10u8 {
+            let catalog = ProjectionCatalog::compile_projected(width, 1, &[]).unwrap();
+            for cell in 0..64u8 {
+                let x = cell % width;
+                let y = cell / width;
+                let sign = if (x + y).is_multiple_of(2) { 1 } else { -1 };
+                assert_eq!(catalog.residual_residues(1 << cell), (sign, x & 3));
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_certificate_defers_the_packed_column_demand() {
+        let rows: Vec<_> = (0..10)
+            .map(|x| projected_row(PieceKind::I, &[(x, 0), (x, 1), (x, 2), (x, 3)]))
+            .collect();
+        let catalog = ProjectionCatalog::compile_projected(10, 6, &rows).unwrap();
+        assert!(catalog.cheap_bounds_allow(counts(PieceKind::I, 2), || unreachable!()));
+        // One I has capacity four per column. Five cells in a column
+        // require the explicit signature, which must reject this demand.
+        assert!(!catalog.cheap_bounds_allow(counts(PieceKind::I, 1), || 5));
     }
 
     #[test]
@@ -1110,7 +1168,7 @@ mod tests {
                         (min..=max).contains(&columns[x])
                     });
                     assert_eq!(
-                        projection.cheap_bounds_allow(counts, demand.signature),
+                        projection.cheap_bounds_allow(counts, || demand.signature),
                         reference
                     );
                 }
@@ -1196,7 +1254,7 @@ mod tests {
             catalog.checker_domain(piece_counts) & (1_u128 << checker_bit) != 0,
             "the independent checker projection admits the demand"
         );
-        assert!(catalog.cheap_bounds_allow(piece_counts, demand.signature));
+        assert!(catalog.cheap_bounds_allow(piece_counts, || demand.signature));
         assert!(
             !catalog.cheap_counts_may_match(piece_counts, demand),
             "the joint projection must retain the row-level correlation"
@@ -1389,7 +1447,7 @@ mod tests {
             )
         );
         let demand = catalog.project_extended_residual(residue_impossible);
-        assert!(catalog.cheap_bounds_allow(targets[0], demand.signature));
+        assert!(catalog.cheap_bounds_allow(targets[0], || demand.signature));
         assert!(
             ProjectionReachabilityCache::extended_cheap_residual_impossible(
                 &catalog,

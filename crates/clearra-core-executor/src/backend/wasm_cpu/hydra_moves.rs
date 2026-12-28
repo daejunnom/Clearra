@@ -43,6 +43,7 @@ struct Kick {
 struct Turn {
     to: usize,
     ordered: Vec<Kick>,
+    targets: u64,
 }
 
 impl Turn {
@@ -90,7 +91,24 @@ impl Turn {
                 ordered.push(Kick { sources, shift });
             }
         }
-        Self { to, ordered }
+        // Any free anchor on the top row is on a vertical ray from the
+        // sky. A kick there can consume a source, but never add a pose.
+        // Retain its priority whenever a later target might add a pose.
+        let mut targets = 0;
+        let below_top = (1u64 << (10 * (height - 1))) - 1;
+        for k in ordered.iter_mut().rev() {
+            let add = k.sources.rotate_left(k.shift) & below_top;
+            targets |= add;
+            if targets == 0 {
+                k.sources = 0;
+            }
+        }
+        ordered.retain(|k| k.sources != 0);
+        Self {
+            to,
+            ordered,
+            targets,
+        }
     }
 
     #[inline]
@@ -112,6 +130,7 @@ impl Turn {
 
 struct Piece {
     forms: [Form; 4],
+    period: usize,
     sky: Vec<Turn>,
     turns: [Vec<Turn>; 4],
 }
@@ -136,6 +155,19 @@ impl Piece {
             }
         });
         let kicks = normalized_kick_deltas(kind, true, rule);
+        // Projections, shadows and slides agree across identical shapes.
+        // Keep all four planes for rotations unless every normalized turn
+        // necessarily leaves the anchor in place.
+        let repeats = forms[0].cells == forms[2].cells && forms[1].cells == forms[3].cells;
+        let period = if !repeats {
+            4
+        } else if forms[0].cells == forms[1].cells
+            && kicks.iter().all(|v| v.is_empty() || v[0] == (0, 0))
+        {
+            1
+        } else {
+            2
+        };
         let mut sky = Vec::new();
         let turns = std::array::from_fn(|from| {
             let mut turns = Vec::new();
@@ -156,16 +188,30 @@ impl Piece {
             }
             turns
         });
-        Self { forms, sky, turns }
+        Self {
+            forms,
+            period,
+            sky,
+            turns,
+        }
     }
 
     #[inline]
     fn locks(&self, board: u64) -> [u64; 4] {
+        match self.period {
+            1 => self.project::<1>(board),
+            2 => self.project::<2>(board),
+            _ => self.project::<4>(board),
+        }
+    }
+
+    #[inline]
+    fn project<const N: usize>(&self, board: u64) -> [u64; 4] {
         let mut free = [0; 4];
         let mut reached = [0; 4];
         let mut grounded = [0; 4];
         let mut blocked = 0;
-        for (r, f) in self.forms.iter().enumerate() {
+        for (r, f) in self.forms[..N].iter().enumerate() {
             let [a, b, c, d] = f.offsets;
             let hits = (board >> a) | (board >> b) | (board >> c) | (board >> d);
             free[r] = f.anchors & !hits;
@@ -173,10 +219,48 @@ impl Piece {
             grounded[r] = free[r] & !(free[r] << 10) & f.inside;
             blocked |= grounded[r] & !reached[r];
         }
+        if N == 1 {
+            if blocked != 0 {
+                grounded[0] &= Self::slides(reached[0], free[0]);
+            }
+            return [grounded[0]; 4];
+        }
+        if N == 2 {
+            grounded[2] = grounded[0];
+            grounded[3] = grounded[1];
+        }
         if blocked == 0 {
             return grounded;
         }
+        // Solve every translation-only pocket first. If this accounts
+        // for all grounded anchors, no rotation can change the answer.
+        blocked = 0;
+        for r in 0..N {
+            reached[r] = Self::slides(reached[r], free[r]);
+            blocked |= grounded[r] & !reached[r];
+        }
+        if blocked == 0 {
+            return grounded;
+        }
+        if N == 2 {
+            free[2] = free[0];
+            free[3] = free[1];
+            reached[2] = reached[0];
+            reached[3] = reached[1];
+        }
         self.close(free, reached, grounded)
+    }
+
+    #[inline]
+    fn slides(mut region: u64, free: u64) -> u64 {
+        loop {
+            let step = (region >> 10) | ((region & !LEFT) >> 1) | ((region & !RIGHT) << 1);
+            let added = step & free & !region;
+            if added == 0 {
+                return region;
+            }
+            region |= added;
+        }
     }
 
     // Every marked anchor has a path from the sky. Saturating translations
@@ -185,38 +269,41 @@ impl Piece {
     // any legal path shows its endpoint belongs to that set. Sky-to-board
     // falls start a vertical ray; sky-to-board kicks are compiled separately.
     fn close(&self, free: [u64; 4], mut reached: [u64; 4], mut grounded: [u64; 4]) -> [u64; 4] {
+        let mut dirty = 0u32;
         for turn in &self.sky {
-            reached[turn.to] |= turn.land(!0, free[turn.to]);
+            let to = turn.to;
+            if free[to] & !reached[to] & turn.targets != 0 {
+                let added = turn.land(!0, free[to]) & !reached[to];
+                if added != 0 {
+                    reached[to] |= added;
+                    dirty |= 1 << to;
+                }
+            }
         }
         let mut done = [0; 4];
         let mut pending = 15u32;
         while pending != 0 {
             let r = pending.trailing_zeros() as usize;
             pending &= pending - 1;
-            let mut region = reached[r];
-            loop {
-                let step = (region >> 10) | ((region & !LEFT) >> 1) | ((region & !RIGHT) << 1);
-                let added = step & free[r] & !region;
-                if added == 0 {
-                    break;
-                }
-                region |= added;
+            if dirty & (1 << r) != 0 {
+                reached[r] = Self::slides(reached[r], free[r]);
+                dirty &= !(1 << r);
             }
-            reached[r] = region;
-            let fresh = region & !done[r];
-            done[r] = region;
+            let fresh = reached[r] & !done[r];
+            done[r] = reached[r];
             if fresh == 0 {
                 continue;
             }
             for turn in &self.turns[r] {
                 let to = turn.to;
-                if free[to] == reached[to] {
+                if free[to] & !reached[to] & turn.targets == 0 {
                     continue;
                 }
                 let added = turn.land(fresh, free[to]) & !reached[to];
                 if added != 0 {
                     reached[to] |= added;
                     pending |= 1 << to;
+                    dirty |= 1 << to;
                 }
             }
         }
@@ -250,8 +337,9 @@ impl Moves {
 fn hydra_bitplanes_match_independent_forward_locks() {
     use crate::reachability_reference::reference_spawn_lock_anchors;
     let mut seed = 0xcbd7_3a2e_54a1_3dc5_u64;
-    for height in [2, 4, 6] {
+    for height in 1..=6 {
         let moves = Moves::new(height);
+        assert_eq!(moves.0.each_ref().map(|p| p.period), [2, 4, 4, 1, 2, 4, 2]);
 
         let area = (1u64 << (height * 10)) - 1;
         for sample in 0..96 {
@@ -262,6 +350,10 @@ fn hydra_bitplanes_match_independent_forward_locks() {
                 0 => 0,
                 1 => area,
                 2 => ROW,
+                // Top-row obstruction and an open shelf on each wall.
+                3 => 1 << (height * 10 - 1),
+                4 => 0b0000111111 << (height * 10 - 10),
+                5 => 0b1111110000 << (height * 10 - 10),
                 _ => seed & area,
             };
             for (i, kind) in ORDER.into_iter().enumerate() {
