@@ -1,4 +1,4 @@
-//! Native muse918 codec-new/FORMAT.md membership DAG for a 10×6 board.
+//! Native muse918 codec-new/FORMAT.md membership DAG for 10×4 and 10×6 boards.
 //! Internal words use bit 10*y+x with the bottom left at bit zero. Row
 //! reversal belongs exclusively to Hydra's external keys. No edge IDs,
 //! scores or traces are part of a ZPCDAG10 file.
@@ -171,15 +171,16 @@ impl Reader<'_> {
     }
 }
 
-fn order(clears: usize) -> [u8; BITS] {
-    // codec::domain_order(6,c). The forced prefix is checked by the
+fn order<const N: usize>(clears: usize) -> [u8; N] {
+    let h = N / 10;
+    // codec::domain_order(h,c). The forced prefix is checked by the
     // upstream bundle loader even though it carries no branching.
     std::array::from_fn(|j| {
         if j < clears * 10 {
             j as u8
         } else {
             let i = j - clears * 10;
-            (10 * (clears + i % (6 - clears)) + i / (6 - clears)) as u8
+            (10 * (clears + i % (h - clears)) + i / (h - clears)) as u8
         }
     })
 }
@@ -204,7 +205,7 @@ fn shuffle(b: u64, lookup: &Shuffle) -> u64 {
         .fold(0u64, |w, (x, t)| w | t[x as usize])
 }
 
-fn sorted_words(boards: &[u64], order: &[u8; BITS]) -> Vec<u64> {
+fn sorted_words(boards: &[u64], order: &[u8]) -> Vec<u64> {
     let lookup = shuffle_table(order);
     let mut words: Vec<_> = boards.iter().map(|&b| shuffle(b, &lookup)).collect();
     words.sort_unstable();
@@ -226,17 +227,17 @@ fn intern(level: &mut ExactU64MemoMap, low: u32, high: u32) -> u32 {
 // of height <=d on the old path. Each sibling waiting at d becomes the
 // low child when its matching high branch closes. A common singleton
 // suffix can be shared immediately instead of walking all its bits.
-fn build(words: &[u64]) -> Vec<ExactU64MemoMap> {
-    let mut levels: Vec<_> = (0..BITS)
+fn build<const N: usize>(words: &[u64]) -> Vec<ExactU64MemoMap> {
+    let mut levels: Vec<_> = (0..N)
         .map(|_| ExactU64MemoMap::new(ExactU64MemoStorage::Compact))
         .collect();
     let shortcut = 16.min(words.len().ilog2() as usize);
     let mut cache = vec![0u32; 2 << shortcut];
     cache[1] = 1;
     let mut sibling = [0u32; BITS + 1];
-    let mut previous = BITS;
+    let mut previous = N;
     for (i, &word) in words.iter().enumerate() {
-        let next = words.get(i + 1).copied().unwrap_or(1 << BITS);
+        let next = words.get(i + 1).copied().unwrap_or(1 << N);
         assert!(word < next, "duplicate membership word");
         let boundary = (word ^ next).ilog2() as usize;
         let single = previous.min(boundary).min(shortcut);
@@ -261,7 +262,7 @@ fn build(words: &[u64]) -> Vec<ExactU64MemoMap> {
         sibling[boundary] = node;
         previous = boundary;
     }
-    assert_eq!(sibling[BITS], 1);
+    assert_eq!(sibling[N], 1);
     levels
 }
 
@@ -321,12 +322,25 @@ fn encode_levels(w: &mut Writer, levels: Vec<ExactU64MemoMap>) {
 }
 
 pub(super) fn encode(boards: &[u64], complete: bool) -> Vec<u8> {
+    encode_fields::<BITS>(boards, true, complete)
+}
+
+/// A complete four-row set may span multiple plies. Retain the graph's
+/// actual early-PC policy so a reader can reproduce its edges.
+pub(super) fn encode_four(boards: &[u64], first: bool) -> Vec<u8> {
+    encode_fields::<40>(boards, first, true)
+}
+
+fn encode_fields<const N: usize>(boards: &[u64], first: bool, complete: bool) -> Vec<u8> {
+    const {
+        assert!(N == 40 || N == BITS);
+    }
     assert!(!boards.is_empty());
     let mut counts = [0u64; 16];
     let mut layers = 0u16;
     let mut clears = boards[0].trailing_ones() / 10;
     for &b in boards {
-        assert_eq!(b >> BITS, 0, "a six-row field has 60 bits");
+        assert_eq!(b >> N, 0, "a field has {N} bits");
         let c = b.trailing_ones() / 10;
         if c != clears {
             clears = 0;
@@ -341,18 +355,22 @@ pub(super) fn encode(boards: &[u64], complete: bool) -> Vec<u8> {
     }
     let mut w = Writer::default();
     w.bytes.extend_from_slice(MAGIC);
-    w.bytes
-        .extend([6, 0, 1, if complete { LIVE } else { SNAPSHOT }]);
+    w.bytes.extend([
+        (N / 10) as u8,
+        0,
+        u8::from(first),
+        if complete { LIVE } else { SNAPSHOT },
+    ]);
     w.bytes.extend(layers.to_le_bytes());
     for n in counts {
         w.var(n);
     }
-    let order = order(clears as usize);
+    let order = order::<N>(clears as usize);
     for &bit in &order {
         w.put(u64::from(bit), 6);
     }
     w.pad();
-    let levels = build(&sorted_words(boards, &order));
+    let levels = build::<N>(&sorted_words(boards, &order));
     encode_levels(&mut w, levels);
     w.pad();
     let crc = crc32(&w.bytes);
@@ -361,7 +379,8 @@ pub(super) fn encode(boards: &[u64], complete: bool) -> Vec<u8> {
 }
 
 pub(super) struct Dag {
-    order: [u8; BITS],
+    order: Box<[u8]>,
+    first_pc: bool,
     levels: Vec<Vec<[u32; 2]>>,
     kind: u8,
     plies: u16,
@@ -404,7 +423,8 @@ impl Dag {
             "ZPCDAG10 CRC mismatch"
         );
         assert_eq!(&input[..8], MAGIC);
-        assert_eq!(&input[8..11], &[6, 0, 1]);
+        assert!(matches!(input[8], 4 | 6) && input[9] == 0 && input[10] <= 1);
+        let bits = usize::from(input[8]) * 10;
         assert!(matches!(input[11], LIVE | SNAPSHOT));
         let layers = u16::from_le_bytes([input[12], input[13]]);
         let mut rd = Reader {
@@ -414,21 +434,21 @@ impl Dag {
         let mut expected = [0u64; 16];
         for (k, v) in expected.iter_mut().enumerate() {
             *v = rd.var();
-            assert!(*v <= 1 << BITS && (*v == 0 || layers & (1 << k) != 0));
+            assert!(*v <= 1 << bits && (*v == 0 || layers & (1 << k) != 0));
         }
         let total = expected.iter().sum::<u64>();
-        assert!((1..=1 << BITS).contains(&total));
-        let order: [u8; BITS] = std::array::from_fn(|_| rd.get(6) as u8);
+        assert!((1..=1 << bits).contains(&total));
+        let order = (0..bits).map(|_| rd.get(6) as u8).collect::<Box<[_]>>();
         assert_eq!(
             order.iter().fold(0u64, |v, &b| v | (1 << b)),
-            (1 << BITS) - 1
+            (1 << bits) - 1
         );
         rd.pad();
-        let mut levels = Vec::with_capacity(BITS);
+        let mut levels = Vec::with_capacity(bits);
         let mut width = [1u64, 0, 0, 0];
         let mut prev = vec![[0u64; 16]; 2];
         prev[1][0] = 1;
-        for j in 1..=BITS {
+        for j in 1..=bits {
             let mut children = vec![[0u32; 2]];
             let mut offset = [0u64; 4];
             for t in 1..4 {
@@ -446,7 +466,7 @@ impl Dag {
                     let n = rd.var() + 1;
                     let end = children.len() as u64 + n;
                     assert!(
-                        n <= cap && end < 1 << 31 && end - 1 <= total && end - 1 <= 1 << (BITS - j)
+                        n <= cap && end < 1 << 31 && end - 1 <= total && end - 1 <= 1 << (bits - j)
                     );
                     sizes[r] += n;
                     let low = offset[r] + 1;
@@ -489,6 +509,7 @@ impl Dag {
         Self {
             order,
             levels,
+            first_pc: input[10] != 0,
             kind: input[11],
             plies: layers,
             fields: total,
@@ -496,8 +517,11 @@ impl Dag {
         }
     }
 
+    pub(super) fn first_pc(&self) -> bool {
+        self.first_pc
+    }
     pub(super) fn height(&self) -> u8 {
-        6
+        (self.order.len() / 10) as u8
     }
     pub(super) fn kind(&self) -> u8 {
         self.kind
@@ -532,7 +556,9 @@ impl Dag {
         }
         let skip = fixed.count_ones() as usize;
         // At least ten free bits are necessary for 1024 distinct fields.
-        let n = (self.fields.ilog2() as usize).min(17).min(BITS - skip - 6);
+        let n = (self.fields.ilog2() as usize)
+            .min(17)
+            .min(self.order.len() - skip - 6);
         let first = skip + n;
         let mut prefix = vec![0u32; 1 << n].into_boxed_slice();
         prefix[0] = 1;
@@ -543,7 +569,7 @@ impl Dag {
                 prefix[2 * i + 1] = b;
             }
         }
-        let rest = &self.levels[BITS - 6..];
+        let rest = &self.levels[self.order.len() - 6..];
         let available = JUMP_BUDGET - std::mem::size_of::<Jump>() - std::mem::size_of_val(&*prefix);
         let terminal = if rest[0].len() <= available / 8 {
             (0..rest[0].len())
@@ -563,7 +589,7 @@ impl Dag {
     }
 
     pub(super) fn contains_scalar(&self, b: u64) -> bool {
-        if b >> BITS != 0 {
+        if b >> self.order.len() != 0 {
             return false;
         }
         let mut id = 1;
@@ -583,7 +609,7 @@ impl Dag {
         let Some(j) = self.jump.as_ref() else {
             return self.contains_scalar(b);
         };
-        if b >> BITS != 0 || b & j.fixed != j.required {
+        if b >> self.order.len() != 0 || b & j.fixed != j.required {
             return false;
         }
         let occupied = b.count_ones();
@@ -591,16 +617,16 @@ impl Dag {
             return false;
         }
         let word = shuffle(b, &j.shuffle);
-        let mut id = j.prefix[(word >> (BITS - j.first)) as usize];
+        let mut id = j.prefix[(word >> (self.order.len() - j.first)) as usize];
         if id == 0 {
             return false;
         }
         let stop = if j.terminal.is_empty() {
-            BITS
+            self.order.len()
         } else {
-            BITS - 6
+            self.order.len() - 6
         };
-        let mut mask = 1u64 << (BITS - 1 - j.first);
+        let mut mask = 1u64 << (self.order.len() - 1 - j.first);
         for level in &self.levels[j.first..stop] {
             id = level[id as usize][usize::from(word & mask != 0)];
             if id == 0 {
@@ -697,4 +723,61 @@ fn muse_membership_rejects_corruption() {
 #[should_panic(expected = "60 bits")]
 fn muse_membership_rejects_reserved_bits_before_transformation() {
     encode(&[1u64 << 60], false);
+}
+
+#[test]
+fn muse_four_rows_preserve_width_policy_and_all_plies() {
+    let fields = [0u64, 15, 15 << 36, (1 << 20) - 1, (1 << 40) - 1];
+    for first in [false, true] {
+        let encoded = encode_four(&fields, first);
+        assert_eq!(&encoded[..8], MAGIC);
+        assert_eq!(&encoded[8..12], &[4, 0, u8::from(first), LIVE]);
+        assert_eq!(
+            u16::from_le_bytes([encoded[12], encoded[13]]),
+            1 | 2 | 1 << 5 | 1 << 10
+        );
+        let mut reader = Reader {
+            bytes: &encoded,
+            pos: 14 * 8,
+        };
+        for k in 0..16 {
+            assert_eq!(
+                reader.var(),
+                fields.iter().filter(|b| b.count_ones() / 4 == k).count() as u64
+            );
+        }
+        for j in 0..40 {
+            assert_eq!(reader.get(6), 10 * (j % 4) + j / 4);
+        }
+        let dag = Dag::decode(&encoded);
+        assert_eq!((dag.height(), dag.first_pc()), (4, first));
+        assert!(fields.iter().all(|&b| dag.contains(b)));
+        assert!(!dag.contains(1 << 40));
+        let mut reversed = fields;
+        reversed.reverse();
+        assert_eq!(encoded, encode_four(&reversed, first));
+    }
+}
+
+#[test]
+#[should_panic(expected = "40 bits")]
+fn muse_four_rejects_reserved_bits_before_transformation() {
+    encode_four(&[1u64 << 40], false);
+}
+
+#[test]
+fn muse_four_jump_matches_scalar_with_reserved_bits() {
+    let words = (0u64..(1 << 14))
+        .filter(|b| b.count_ones() == 8)
+        .map(|b| b << 26)
+        .collect::<Vec<_>>();
+    let mut dag = Dag::decode(&encode_four(&words, true));
+    dag.accelerate();
+    assert!(dag.jump.is_some());
+    for b in 0u64..(1 << 14) {
+        let field = b << 26;
+        assert_eq!(dag.contains(field), b.count_ones() == 8);
+        assert_eq!(dag.contains(field), dag.contains_scalar(field));
+        assert!(!dag.contains(field | 1 << 40));
+    }
 }

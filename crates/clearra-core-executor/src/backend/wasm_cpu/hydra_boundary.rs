@@ -6,9 +6,9 @@ use super::*;
 use std::fs;
 // A leaf shares a tile with its sole neighbour. In the absence of
 // leaves the highest rightmost cell only touches left and below.
-struct Choices(Vec<[Vec<(u64, u64)>; 5]>);
+pub(super) struct Choices(Vec<[Vec<(u64, u64)>; 5]>);
 impl Choices {
-    fn new(g: &Graph) -> Self {
+    pub(super) fn new(g: &Graph) -> Self {
         Self(
             g.by_cell
                 .iter()
@@ -40,21 +40,21 @@ impl Choices {
         )
     }
 }
-struct SupportTable {
+pub(super) struct SupportTable {
     // Store full keys. Replacement only loses reuse, never precision.
     data: Vec<(u64, u64)>,
     probes: u64,
     hits: u64,
 }
 impl SupportTable {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             data: vec![(0, 0); 1 << 17],
             probes: 0,
             hits: 0,
         }
     }
-    fn solve(&mut self, g: &Choices, board: u64, left: u64) -> bool {
+    pub(super) fn solve(&mut self, g: &Choices, board: u64, left: u64) -> bool {
         if left == 0 {
             return true;
         }
@@ -219,7 +219,7 @@ fn reverse(g: &Graph, seeds: &[u64], workers: usize, zero_only: bool) -> Vec<u64
     all.dedup();
     all
 }
-fn compact_rows(mut rows: u64) -> bool {
+pub(super) fn compact_rows(mut rows: u64) -> bool {
     rows |= rows >> 1;
     rows |= rows >> 2;
     rows |= rows >> 4;

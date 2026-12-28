@@ -21,6 +21,7 @@ impl Snapshot {
                         return None;
                     }
                     let mut dag = Dag::decode(&fs::read(path).unwrap());
+                    assert!(dag.first_pc());
                     assert_eq!(
                         (dag.height(), dag.kind(), dag.plies()),
                         (6, 3, 1 << (i / 7))
@@ -39,10 +40,15 @@ impl Snapshot {
             && self.0[slot(b)].as_ref().is_some_and(|d| d.contains(b))
     }
     fn adjacent(&self, g: &Graph, b: u64, piece: usize, out: &mut Vec<u64>) {
-        assert!(self.includes(b));
+        g.adjacent(b, piece, out, |v| self.includes(v))
+    }
+}
+impl Graph {
+    fn adjacent(&self, b: u64, piece: usize, out: &mut Vec<u64>, includes: impl Fn(u64) -> bool) {
+        assert!(includes(b));
         out.clear();
-        g.children(b, piece, out);
-        out.retain(|&child| self.includes(child));
+        self.children(b, piece, out);
+        out.retain(|&child| includes(child));
         out.sort_unstable();
         out.dedup();
     }
@@ -213,21 +219,36 @@ fn corrected_i_half_turn_restores_exact_successor() {
 }
 
 #[test]
-#[ignore = "look up one hexadecimal board and one piece in the positive snapshot"]
+#[ignore = "look up one hexadecimal board and one piece in a four-row live DAG or six-row positive snapshot"]
 fn hydra_neighbors() {
     let (_, base) = config();
-    let dir = std::env::var_os("CLEARRA_HYDRA_SNAPSHOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| base.join("snapshot"));
-    assert!(dir.is_dir());
-    let snapshot = Snapshot::load(&dir);
-    assert!(snapshot.includes(0));
     let word = std::env::var("CLEARRA_HYDRA_BOARD").unwrap();
     let b = u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
     assert!(b >> 60 == 0 && b.count_ones().is_multiple_of(4));
     let piece = std::env::var("CLEARRA_HYDRA_PIECE").unwrap();
     assert_eq!(piece.len(), 1);
     let index = "IJLOSTZ".find(&piece).unwrap();
+    if let Some(path) = std::env::var_os("CLEARRA_HYDRA_DAG") {
+        let mut dag = Dag::decode(&fs::read(path).unwrap());
+        assert_eq!((dag.height(), dag.kind(), dag.plies()), (4, 0, 0x7ff));
+        assert!(b >> 40 == 0);
+        dag.accelerate();
+        if !dag.contains(b) {
+            eprintln!("ABSENT board={b:010x}");
+            return;
+        }
+        let mut out = Vec::new();
+        let g = Graph::new(dag.height(), dag.first_pc());
+        g.adjacent(b, index, &mut out, |v| dag.contains(v));
+        eprintln!("LIVE board={b:010x} piece={piece} children={out:010x?}");
+        return;
+    }
+    let dir = std::env::var_os("CLEARRA_HYDRA_SNAPSHOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| base.join("snapshot"));
+    assert!(dir.is_dir());
+    let snapshot = Snapshot::load(&dir);
+    assert!(snapshot.includes(0));
     if !snapshot.includes(b) {
         eprintln!("UNKNOWN board={b:015x}");
         return;

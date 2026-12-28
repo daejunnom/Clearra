@@ -39,7 +39,23 @@ struct Tile {
     offsets: [u32; 4],
     sites: u64,
 }
+struct Lock<'a> {
+    shape: &'a Tile,
+    anchor: u32,
+    obstructed: bool,
+}
+impl Lock<'_> {
+    #[inline(always)]
+    fn reachable(&self, g: &Graph, parent: u64) -> bool {
+        if !self.obstructed {
+            return true;
+        }
+        let locks = g.moves.locks(parent, self.shape.piece);
+        (0..4).any(|r| self.shape.aliases & (1 << r) != 0 && locks[r] & (1 << self.anchor) != 0)
+    }
+}
 struct Restore {
+    old: u8,
     rows: u64,
     mapping: [u64; 5],
     tiles: Vec<(usize, u64)>,
@@ -51,6 +67,7 @@ struct Graph {
     shapes: Vec<Tile>,
     undo: Vec<Vec<Restore>>,
     by_cell: Vec<Vec<(u64, u64)>>,
+    projected: projection::Rows,
 }
 impl Graph {
     fn new(h: u8, first: bool) -> Self {
@@ -83,13 +100,11 @@ impl Graph {
                 });
             }
         }
-        // Only ILC rows available before a clear are physical tiles.
-        // APDP support orders the exact cover. Keep unpaired rows too.
+        // Recover the physical candidates through APDP, retaining the
+        // gapped ILC rows separately for residual-domain projection.
+        let projected = projection::Rows::compile(&catalog);
         let mut lookup = Vec::new();
-        for id in 0..catalog.skeleton_count() as u32 {
-            if catalog.instantiations(id, 0).next().is_none() {
-                continue;
-            }
+        for &id in &projected.physical {
             let cells = catalog.skeleton(id).cells;
             let y = cells.trailing_zeros() / 10;
             let mut cols = cells;
@@ -158,6 +173,7 @@ impl Graph {
                         }
                         if !tiles.is_empty() {
                             patterns.push(Restore {
+                                old,
                                 rows,
                                 mapping,
                                 tiles,
@@ -175,6 +191,7 @@ impl Graph {
             shapes,
             undo,
             by_cell,
+            projected,
         }
     }
     fn children(&self, b: u64, p: usize, out: &mut Vec<u64>) {
@@ -199,17 +216,23 @@ impl Graph {
     // Undo simultaneous deletion. Each restored full row must contain
     // a tile cell. The other rows retain their relative order.
     fn parents(&self, b: u64, mut take: impl FnMut(u64) -> bool) -> bool {
+        self.predecessors(b, |p, _, lock| lock.reachable(self, p) && take(p))
+    }
+    // The caller can reject absent, redundant or out-of-scope fields
+    // before paying for ordered rotation kicks.
+    #[inline]
+    fn predecessors(&self, b: u64, mut take: impl FnMut(u64, u8, Lock<'_>) -> bool) -> bool {
         for recipe in &self.undo[usize::from(cleared(b))] {
             let mut filled = recipe.rows;
             for (n, &mask) in recipe.mapping.iter().enumerate() {
                 filled |= (b & mask) >> (10 * n);
             }
+            let above = super::reachability::vertical_shadow(filled, 10) >> 10;
             for &(kind, anchors) in &recipe.tiles {
                 let t = &self.shapes[kind];
-                let mut sites = anchors;
-                for &i in &t.offsets {
-                    sites &= filled >> i;
-                }
+                let [w, x, y, z] = t.offsets;
+                let mut sites =
+                    anchors & (filled >> w) & (filled >> x) & (filled >> y) & (filled >> z);
                 while sites != 0 {
                     let i = sites.trailing_zeros();
                     sites &= sites - 1;
@@ -221,15 +244,24 @@ impl Graph {
                     if self.first && parent != 0 && empty(parent) {
                         continue;
                     }
-                    let shadow = super::reachability::vertical_shadow(parent, 10);
-                    if shadow & tile != 0 {
-                        let reach = self.moves.locks(parent, t.piece);
-                        if !(0..4).any(|r| t.aliases & (1 << r) != 0 && reach[r] & (1 << i) != 0) {
-                            continue;
-                        }
-                    }
+                    // The highest cell of a tile in each column has no
+                    // tile cell above it. Its shadow query is therefore
+                    // identical on filled and on the restored parent.
+                    let roof = tile & !(tile >> 10);
+                    debug_assert_eq!(
+                        above & roof != 0,
+                        super::reachability::vertical_shadow(parent, 10) & tile != 0
+                    );
                     debug_assert_eq!(add(parent, tile), b);
-                    if take(parent) {
+                    if take(
+                        parent,
+                        recipe.old,
+                        Lock {
+                            shape: t,
+                            anchor: i,
+                            obstructed: above & roof != 0,
+                        },
+                    ) {
                         return true;
                     }
                 }
@@ -378,11 +410,11 @@ fn generate_hydra() {
     );
     let workers = clearra_core_domain::runtime_cpu_capacity::CpuCapacity::current().hard_limit();
     let task = std::env::var("CLEARRA_GRAPH").unwrap();
-    let (height, first, min, max) = match task.as_str() {
-        "all2" => (2, true, 0, 5),
-        "all4" => (4, false, 0, 10),
-        "first4" => (4, true, 0, 10),
-        "partial6" => (6, true, 0, 15),
+    let (height, first, max) = match task.as_str() {
+        "all2" => (2, true, 5),
+        "all4" => (4, false, 10),
+        "first4" => (4, true, 10),
+        "partial6" => (6, true, 15),
         _ => panic!("unknown graph"),
     };
     let g = Graph::new(height, first);
@@ -393,7 +425,10 @@ fn generate_hydra() {
     let keys = if height == 6 {
         g.partial_six(&base)
     } else {
-        g.suffix(min, workers)
+        projection::project(&g, workers)
+            .into_iter()
+            .flatten()
+            .collect()
     };
     let n = keys.len();
     eprintln!(
@@ -522,3 +557,6 @@ mod boundary;
 
 #[path = "hydra_one_clear.rs"]
 mod one_clear;
+
+#[path = "hydra_projection.rs"]
+mod projection;
