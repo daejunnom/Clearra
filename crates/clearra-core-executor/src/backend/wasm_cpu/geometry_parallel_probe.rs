@@ -98,6 +98,16 @@ fn parallel_completed_subtree_probe() {
         .expect("parallel product required");
     let total = start.elapsed();
     let stages = profile.finish();
+    if std::env::var_os("CLEARRA_PROBE_COSTS").is_some() {
+        for stage in &stages {
+            eprintln!(
+                "stage {} {} {}",
+                stage.name,
+                stage.duration_ns / 1_000_000,
+                stage.work_item_count
+            );
+        }
+    }
     assert_eq!(result.bool_field("count_complete"), Some(true));
     assert_eq!(result.bool_field("probability_complete"), Some(true));
     let count = |name| result.usize_field(name).unwrap();
@@ -161,6 +171,7 @@ fn parallel_completed_subtree_probe() {
             "finalize_ms":ms("wasm.parallel.packed_rows.finalize"),
             "work_ms":ms("wasm.parallel.work_and_wait"),"merge_ms":ms("wasm.parallel.merge"),
             "upper_ms":ms("wasm.candidate.strict_prefix.upper"),"reverse_ms":ms("wasm.candidate.strict_prefix.reverse"),
+            "sparse_states":items("wasm.candidate.sparse_subsets"),
             "lazy_ms":ms("wasm.candidate.lazy_membership"),
             "lazy_calls":metric("wasm.candidate.lazy_membership").map_or(0,|s|s.invocation_count),
             "lazy_states":items("wasm.candidate.lazy_subsets"),"lazy_reverse":items("wasm.candidate.lazy_reverse"),

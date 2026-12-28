@@ -77,7 +77,12 @@ impl Output for TailPublication<'_> {
         self.full(base)
     }
     fn block(&mut self, base: usize, block: &[u64; WORDS]) -> usize {
-        let n = emit_block(base, block, |i, mask| self.add(i, mask));
+        let n = emit_open_block(
+            base,
+            block,
+            |g| self.open_words(g),
+            |i, mask| self.add(i, mask),
+        );
         self.record(base, n);
         n
     }
@@ -204,6 +209,42 @@ impl StandardBagCoverage {
         self.accumulate_global(root, source, 0, limit as u128)
     }
 
+    // A complete last bag has no more resets. At r remaining draws,
+    // each available letter owns exactly (r-1)! adjacent ranks, in
+    // ascending bit order. Rejected children still consume their
+    // interval. The request cursor and suffix counts are constant here.
+    fn decode_tail(
+        &self,
+        root: u32,
+        remaining: u8,
+        mut base: usize,
+        words: &mut [u64; WORDS],
+    ) -> Result<(), WasmExactSearchError> {
+        let index = reference_index(root);
+        let len = remaining.count_ones() as usize;
+        if len == 0 || self.node_levels.get(index).copied() != Some(self.sequence_len - len as u8) {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_standard_bag_decision_level_mismatch",
+            ));
+        }
+        let span = [1, 1, 2, 6, 24, 120, 720][len - 1];
+        let children = &self.nodes[index].children;
+        let mut choices = remaining;
+        while choices != 0 {
+            let piece = choices.trailing_zeros() as usize;
+            choices &= choices - 1;
+            match children[piece] {
+                REJECT => (),
+                ACCEPT => {
+                    set_range_count_new(words, base, base + span);
+                }
+                child => self.decode_tail(child, remaining ^ (1 << piece), base, words)?,
+            }
+            base += span;
+        }
+        Ok(())
+    }
+
     fn accumulate_blocks(
         &mut self,
         root: u32,
@@ -233,7 +274,13 @@ impl StandardBagCoverage {
             let slot = index % self.tail.slots;
             if self.tail.cache[slot].root != root {
                 let mut words = [0; WORDS];
-                self.accumulate_into(root, source, 0, RANKS as u128, &mut words)?;
+                self.decode_tail(root, FULL_STANDARD_BAG, 0, &mut words)?;
+                #[cfg(debug_assertions)]
+                {
+                    let mut expected = [0; WORDS];
+                    self.accumulate_into(root, source, 0, RANKS as u128, &mut expected)?;
+                    debug_assert_eq!(words, expected);
+                }
                 self.tail.cache[slot] = Tail { root, words };
             }
             return Ok(output.block(base, &self.tail.cache[slot].words));
@@ -259,6 +306,45 @@ impl StandardBagCoverage {
 
 fn merge_block(words: &mut [u64], start: usize, block: &[u64; WORDS]) -> usize {
     emit_block(start, block, |i, mask| set_word_mask(&mut words[i], mask))
+}
+
+// Destination word i receives exactly the high bits of the previous
+// source word and the low bits of the current one. Compute both directly:
+// a skipped saturated word cannot discard a carry into its neighbour.
+#[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+#[inline]
+fn emit_open_block(
+    start: usize,
+    block: &[u64; WORDS],
+    open: impl Fn(usize) -> u64,
+    mut set: impl FnMut(usize, u64) -> usize,
+) -> usize {
+    let offset = start % 64;
+    let first = start / 64;
+    let last = (start + RANKS - 1) / 64;
+    let mut count = 0;
+    for group in first / 64..=last / 64 {
+        let mut active = open(group);
+        if group == first / 64 {
+            active &= u64::MAX << (first % 64);
+        }
+        if group == last / 64 {
+            active &= u64::MAX >> (63 - last % 64);
+        }
+        while active != 0 {
+            let i = group * 64 + active.trailing_zeros() as usize;
+            active &= active - 1;
+            let k = i - first;
+            let low = if k < WORDS { block[k] << offset } else { 0 };
+            let high = if offset != 0 && k != 0 {
+                block[k - 1] >> (64 - offset)
+            } else {
+                0
+            };
+            count += set(i, low | high);
+        }
+    }
+    count
 }
 
 fn emit_block(
@@ -290,6 +376,87 @@ fn emit_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "parallel", feature = "placement-dependency-pc"))]
+    #[test]
+    fn shared_saturation_preserves_partial_neighbors_and_carry_bits() {
+        use super::super::super::parallel_coverage::SharedCoverage;
+
+        let count = 7 * RANKS;
+        let request = Arc::new(SharedStandardBagRequest::default());
+        let shared = SharedCoverage::for_standard_bag_request(count, Arc::clone(&request));
+        let mut sink = shared.tail_publication(&request, count).unwrap().unwrap();
+        let mut expected = vec![0; count.div_ceil(64)];
+        for pass in 0..2 {
+            for group in [4, 1, 6, 3, 0, 2, 5] {
+                let base = group * RANKS;
+                let mut block = [u64::MAX; WORDS];
+                block[WORDS - 1] >>= WORDS * 64 - RANKS;
+                if pass == 0 {
+                    // The missing bit is supplied by a carry when the
+                    // block starts at 16, 32 or 48 bits past a word.
+                    block[24] ^= 1 << 63;
+                    block[0] ^= 1;
+                    block[WORDS - 1] ^= 1 << 47;
+                }
+                let added = merge_block(&mut expected, base, &block);
+                assert_eq!(sink.block(base, &block), added);
+                assert_eq!(sink.block(base, &block), 0);
+                assert_eq!(sink.full(base), pass == 1);
+                let actual = shared.to_bitset().unwrap();
+                for (i, &word) in expected.iter().enumerate() {
+                    assert_eq!(actual.word_at(i), word);
+                    assert_eq!(
+                        sink.open_words(i / 64) & (1 << (i % 64)) == 0,
+                        word == u64::MAX
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_bag_factorial_intervals_match_the_request_cursor_for_every_rank() {
+        // Construct a predicate directly in lexicographic rank order.
+        // The first and last intervals collapse to terminals. Alternating
+        // bits in other intervals force the decoder down to individual draws.
+        fn build(c: &mut StandardBagCoverage, source: SourceState, rank: &mut usize) -> u32 {
+            if source.depth == c.sequence_len {
+                let r = *rank;
+                *rank += 1;
+                return if r < 720 || (r < 4320 && (r ^ (r >> 4)) & 1 != 0) {
+                    ACCEPT
+                } else {
+                    REJECT
+                };
+            }
+            let mut children = [REJECT; 7];
+            for (i, child) in children.iter_mut().enumerate() {
+                if source.bag_remainder & (1 << i) != 0 {
+                    let next = c.advance_source(source, i).unwrap();
+                    *child = build(c, next, rank);
+                }
+            }
+            c.intern_node(source.depth, source.bag_remainder, children)
+                .unwrap()
+        }
+        let mut c = super::super::supply_automaton_tests::coverage_for_len(14, true);
+        let source = SourceState {
+            depth: 7,
+            bag_remainder: FULL_STANDARD_BAG,
+        };
+        let mut rank = 0;
+        let root = build(&mut c, source, &mut rank);
+        assert_eq!(rank, 5040);
+        let mut literal = [0u64; WORDS];
+        let mut actual = [0u64; WORDS];
+        c.accumulate_into(root, source, 0, rank as u128, &mut literal)
+            .unwrap();
+        c.decode_tail(root, FULL_STANDARD_BAG, 0, &mut actual)
+            .unwrap();
+        assert_eq!(actual, literal);
+    }
+
     #[test]
     fn repeated_block_unions_preserve_neighbors_and_new_bit_counts() {
         let mut dest = vec![0; (RANKS * 7).div_ceil(64)];

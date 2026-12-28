@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU16, AtomicUsize};
 
 pub(super) struct TailProgress {
     covered: Box<[AtomicU16]>,
+    saturated: Box<[AtomicU64]>,
     finished: [AtomicUsize; 7],
     groups: AtomicUsize,
 }
@@ -34,14 +35,20 @@ impl SharedCoverage {
         let words = self.word_storage();
         let progress = self.tails.get_or_init(|| {
             let covered: Box<[_]> = (0..count / 5040).map(|_| AtomicU16::new(0)).collect();
+            let saturated: Box<[_]> = (0..words.len().div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect();
             #[cfg(all(feature = "local-search-ab", target_os = "linux"))]
             if let Some(probe) = &self.memory_probe {
                 probe.shared_coverage_allocated(
-                    core::mem::size_of_val(words) + core::mem::size_of_val(covered.as_ref()),
+                    core::mem::size_of_val(words)
+                        + core::mem::size_of_val(covered.as_ref())
+                        + core::mem::size_of_val(saturated.as_ref()),
                 );
             }
             TailProgress {
                 covered,
+                saturated,
                 groups: AtomicUsize::new(0),
                 finished: std::array::from_fn(|_| AtomicUsize::new(0)),
             }
@@ -73,6 +80,14 @@ impl SharedCoverage {
 }
 
 impl TailPublication<'_> {
+    // A one in the summary requires a witnessed bit at every position
+    // in the shared word, even across two adjacent rank blocks. Coverage
+    // only grows. A stale zero can only repeat a harmless add().
+    #[inline]
+    pub(in super::super) fn open_words(&self, group: usize) -> u64 {
+        !self.progress.saturated[group].load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub(in super::super) fn full(&self, base: usize) -> bool {
         self.progress.covered[base / 5040].load(Ordering::Relaxed) == 5040
@@ -88,6 +103,10 @@ impl TailPublication<'_> {
             return 0;
         }
         let old = word.fetch_or(mask, Ordering::AcqRel);
+        if old != u64::MAX && old | mask == u64::MAX {
+            self.progress.saturated[word_index / 64]
+                .fetch_or(1 << (word_index % 64), Ordering::Relaxed);
+        }
         (mask & !old).count_ones() as usize
     }
 

@@ -10,12 +10,13 @@ use super::super::{
     MAX_BOARD64_PIECES,
 };
 use super::{
-    map_relation_error, set_bit_indices, CandidateGeometry, CatalogStaticGuard, ExecutionControl,
-    ExecutorSearchStage, GeometryCandidate, GeometryCatalog, LockStatus, PieceKind,
-    PieceOrderLanguageCache, ReachabilityWorkspace, SearchStageSpan, SymbolicPrefixRefusal,
-    SymbolicPrefixWork, WasmExactSearchError, MAX_FRAMES,
+    map_relation_error, set_bit_indices, CandidateGeometry, ExecutionControl, ExecutorSearchStage,
+    GeometryCandidate, GeometryCatalog, PieceKind, PieceOrderLanguageCache, ReachabilityWorkspace,
+    SearchStageSpan, SymbolicPrefixRefusal, SymbolicPrefixWork, WasmExactSearchError, MAX_FRAMES,
 };
-use SymbolicPrefixRefusal::{Cancelled, InconsistentProjection, RelationLimit};
+#[cfg(test)]
+use super::{CatalogStaticGuard, LockStatus, SymbolicPrefixRefusal::InconsistentProjection};
+use SymbolicPrefixRefusal::{Cancelled, RelationLimit};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct SparseRelation {
@@ -27,6 +28,8 @@ pub(super) struct SparseRelation {
     outgoing: Vec<u16>,
 }
 
+// Independent frame-by-frame oracle for the original-coordinate upper bound.
+#[cfg(test)]
 #[derive(Default)]
 struct Frame {
     available: u16,
@@ -35,6 +38,7 @@ struct Frame {
     effects: [u32; MAX_BOARD64_PIECES],
 }
 
+#[cfg(test)]
 impl Frame {
     fn compile(
         catalog: &GeometryCatalog,
@@ -100,6 +104,35 @@ impl Frame {
     }
 }
 
+/// A subset determines its original (pre-clear) occupancy. Group five
+/// owners at a time: at most 3*31 nontrivial unions per candidate, three
+/// lookups per prefix, no board retained with an individual subset.
+struct OccupancyGroups([[u64; 32]; 3]);
+
+impl OccupancyGroups {
+    fn new(initial: u64, placements: &ValidatedPlacements) -> Self {
+        let mut groups = [[0; 32]; 3];
+        for (table, chunk) in groups
+            .iter_mut()
+            .zip(placements.cells[..placements.pieces().len()].chunks(5))
+        {
+            table[0] = initial;
+            for (i, &cells) in chunk.iter().enumerate() {
+                for low in 0..1 << i {
+                    table[low | (1 << i)] = table[low] | cells;
+                }
+            }
+        }
+        Self(groups)
+    }
+
+    #[inline]
+    fn board(&self, subset: u16) -> u64 {
+        let s = usize::from(subset);
+        self.0[0][s & 31] | self.0[1][(s >> 5) & 31] | self.0[2][(s >> 10) & 31]
+    }
+}
+
 /// Only rows strictly between the lowest and highest occupied rows
 /// can be gaps. In the six-row domain that leaves rows 1 through 4.
 /// An unplaced skeleton still owns at least one empty cell on each of
@@ -128,6 +161,38 @@ impl PlacementOrder {
             blocked[live] = blocked[live & (live - 1)] | requiring[live.trailing_zeros() as usize];
         }
         Self { blocked }
+    }
+
+    /// Later deletions preserve vertical order. Thus a live cell above
+    /// the unplaced target blocks a direct fall, and a support below it
+    /// contacts the target precisely through consecutive deleted rows.
+    /// This is the same test as projecting every owner and every target
+    /// separately, but only live unresolved edges will need that frame.
+    #[inline]
+    fn upper(
+        &self,
+        geometry: &CandidateGeometry,
+        width: u8,
+        board: u64,
+        deleted: u16,
+        pending: u16,
+        work: &mut SymbolicPrefixWork,
+    ) -> (u16, u16) {
+        let pending = self.queue(deleted, pending);
+        let (support, live) = original_row_support(board, deleted, u32::from(width));
+        let shadow = super::super::reachability::vertical_shadow(live, width);
+        let mut possible = 0u16;
+        let mut unknown = 0u16;
+        for op in set_bit_indices(u64::from(pending)) {
+            let cells = geometry.placements.cells[op];
+            possible |= u16::from(cells & support != 0) << op;
+            unknown |= u16::from(cells & shadow != 0) << op;
+        }
+        unknown &= possible;
+        work.concrete_guards += pending.count_ones() as usize;
+        work.ungrounded_rejections += (pending ^ possible).count_ones() as usize;
+        work.harddrop_certificates += (possible ^ unknown).count_ones() as usize;
+        (possible, unknown)
     }
 
     #[inline]
@@ -170,13 +235,49 @@ fn blocked_before_search(
     Ok(false)
 }
 
+/// A valid path must enter the requested aliases from outside. Absence
+/// of an incoming source now removes just this edge. Absence in *every*
+/// feasible future clear frame invalidates this entire prefix, including
+/// paths that would place a different piece first. An unbound source
+/// has no authority to prune. The workspace profile and catalog stay fixed
+/// throughout the candidate, so bind the aliases once per target.
+#[derive(Default)]
+struct EntryCuts {
+    bound: [Option<BoundEntry>; MAX_BOARD64_PIECES],
+    attempted: u16,
+}
+impl EntryCuts {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn status(
+        &mut self,
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+        workspace: &mut ReachabilityWorkspace,
+        cut: &FutureEntry,
+        op: usize,
+        board: u64,
+        deleted: u16,
+        now: bool,
+    ) -> EntryStatus {
+        let bit = 1 << op;
+        if self.attempted & bit == 0 {
+            self.bound[op] = workspace.bind_entry(catalog, candidate.row_ids()[op]);
+            self.attempted |= bit;
+        }
+        self.bound[op].map_or(EntryStatus::Unknown, |entry| {
+            workspace.entry_status(entry, cut, board, deleted, now)
+        })
+    }
+}
+
 /// The same edge relation as the bulk compiler, consumed existentially.
 /// A visited set that has failed all its successors stays dead regardless of
 /// the order used to reach it. A live suffix needs a separate legal entry
 /// from each immediate parent. No path, row or rank is retained.
 struct Membership<'a> {
     future: Option<FutureEntry>,
-    entries: [Option<BoundEntry>; MAX_BOARD64_PIECES],
+    entries: EntryCuts,
     movement: bool,
     catalog: &'a GeometryCatalog,
     candidate: &'a GeometryCandidate,
@@ -216,7 +317,7 @@ pub(super) fn has_order(
     }
     Membership {
         future,
-        entries: [None; MAX_BOARD64_PIECES],
+        entries: EntryCuts::default(),
         movement: super::movement::enabled(),
         catalog,
         candidate,
@@ -294,24 +395,19 @@ impl Membership<'_> {
                 // Reject this whole subset only if no entry can ever
                 // exist, even after further clears and extra blockers.
                 if let Some(cut) = &self.future {
-                    // Each operation always uses the same catalog row in
-                    // this traversal. Validate aliases once on first use.
-                    let entry = self.entries[op].or_else(|| {
-                        let bound = self
-                            .workspace
-                            .bind_entry(self.catalog, self.candidate.row_ids()[op]);
-                        self.entries[op] = bound;
-                        bound
-                    });
-                    if let Some(entry) = entry {
-                        match self
-                            .workspace
-                            .entry_status(entry, cut, board, deleted, self.movement)
-                        {
-                            EntryStatus::BlockedForever => return Ok(false),
-                            EntryStatus::BlockedNow => continue,
-                            EntryStatus::Unknown => {}
-                        }
+                    match self.entries.status(
+                        self.catalog,
+                        self.candidate,
+                        self.workspace,
+                        cut,
+                        op,
+                        board,
+                        deleted,
+                        self.movement,
+                    ) {
+                        EntryStatus::BlockedForever => return Ok(false),
+                        EntryStatus::BlockedNow => continue,
+                        EntryStatus::Unknown => {}
                     }
                 }
                 obstructed |= bit;
@@ -446,18 +542,26 @@ impl SparseRelation {
             SearchStageSpan::begin_scaled(ExecutorSearchStage::StrictPrefixUpper, profile_scale);
         // Before source saturation the consumer needs every successful
         // order. Only a proof ruling out the entire candidate can bypass it.
-        if inventory.is_some() && candidate.ilc_dependency_checked() {
-            if let Some(cut) = FutureEntry::new(catalog, candidate.row_ids()) {
-                if blocked_before_search(catalog, candidate, workspace, &cut, control)? {
-                    upper_span.finish(0);
-                    return Ok(Self {
-                        index: Vec::new(),
-                        subsets: Vec::new(),
-                        outgoing: Vec::new(),
-                    });
-                }
+        // Keep the source allocation within the same certified, trace-free
+        // candidates charged for it by the reachability memory bound.
+        let future = if inventory.is_some() && candidate.ilc_dependency_checked() {
+            FutureEntry::new(catalog, candidate.row_ids())
+        } else {
+            None
+        };
+        if let Some(cut) = &future {
+            if blocked_before_search(catalog, candidate, workspace, cut, control)? {
+                upper_span.finish(0);
+                return Ok(Self {
+                    index: Vec::new(),
+                    subsets: Vec::new(),
+                    outgoing: Vec::new(),
+                });
             }
         }
+        let mut entries = EntryCuts::default();
+        let boards = OccupancyGroups::new(catalog.initial_board(), &geometry.placements);
+        let order = PlacementOrder::new(catalog, candidate);
         let count = 1_usize << geometry.pieces().len();
         let full = (count - 1) as u16;
         let mut index = Vec::new();
@@ -470,28 +574,65 @@ impl SparseRelation {
         };
         append(&mut relation.subsets, 0)?;
         let mut pending = Vec::new();
-        let mut frames = Vec::new();
-        let mut frame_indices = [usize::MAX; MAX_FRAMES];
+        let mut frames = 0u64;
         let mut cursor = 0;
         while cursor < relation.subsets.len() {
             if cursor % 64 == 0 && control.is_cancelled() {
                 return Err(Cancelled);
             }
             let subset = relation.subsets[cursor];
+            // Before expansion, the high half carries kinds exhausted by
+            // this subset. Only one kind changes on an incoming edge. All
+            // parents therefore compute the same mask for their child.
+            let slot = &mut relation.index[usize::from(subset)];
+            let blocked = (*slot >> 16) as u16;
+            *slot = cursor as u32;
             if subset == full {
                 append(&mut relation.outgoing, 0)?;
                 break;
             }
-            let deleted = geometry.symbolic_deleted_rows(subset);
-            let slot = &mut frame_indices[usize::from(deleted)];
-            if *slot == usize::MAX {
-                *slot = frames.len();
-                append(
-                    &mut frames,
-                    Frame::compile(catalog, candidate, geometry, deleted, work)?,
-                )?;
+            let board = boards.board(subset);
+            let deleted = if catalog.width() == 10 {
+                full_rows_10(board)
+            } else {
+                geometry.symbolic_deleted_rows(subset)
+            };
+            frames |= 1u64 << deleted;
+            let available = full & !(subset | blocked);
+            debug_assert_eq!(
+                available,
+                inventory
+                    .as_ref()
+                    .map_or(full & !subset, |i| i.permitted(subset, full & !subset))
+            );
+            let (mut possible, mut unknown) =
+                order.upper(geometry, catalog.width(), board, deleted, available, work);
+            if let Some(cut) = &future {
+                let before = unknown;
+                // Check even edges with a known child. A proof that one
+                // remaining placement has no future entry rules out
+                // every completion through this parent, including its
+                // other outgoing edges. The child may still be viable
+                // through another parent.
+                for op in set_bit_indices(u64::from(unknown)) {
+                    match entries
+                        .status(catalog, candidate, workspace, cut, op, board, deleted, true)
+                    {
+                        EntryStatus::BlockedForever => {
+                            possible = 0;
+                            unknown = 0;
+                            break;
+                        }
+                        EntryStatus::BlockedNow => {
+                            let keep = !(1 << op);
+                            possible &= keep;
+                            unknown &= keep;
+                        }
+                        EntryStatus::Unknown => {}
+                    }
+                }
+                work.upper_pruned_unknown_edges += u64::from((before ^ unknown).count_ones());
             }
-            let (possible, unknown) = frames[*slot].upper(subset, inventory.as_ref(), work);
             append(
                 &mut pending,
                 Pending {
@@ -504,14 +645,22 @@ impl SparseRelation {
                 let child = subset | (1 << op);
                 let id = &mut relation.index[usize::from(child)];
                 if *id == 0 {
-                    *id = relation.subsets.len() as u32;
+                    let next = inventory.as_ref().map_or(0, |i| {
+                        i.blocked_after(
+                            child,
+                            super::super::piece_index(geometry.pieces()[op]),
+                            blocked,
+                        )
+                    });
+                    *id = relation.subsets.len() as u32 | (u32::from(next) << 16);
                     append(&mut relation.subsets, child)?;
                 }
             }
             cursor += 1;
         }
+        SearchStageSpan::count(ExecutorSearchStage::WasmSparseSubsets, cursor as u64);
         work.represented_prefixes += cursor as u64;
-        drop(frames);
+        work.frame_count += frames.count_ones() as usize;
         if relation.index[usize::from(full)] == 0 {
             upper_span.finish(0);
             relation.clear();
@@ -546,6 +695,7 @@ impl SparseRelation {
             for op in set_bit_indices(u64::from(operations)) {
                 let row = candidate.row_ids()[op];
                 let locks = super::target_locks(catalog, row, frame as u16)?;
+                work.projected_locks += 1;
                 let mut next = head[frame];
                 work.upper_reloaded_placements += 1;
                 while next != u16::MAX {
@@ -703,6 +853,127 @@ mod tests {
     use super::*;
     use crate::backend::wasm_cpu::symbolic_prefix_orders::SymbolicPrefixOrders;
     use clearra_rules::kicks::KickTableProfileId;
+
+    // Compare every subset, including those no forward path can enter.
+    // This checks original-row occupancy, gap eligibility, support, and
+    // direct-drop obstruction separately from the exact movement solver.
+    fn compare_all_upper_masks(
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+        geometry: &CandidateGeometry,
+    ) {
+        let width = catalog.width();
+        let mut frames: [Option<Frame>; MAX_FRAMES] = std::array::from_fn(|_| None);
+        let board_lookup = OccupancyGroups::new(catalog.initial_board(), &geometry.placements);
+        let order = PlacementOrder::new(catalog, candidate);
+        let full = (1u16 << geometry.pieces().len()) - 1;
+        let mut work = SymbolicPrefixWork::default();
+        for subset in 0..=full {
+            let restored = board_lookup.board(subset);
+            let deleted = geometry.symbolic_deleted_rows(subset);
+            if width == 10 {
+                assert_eq!(deleted, full_rows_10(restored));
+            }
+            assert_eq!(
+                geometry.symbolic_physical_board(subset, deleted),
+                compact_board(restored, deleted, u32::from(width))
+            );
+            let frame = frames[usize::from(deleted)].get_or_insert_with(|| {
+                Frame::compile(catalog, candidate, geometry, deleted, &mut work).unwrap()
+            });
+            assert_eq!(
+                order.upper(
+                    geometry,
+                    width,
+                    restored,
+                    deleted,
+                    full & !subset,
+                    &mut work
+                ),
+                frame.upper(subset, None, &mut work),
+                "subset={subset:#06x},deleted={deleted:#04x}"
+            );
+        }
+    }
+
+    fn compare_entry_cuts(catalog: &GeometryCatalog, candidate: &GeometryCandidate) {
+        use crate::backend::wasm_cpu::{
+            geometry::prefix_pruning_tests::p1p7p7_problem, grounded_cut::decide,
+            supply_cut::SupplyCut,
+        };
+        // A reconstructed candidate carries no producer attestation, hence
+        // the reference relation cannot use the additional source cuts.
+        assert!(!candidate.ilc_dependency_checked());
+        let geometry =
+            CandidateGeometry::for_symbolic_prefix_completion(catalog, candidate, 0).unwrap();
+        compare_all_upper_masks(catalog, candidate, &geometry);
+        let Some(cut) = FutureEntry::new(catalog, candidate.row_ids()) else {
+            return;
+        };
+        let (_, inventory) = decide(
+            catalog,
+            candidate,
+            SupplyCut::for_problem(&p1p7p7_problem()).unwrap(),
+            false,
+            128,
+        );
+        assert!(inventory.is_some());
+        let mut work = SymbolicPrefixWork::default();
+        let mut workspace = ReachabilityWorkspace::default();
+        workspace.configure_kick_profile(KickTableProfileId::Jstris180, false);
+        let exact = SparseRelation::compile(
+            catalog,
+            candidate,
+            &geometry,
+            inventory,
+            &mut workspace,
+            &ExecutionControl::default(),
+            &mut work,
+            0,
+        )
+        .unwrap();
+        assert!(!exact.subsets.is_empty());
+        let mut entries = EntryCuts::default();
+        let boards = OccupancyGroups::new(catalog.initial_board(), &geometry.placements);
+        let order = PlacementOrder::new(catalog, candidate);
+        let full = (1u16 << geometry.pieces().len()) - 1;
+        for &subset in &exact.subsets {
+            let board = boards.board(subset);
+            let deleted = full_rows_10(board);
+            let (_, unknown) = order.upper(
+                &geometry,
+                catalog.width(),
+                board,
+                deleted,
+                full & !subset,
+                &mut work,
+            );
+            for op in set_bit_indices(u64::from(unknown)) {
+                let status = entries.status(
+                    catalog,
+                    candidate,
+                    &mut workspace,
+                    &cut,
+                    op,
+                    board,
+                    deleted,
+                    true,
+                );
+                assert_ne!(
+                    status,
+                    EntryStatus::BlockedForever,
+                    "live prefix {subset:#06x}"
+                );
+                if status == EntryStatus::BlockedNow {
+                    assert_eq!(
+                        exact.allowed(subset) & (1 << op),
+                        0,
+                        "live edge {subset:#06x} -> {op}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn sparse_original_board_matches_every_clear_frame_and_missing_column() {
@@ -897,6 +1168,7 @@ mod tests {
                 let geometry =
                     CandidateGeometry::for_symbolic_prefix_completion(&catalog, &candidate, 0)
                         .unwrap();
+                compare_all_upper_masks(&catalog, &candidate, &geometry);
                 let placements =
                     ValidatedPlacements::for_empty_finish(&catalog, &candidate).unwrap();
                 assert_eq!(placements.pieces(), geometry.pieces());
@@ -968,6 +1240,7 @@ mod tests {
                 .unwrap();
         let rows = path.map(|(piece, cells, _, _)| catalog.skeleton_id(piece, cells).unwrap());
         let candidate = GeometryCandidate::from_rows(&catalog, 0, &rows).unwrap();
+        compare_entry_cuts(&catalog, &candidate);
         let mut workspace = ReachabilityWorkspace::default();
         for profile in [Jstris180, Srs90] {
             let orders = SymbolicPrefixOrders::compile_product_with_workspace(

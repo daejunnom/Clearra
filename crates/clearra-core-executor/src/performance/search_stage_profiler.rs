@@ -153,6 +153,8 @@ pub(crate) enum ExecutorSearchStage {
     #[cfg(feature = "parallel")]
     WasmDependencyChecks,
     #[cfg(feature = "placement-dependency-pc")]
+    WasmSparseSubsets,
+    #[cfg(feature = "placement-dependency-pc")]
     WasmLazySubsets,
     #[cfg(feature = "placement-dependency-pc")]
     WasmLazyPoses,
@@ -309,6 +311,8 @@ impl ExecutorSearchStage {
         #[cfg(feature = "parallel")]
         Self::WasmDependencyChecks,
         #[cfg(feature = "placement-dependency-pc")]
+        Self::WasmSparseSubsets,
+        #[cfg(feature = "placement-dependency-pc")]
         Self::WasmLazySubsets,
         #[cfg(feature = "placement-dependency-pc")]
         Self::WasmLazyPoses,
@@ -457,6 +461,8 @@ impl ExecutorSearchStage {
             Self::WasmNegativePrefixes => "wasm.parallel.negative_prefixes",
             #[cfg(feature = "parallel")]
             Self::WasmDependencyChecks => "wasm.parallel.dependency_checks",
+            #[cfg(feature = "placement-dependency-pc")]
+            Self::WasmSparseSubsets => "wasm.candidate.sparse_subsets",
             #[cfg(feature = "placement-dependency-pc")]
             Self::WasmLazySubsets => "wasm.candidate.lazy_subsets",
             #[cfg(feature = "placement-dependency-pc")]

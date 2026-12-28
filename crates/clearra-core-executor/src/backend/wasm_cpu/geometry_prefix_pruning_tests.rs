@@ -289,6 +289,62 @@ fn physical_prefix_first_clear_keeps_grounded_o_witness_and_unknown_inputs() {
 }
 
 #[test]
+fn incompatible_union_left_skips_the_pending_product_before_a_stack_push() {
+    let catalog =
+        GeometryCatalog::compile_for_required_cells_on_dimensions(4, 4, 0, 0xffff).unwrap();
+    let mut family = GeometrySolutionFamily::new();
+    let mut pair = |piece, first, second| {
+        let a = catalog.skeleton_id(piece, first).unwrap();
+        let b = catalog.skeleton_id(piece, second).unwrap();
+        let suffix = family.append(b, FAMILY_EMPTY).unwrap();
+        family.append(a, suffix).unwrap()
+    };
+    // The first two O's need rows 1 and 2 cleared strictly before
+    // each other. The two remaining choices multiply this dead range.
+    let dead = pair(PieceKind::O, 0x0303, 0x3030);
+    let live = pair(PieceKind::O, 0x0033, 0x3300);
+    let squares = pair(PieceKind::O, 0x00cc, 0xcc00);
+    let columns = pair(PieceKind::I, 0x4444, 0x8888);
+    let head = family.union(dead, live).unwrap();
+    let tail = family.union(squares, columns).unwrap();
+    let root = family.product(head, tail).unwrap();
+    let mut counts = None;
+    let (mut walk, weight) =
+        FamilyEnumerator::from_completed_family(Arc::from([]), family, root, 4, Some(&mut counts));
+    assert_eq!(weight, Some(4));
+    Arc::get_mut(&mut walk.family)
+        .unwrap()
+        .annotate_orders(&catalog);
+    walk.prefix_counts = counts.map(Arc::new);
+    assert!(matches!(
+        walk.next_candidate_impl::<true, true, true>(&catalog, 2, None),
+        Ok(FamilyEnumerationAdvance::Pending)
+    ));
+    assert!(walk.tasks.is_empty());
+    assert_eq!(walk.active_task.unwrap().family, live);
+    assert_eq!(walk.prefix.raw_candidates, 2);
+    assert_eq!(walk.prefix.stats.negative_prefixes, 1);
+    let mut visits = 0;
+    loop {
+        let item = walk
+            .next_candidate_impl::<true, true, true>(
+                &catalog,
+                1,
+                Some(&mut |_| {
+                    visits += 1;
+                    true
+                }),
+            )
+            .unwrap();
+        if matches!(item, FamilyEnumerationAdvance::Complete) {
+            break;
+        }
+    }
+    assert_eq!(visits, 2);
+    assert_eq!(walk.prefix.raw_candidates, 4);
+}
+
+#[test]
 fn physical_prefix_exact_weight_counts_all_product_continuations_and_overflow() {
     let mut family = GeometrySolutionFamily::new();
     let a = family.append(1, FAMILY_EMPTY).unwrap();
@@ -303,7 +359,8 @@ fn physical_prefix_exact_weight_counts_all_product_continuations_and_overflow() 
     assert!(matches!(counts, PathCounts::Compact(_)));
     let mut task = TraversalTask {
         family: two,
-        continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES],
+        continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES - 1],
+        orders: 0,
         depth: 0,
         continuation_count: 2,
         physical_prefix_state: PREFIX_IMPOSSIBLE,

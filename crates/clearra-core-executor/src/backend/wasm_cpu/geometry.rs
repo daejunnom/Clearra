@@ -2627,7 +2627,13 @@ fn finish_setup_geometry_family(
 #[derive(Clone, Copy, Debug)]
 struct TraversalTask {
     family: u32,
-    continuations: [u32; MAX_BOARD64_PIECES],
+    // product() removes empty factors. Each pending sibling and the
+    // current nonempty factor consume at least one placement, so a DFS
+    // can push at most N-1 siblings in an N-placement family.
+    continuations: [u32; MAX_BOARD64_PIECES - 1],
+    // Common row orders of the selected prefix, this branch and all
+    // pending factors. Zero on a fresh (possibly partitioned) seed.
+    orders: u32,
     depth: u8,
     continuation_count: u8,
     physical_prefix_state: u8,
@@ -2707,7 +2713,8 @@ impl FamilyEnumerator {
         if root_family != FAMILY_INVALID {
             tasks.push(TraversalTask {
                 family: root_family,
-                continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES],
+                continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES - 1],
+                orders: 0,
                 depth: 0,
                 continuation_count: 0,
                 physical_prefix_state: 0,
@@ -2755,7 +2762,8 @@ impl FamilyEnumerator {
             tasks.try_reserve_exact(1).ok()?;
             tasks.push(TraversalTask {
                 family: root_family,
-                continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES],
+                continuations: [FAMILY_INVALID; MAX_BOARD64_PIECES - 1],
+                orders: 0,
                 depth: 0,
                 continuation_count: 0,
                 physical_prefix_state: 0,
@@ -2943,11 +2951,7 @@ impl FamilyEnumerator {
             self.tasks.pop()
         } {
             if PHYSICAL && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
-                if use_orders {
-                    self.prefix
-                        .dependencies
-                        .restore_orders(catalog, &self.rows, task.depth);
-                } else {
+                if !use_orders {
                     self.prefix
                         .dependencies
                         .restore(catalog, &self.rows, task.depth);
@@ -2987,16 +2991,24 @@ impl FamilyEnumerator {
                     if task.physical_prefix_state & PREFIX_DEPENDENCY_VERIFIED == 0 {
                         self.prefix.stats.dependency_checks += 1;
                         let impossible = if use_orders {
-                            // Union children may narrow the remaining orders
-                            // even when the chosen prefix does not change.
-                            let mut orders =
-                                self.prefix.dependencies.orders() & self.family.orders(task.family);
-                            for &pending in
-                                &task.continuations[..usize::from(task.continuation_count)]
-                            {
-                                orders &= self.family.orders(pending);
+                            // A split can start inside a Product or after
+                            // an Append. Bind its full context exactly once.
+                            if task.orders == 0 {
+                                task.orders = ALL_ORDERS;
+                                for &row in &self.rows[..usize::from(task.depth)] {
+                                    task.orders &= row_orders(
+                                        u32::from(catalog.skeleton_occupied_rows(row)),
+                                        catalog.completed_rows(),
+                                    );
+                                }
+                                for &pending in
+                                    &task.continuations[..usize::from(task.continuation_count)]
+                                {
+                                    task.orders &= self.family.orders(pending);
+                                }
                             }
-                            orders == 0
+                            task.orders &= self.family.orders(task.family);
+                            task.orders == 0
                         } else {
                             self.prefix.dependencies.stalled()
                         };
@@ -3022,18 +3034,7 @@ impl FamilyEnumerator {
                     }
                 }
                 if SKIP && task.physical_prefix_state & PREFIX_IMPOSSIBLE != 0 {
-                    let skipped =
-                        exact_traversal_weight(task, self.prefix_counts.as_deref().ok_or(())?)
-                            .and_then(|count| usize::try_from(count).ok())
-                            .ok_or(())?;
-                    self.prefix.raw_candidates =
-                        self.prefix.raw_candidates.checked_add(skipped).ok_or(())?;
-                    self.prefix.stats.skipped_candidates = self
-                        .prefix
-                        .stats
-                        .skipped_candidates
-                        .checked_add(skipped)
-                        .ok_or(())?;
+                    self.skip_branch(task)?;
                     break;
                 }
                 if task.family == FAMILY_EMPTY {
@@ -3098,7 +3099,6 @@ impl FamilyEnumerator {
                             task.physical_prefix_state = 0;
                             if use_orders {
                                 // Append and Product preserve the same intersection.
-                                self.prefix.dependencies.append_order(catalog, node.row_id);
                                 task.physical_prefix_state = PREFIX_DEPENDENCY_VERIFIED;
                             } else {
                                 self.prefix.dependencies.append(catalog, &self.rows);
@@ -3107,7 +3107,27 @@ impl FamilyEnumerator {
                     }
                     FamilyNodeKind::Union => {
                         if use_orders {
-                            task.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
+                            // If P = C & (L | R) is the live parent mask,
+                            // P & L = C & L. If that is empty, P = C & R:
+                            // account the left ordinal range and descend
+                            // directly into the right child, with no stack
+                            // push, replay, or second intersection.
+                            self.prefix.stats.dependency_checks += 1;
+                            let left = task.orders & self.family.orders(node.left);
+                            if left == 0 {
+                                self.prefix.stats.negative_prefixes += 1;
+                                task.family = node.left;
+                                self.skip_branch(task)?;
+                                task.family = node.right;
+                                continue;
+                            }
+                            let mut right = task;
+                            right.family = node.right;
+                            right.physical_prefix_state &= !PREFIX_DEPENDENCY_VERIFIED;
+                            self.push_task(right)?;
+                            task.orders = left;
+                            task.family = node.left;
+                            continue;
                         }
                         let mut right = task;
                         right.family = node.right;
@@ -3115,7 +3135,7 @@ impl FamilyEnumerator {
                         task.family = node.left;
                     }
                     FamilyNodeKind::Product => {
-                        if task.continuation_count as usize >= MAX_BOARD64_PIECES {
+                        if task.continuation_count as usize >= task.continuations.len() {
                             return Err(());
                         }
                         task.continuations[task.continuation_count as usize] = node.right;
@@ -3184,6 +3204,21 @@ impl FamilyEnumerator {
             self.candidate_count = Some(take);
         }
         Ok(Some(take))
+    }
+
+    #[inline]
+    fn skip_branch(&mut self, task: TraversalTask) -> Result<(), ()> {
+        let skipped = exact_traversal_weight(task, self.prefix_counts.as_deref().ok_or(())?)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or(())?;
+        self.prefix.raw_candidates = self.prefix.raw_candidates.checked_add(skipped).ok_or(())?;
+        self.prefix.stats.skipped_candidates = self
+            .prefix
+            .stats
+            .skipped_candidates
+            .checked_add(skipped)
+            .ok_or(())?;
+        Ok(())
     }
 
     fn push_task(&mut self, task: TraversalTask) -> Result<(), ()> {

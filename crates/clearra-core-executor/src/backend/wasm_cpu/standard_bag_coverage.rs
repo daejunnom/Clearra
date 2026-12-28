@@ -3124,7 +3124,7 @@ mod supply_automaton_tests {
 
     use super::*;
 
-    fn coverage_for_len(sequence_len: usize, hold_enabled: bool) -> StandardBagCoverage {
+    pub(super) fn coverage_for_len(sequence_len: usize, hold_enabled: bool) -> StandardBagCoverage {
         let universe = PatternUniverseMaterializer::standard_7_bag(sequence_len, 1, 0x77)
             .expect("standard bag universe");
         let initial = HoldAutomatonState::new(
