@@ -133,20 +133,24 @@ pub(super) fn placements(poses: &[Pose], before: u128, visit: impl FnMut(u128)) 
 // A bit in `old_support` forbids the corresponding contact. With
 // FULL | (earlier << 10) this enumerates just the newly supported poses.
 #[inline]
-pub(super) fn supported(
+pub(super) fn supported(poses: &[Pose], before: u128, old_support: u128, visit: impl FnMut(u128)) {
+    filtered(
+        poses,
+        before,
+        |pose, grounded| grounded & !pose.touching(old_support),
+        visit,
+    )
+}
+#[inline]
+pub(super) fn filtered(
     poses: &[Pose],
     before: u128,
-    old_support: u128,
+    mut filter: impl FnMut(&Pose, u128) -> u128,
     mut visit: impl FnMut(u128),
 ) {
     for pose in poses {
-        let [x, y, z] = pose.offsets;
-        let free = !(before | (before >> x) | (before >> y) | (before >> z)) & pose.anchors;
-        let mut grounded = free & !(free << 10);
-        if old_support != 0 {
-            grounded &=
-                !(old_support | (old_support >> x) | (old_support >> y) | (old_support >> z));
-        }
+        let free = !pose.touching(before) & pose.anchors;
+        let mut grounded = filter(pose, free & !(free << 10));
         while grounded != 0 {
             let offset = grounded.trailing_zeros() - pose.cells.trailing_zeros();
             grounded &= grounded - 1;
@@ -163,6 +167,13 @@ pub(super) fn intersect(left: &mut Missing, right: &Missing) {
 }
 
 impl Pose {
+    // Anchors whose translated four-cell footprint touches any marked cell.
+    #[inline]
+    pub(super) fn touching(&self, cells: u128) -> u128 {
+        let [i, j, k] = self.offsets;
+        cells | (cells >> i) | (cells >> j) | (cells >> k)
+    }
+
     pub(super) fn contained(self, field: u128, mut add: impl FnMut(u128)) {
         let [i, j, k] = self.offsets;
         let mut anchors = field & (field >> i) & (field >> j) & (field >> k) & self.anchors;

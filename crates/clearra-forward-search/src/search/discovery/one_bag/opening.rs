@@ -192,25 +192,18 @@ fn tall_check(
     }
     let low = (first ^ start) & ((1 << BITS) - 1);
     let high = (first >> BITS) | (u128::from(c) << (128 - BITS)) | (u128::from(d) << (192 - BITS));
+    check_openings(low, high, start, mirrored, cache)
+}
+fn check_openings(
+    low: u128,
+    high: u128,
+    start: u128,
+    mirrored: bool,
+    cache: Option<&mut Prefix>,
+) -> bool {
     let c = catalog();
-    // Every tile touching the upper region is too high to be one of
-    // the first two locks. Accumulate starters across ALL possible
-    // ways to cover the upper region before rejecting this field.
     if let Some(cache) = cache.filter(|_| low.count_ones() + high.count_ones() == 28) {
-        let mut starts = 0;
-        c.high(low, high, BAG, &mut |free, remaining| {
-            debug_assert_eq!(free.count_ones(), 4 * remaining.count_ones());
-            starts |= match remaining.count_ones() {
-                7 => cache.rec::<7>(c, free, remaining),
-                6 => cache.rec::<6>(c, free, remaining),
-                5 => cache.rec::<5>(c, free, remaining),
-                4 => cache.rec::<4>(c, free, remaining),
-                3 => cache.rec::<3>(c, free, remaining),
-                2 => cache.rec::<2>(c, free, remaining),
-                1 => cache.rec::<1>(c, free, remaining),
-                _ => 0,
-            };
-        });
+        let starts = cache.residual(low, high, BAG);
         if !cache.enough(starts) {
             return false;
         }
@@ -297,6 +290,27 @@ impl Prefix {
             keys: vec![0; 4096],
             values: vec![0; 4096],
         }
+    }
+    // Peel every upper cover, taking the union of possible starters.
+    // The remaining cells must use exactly the remaining identities.
+    fn residual(&mut self, low: u128, high: u128, supply: u8) -> u8 {
+        let c = catalog();
+        let mut starts = 0;
+        c.high(low, high, supply, &mut |free, remaining| {
+            debug_assert_eq!(free.count_ones(), 4 * remaining.count_ones());
+            starts |= match remaining.count_ones() {
+                7 => self.rec::<7>(c, free, remaining),
+                6 => self.rec::<6>(c, free, remaining),
+                5 => self.rec::<5>(c, free, remaining),
+                4 => self.rec::<4>(c, free, remaining),
+                3 => self.rec::<3>(c, free, remaining),
+                2 => self.rec::<2>(c, free, remaining),
+                1 => self.rec::<1>(c, free, remaining),
+                _ => 0,
+            };
+        });
+
+        starts
     }
     // Specialize on depth to remove bottom-level cache probes.
     #[inline(always)]
@@ -486,6 +500,112 @@ fn may_clear(
         tiling::preservation(profile, piece, before, m, rows) != BeforeSpinEvidenceDecision::Rejects
     })
 }
+
+// The windows [0, 12) and [8, 20) overlap by four rows. Encode the
+// radius-three neighborhood of one cell in both coordinate systems.
+// Any connected four-cell footprint containing that cell stays inside.
+const WINDOW_START: usize = 8 * 10;
+const OVERLAP: usize = BITS - WINDOW_START;
+const WINDOW_MASK: u128 = (1 << BITS) - 1;
+const NEIGHBORHOOD: [(u128, u128); BITS + WINDOW_START] = {
+    let mut masks = [(0, 0); BITS + WINDOW_START];
+    let mut i = 0usize;
+    while i < masks.len() {
+        let mut j = i.saturating_sub(30);
+        while j <= i + 30 && j < masks.len() {
+            if (i / 10).abs_diff(j / 10) + (i % 10).abs_diff(j % 10) <= 3 {
+                if j < BITS {
+                    masks[i].0 |= 1 << j;
+                }
+                if j >= WINDOW_START {
+                    masks[i].1 |= 1 << (j - WINDOW_START);
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    masks
+};
+
+impl Prefix {
+    // A last lock avoiding each neighborhood cannot change the unique
+    // tile that covers the current highest cell. Peel in that order with
+    // the *whole* bag available, not just the seed's first six pieces.
+    // Stop at any ambiguity. Unsupported forced tiles cannot open a queue.
+    fn required_region(&self, mut low: u128, mut high: u128) -> Option<(u128, u128)> {
+        let mut supply = BAG;
+        let mut blocked = 0;
+        let mut region = (0, 0);
+        let c = catalog();
+        while high != 0 || low != 0 {
+            let (window, offset) = if high == 0 {
+                (low, 0)
+            } else {
+                ((low >> WINDOW_START) | (high << OVERLAP), WINDOW_START)
+            };
+            let top = window.ilog2() as usize;
+            let choices = c.options(window, supply, top);
+            if choices.count_ones() != 1 {
+                break;
+            }
+            let k = choices.trailing_zeros() as usize;
+            let bit = 1 << c.kind[k];
+            let mask = c.masks[top][k];
+            let (a, b) = NEIGHBORHOOD[top + offset];
+            region.0 |= a;
+            region.1 |= b;
+            if offset == 0 {
+                low ^= mask;
+            } else {
+                low ^= (mask << WINDOW_START) & WINDOW_MASK;
+                high ^= mask >> OVERLAP;
+            }
+            supply ^= bit;
+            // The upper window starts above all initial supports.
+            if offset != 0 || mask & self.support == 0 {
+                blocked |= bit;
+                if !self.enough(BAG ^ blocked) {
+                    return Some(region);
+                }
+            }
+        }
+        None
+    }
+}
+
+// A split of the last footprint needs two different cells touching the
+// prefix, by the same cut argument as PairCovers. Test all translations
+// of an orientation together. A clear must fill the first gap of its row.
+struct LastFilter {
+    region: u128,
+    contacts: u128,
+    exceptions: u128,
+}
+
+impl LastFilter {
+    fn new(before: u128, region: u128, contacts: u128, support: u128) -> Self {
+        // Before a no-clear suffix every row has a hole. Adding one in
+        // each ten-bit lane never carries past the first empty bit.
+        debug_assert!(!tiling::has_line(before));
+        let gaps = !before & (before + tiling::COLUMN);
+        Self {
+            region: region | gaps,
+            contacts,
+            exceptions: gaps | support,
+        }
+    }
+
+    #[inline]
+    fn anchors(&self, pose: &tiling::Pose, anchors: u128) -> u128 {
+        let [x, y, z] = pose.offsets;
+        let a = self.contacts;
+        let (b, c, d) = (a >> x, a >> y, a >> z);
+        let two = (a & b) | (c & d) | ((a | b) & (c | d));
+        anchors & pose.touching(self.region) & (two | pose.touching(self.exceptions))
+    }
+}
+
 impl Suffix {
     #[cfg(test)]
     pub(in crate::search::discovery) fn new() -> Self {
@@ -516,8 +636,8 @@ impl Suffix {
         cells == self.initial.count_ones() as usize + 24
     }
     // A grounded lock gains at most its vertical span, and a deletion
-    // cannot increase that bound. A suffix crossing the packed window
-    // must keep *all* physical moves, even if the prefix itself fits.
+    // cannot increase that bound. Only use a filter that represents
+    // every last lock, including those crossing a window boundary.
     pub(in crate::search::discovery) fn allowed(
         &mut self,
         field: ForwardBoard,
@@ -538,7 +658,9 @@ impl Suffix {
                         return Some(&self.routes[i].last);
                     }
                 }
-                if self.initial >> 50 == 0 && height + vertical_span(pieces[0]) <= 20 {
+                if self.initial >> 50 == 0
+                    && height + vertical_span(pieces[0]) <= ROWS + WINDOW_START / 10
+                {
                     self.single_last(field, pieces[0]);
                     return Some(&self.allowed);
                 }
@@ -554,44 +676,95 @@ impl Suffix {
     fn single_last(&mut self, field: ForwardBoard, piece: PieceKind) {
         self.allowed.clear();
         let [a, b, c, d] = field.words();
-        let low = (u128::from(a) | (u128::from(b) << 64)) & ((1u128 << BITS) - 1);
-        let upper = (u128::from(b) >> 16 | (u128::from(c) << 48) | (u128::from(d) << 112))
-            & ((1u128 << BITS) - 1);
+        let low = (u128::from(a) | (u128::from(b) << 64)) & WINDOW_MASK;
+        let upper =
+            (u128::from(b) >> 16 | (u128::from(c) << 48) | (u128::from(d) << 112)) & WINDOW_MASK;
         let poses = &tiling::catalog()[piece_index(piece)];
         let base = self.initial;
         let mirrored = self.first.mirrored;
         let preserve = self.preserve;
-        let mut consider = |mask: ForwardBoard, clear: bool| {
-            if clear
-                || tall_check(
-                    field.union(mask),
-                    tiling::board(base),
-                    mirrored,
-                    Some(&mut self.first),
-                )
-            {
-                self.allowed.push(mask);
-            }
-        };
-        tiling::placements(poses, low, |m| {
-            let rows = tiling::full_rows(low | m);
-            // An unseen cell above the low window may block an upward
-            // move or occupy a T corner. Defer boundary clears as well.
-            if rows == 0 || m >> (BITS - 10) != 0 || may_clear(preserve, piece, low, m, rows) {
-                consider(tiling::board(m), rows != 0);
-            }
-        });
-        tiling::placements(poses, upper, |m| {
-            if m >> 40 != 0 {
-                let mask = ForwardBoard::from_words([
-                    0,
-                    (m << 16) as u64,
-                    (m >> 48) as u64,
-                    (m >> 112) as u64,
-                ]);
-                consider(mask, tiling::has_line(upper | m));
-            }
-        });
+        let free = low ^ base;
+        let high = upper >> OVERLAP;
+        let last = 1 << piece_index(piece);
+        // A forced chain with too few starters also rules out every
+        // unsplit last tile. Otherwise compute the six-tile supply once.
+        // With an unsplit last tile it can only gain the final identity,
+        // and only if that tile touches the original support.
+        let (region, support, restrict) =
+            if let Some(region) = self.first.required_region(free, high) {
+                (region, 0, true)
+            } else {
+                let six = self.first.residual(free, high, BAG ^ last);
+                let support = if self.first.enough(six | last) {
+                    self.first.support
+                } else {
+                    0
+                };
+                ((!0, !0), support, !self.first.enough(six))
+            };
+        // Include neighbors immediately above the low window. Every
+        // upper-only candidate starts at row 9 or higher, so row 8 is
+        // enough to see its lower contacts. Exclude initial cells.
+        let near = adjacent(free) | ((high & FULL) << (BITS - 10));
+        let lower = LastFilter::new(low, region.0, near, support);
+        let higher = LastFilter::new(upper, region.1, adjacent(upper), 0);
+
+        tiling::filtered(
+            poses,
+            low,
+            |pose, anchors| {
+                if restrict {
+                    lower.anchors(pose, anchors)
+                } else {
+                    anchors
+                }
+            },
+            |m| {
+                let rows = tiling::full_rows(low | m);
+                // An unseen cell above the low window may block an upward
+                // move or occupy a T corner. Defer boundary clears as well.
+                let possible = if rows != 0 {
+                    m >> (BITS - 10) != 0 || may_clear(preserve, piece, low, m, rows)
+                } else {
+                    check_openings(free | m, high, base, mirrored, Some(&mut self.first))
+                };
+                if possible {
+                    self.allowed.push(tiling::board(m));
+                }
+            },
+        );
+        tiling::filtered(
+            poses,
+            upper,
+            |pose, anchors| {
+                // The top cell must lie beyond the shared four rows.
+                let anchors = anchors & (u128::MAX << (OVERLAP - pose.offsets[2] as usize));
+                if restrict {
+                    higher.anchors(pose, anchors)
+                } else {
+                    anchors
+                }
+            },
+            |m| {
+                let added = (m << WINDOW_START) & WINDOW_MASK;
+                if tiling::has_line(upper | m)
+                    || check_openings(
+                        free | added,
+                        high | (m >> OVERLAP),
+                        base,
+                        mirrored,
+                        Some(&mut self.first),
+                    )
+                {
+                    self.allowed.push(ForwardBoard::from_words([
+                        0,
+                        (m << 16) as u64,
+                        (m >> 48) as u64,
+                        (m >> 112) as u64,
+                    ]));
+                }
+            },
+        );
     }
 
     // Check the two suffix orders together, before scoring sixth locks.
@@ -968,6 +1141,97 @@ mod tests {
             }
         }
         assert_eq!(cases, [true; 2]);
+    }
+
+    // Translate every footprint one cell at a time, independently of
+    // bit-parallel anchors, window clipping and the six-piece cache.
+    fn direct_locks(before: ForwardBoard, p: usize) -> Vec<(ForwardBoard, bool)> {
+        let mut locks = Vec::new();
+        for pose in &tiling::catalog()[p] {
+            let first = pose.cells.trailing_zeros();
+            let indices =
+                [0, pose.offsets[0], pose.offsets[1], pose.offsets[2]].map(|d| (first + d) as u16);
+            let width = 1 + indices.iter().map(|i| i % 10).max().unwrap();
+            for y in 0..=u16::from(before.occupied_height_10()) {
+                for x in 0..=10 - width {
+                    let cells = indices.map(|i| i + 10 * y + x);
+                    if cells.iter().any(|&i| before.contains(i))
+                        || !cells.iter().any(|&i| i < 10 || before.contains(i - 10))
+                    {
+                        continue;
+                    }
+                    let mut mask = ForwardBoard::EMPTY;
+                    for i in cells {
+                        mask.insert(i);
+                    }
+                    let (_, _, count) = crate::board::place_and_clear(
+                        10,
+                        crate::FORWARD_BOARD_HEIGHT,
+                        before.union(mask),
+                    );
+                    locks.push((mask, count != 0));
+                }
+            }
+        }
+        locks
+    }
+
+    #[test]
+    fn last_masks_agree_with_direct_translation_and_complete_covers() {
+        let mut seed = 31197u64;
+        let mut covered = [false; 6];
+        for (base, mirror) in [
+            (0, true),
+            (0x30, false),
+            (0x0040_381e_1fc7, false),
+            (0x30 << 40, true),
+        ] {
+            let start = tiling::board(base);
+            let mut suffix = Suffix::for_field(base, mirror, None);
+            for (last, &piece) in tiling::PIECES.iter().enumerate() {
+                for trial in 0..12 {
+                    let mut before = start;
+                    for p in (0..7).filter(|&i| i != last) {
+                        let mut locks = direct_locks(before, p);
+                        locks.retain(|&(m, clear)| {
+                            !clear
+                                && usize::from(m.occupied_height_10()) + vertical_span(piece) <= 20
+                        });
+                        if trial % 3 == 0 {
+                            locks.sort_by_key(|&(m, _)| std::cmp::Reverse(m.occupied_height_10()));
+                            locks.truncate(3);
+                        }
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        before = before.union(locks[(seed >> 32) as usize % locks.len()].0);
+                    }
+                    let [a, b, c, ..] = before.words();
+                    let low = u128::from(a) | (u128::from(b) << 64);
+                    let high = (low >> BITS) | (u128::from(c) << (128 - BITS));
+                    covered[5] |= suffix
+                        .first
+                        .required_region((low & WINDOW_MASK) ^ base, high)
+                        .is_some();
+                    suffix.single_last(before, piece);
+                    let mut expected = Vec::new();
+                    for (mask, clear) in direct_locks(before, last) {
+                        let h = mask.occupied_height_10();
+                        covered[0] |= h == 12;
+                        covered[1] |= h == 13;
+                        covered[2] |= h == 20;
+                        let keep = clear || tall(before.union(mask), start, mirror);
+                        covered[3] |= clear;
+                        covered[4] |= keep && !clear;
+                        if keep {
+                            expected.push(mask);
+                        }
+                    }
+                    expected.sort_unstable();
+                    suffix.allowed.sort_unstable();
+                    assert_eq!(suffix.allowed, expected, "{before:?}, {piece:?}");
+                }
+            }
+        }
+        assert_eq!(covered, [true; 6]);
     }
 
     #[test]
