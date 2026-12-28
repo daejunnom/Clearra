@@ -679,6 +679,10 @@ impl Job {
         if self.done(id) {
             return;
         }
+        self.preimages(id, |search| self.compute(id, search));
+    }
+    fn preimages(&self, id: Cell, run: impl FnOnce(&dyn Fn(&Window))) {
+        let (k, c) = (id.k, id.c);
         let rank = self.space(id);
         let next = k + 1;
         let children = || (c..=(c + 4).min(4 * next / 10)).map(|j| self.source(next, j));
@@ -692,7 +696,7 @@ impl Job {
         } else {
             vec![]
         };
-        self.compute(id, |w| {
+        run(&|w| {
             if 4 * k == 10 * c {
                 // At nonzero k this is a terminal. A first PC at any such
                 // height has a straight-drop O bridge witness.
@@ -868,27 +872,77 @@ fn hydra_generate_stream() {
     job.close_first_clear(&base.join("delivery"));
     job.run();
     if h == 4 {
-        let bytes = fs::read(base.join("first4.dag")).unwrap();
-        assert_eq!(
-            digest(&bytes),
-            "fd73c4088b8a51742bd1a1653336bec994a504bd673be921a86068785bf512fd"
-        );
-        let mut control = Dag::decode(&bytes);
-        control.accelerate();
-        let mut total = 0;
-        for k in 0..=10 {
-            let mut layer = Vec::new();
-            for c in 0..=4 * k / 10 {
-                job.scan(Cell::live(k, c), |d| layer.extend(d.boards()));
-            }
-            layer.sort_unstable();
-            assert!(layer.windows(2).all(|a| a[0] < a[1]));
-            assert!(layer.iter().all(|&b| control.contains(b)));
-            total += layer.len() as u64;
-        }
-        assert_eq!(total, control.fields());
-        eprintln!("QUALIFIED {total} distinct fields match the independent four-row reference");
+        check_four(&job, &base);
     }
+}
+
+fn check_four(job: &Job, base: &Path) {
+    let bytes = fs::read(base.join("first4.dag")).unwrap();
+    assert_eq!(
+        digest(&bytes),
+        "fd73c4088b8a51742bd1a1653336bec994a504bd673be921a86068785bf512fd"
+    );
+    let mut control = Dag::decode(&bytes);
+    control.accelerate();
+    let mut total = 0;
+    for k in 0..=10 {
+        let mut layer = Vec::new();
+        for c in 0..=4 * k / 10 {
+            job.scan(Cell::live(k, c), |d| layer.extend(d.boards()));
+        }
+        layer.sort_unstable();
+        assert!(layer.windows(2).all(|a| a[0] < a[1]));
+        assert!(layer.iter().all(|&b| control.contains(b)));
+        total += layer.len() as u64;
+    }
+    assert_eq!(total, control.fields());
+    eprintln!("QUALIFIED {total} distinct fields match the independent four-row reference");
+}
+
+// Force different cuts for the full four-line reference. For production
+// data, reconstruct one already sealed reverse window without touching
+// its files. Check a bijection, not a count or a hash sample.
+#[test]
+#[ignore = "supervised fresh four-line and production-window equality check"]
+fn hydra_verify_routed_windows() {
+    let (workers, base) = membership::config();
+    {
+        let control = Job::new(4, workers, base.join("stream"), 1 << 23);
+        control.run();
+        check_four(&control, &base);
+    }
+    let job = Job::new(6, workers, base.join("stream"), WINDOW);
+    let id = Cell::back(10, 1);
+    let (first, end) = job.range(id).next().unwrap();
+    let data = fs::read_to_string(job.root(id).join(format!("{first}-{end}.ok"))).unwrap();
+    let (sig, rows) = data.split_once('\n').unwrap();
+    assert_eq!(
+        sig,
+        format!("{} {first} {end} {}", id.key(), digest(rows.as_bytes()))
+    );
+    let start = Instant::now();
+    let window = Window::new(first, end);
+    job.preimages(id, |search| search(&window));
+    let search = start.elapsed();
+    let rank = job.space(id);
+    let mut count = 0u64;
+    for row in rows.lines() {
+        let d = job.checked(id, row);
+        count += d.fields();
+        for b in d.boards() {
+            assert_eq!(cleared(b) as usize, id.c);
+            let (word, mask) = window.slot(rank.index(b >> (10 * id.c)).unwrap()).unwrap();
+            assert_ne!(word.fetch_and(!mask, Ordering::Relaxed) & mask, 0);
+        }
+    }
+    assert!(count > 0);
+    assert_eq!(window.pop(), 0);
+    eprintln!(
+        "QUALIFIED {} [{first},{end}) fields={count} routed_ms={} verified_ms={}",
+        id.key(),
+        search.as_millis(),
+        start.elapsed().as_millis()
+    );
 }
 
 #[test]
