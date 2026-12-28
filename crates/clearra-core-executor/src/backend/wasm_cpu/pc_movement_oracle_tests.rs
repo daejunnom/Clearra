@@ -204,10 +204,22 @@ fn same_footprint_keeps_opposite_alias_answers_and_rule_scopes() {
 #[test]
 #[ignore = "all compact 4x3 boards, all target poses and all built-in profiles"]
 fn exhaustive_component_truth_table() {
+    assert_eq!(component_truth_table(4, 3), (84_945, 30_144));
+}
+
+#[test]
+#[ignore = "all 4x4 boards, including vertical I and higher entry corridors"]
+fn exhaustive_square_component_truth_table() {
+    assert_eq!(component_truth_table(4, 4), (2_833_185, 640_047));
+}
+
+fn component_truth_table(width: u8, height: u8) -> (u64, u64) {
     use std::collections::BTreeMap;
-    let (width, height) = (4, 3);
+    let area = usize::from(width) * usize::from(height);
+    let end = 1u64 << area;
     let catalog =
-        GeometryCatalog::compile_for_required_cells_on_dimensions(width, height, 0, 4095).unwrap();
+        GeometryCatalog::compile_for_required_cells_on_dimensions(width, height, 0, end - 1)
+            .unwrap();
     let mut w = ReachabilityWorkspace::default();
     let control = ExecutionControl::default();
     let mut work = PrefixPoseWork::default();
@@ -239,12 +251,12 @@ fn exhaustive_component_truth_table() {
                         lock_y: state.y,
                     });
             }
-            let reference: Vec<_> = (0..4096u64)
+            let reference: Vec<_> = (0..end)
                 .map(|b| reference_spawn_lock_anchors(width, height, b, piece, profile).unwrap())
                 .collect();
             for (&footprint, aliases) in &targets {
                 let corridor = harddrop_path_mask(footprint, width);
-                let eligible: Vec<_> = (0..4096u64)
+                let eligible: Vec<_> = (0..end)
                     .filter(|b| b & footprint == 0 && b & corridor != 0)
                     .collect();
                 let singles = aliases.iter().map(std::slice::from_ref);
@@ -267,7 +279,7 @@ fn exhaustive_component_truth_table() {
                                 expected |= bit;
                                 successes += 1;
                             }
-                            for (i, cell) in occupied[..12].iter_mut().enumerate() {
+                            for (i, cell) in occupied[..area].iter_mut().enumerate() {
                                 if board & (1 << i) != 0 {
                                     *cell |= bit;
                                 }
@@ -295,6 +307,9 @@ fn exhaustive_component_truth_table() {
             }
         }
     }
-    assert!(successes > 0 && checked > successes);
-    eprintln!("component truth table: {checked} board-target pairs, {successes} reachable, {} reused lanes",work.reused_lanes);
+    eprintln!(
+        "{width}x{height} component truth table: {checked} board-target pairs, {successes} reachable, {} reused lanes",
+        work.reused_lanes
+    );
+    (checked, successes)
 }
