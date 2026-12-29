@@ -156,19 +156,20 @@ fn hydra_measure_six_suffix() {
             .rev()
             .flat_map(|k| (1..=4 * k / 10).map(move |c| Cell::back(k, c)))
     };
-    // Retain only the sorted keys for comparison. The two six-row strip
-    // domains never coexist, and neither plan can import sealed shards.
+    // Retain only the sorted keys for comparison. Strip domains never
+    // coexist, and no plan can import another plan's sealed shards.
     let mut control = Vec::new();
     let mut cases = Vec::new();
-    for name in ["baseline", "all"] {
+    for name in ["baseline", "all", "smart"] {
         let job = Job::planned(6, workers, dir.join(name), 1 << 30, Plan::read(name));
         let prepare = job.clock.elapsed();
         for k in 8..=12 {
             for c in 0..=2 {
-                let ranks = job.domain.space(k, c).len();
+                let space = job.domain.space(k, c);
+                let ranks = space.len();
                 eprintln!(
-                    "SIX_SPACE plan={name} k={k} c={c} ranks={ranks} production_windows={}",
-                    ranks.div_ceil(WINDOW)
+                    "SIX_SPACE plan={name} k={k} c={c} ranks={ranks} production_windows={} grouped={}",
+                    ranks.div_ceil(WINDOW),space.grouped()
                 );
             }
         }
@@ -207,6 +208,11 @@ fn hydra_measure_six_suffix() {
             if name == "baseline" {
                 control.push(keys);
             } else {
+                // At a plain one-clear layer with only plain subsequent
+                // one-clear layers, the entire provisional set must match.
+                if id.c == 1 && (id.k..=15).all(|k| !job.domain.space(k, 1).grouped()) {
+                    assert!(keys == control[i], "plain layer mismatch k={}", id.k);
+                }
                 compare_suffix(&job, id, &control[i], &keys);
             }
         }
@@ -247,7 +253,7 @@ fn hydra_measure_six_suffix() {
                     .copied()
                     .filter(|&p| rank.first_clear_index(p >> 10).is_some())
                     .eq(filtered.iter().copied()));
-                eprintln!("SIX_MIDDLE k={k} children={} baseline={} filtered={} base_us={} filtered_us={}",seeds.len(),original.len(),filtered.len(),old.as_micros(),time.as_micros());
+                eprintln!("SIX_MIDDLE k={k} children={} baseline={} filtered={} base_us={} filtered_us={} plan={name}",seeds.len(),original.len(),filtered.len(),old.as_micros(),time.as_micros());
             }
         }
     }

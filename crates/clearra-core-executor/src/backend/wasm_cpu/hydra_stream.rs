@@ -15,14 +15,20 @@ use std::sync::Mutex;
 
 #[path = "hydra_compare.rs"]
 mod compare;
+#[path = "hydra_delivery.rs"]
+mod delivery;
 #[path = "hydra_join.rs"]
 mod join;
 #[path = "hydra_pack_test.rs"]
 mod pack_test;
 #[path = "hydra_packed.rs"]
 mod packed;
+#[path = "hydra_sets.rs"]
+mod sets;
 #[path = "hydra_six.rs"]
 mod six;
+#[path = "hydra_witness.rs"]
+mod witness;
 
 // Local research switches share one binary and separate resume namespaces.
 #[derive(Clone, Copy, Default)]
@@ -36,12 +42,14 @@ impl Plan {
     const ALL: Self = Self(31);
     const PAGED: u8 = 32;
     const PACKED: u8 = 64;
+    const SMART: u8 = 128;
     fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
     fn read(s: &str) -> Self {
         match s {
             "baseline" => Self::default(),
+            "smart" => Self(Self::ALL.0 | Self::PACKED | Self::SMART),
             "all" => Self::ALL,
             // Force the out-of-core path on four rows.
             "paged" => Self(Self::ALL.0 | Self::PAGED),
@@ -170,6 +178,7 @@ impl Window {
 // when it misses that entire interval, even at a cut through a strip.
 const LEFT: u64 = 31 * (((1u64 << 60) - 1) / FLOOR);
 struct Route<'a> {
+    sets: bool,
     g: &'a Graph,
     rank: Space<'a>,
     recipes: Vec<&'a Restore>,
@@ -181,6 +190,7 @@ impl<'a> Route<'a> {
     fn new(g: &'a Graph, rank: Space<'a>, old: usize, child: usize) -> Self {
         let tail = 5 * (g.height as usize - child);
         Self {
+            sets: false,
             g,
             rank,
             recipes: g.undo[child]
@@ -265,6 +275,7 @@ impl<'a> Route<'a> {
         assert!(self.order.matches(d));
         let mut masks: Vec<_> = self.recipes.iter().map(|_| Vec::new()).collect();
         let mut active = Vec::new();
+        let mut batch = sets::Batch::default();
         for prefix in prefixes {
             active.clear();
             for (j, &r) in self.recipes.iter().enumerate() {
@@ -284,6 +295,18 @@ impl<'a> Route<'a> {
                 continue;
             }
             let key = self.order.word(prefix) >> self.tail;
+            if self.sets {
+                debug_assert_eq!(self.recipes.len(), 1);
+                batch.expand(
+                    self,
+                    prefix,
+                    d.boards_with_prefix(key, self.bits),
+                    w,
+                    &mut masks[0],
+                    &mut take,
+                );
+                continue;
+            }
             for b in d.boards_with_prefix(key, self.bits) {
                 for &j in &active {
                     if self.g.undo_tiles(b, self.recipes[j], &masks[j], &mut take) {
@@ -307,7 +330,8 @@ struct Routed<'a> {
 }
 impl<'a> Routed<'a> {
     fn new(job: &'a Job, id: Cell, child: Cell) -> Self {
-        let route = Route::new(&job.g, job.space(id), id.c, child.c);
+        let mut route = Route::new(&job.g, job.space(id), id.c, child.c);
+        route.sets = id.c == child.c && job.plan.has(Plan::SMART);
         let rows = job.index(child);
         let lines: Vec<usize> = rows.match_indices('\n').map(|(i, _)| i + 1).collect();
         let stride = route.rank.len().div_ceil(job.window).div_ceil(64);
@@ -417,10 +441,14 @@ impl Job {
         );
         let clock = Instant::now();
         let g = Graph::new(height, true);
-        let domain = match (plan.has(Plan::CONTACT), plan.has(Plan::HISTORY)) {
-            (false, false) => Domain::new(&g, workers),
-            (true, true) => Domain::filtered(&g, workers),
-            (contact, history) => Domain::select(&g, workers, contact, history),
+        let domain = if plan.has(Plan::SMART) {
+            Domain::adaptive(&g, workers)
+        } else {
+            match (plan.has(Plan::CONTACT), plan.has(Plan::HISTORY)) {
+                (false, false) => Domain::new(&g, workers),
+                (true, true) => Domain::filtered(&g, workers),
+                (contact, history) => Domain::select(&g, workers, contact, history),
+            }
         };
         let choices = Choices::new(&g);
         let version = if plan.0 == 0 {
@@ -1032,7 +1060,30 @@ fn hydra_generate_stream() {
     // k11-c4 from the scratch encoder. Its byte digest is authoritative.
     job.import(&base.join("delivery"));
     job.close_first_clear(&base.join("delivery"));
+    if h == 6 && plan.has(Plan::SMART) {
+        // R at the top is sufficient for the no-clear predecessor proof.
+        // Do not spend the first long run waiting on low-ply c=1 windows
+        // before publishing independently verifiable terminal scopes.
+        for k in (12..=15).rev() {
+            for c in (0..=4 * k / 10).rev() {
+                job.back(k, c);
+            }
+        }
+        for (k, c) in [(11, 4), (10, 4), (5, 2), (0, 0)] {
+            job.back(k, c);
+        }
+        if !job.done(Cell::live(14, 2)) || !job.done(Cell::live(1, 0)) {
+            job.seed_verified();
+        }
+        job.export_ready(&job.out.join("bundle"));
+        if std::env::var_os("CLEARRA_HYDRA_SEEDS_ONLY").is_some() {
+            return;
+        }
+    }
     job.run();
+    if h == 6 && plan.has(Plan::SMART) {
+        assert!(job.export_ready(&job.out.join("bundle")));
+    }
     if h == 4 {
         check_four(&job, &base);
     }

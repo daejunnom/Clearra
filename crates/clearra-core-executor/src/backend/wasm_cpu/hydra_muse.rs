@@ -225,7 +225,7 @@ fn sorted_words(boards: &[u64], order: &[u8]) -> Vec<u64> {
 /// to right. Output shards can therefore be split on a column boundary,
 /// without changing the physical representation or the encoded bit order.
 pub(super) struct LayerOrder {
-    order: Box<[u8]>,
+    pub(super) order: Box<[u8]>,
     forward: Box<Shuffle>,
     inverse: Box<Shuffle>,
     rows: u32,
@@ -296,7 +296,7 @@ impl LayerOrder {
     }
 }
 
-fn intern(level: &mut ExactU64MemoMap, low: u32, high: u32) -> u32 {
+pub(super) fn intern(level: &mut ExactU64MemoMap, low: u32, high: u32) -> u32 {
     let pair = (u64::from(low) << 32) | u64::from(high);
     if let Some(&hit) = level.get(&pair) {
         return hit;
@@ -359,7 +359,7 @@ fn build(bits: usize, words: impl IntoIterator<Item = u64>) -> Vec<ExactU64MemoM
 
 // Renumber *after* reduction. Canonical order depends only on the
 // children and the weight residue, never hash table iteration order.
-fn encode_levels(w: &mut Writer, levels: Vec<ExactU64MemoMap>) {
+fn encode_levels(w: &mut Writer, levels: impl IntoIterator<Item = ExactU64MemoMap>) {
     let mut prev = vec![(0u32, 0u8), (1, 0)];
     let mut width = [1u64, 0, 0, 0];
     for level in levels {
@@ -453,12 +453,12 @@ fn encode_fields<const N: usize>(boards: &[u64], first: bool, complete: bool) ->
     )
 }
 
-fn encode_dag(
+pub(super) fn encode_dag(
     order: &[u8],
     counts: [u64; 16],
     first: bool,
     kind: u8,
-    levels: Vec<ExactU64MemoMap>,
+    levels: impl IntoIterator<Item = ExactU64MemoMap>,
 ) -> Vec<u8> {
     let layers = counts
         .iter()
@@ -486,7 +486,7 @@ fn encode_dag(
 pub(super) struct Dag {
     order: Box<[u8]>,
     first_pc: bool,
-    levels: Vec<Vec<[u32; 2]>>,
+    pub(super) levels: Vec<Vec<[u32; 2]>>,
     kind: u8,
     plies: u16,
     fields: u64,

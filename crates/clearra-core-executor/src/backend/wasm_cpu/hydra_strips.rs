@@ -301,6 +301,8 @@ struct Group {
 // rows. With no deletion its class is the cut column itself (including 0).
 // Group once per weight, not once per ply or once per opposite strip.
 struct Classes {
+    // Secondary inverse, needed only by weights reused in joined plies.
+    grouped: Vec<u32>,
     // Original rank -> (rank within this class << 6) | class.
     codes: Vec<u32>,
     offsets: [u32; 65],
@@ -308,7 +310,7 @@ struct Classes {
     right: Vec<[u32; 65]>,
 }
 impl Classes {
-    fn new(entries: &mut Vec<u32>, weight: usize, c: usize, origins: &[Origins]) -> Self {
+    fn new(entries: &[u32], weight: usize, c: usize, origins: &[Origins]) -> Self {
         let mut offsets = [0u32; 65];
         let mut codes = Vec::with_capacity(entries.len());
         for &entry in entries.iter() {
@@ -332,11 +334,6 @@ impl Classes {
         for i in 0..64 {
             offsets[i + 1] += offsets[i];
         }
-        let mut sorted = vec![0; entries.len()];
-        for (&entry, &code) in entries.iter().zip(&codes) {
-            sorted[(offsets[(code & 63) as usize] + (code >> 6)) as usize] = entry;
-        }
-        *entries = sorted;
         // A crossing tile uses an occupied horizontal pair at the cut.
         // Without one, both halves must have area divisible by four.
         // For c=1 the two projections must admit the same deletion.
@@ -351,6 +348,7 @@ impl Classes {
             }
         }
         Self {
+            grouped: Vec::new(),
             codes,
             offsets,
             right,
@@ -358,33 +356,81 @@ impl Classes {
     }
 }
 
+// Choose the rank before writing any checkpoint. The count under each
+// layout is exact for its relaxed language. Avoid a class lookup on every
+// probe when grouping cannot eliminate even one pass over child shards.
+#[derive(Clone, Copy)]
+struct Selection {
+    contact: bool,
+    window: Option<usize>,
+}
 struct Join {
     classes: Vec<Classes>,
     // Per ply, one prefix sum over (left weight, left class).
     starts: Vec<Vec<usize>>,
 }
 impl Join {
-    fn compile(side: &mut Side, height: u8, c: usize, origins: &[Origins]) -> Self {
-        let classes: Vec<_> = side
+    fn compile(
+        side: &mut Side,
+        height: u8,
+        c: usize,
+        origins: &[Origins],
+        window: Option<usize>,
+    ) -> Self {
+        let mut classes: Vec<_> = side
             .inverse
-            .iter_mut()
+            .iter()
             .enumerate()
             .map(|(i, v)| Classes::new(v, i, c, origins))
             .collect();
         let mut starts = Vec::new();
+        let mut plain_needed = [false; 31];
+        let mut grouped_needed = [false; 31];
         for k in 0..=usize::from(height) * 10 / 4 {
             let mut sum = vec![0usize];
             if let Some(active) = (4 * k).checked_sub(10 * c) {
+                let mut plain = 0usize;
                 for (i, left) in classes.iter().enumerate().take(active + 1) {
                     let right = classes.get(active - i);
+                    plain += side.counts[i] * side.counts.get(active - i).copied().unwrap_or(0);
                     for m in 0..64 {
                         let count = left.offsets[m + 1] - left.offsets[m];
                         let width = right.map_or(0, |r| r.right[m][64]);
                         sum.push(sum.last().unwrap() + count as usize * width as usize);
                     }
                 }
+                let compact = *sum.last().unwrap();
+                assert!(compact <= plain);
+                let needed = if window.is_some_and(|w| compact.div_ceil(w) == plain.div_ceil(w)) {
+                    // Empty row = plain ranks. A zero-width grouped layer
+                    // still owns a nonempty vector of prefix sums.
+                    sum = Vec::new();
+                    &mut plain_needed
+                } else {
+                    &mut grouped_needed
+                };
+                for (i, flag) in needed.iter_mut().enumerate().take(active + 1) {
+                    if side.counts.get(active - i).is_some_and(|&n| n != 0) {
+                        *flag = true;
+                    }
+                }
             }
             starts.push(sum);
+        }
+        // Share the raw rank lookup across both orders. Each inverse is
+        // retained only if at least one ply uses it, for either side.
+        for (i, class) in classes.iter_mut().enumerate() {
+            let entries = &mut side.inverse[i];
+            if grouped_needed[i] {
+                class.grouped = vec![0; entries.len()];
+                for (&entry, &code) in entries.iter().zip(&class.codes) {
+                    let dst = class.offsets[(code & 63) as usize] + (code >> 6);
+                    class.grouped[dst as usize] = entry;
+                }
+            }
+            if !plain_needed[i] {
+                *entries = Vec::new();
+            }
         }
         Self { classes, starts }
     }
@@ -404,7 +450,7 @@ impl Side {
         seed: Vec<u64>,
         workers: usize,
         dense_index: bool,
-        contact: bool,
+        selection: Selection,
         origins: &mut [Origins],
     ) -> (Self, Vec<u64>) {
         let n = 1usize << (4 * h);
@@ -483,8 +529,14 @@ impl Side {
             }
         }
         drop(dp);
-        if (c == 0 && contact) || (c == 1 && !origins.is_empty()) {
-            side.join = Some(Join::compile(&mut side, g.height, c, origins));
+        if (c == 0 && selection.contact) || (c == 1 && !origins.is_empty()) {
+            side.join = Some(Join::compile(
+                &mut side,
+                g.height,
+                c,
+                origins,
+                selection.window,
+            ));
         }
         (side, below)
     }
@@ -526,6 +578,32 @@ impl Domain {
         Self::select(g, workers, true, true)
     }
     pub(super) fn select(g: &Graph, workers: usize, contact: bool, history: bool) -> Self {
+        Self::build(
+            g,
+            workers,
+            Selection {
+                contact,
+                window: None,
+            },
+            history,
+        )
+    }
+    pub(super) fn adaptive(g: &Graph, workers: usize) -> Self {
+        Self::adaptive_for(g, workers, 1usize << 34)
+    }
+    fn adaptive_for(g: &Graph, workers: usize, window: usize) -> Self {
+        assert!(window > 0);
+        Self::build(
+            g,
+            workers,
+            Selection {
+                contact: true,
+                window: Some(window),
+            },
+            true,
+        )
+    }
+    fn build(g: &Graph, workers: usize, selection: Selection, history: bool) -> Self {
         assert!(matches!(g.height, 2 | 4 | 6) && workers > 0 && usize::BITS >= 64);
         let mut seed = vec![0; 1usize << (4 * g.height)];
         seed[0] = u64::MAX >> (64 - (1usize << g.height));
@@ -536,7 +614,7 @@ impl Domain {
         };
         let mut result = Vec::new();
         for h in (0..=g.height).rev() {
-            let (side, below) = Side::compile(g, h, seed, workers, h <= 4, contact, &mut origins);
+            let (side, below) = Side::compile(g, h, seed, workers, h <= 4, selection, &mut origins);
             if h + 1 == g.height {
                 origins = Vec::new();
             }
@@ -551,7 +629,7 @@ impl Domain {
     pub(super) fn space(&self, k: usize, c: usize) -> Space<'_> {
         let side = &self.0[c];
         let active = k * 4 - 10 * c;
-        if let Some(join) = &side.join {
+        if let Some(join) = side.join.as_ref().filter(|join| !join.starts[k].is_empty()) {
             let starts = &join.starts[k];
             return Space {
                 side,
@@ -601,11 +679,68 @@ impl<'a> Space<'a> {
     pub(super) fn index(&self, board: u64) -> Option<usize> {
         self.index_for::<false>(board)
     }
-    // Only a one-clear layer with active history labels may use this
-    // filter. The chosen shared row must also explain every singleton.
+    pub(super) fn grouped(&self) -> bool {
+        self.join.is_some()
+    }
+
+    // The raw ordinal of a right strip is stable across plies at the same
+    // clear count. Class and ordinal within the class use the target order.
+    #[inline]
+    pub(super) fn right_tag(&self, board: u64) -> Option<(usize, usize)> {
+        let weight = (board & ((31 * COLUMN) << 5)).count_ones() as usize;
+        Some((weight, self.side.rank(board, true)?))
+    }
+    #[inline]
+    pub(super) fn right_class(&self, weight: usize, raw: usize) -> (usize, usize) {
+        if let Some((classes, _)) = self.join {
+            let code = classes[weight].codes[raw] as usize;
+            (code & 63, code >> 6)
+        } else {
+            (0, raw)
+        }
+    }
+    #[inline]
+    pub(super) fn left_class(&self, left_mask: u64) -> Option<usize> {
+        debug_assert_eq!(left_mask & !(31 * COLUMN), 0);
+        let raw = self.side.rank(left_mask, false)?;
+        Some(self.join.map_or(0, |(classes, _)| {
+            classes[left_mask.count_ones() as usize].codes[raw] as usize & 63
+        }))
+    }
+    // Add a right ordinal only within the supplied right class. This is
+    // a rank operation; singleton checks and physical locks stay separate.
+    #[inline]
+    pub(super) fn left_base(
+        &self,
+        left_mask: u64,
+        right_weight: usize,
+        right_class: usize,
+    ) -> Option<usize> {
+        debug_assert_eq!(left_mask & !(31 * COLUMN), 0);
+        let i = left_mask.count_ones() as usize;
+        if i + right_weight != self.active {
+            return None;
+        }
+        let a = self.side.rank(left_mask, false)?;
+        if let Some((classes, starts)) = self.join {
+            let code = classes[i].codes[a] as usize;
+            let m = code & 63;
+            let row = &classes.get(right_weight)?.right[m];
+            if right_class >= 64 || row[right_class + 1] == row[right_class] {
+                return None;
+            }
+            return Some(
+                starts[64 * i + m] + (code >> 6) * row[64] as usize + row[right_class] as usize,
+            );
+        }
+        let (start, width) = self.spans[i];
+        (width != 0 && right_class == 0).then_some(start + a * width)
+    }
+
+    // A joined one-clear layer also requires a shared row explaining
+    // every singleton. A plain layer leaves this to the physical join.
     #[inline(always)]
     pub(super) fn first_clear_index(&self, board: u64) -> Option<usize> {
-        debug_assert!(self.join.is_some());
         self.index_for::<true>(board)
     }
     #[inline(always)]
@@ -671,9 +806,9 @@ impl<'a> Space<'a> {
             let width = row[64] as usize;
             let r = (off % width) as u32;
             let lpos = classes[i].offsets[m] as usize + off / width;
-            let a = self.side.inverse[i][lpos] as usize;
+            let a = classes[i].grouped[lpos] as usize;
             let left = unpack(a >> 6, a & 63, false);
-            let right = &self.side.inverse[j];
+            let right = &classes[j].grouped;
             let first = index - r as usize;
             if right.len() == width {
                 return Run { first, left, right };
@@ -755,7 +890,18 @@ fn strip_ranks_cover_dense_and_grouped_storage() {
     // multiple groups at a common Hamming weight and absent body masks.
     let mut seed = vec![0u64; 1 << 16];
     seed[0] = 0xffff;
-    let (sparse, _) = Side::compile(&graph, 4, seed, 1, false, false, &mut []);
+    let (sparse, _) = Side::compile(
+        &graph,
+        4,
+        seed,
+        1,
+        false,
+        Selection {
+            contact: false,
+            window: None,
+        },
+        &mut [],
+    );
     assert_eq!(sparse.inverse, d.0[0].inverse);
     for (weight, entries) in sparse.inverse.iter().enumerate() {
         for (i, &entry) in entries.iter().enumerate() {
@@ -845,11 +991,24 @@ fn filtered_sparse_coordinates_match_dense_storage() {
     let mut seed = vec![0; 1 << 16];
     seed[0] = 0xffff;
     let mut origins = (0..1 << 12).map(|_| Origins::default()).collect::<Vec<_>>();
-    let (a, seed) = Side::compile(&g, 4, seed, 1, false, true, &mut origins);
-    let (b, _) = Side::compile(&g, 3, seed, 1, false, true, &mut origins);
+    let filter = Selection {
+        contact: true,
+        window: None,
+    };
+    let (a, seed) = Side::compile(&g, 4, seed, 1, false, filter, &mut origins);
+    let (b, _) = Side::compile(&g, 3, seed, 1, false, filter, &mut origins);
     let sparse = Domain(vec![a, b]);
     for c in 0..=1 {
-        assert_eq!(dense.0[c].inverse, sparse.0[c].inverse);
+        for (a, b) in dense.0[c]
+            .join
+            .as_ref()
+            .unwrap()
+            .classes
+            .iter()
+            .zip(&sparse.0[c].join.as_ref().unwrap().classes)
+        {
+            assert_eq!(a.grouped, b.grouped);
+        }
         for k in (10usize * c).div_ceil(4)..=10 {
             let space = dense.space(k, c);
             let other = sparse.space(k, c);
@@ -871,8 +1030,58 @@ fn filtered_sparse_coordinates_match_dense_storage() {
     // Five active rows, deletion of the original top row.
     let upper = Origins::default();
     upper[5].store(1 << 31, Relaxed);
-    let classes = Classes::new(&mut vec![31], 5, 1, &[upper]);
+    let classes = Classes::new(&[31], 5, 1, &[upper]);
     assert_eq!(classes.codes, [32]);
+}
+
+#[test]
+fn adaptive_orders_and_split_ranks_match_independent_layouts() {
+    let g = Graph::new(4, true);
+    let plain = Domain::new(&g, 1);
+    let filtered = Domain::filtered(&g, 1);
+    let window = 1 << 13;
+    let mixed = Domain::adaptive_for(&g, 1, window);
+    for c in 0usize..=1 {
+        let mut seen = [false; 2];
+        for k in (10 * c).div_ceil(4)..=10 {
+            let a = plain.space(k, c);
+            let b = filtered.space(k, c);
+            let s = mixed.space(k, c);
+            let use_join = b.len().div_ceil(window) < a.len().div_ceil(window);
+            assert_eq!(s.grouped(), use_join);
+            seen[usize::from(use_join)] = true;
+            let expected = if use_join { &b } else { &a };
+            assert_eq!(s.len(), expected.len());
+            let mut read = s.reader();
+            for j in (0..a.len()).step_by((a.len() / 2048).max(1)) {
+                let key = a.board(j);
+                let left = key & (31 * COLUMN);
+                // Reuse this tag under both orders. Incompatible pairs
+                // must remain absent even though their tags exist.
+                let (weight, raw) = a.right_tag(key).unwrap();
+                assert_eq!(s.right_tag(key ^ left), Some((weight, raw)));
+                let (class, local) = s.right_class(weight, raw);
+                let left_class = s.left_class(left).unwrap();
+                if !s.grouped() {
+                    assert_eq!((left_class, class), (0, 0));
+                } else if c == 1 {
+                    assert_eq!(s.index(key).is_some(), left_class & class != 0);
+                }
+                let index = s.left_base(left, weight, class).map(|v| v + local);
+                assert_eq!(index, s.index(key));
+                assert_eq!(index, expected.index(key));
+                assert_eq!(s.left_range(left), expected.left_range(left));
+                if c == 1 {
+                    assert_eq!(s.first_clear_index(key), expected.first_clear_index(key));
+                }
+                if let Some(i) = index {
+                    assert_eq!(read(i), key);
+                    assert_eq!(s.board(i), key);
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|b| b));
+    }
 }
 
 #[test]
