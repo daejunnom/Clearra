@@ -4,7 +4,7 @@
 //! represents one choice for the remaining column next to the cut.
 //! A move changes the whole family by masking and shifting once.
 use super::{low, Graph, FLOOR};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 const COLUMN: u64 = ((1 << 60) - 1) / FLOOR;
 
@@ -153,6 +153,9 @@ struct State {
     prefix: AtomicU64,
     suffix: AtomicU64,
 }
+// At most five active rows remain after one deletion. Each entry tracks
+// the 32 cut-column patterns for each possible *original* deleted row.
+type Origins = [AtomicU32; 6];
 struct Rules {
     prefix: Vec<Arc>,
     suffix: [Vec<Arc>; 24],
@@ -184,12 +187,16 @@ impl Rules {
         }
     }
 
-    fn solve(&self, dp: &[State], x: usize) {
+    fn solve<const TRACK: bool>(&self, dp: &[State], x: usize, origins: &[Origins]) {
         // Every projected lock changes at least one inner bit, or
         // is covered by upward closure of the cut column. Inverting a
         // lock clears its body. All predecessors are numerically smaller.
         let state = &dp[x];
         let mut from = state.prefix.load(Relaxed);
+        let mut lanes = [0u32; 6];
+        if TRACK {
+            lanes = std::array::from_fn(|y| origins[x][y].load(Relaxed));
+        }
         for t in &self.prefix {
             if x & t.body != t.body {
                 continue;
@@ -199,11 +206,27 @@ impl Rules {
             } else {
                 t.supported
             };
-            if allowed != 0 {
+            if allowed == 0 {
+                continue;
+            }
+            if TRACK {
+                // The union may saturate before the individual witnesses.
+                // Do not stop when only the union has become full.
+                for (lane, prev) in lanes.iter_mut().zip(&origins[x ^ t.body]) {
+                    *lane |= (prev.load(Relaxed) & allowed as u32) << t.shift;
+                }
+            } else {
                 from |= (dp[x ^ t.body].prefix.load(Relaxed) & allowed) << t.shift;
                 if from == self.all {
                     break;
                 }
+            }
+        }
+        if TRACK {
+            from = 0;
+            for (lane, output) in lanes.into_iter().zip(&origins[x]) {
+                output.store(lane, Relaxed);
+                from |= u64::from(lane);
             }
         }
         state.prefix.store(from, Relaxed);
@@ -221,12 +244,12 @@ impl Rules {
         }
         state.suffix.store(to, Relaxed);
     }
-    fn solve_all(&self, dp: &[State], workers: usize) {
+    fn solve_all<const TRACK: bool>(&self, dp: &[State], workers: usize, origins: &[Origins]) {
         let n = dp.len();
         dp[0].suffix.store(self.all, Relaxed);
         if n <= 65536 || workers == 1 {
             for x in 1..n {
-                self.solve(dp, x);
+                self.solve::<TRACK>(dp, x, origins);
             }
             return;
         }
@@ -244,7 +267,7 @@ impl Rules {
                         while let Some(&i) = tasks.get(next.fetch_add(1, Relaxed)) {
                             let base = i * width;
                             for x in base.max(1)..base + width {
-                                self.solve(dp, x);
+                                self.solve::<TRACK>(dp, x, origins);
                             }
                         }
                     });
@@ -273,11 +296,106 @@ struct Group {
     allowed: u64,
     offsets: [u32; 7],
 }
+
+// A side belongs to exactly one class, even if it admits several deleted
+// rows. With no deletion its class is the cut column itself (including 0).
+// Group once per weight, not once per ply or once per opposite strip.
+struct Classes {
+    // Original rank -> (rank within this class << 6) | class.
+    codes: Vec<u32>,
+    offsets: [u32; 65],
+    // For each left class, cumulative widths of compatible right classes.
+    right: Vec<[u32; 65]>,
+}
+impl Classes {
+    fn new(entries: &mut Vec<u32>, weight: usize, c: usize, origins: &[Origins]) -> Self {
+        let mut offsets = [0u32; 65];
+        let mut codes = Vec::with_capacity(entries.len());
+        for &entry in entries.iter() {
+            let e = entry & 63;
+            let class = if c == 0 {
+                e
+            } else {
+                let mut mask = 0;
+                for (y, lane) in origins[(entry >> 6) as usize].iter().enumerate() {
+                    mask |= ((lane.load(Relaxed) >> e) & 1) << y;
+                }
+                assert_ne!(mask, 0);
+                mask
+            };
+            let count = &mut offsets[class as usize + 1];
+            // Fixing e leaves at most 24 free bits. For c=1 the entire
+            // side has at most 25 bits. Both ranks fit in the upper 26.
+            codes.push((*count << 6) | class);
+            *count += 1;
+        }
+        for i in 0..64 {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut sorted = vec![0; entries.len()];
+        for (&entry, &code) in entries.iter().zip(&codes) {
+            sorted[(offsets[(code & 63) as usize] + (code >> 6)) as usize] = entry;
+        }
+        *entries = sorted;
+        // A crossing tile uses an occupied horizontal pair at the cut.
+        // Without one, both halves must have area divisible by four.
+        // For c=1 the two projections must admit the same deletion.
+        let unrestricted = c == 0 && weight.is_multiple_of(4);
+        let mut right = vec![[0; 65]; 64];
+        for (m, row) in right.iter_mut().enumerate() {
+            for n in 0..64 {
+                row[n + 1] = row[n];
+                if unrestricted || m & n != 0 {
+                    row[n + 1] += offsets[n + 1] - offsets[n];
+                }
+            }
+        }
+        Self {
+            codes,
+            offsets,
+            right,
+        }
+    }
+}
+
+struct Join {
+    classes: Vec<Classes>,
+    // Per ply, one prefix sum over (left weight, left class).
+    starts: Vec<Vec<usize>>,
+}
+impl Join {
+    fn compile(side: &mut Side, height: u8, c: usize, origins: &[Origins]) -> Self {
+        let classes: Vec<_> = side
+            .inverse
+            .iter_mut()
+            .enumerate()
+            .map(|(i, v)| Classes::new(v, i, c, origins))
+            .collect();
+        let mut starts = Vec::new();
+        for k in 0..=usize::from(height) * 10 / 4 {
+            let mut sum = vec![0usize];
+            if let Some(active) = (4 * k).checked_sub(10 * c) {
+                for (i, left) in classes.iter().enumerate().take(active + 1) {
+                    let right = classes.get(active - i);
+                    for m in 0..64 {
+                        let count = left.offsets[m + 1] - left.offsets[m];
+                        let width = right.map_or(0, |r| r.right[m][64]);
+                        sum.push(sum.last().unwrap() + count as usize * width as usize);
+                    }
+                }
+            }
+            starts.push(sum);
+        }
+        Self { classes, starts }
+    }
+}
+
 struct Side {
     codes: [Vec<u32>; 2],
     groups: Vec<Group>,
     inverse: [Vec<u32>; 31],
     counts: [usize; 31],
+    join: Option<Join>,
 }
 impl Side {
     fn compile(
@@ -286,6 +404,8 @@ impl Side {
         seed: Vec<u64>,
         workers: usize,
         dense_index: bool,
+        contact: bool,
+        origins: &mut [Origins],
     ) -> (Self, Vec<u64>) {
         let n = 1usize << (4 * h);
         let dp: Vec<_> = seed
@@ -296,7 +416,14 @@ impl Side {
             })
             .collect();
         assert_eq!(n, dp.len());
-        Rules::new(g, h).solve_all(&dp, workers);
+        let c = usize::from(g.height - h);
+        let rules = Rules::new(g, h);
+        if c == 1 && !origins.is_empty() {
+            assert_eq!(origins.len(), n);
+            rules.solve_all::<true>(&dp, workers, origins);
+        } else {
+            rules.solve_all::<false>(&dp, workers, &[]);
+        }
         let mut below = vec![0; n >> 4];
         let rows = remove_masks(h);
         assert!(!dense_index || h <= 4);
@@ -305,6 +432,7 @@ impl Side {
             groups: Vec::new(),
             inverse: std::array::from_fn(|_| Vec::new()),
             counts: [0; 31],
+            join: None,
         };
         for x in 0..n {
             let from = dp[x].prefix.load(Relaxed);
@@ -321,6 +449,10 @@ impl Side {
                     v |= ((from >> b) & 1) << i;
                 }
                 below[under] |= v;
+                if c == 0 && !origins.is_empty() {
+                    // Propagate all prefix seeds, before suffix filtering.
+                    *origins[under][(shift / 4) as usize].get_mut() |= v as u32;
+                }
                 full &= full - 1;
             }
             let mut allowed =
@@ -349,6 +481,10 @@ impl Side {
                 }
                 allowed &= allowed - 1;
             }
+        }
+        drop(dp);
+        if (c == 0 && contact) || (c == 1 && !origins.is_empty()) {
+            side.join = Some(Join::compile(&mut side, g.height, c, origins));
         }
         (side, below)
     }
@@ -379,16 +515,31 @@ pub(super) struct Space<'a> {
     side: &'a Side,
     active: usize,
     spans: [(usize, usize); 31],
+    join: Option<(&'a [Classes], &'a [usize])>,
     len: usize,
 }
 impl Domain {
     pub(super) fn new(g: &Graph, workers: usize) -> Self {
+        Self::select(g, workers, false, false)
+    }
+    pub(super) fn filtered(g: &Graph, workers: usize) -> Self {
+        Self::select(g, workers, true, true)
+    }
+    pub(super) fn select(g: &Graph, workers: usize, contact: bool, history: bool) -> Self {
         assert!(matches!(g.height, 2 | 4 | 6) && workers > 0 && usize::BITS >= 64);
         let mut seed = vec![0; 1usize << (4 * g.height)];
         seed[0] = u64::MAX >> (64 - (1usize << g.height));
+        let mut origins = if history {
+            (0..seed.len() / 16).map(|_| Origins::default()).collect()
+        } else {
+            Vec::new()
+        };
         let mut result = Vec::new();
         for h in (0..=g.height).rev() {
-            let (side, below) = Side::compile(g, h, seed, workers, h <= 4);
+            let (side, below) = Side::compile(g, h, seed, workers, h <= 4, contact, &mut origins);
+            if h + 1 == g.height {
+                origins = Vec::new();
+            }
             result.push(side);
             seed = below;
         }
@@ -400,6 +551,16 @@ impl Domain {
     pub(super) fn space(&self, k: usize, c: usize) -> Space<'_> {
         let side = &self.0[c];
         let active = k * 4 - 10 * c;
+        if let Some(join) = &side.join {
+            let starts = &join.starts[k];
+            return Space {
+                side,
+                active,
+                spans: [(0, 0); 31],
+                join: Some((&join.classes, starts)),
+                len: *starts.last().unwrap(),
+            };
+        }
         let mut len = 0;
         let spans = std::array::from_fn(|i| {
             let width = active
@@ -415,20 +576,61 @@ impl Domain {
             side,
             active,
             spans,
+            join: None,
             len,
         }
     }
 }
-impl Space<'_> {
+struct Run<'a> {
+    first: usize,
+    left: u64,
+    right: &'a [u32],
+}
+impl Run<'_> {
+    #[inline]
+    fn get(&self, index: usize) -> u64 {
+        let b = self.right[index - self.first] as usize;
+        self.left | unpack(b >> 6, b & 63, true)
+    }
+}
+impl<'a> Space<'a> {
     pub(super) fn len(&self) -> usize {
         self.len
     }
     #[inline(always)]
     pub(super) fn index(&self, board: u64) -> Option<usize> {
+        self.index_for::<false>(board)
+    }
+    // Only a one-clear layer with active history labels may use this
+    // filter. The chosen shared row must also explain every singleton.
+    #[inline(always)]
+    pub(super) fn first_clear_index(&self, board: u64) -> Option<usize> {
+        debug_assert!(self.join.is_some());
+        self.index_for::<true>(board)
+    }
+    #[inline(always)]
+    fn index_for<const CHECK_ROWS: bool>(&self, board: u64) -> Option<usize> {
         debug_assert_eq!(board.count_ones() as usize, self.active);
         let a = self.side.rank(board, false)?;
         let b = self.side.rank(board, true)?;
-        let (start, width) = self.spans[(board & (31 * COLUMN)).count_ones() as usize];
+        let i = (board & (31 * COLUMN)).count_ones() as usize;
+        if let Some((classes, starts)) = self.join {
+            let left = classes[i].codes[a] as usize;
+            let right = &classes[self.active - i];
+            let code = right.codes[b] as usize;
+            let m = left & 63;
+            let n = code & 63;
+            let row = &right.right[m];
+            if row[n + 1] == row[n]
+                || (CHECK_ROWS && (m & n & super::boundary::first_clear_rows(board)) == 0)
+            {
+                return None;
+            }
+            return Some(
+                starts[64 * i + m] + (left >> 6) * row[64] as usize + row[n] as usize + (code >> 6),
+            );
+        }
+        let (start, width) = self.spans[i];
         Some(start + a * width + b)
     }
     // Each left strip owns all compatible right ranks consecutively.
@@ -436,21 +638,82 @@ impl Space<'_> {
     #[inline]
     pub(super) fn left_range(&self, left: u64) -> Option<std::ops::Range<usize>> {
         debug_assert_eq!(left & !(31 * COLUMN), 0);
-        let (start, width) = self.spans[left.count_ones() as usize];
+        let i = left.count_ones() as usize;
+        if let Some((classes, starts)) = self.join {
+            let right = classes.get(self.active.checked_sub(i)?)?;
+            let code = classes[i].codes[self.side.rank(left, false)?] as usize;
+            let m = code & 63;
+            let width = right.right[m][64] as usize;
+            if width == 0 {
+                return None;
+            }
+            let first = starts[64 * i + m] + (code >> 6) * width;
+            return Some(first..first + width);
+        }
+        let (start, width) = self.spans[i];
         if width == 0 {
             return None;
         }
         let first = start + self.side.rank(left, false)? * width;
         Some(first..first + width)
     }
-    pub(super) fn board(&self, index: usize) -> u64 {
+    fn run(&self, index: usize) -> Run<'_> {
         assert!(index < self.len);
+        if let Some((classes, starts)) = self.join {
+            // Empty classes may share an offset. The final equal offset
+            // before this index belongs to the unique nonempty interval.
+            let group = starts.partition_point(|&start| start <= index) - 1;
+            let i = group >> 6;
+            let m = group & 63;
+            let j = self.active - i;
+            let row = &classes[j].right[m];
+            let off = index - starts[group];
+            let width = row[64] as usize;
+            let r = (off % width) as u32;
+            let lpos = classes[i].offsets[m] as usize + off / width;
+            let a = self.side.inverse[i][lpos] as usize;
+            let left = unpack(a >> 6, a & 63, false);
+            let right = &self.side.inverse[j];
+            let first = index - r as usize;
+            if right.len() == width {
+                return Run { first, left, right };
+            }
+            let n = row.partition_point(|&p| p <= r) - 1;
+            let offsets = &classes[j].offsets;
+            return Run {
+                first: first + row[n] as usize,
+                left,
+                right: &right[offsets[n] as usize..offsets[n + 1] as usize],
+            };
+        }
         let i = self.spans.partition_point(|&(start, _)| start <= index) - 1;
         let (base, width) = self.spans[i];
         let off = index - base;
         let a = self.side.inverse[i][off / width] as usize;
-        let b = self.side.inverse[self.active - i][off % width] as usize;
-        unpack(a >> 6, a & 63, false) | unpack(b >> 6, b & 63, true)
+        Run {
+            first: index - off % width,
+            left: unpack(a >> 6, a & 63, false),
+            right: &self.side.inverse[self.active - i],
+        }
+    }
+    pub(super) fn board(&self, index: usize) -> u64 {
+        self.run(index).get(index)
+    }
+    // One cursor per output worker. Consecutive set bits usually share
+    // their entire left half and an interval in the right inverse table.
+    // A jump in either direction (including a new window) is also valid.
+    pub(super) fn reader<'s>(&'s self) -> impl FnMut(usize) -> u64 + use<'a, 's> {
+        let mut run = Run {
+            first: 0,
+            left: 0,
+            right: &[],
+        };
+        move |index: usize| {
+            if index.wrapping_sub(run.first) >= run.right.len() {
+                run = self.run(index);
+            }
+            run.get(index)
+        }
     }
 }
 
@@ -492,7 +755,7 @@ fn strip_ranks_cover_dense_and_grouped_storage() {
     // multiple groups at a common Hamming weight and absent body masks.
     let mut seed = vec![0u64; 1 << 16];
     seed[0] = 0xffff;
-    let (sparse, _) = Side::compile(&graph, 4, seed, 1, false);
+    let (sparse, _) = Side::compile(&graph, 4, seed, 1, false, false, &mut []);
     assert_eq!(sparse.inverse, d.0[0].inverse);
     for (weight, entries) in sparse.inverse.iter().enumerate() {
         for (i, &entry) in entries.iter().enumerate() {
@@ -504,5 +767,128 @@ fn strip_ranks_cover_dense_and_grouped_storage() {
                 assert_eq!(d.0[0].rank(board, right), Some(i));
             }
         }
+    }
+}
+
+#[test]
+fn joined_ranks_are_disjoint_contiguous_and_keep_projected_languages() {
+    for height in [2, 4] {
+        let graph = Graph::new(height, true);
+        let baseline = Domain::new(&graph, 1);
+        let filtered = Domain::filtered(&graph, 2);
+        for c in 0..=usize::from(height) {
+            // Taking the union of the per-row witnesses must reproduce
+            // the entire original language, including later deletions.
+            let old_side = &baseline.0[c];
+            let new_side = &filtered.0[c];
+            assert_eq!(old_side.codes, new_side.codes);
+            assert_eq!(old_side.counts, new_side.counts);
+            if c > 1 {
+                assert_eq!(old_side.inverse, new_side.inverse);
+                continue;
+            }
+            for k in (10 * c).div_ceil(4)..=usize::from(height) * 10 / 4 {
+                let old = baseline.space(k, c);
+                let new = filtered.space(k, c);
+                assert!(new.len() <= old.len());
+                let mut read = new.reader();
+                let (_, starts) = new.join.unwrap();
+                let edges = starts.iter().flat_map(|&x| [x.saturating_sub(1), x]);
+                for i in (0..new.len())
+                    .step_by((new.len() / 1024).max(1))
+                    .chain(edges)
+                {
+                    if i >= new.len() {
+                        continue;
+                    }
+                    let board = new.board(i);
+                    assert_eq!(read(i), board);
+                    if i + 1 < new.len() {
+                        assert_eq!(read(i + 1), new.board(i + 1));
+                        assert_eq!(read(i), board);
+                    }
+                    assert_eq!(new.index(board), Some(i));
+                    assert!(old.index(board).is_some());
+                    let left = board & (31 * COLUMN);
+                    let range = new.left_range(left).unwrap();
+                    assert!(range.contains(&i));
+                    assert_eq!(new.board(range.start) & (31 * COLUMN), left);
+                    assert_eq!(new.board(range.end - 1) & (31 * COLUMN), left);
+                    if range.start > 0 {
+                        assert_ne!(new.board(range.start - 1) & (31 * COLUMN), left);
+                    }
+                    if range.end < new.len() {
+                        assert_ne!(new.board(range.end) & (31 * COLUMN), left);
+                    }
+                }
+                for i in (0..old.len()).step_by((old.len() / 1024).max(1)) {
+                    let board = old.board(i);
+                    let id = new.index(board);
+                    if c == 0 {
+                        let contact = board & (board >> 1) & (COLUMN << 4) != 0;
+                        let area = (board & (31 * COLUMN)).count_ones();
+                        assert_eq!(id.is_some(), contact || area.is_multiple_of(4));
+                    }
+                    if let Some(j) = id {
+                        assert_eq!(new.board(j), board);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_sparse_coordinates_match_dense_storage() {
+    let g = Graph::new(4, true);
+    let dense = Domain::filtered(&g, 1);
+    let mut seed = vec![0; 1 << 16];
+    seed[0] = 0xffff;
+    let mut origins = (0..1 << 12).map(|_| Origins::default()).collect::<Vec<_>>();
+    let (a, seed) = Side::compile(&g, 4, seed, 1, false, true, &mut origins);
+    let (b, _) = Side::compile(&g, 3, seed, 1, false, true, &mut origins);
+    let sparse = Domain(vec![a, b]);
+    for c in 0..=1 {
+        assert_eq!(dense.0[c].inverse, sparse.0[c].inverse);
+        for k in (10usize * c).div_ceil(4)..=10 {
+            let space = dense.space(k, c);
+            let other = sparse.space(k, c);
+            assert_eq!(space.len(), other.len());
+            for i in (0..space.len()).step_by((space.len() / 2048).max(1)) {
+                let board = space.board(i);
+                assert_eq!(other.index(board), Some(i));
+                let left = board & (31 * COLUMN);
+                assert_eq!(other.left_range(left), space.left_range(left));
+                if c == 1 {
+                    assert_eq!(
+                        other.first_clear_index(board),
+                        space.first_clear_index(board)
+                    );
+                }
+            }
+        }
+    }
+    // Five active rows, deletion of the original top row.
+    let upper = Origins::default();
+    upper[5].store(1 << 31, Relaxed);
+    let classes = Classes::new(&mut vec![31], 5, 1, &[upper]);
+    assert_eq!(classes.codes, [32]);
+}
+
+#[test]
+fn shared_deletion_keeps_physical_first_clear_and_its_continuations() {
+    let g = Graph::new(4, true);
+    let filtered = Domain::filtered(&g, 1);
+    // Drop two horizontal I's followed by an O, then another pair of
+    // I's to finish the second row. The first clear leaves two cells.
+    let mut board = 0;
+    for (i, t) in [15, 15 << 4, 3 << 8 | 3 << 18, 15 << 10, 15 << 14]
+        .into_iter()
+        .enumerate()
+    {
+        board = super::add(board, t);
+        let c = usize::from(super::cleared(board));
+        assert_eq!(c, [0, 0, 1, 1, 2][i]);
+        assert!(filtered.space(i + 1, c).index(board >> (10 * c)).is_some());
     }
 }

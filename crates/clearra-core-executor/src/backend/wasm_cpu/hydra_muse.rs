@@ -740,6 +740,12 @@ impl Dag {
         self.walk::<true>(prefix, bits, self.order.len())
     }
 
+    /// Ordered prefixes split the traversal into disjoint subgraphs.
+    pub(super) fn word_prefixes(&self, bits: usize) -> impl Iterator<Item = u64> + '_ {
+        let shift = self.order.len() - bits;
+        self.walk::<false>(0, 0, bits).map(move |x| x >> shift)
+    }
+
     /// Distinct physical prefixes only. Stop at the cut without
     /// expanding the right subgraph, even for a shared suffix.
     pub(super) fn board_prefixes(&self, bits: usize) -> impl Iterator<Item = u64> + '_ {

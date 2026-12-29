@@ -133,9 +133,7 @@ fn gather<T>(
 // This is not a valid rejection test after a row has split a tile.
 #[inline(always)]
 pub(super) fn isolated(b: u64) -> bool {
-    let l = low(6) / FLOOR;
-    let adjacent = (b << 10) | (b >> 10) | ((b >> 1) & !(l << 9)) | ((b << 1) & !l);
-    b & !adjacent != 0
+    super::boundary::isolated_cells(b) != 0
 }
 
 // Keep the initiating thread out of the computation, including the
@@ -161,9 +159,16 @@ pub(super) fn sort_layers(layers: &mut [Vec<u64>], workers: usize) {
     });
 }
 pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
+    project_plan::<false>(g, workers)
+}
+pub(super) fn project_plan<const FILTER: bool>(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
     assert!(matches!(g.height, 2 | 4) && workers > 0);
     let start = Instant::now();
-    let domain = Domain::new(g, workers);
+    let domain = if FILTER {
+        Domain::filtered(g, workers)
+    } else {
+        Domain::new(g, workers)
+    };
     let choices = Choices::new(g);
     let top = usize::from(g.height) * 10 / 4;
     let mut layers = vec![Vec::new(); top + 1];
@@ -193,7 +198,13 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
                     if old == 0 && isolated(parent) {
                         return false;
                     }
-                    let Some(id) = plane.index(parent >> (10 * old)) else {
+                    let active = parent >> (10 * old);
+                    let index = if FILTER && old == 1 {
+                        plane.rank.first_clear_index(active)
+                    } else {
+                        plane.index(active)
+                    };
+                    let Some(id) = index else {
                         return false;
                     };
                     local.projected += 1;
@@ -209,7 +220,13 @@ pub(super) fn project(g: &Graph, workers: usize) -> Vec<Vec<u64>> {
                     // state only when one actual edge has been certified.
                     if lock.reachable(g, parent) && plane.claim(id) {
                         local.claimed += 1;
-                        if old != 0 || memo.solve(&choices, parent, parent) {
+                        if old != 0
+                            || if FILTER {
+                                memo.solve_cut(&choices, parent)
+                            } else {
+                                memo.solve(&choices, parent, parent)
+                            }
+                        {
                             local.out.push(parent);
                         }
                     }
@@ -358,6 +375,12 @@ fn two_row_projection_equals_literal_graph() {
         actual.sort_unstable();
         expected.sort_unstable();
         assert_eq!(actual, expected);
+        let mut filtered = project_plan::<true>(&g, 2)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        filtered.sort_unstable();
+        assert_eq!(filtered, expected);
     }
 }
 

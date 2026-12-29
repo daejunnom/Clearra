@@ -13,6 +13,45 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 
+#[path = "hydra_compare.rs"]
+mod compare;
+#[path = "hydra_join.rs"]
+mod join;
+
+// Local research switches share one binary and separate resume namespaces.
+#[derive(Clone, Copy, Default)]
+struct Plan(u8);
+impl Plan {
+    const HISTORY: u8 = 1;
+    const CONTACT: u8 = 2;
+    const CUT: u8 = 4;
+    const JOIN: u8 = 8;
+    const PARALLEL: u8 = 16;
+    const ALL: Self = Self(31);
+    const PAGED: u8 = 32;
+    fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+    fn read(s: &str) -> Self {
+        match s {
+            "baseline" => Self::default(),
+            "all" => Self::ALL,
+            // Force the out-of-core path on four rows.
+            "paged" => Self(Self::ALL.0 | Self::PAGED),
+            "history" => Self(Self::HISTORY),
+            "contact" => Self(Self::CONTACT),
+            "cut" => Self(Self::CUT),
+            "join" => Self(Self::JOIN),
+            "parallel" => Self(Self::PARALLEL),
+            "rank" => Self(Self::HISTORY | Self::CONTACT),
+            "geometry" => Self(Self::HISTORY | Self::CONTACT | Self::CUT),
+            "stream" => Self(Self::PARALLEL | Self::JOIN),
+            "adaptive" => Self(Self::PARALLEL | Self::JOIN | Self::CUT | Self::HISTORY),
+            _ => panic!("unknown Hydra plan: {s}"),
+        }
+    }
+}
+
 // Limit the active product to 2 GiB. The index is an exact mixed-radix
 // rank, not a digest. Window size participates in the cache namespace.
 const WINDOW: usize = 1usize << 34;
@@ -199,11 +238,20 @@ impl<'a> Route<'a> {
             }
         }
     }
-    fn visit(&self, d: &Dag, w: &Window, mut take: impl FnMut(u64, u8, Lock<'_>) -> bool) {
+    fn visit(&self, d: &Dag, w: &Window, take: impl FnMut(u64, u8, Lock<'_>) -> bool) {
+        self.visit_prefixes(d, w, d.board_prefixes(self.bits), take)
+    }
+    fn visit_prefixes(
+        &self,
+        d: &Dag,
+        w: &Window,
+        prefixes: impl Iterator<Item = u64>,
+        mut take: impl FnMut(u64, u8, Lock<'_>) -> bool,
+    ) {
         assert!(self.order.matches(d));
         let mut masks: Vec<_> = self.recipes.iter().map(|_| Vec::new()).collect();
         let mut active = Vec::new();
-        for prefix in d.board_prefixes(self.bits) {
+        for prefix in prefixes {
             active.clear();
             for (j, &r) in self.recipes.iter().enumerate() {
                 let tiles = &mut masks[j];
@@ -284,6 +332,30 @@ impl<'a> Routed<'a> {
         let target = w.first / job.window;
         let next = AtomicUsize::new(0);
         let count = self.lines.len() - 1;
+        // A small number of large files leaves most workers waiting on
+        // the biggest subtree. Split those files on exact strip boundaries.
+        if job.plan.has(Plan::PARALLEL) && count < job.workers {
+            for i in 0..count {
+                if self.reach[i * self.stride + target / 64] & (1 << (target % 64)) == 0 {
+                    continue;
+                }
+                let d = job.checked(self.child, self.line(i));
+                if d.fields() < 8192 {
+                    self.route.visit(&d, w, take);
+                    continue;
+                }
+                let parts = Mutex::new(d.board_prefixes(self.route.bits));
+                std::thread::scope(|scope| {
+                    for _ in 0..job.workers {
+                        scope.spawn(|| {
+                            let prefixes = std::iter::from_fn(|| parts.lock().unwrap().next());
+                            self.route.visit_prefixes(&d, w, prefixes, take)
+                        });
+                    }
+                });
+            }
+            return;
+        }
         std::thread::scope(|scope| {
             for _ in 0..job.workers.min(count) {
                 scope.spawn(|| loop {
@@ -310,21 +382,38 @@ struct Job {
     out: PathBuf,
     window: usize,
     clock: Instant,
+    plan: Plan,
+    link_visits: AtomicU64,
+    parent_visits: AtomicU64,
+    read_bytes: AtomicU64,
 }
 impl Job {
     fn new(height: u8, workers: usize, out: PathBuf, window: usize) -> Self {
+        Self::planned(height, workers, out, window, Plan::default())
+    }
+    fn planned(height: u8, workers: usize, out: PathBuf, window: usize, plan: Plan) -> Self {
         assert!(
             matches!(height, 4 | 6)
                 && workers > 0
                 && window > 0
                 && window <= WINDOW
                 && window.is_multiple_of(64)
+                && (!plan.has(Plan::JOIN) || window.is_power_of_two())
         );
         let clock = Instant::now();
         let g = Graph::new(height, true);
-        let domain = Domain::new(&g, workers);
+        let domain = match (plan.has(Plan::CONTACT), plan.has(Plan::HISTORY)) {
+            (false, false) => Domain::new(&g, workers),
+            (true, true) => Domain::filtered(&g, workers),
+            (contact, history) => Domain::select(&g, workers, contact, history),
+        };
         let choices = Choices::new(&g);
-        let out = out.join(format!("h{height}-jstris-i2-cut-v1-w{window}"));
+        let version = if plan.0 == 0 {
+            "v1".to_owned()
+        } else {
+            format!("v2-p{}", plan.0)
+        };
+        let out = out.join(format!("h{height}-jstris-i2-cut-{version}-w{window}"));
         fs::create_dir_all(&out).unwrap();
         eprintln!(
             "READY h={height} workers={workers} ms={}",
@@ -338,6 +427,10 @@ impl Job {
             out,
             window,
             clock,
+            plan,
+            link_visits: AtomicU64::new(0),
+            parent_visits: AtomicU64::new(0),
+            read_bytes: AtomicU64::new(0),
         }
     }
     fn space(&self, id: Cell) -> Space<'_> {
@@ -360,6 +453,8 @@ impl Job {
         assert!(!file.contains('/') && !file.contains('\\') && file.ends_with(".dag"));
         let n = fields.next().unwrap().parse::<u64>().unwrap();
         let data = fs::read(self.root(id).join(file)).unwrap();
+        self.read_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         assert_eq!(
             Some(digest(&data).as_str()),
             fields.next(),
@@ -385,12 +480,16 @@ impl Job {
     fn scan(&self, id: Cell, f: impl FnMut(Dag)) {
         self.scan_range(id, 0, usize::MAX, f)
     }
+    fn shard_bounds(&self, id: Cell, line: &str) -> (usize, usize) {
+        let mut fields = line.rsplit('\t');
+        let end = fields.next().unwrap().parse::<usize>().unwrap();
+        let start = fields.next().unwrap().parse::<usize>().unwrap();
+        assert!(start < end && end <= self.space(id).len());
+        (start, end)
+    }
     fn scan_range(&self, id: Cell, lo: usize, hi: usize, mut f: impl FnMut(Dag)) {
         for line in self.index(id).lines().skip(1) {
-            let mut fields = line.rsplit('\t');
-            let end = fields.next().unwrap().parse::<usize>().unwrap();
-            let start = fields.next().unwrap().parse::<usize>().unwrap();
-            assert!(start < end && end <= self.space(id).len());
+            let (start, end) = self.shard_bounds(id, line);
             if start < hi && lo < end {
                 f(self.checked(id, line))
             }
@@ -435,6 +534,7 @@ impl Job {
             for _ in 0..workers {
                 scope.spawn(|| {
                     let mut support = SupportTable::new();
+                    let mut read = rank.reader();
                     let mut words = Vec::new();
                     loop {
                         let from = next.fetch_add(BLOCK, Ordering::Relaxed);
@@ -466,8 +566,13 @@ impl Job {
                             while x != 0 {
                                 let pos = w.first + 64 * j + x.trailing_zeros() as usize;
                                 x &= x - 1;
-                                let b = (rank.board(pos) << (10 * id.c)) | low(id.c as u8);
-                                if id.c == 0 && !support.solve(&self.choices, b, b) {
+                                let active = if !self.plan.has(Plan::PARALLEL) {
+                                    rank.board(pos)
+                                } else {
+                                    read(pos)
+                                };
+                                let b = (active << (10 * id.c)) | low(id.c as u8);
+                                if id.c == 0 && !self.supported(&mut support, b) {
                                     continue;
                                 }
                                 words.push(order.word(b));
@@ -502,6 +607,9 @@ impl Job {
         init: impl Fn() -> T + Sync,
         mut_worker: impl Fn(&mut T, u64) + Sync,
     ) {
+        if self.plan.has(Plan::PARALLEL) && d.fields() > 8192 {
+            return self.parallel_walk(d, init, mut_worker);
+        }
         let src = Mutex::new(d.boards());
         std::thread::scope(|scope| {
             for _ in 0..self.workers.min((d.fields() as usize).div_ceil(32)) {
@@ -710,7 +818,12 @@ impl Job {
                 if (c == 0 && projection::isolated(p)) || (c != 0 && !compact_rows(p)) {
                     return false;
                 }
-                let Some(i) = rank.index(p >> (10 * c)) else {
+                let index = if c == 1 && self.plan.has(Plan::HISTORY) {
+                    rank.first_clear_index(p >> 10)
+                } else {
+                    rank.index(p >> (10 * c))
+                };
+                let Some(i) = index else {
                     return false;
                 };
                 let Some((word, mask)) = w.slot(i) else {
@@ -747,6 +860,15 @@ impl Job {
         }
         assert!(c > 0 && k > 0 && k * 4 > 10 * c);
         let rank = self.space(id);
+        if self.plan.has(Plan::JOIN) {
+            let limit = if self.plan.has(Plan::PAGED) {
+                1 << 19
+            } else {
+                self.window
+            };
+            self.join_parents(id, limit);
+            return;
+        }
         // A bounded join over positive-clear parent windows. A failed
         // window says nothing about the other windows. All are unioned.
         self.compute(id, |w| {
@@ -758,6 +880,7 @@ impl Job {
                 for (lo, hi) in self.range(prev) {
                     let bits = Window::new(lo, hi);
                     self.scan_range(prev, lo, hi, |d| {
+                        self.parent_visits.fetch_add(d.fields(), Ordering::Relaxed);
                         self.work(
                             &d,
                             || (),
@@ -770,6 +893,7 @@ impl Job {
                         );
                     });
                     self.scan_range(candidates, w.first, w.end, |d| {
+                        self.link_visits.fetch_add(d.fields(), Ordering::Relaxed);
                         self.work(&d, SupportTable::new, |memo, b| {
                             let i = rank.index(b >> (10 * c)).unwrap();
                             if w.slot(i).is_none() || w.has(i) {
@@ -795,6 +919,7 @@ impl Job {
             }
             if include_zero {
                 self.scan_range(candidates, w.first, w.end, |d| {
+                    self.link_visits.fetch_add(d.fields(), Ordering::Relaxed);
                     self.work(&d, SupportTable::new, |memo, b| {
                         let i = rank.index(b >> (10 * c)).unwrap();
                         if w.slot(i).is_some() && self.zero_parent(b, memo) {
@@ -805,14 +930,19 @@ impl Job {
             }
         });
     }
+    fn supported(&self, memo: &mut SupportTable, b: u64) -> bool {
+        if self.plan.has(Plan::CUT) {
+            memo.solve_cut(&self.choices, b)
+        } else {
+            memo.solve(&self.choices, b, b)
+        }
+    }
     fn zero_parent(&self, b: u64, memo: &mut SupportTable) -> bool {
         self.g.predecessors_for(
             b,
             |n| n == 0,
             |p, _, lock| {
-                !projection::isolated(p)
-                    && lock.reachable(&self.g, p)
-                    && memo.solve(&self.choices, p, p)
+                !projection::isolated(p) && lock.reachable(&self.g, p) && self.supported(memo, p)
             },
         )
     }
@@ -860,11 +990,15 @@ fn hydra_generate_stream() {
         .unwrap()
         .parse::<u8>()
         .unwrap();
-    let job = Job::new(
+    let plan = std::env::var("CLEARRA_HYDRA_PLAN")
+        .map(|v| Plan::read(&v))
+        .unwrap_or_default();
+    let job = Job::planned(
         h,
         workers,
         base.join("stream"),
         if h == 4 { 1 << 25 } else { WINDOW },
+        plan,
     );
     // The released proof bundle uses a different column order for
     // k11-c4 from the scratch encoder. Its byte digest is authoritative.
@@ -873,6 +1007,68 @@ fn hydra_generate_stream() {
     job.run();
     if h == 4 {
         check_four(&job, &base);
+    }
+}
+
+// Compare from empty, isolated directories; verification runs after both clocks.
+// Run names include the manager lease; no saved work can shorten a sample.
+#[test]
+#[ignore = "supervised disposable end-to-end four-row A/B"]
+fn hydra_compare_plans() {
+    let (workers, base) = membership::config();
+    let lease = std::env::var("CLEARRA_RUNTIME_RUN_ID").unwrap();
+    assert!(!lease.is_empty() && lease.bytes().all(|x| x.is_ascii_digit() || x == b'-'));
+    let dir = base.join(format!("comparison-{lease}"));
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir(&dir).unwrap();
+    struct Disposable(PathBuf);
+    impl Drop for Disposable {
+        fn drop(&mut self) {
+            if let Err(e) = fs::remove_dir_all(&self.0) {
+                eprintln!("temporary graph cleanup: {e}");
+            }
+        }
+    }
+    let _guard = Disposable(dir.clone());
+    let plans = std::env::var("CLEARRA_HYDRA_COMPARE").unwrap_or_else(|_| "baseline,all".into());
+    let window = std::env::var("CLEARRA_HYDRA_WINDOW").map_or(1 << 25, |x| x.parse().unwrap());
+    let mut jobs = Vec::new();
+    for (n, name) in plans.split(',').enumerate() {
+        let job = Job::planned(
+            4,
+            workers,
+            dir.join(n.to_string()),
+            window,
+            Plan::read(name),
+        );
+        let ready = job.clock.elapsed();
+        job.run();
+        let elapsed = job.clock.elapsed();
+        let mut ranks = [0u64; 2];
+        let mut provisional = 0;
+        for k in 0..=10 {
+            for c in 0..=4 * k / 10 {
+                if let Some(sum) = ranks.get_mut(c) {
+                    *sum += job.domain.space(k, c).len() as u64;
+                }
+                if Cell::back(k, c).kind == PROVISIONAL_SUFFIX {
+                    for line in job.index(Cell::back(k, c)).lines().skip(1) {
+                        provisional += line.split('\t').nth(1).unwrap().parse::<u64>().unwrap();
+                    }
+                }
+            }
+        }
+        eprintln!("RESULT plan={name} workers={workers} window={window} ready_ms={} total_ms={} ranks={ranks:?} provisional={provisional} child_reads={} parent_reads={} dag_read_bytes={}",
+            ready.as_millis(),elapsed.as_millis(),job.link_visits.load(Ordering::Relaxed),job.parent_visits.load(Ordering::Relaxed),job.read_bytes.load(Ordering::Relaxed));
+        jobs.push(job);
+    }
+    if std::env::var_os("CLEARRA_HYDRA_EDGES").is_some() {
+        assert_eq!(jobs.len(), 2);
+        compare::compare_four(&jobs[0], &jobs[1]);
+    } else {
+        for j in &jobs {
+            compare::verify_four(j)
+        }
     }
 }
 
@@ -948,7 +1144,11 @@ fn hydra_verify_routed_windows() {
 #[test]
 fn routed_preimages_equal_the_unsplit_restore_relation() {
     let g = Graph::new(4, true);
-    let domain = Domain::new(&g, 1);
+    for domain in [Domain::new(&g, 1), Domain::filtered(&g, 1)] {
+        check_routes(&g, &domain);
+    }
+}
+fn check_routes(g: &Graph, domain: &Domain) {
     let mut comparisons = 0;
     let mut boundary = false;
     let mut crossed = false;
@@ -964,7 +1164,7 @@ fn routed_preimages_equal_the_unsplit_restore_relation() {
         (9, 2, 4),
     ] {
         let input = domain.space(k + 1, child);
-        let route = Route::new(&g, domain.space(k, c), c, child);
+        let route = Route::new(g, domain.space(k, c), c, child);
         let n = route.rank.len();
         let step = n.div_ceil(19).div_ceil(64) * 64;
         assert!(step > 0);
@@ -993,7 +1193,7 @@ fn routed_preimages_equal_the_unsplit_restore_relation() {
             assert!(span.contains(&id));
             boundary |= span.start / step != (span.end - 1) / step;
             crossed |= tile & LEFT != 0 && tile & !LEFT != 0;
-            Some((id, tile, l.obstructed, l.reachable(&g, p)))
+            Some((id, tile, l.obstructed, l.reachable(g, p)))
         };
         for b in d.boards() {
             g.predecessors_for(
