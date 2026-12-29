@@ -23,6 +23,8 @@ mod join;
 mod pack_test;
 #[path = "hydra_packed.rs"]
 mod packed;
+#[path = "hydra_resume.rs"]
+mod resume;
 #[path = "hydra_sets.rs"]
 mod sets;
 #[path = "hydra_six.rs"]
@@ -140,6 +142,9 @@ struct Window {
 impl Window {
     fn new(first: usize, end: usize) -> Self {
         assert!(end >= first && end - first <= WINDOW && first.is_multiple_of(64));
+        Self::allocate(first, end)
+    }
+    fn allocate(first: usize, end: usize) -> Self {
         Self {
             first,
             end,
@@ -577,15 +582,20 @@ impl Job {
         );
     }
     fn store(&self, id: Cell, w: &Window) {
+        self.store_slice(id, w, w.first, w.end);
+    }
+    fn store_slice(&self, id: Cell, w: &Window, first: usize, end: usize) {
+        assert!(w.first <= first && first < end && end <= w.end);
+        assert!(first.is_multiple_of(64));
         let dir = self.root(id);
         let rank = self.space(id);
         let order = LayerOrder::new(self.g.height, id.c);
-        let next = AtomicUsize::new(w.first);
+        let next = AtomicUsize::new(first);
         let logs = Mutex::new(Vec::new());
         // Bound simultaneous sort and encoder buffers even if many hardware
         // threads are present. The inverse projection is evaluated only for
         // set bits. Splits never change the physical representation.
-        let workers = self.workers.min(4).min((w.end - w.first).div_ceil(BLOCK));
+        let workers = self.workers.min(4).min((end - first).div_ceil(BLOCK));
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
@@ -594,10 +604,10 @@ impl Job {
                     let mut words = Vec::new();
                     loop {
                         let from = next.fetch_add(BLOCK, Ordering::Relaxed);
-                        if from >= w.end {
+                        if from >= end {
                             break;
                         }
-                        let to = (from + BLOCK).min(w.end);
+                        let to = (from + BLOCK).min(end);
                         let mut part = 0;
                         let mut emit = |v: &mut Vec<u64>| {
                             if v.is_empty() {
@@ -648,14 +658,11 @@ impl Job {
         let marker = format!(
             "{} {} {} {}\n{body}",
             id.key(),
-            w.first,
-            w.end,
+            first,
+            end,
             digest(body.as_bytes())
         );
-        publish(
-            &dir.join(format!("{}-{}.ok", w.first, w.end)),
-            marker.as_bytes(),
-        );
+        publish(&dir.join(format!("{first}-{end}.ok")), marker.as_bytes());
     }
     fn work<T: Send>(
         &self,
@@ -843,7 +850,30 @@ impl Job {
         if self.done(id) {
             return;
         }
-        self.preimages(id, |search| self.compute(id, search));
+        if !self.fused_back(id) {
+            self.preimages(id, |search| self.compute(id, search));
+        }
+    }
+    #[inline]
+    fn reverse_mark(&self, c: usize, rank: &Space<'_>, w: &Window, p: u64, lock: Lock<'_>) -> bool {
+        if (c == 0 && projection::isolated(p)) || (c != 0 && !compact_rows(p)) {
+            return false;
+        }
+        let index = if c == 1 && self.plan.has(Plan::HISTORY) {
+            rank.first_clear_index(p >> 10)
+        } else {
+            rank.index(p >> (10 * c))
+        };
+        let Some(i) = index else {
+            return false;
+        };
+        let Some((word, mask)) = w.slot(i) else {
+            return false;
+        };
+        if word.load(Ordering::Relaxed) & mask == 0 && lock.reachable(&self.g, p) {
+            word.fetch_or(mask, Ordering::Relaxed);
+        }
+        false
     }
     fn preimages(&self, id: Cell, run: impl FnOnce(&dyn Fn(&Window))) {
         let (k, c) = (id.k, id.c);
@@ -870,26 +900,7 @@ impl Job {
             if 4 * k == 10 * self.g.height as usize {
                 return;
             }
-            let take = |p: u64, _: u8, lock: Lock<'_>| {
-                if (c == 0 && projection::isolated(p)) || (c != 0 && !compact_rows(p)) {
-                    return false;
-                }
-                let index = if c == 1 && self.plan.has(Plan::HISTORY) {
-                    rank.first_clear_index(p >> 10)
-                } else {
-                    rank.index(p >> (10 * c))
-                };
-                let Some(i) = index else {
-                    return false;
-                };
-                let Some((word, mask)) = w.slot(i) else {
-                    return false;
-                };
-                if word.load(Ordering::Relaxed) & mask == 0 && lock.reachable(&self.g, p) {
-                    word.fetch_or(mask, Ordering::Relaxed);
-                }
-                false
-            };
+            let take = |p: u64, _: u8, lock: Lock<'_>| self.reverse_mark(c, &rank, w, p, lock);
             if routes.is_empty() {
                 for child in children() {
                     self.scan(child, |d| {
