@@ -32,8 +32,7 @@ impl Panel<'_> {
                     continue;
                 }
             }
-            let d = job.checked(prev, line);
-            job.parent_visits.fetch_add(d.fields(), Ordering::Relaxed);
+            let d = job.parent_shard(prev, line);
             job.work(
                 &d,
                 || (),
@@ -120,12 +119,38 @@ impl Job {
             self.compute(id, |_| unreachable!());
             return;
         }
-        let candidates = Cell::back(k, c);
-        let parents: Vec<_> = (c.saturating_sub(4).max(1)..=c.min(4 * (k - 1) / 10))
+        let parents = self.positive_parents(k, c).collect::<Vec<_>>();
+        self.join_sources(id, limit, &parents, c <= 4, self.plan.has(Plan::PACKED));
+    }
+    fn positive_parents(&self, k: usize, c: usize) -> impl Iterator<Item = Cell> + '_ {
+        (c.saturating_sub(4).max(1)..=c.min(4 * (k - 1) / 10))
             .rev()
-            .map(|old| Cell::live(k - 1, old))
-            .filter(|&p| self.space(p).len() != 0)
-            .collect();
+            .map(move |old| Cell::live(k - 1, old))
+            .filter(move |&p| self.space(p).len() != 0)
+    }
+
+    // Benchmarks on snapshots must state their scope explicitly. An
+    // incomplete parent relation can never certify a live layer.
+    pub(super) fn join_sources(
+        &self,
+        id: Cell,
+        limit: usize,
+        parents: &[Cell],
+        include_zero: bool,
+        packed: bool,
+    ) -> &'static str {
+        assert!(
+            id.kind == SNAPSHOT
+                || (id.kind == LIVE
+                    && parents
+                        .iter()
+                        .copied()
+                        .eq(self.positive_parents(id.k, id.c))
+                    && include_zero == (id.c <= 4))
+        );
+        let rank = self.space(id);
+        let c = id.c;
+        let candidates = Cell::back(id.k, c);
         let total = parents
             .iter()
             .map(|&p| self.space(p).len().next_multiple_of(64))
@@ -151,10 +176,13 @@ impl Job {
                 .collect();
             self.compute(id, |w| {
                 self.scan_range(candidates, w.first, w.end, |d| {
-                    self.probe(&d, &rank, w, c, &panels, c <= 4)
+                    self.probe(&d, &rank, w, c, &panels, include_zero)
                 })
             });
-            return;
+            return "dense";
+        }
+        if packed && self.packed_join(id, parents, include_zero, limit) {
+            return "packed";
         }
         // Union the parent page requests from neighboring child shards.
         // Limit the temporary bit directory as well as the actual plane.
@@ -192,7 +220,7 @@ impl Job {
                         r.targets(&d, page, &mut directory[j][i * n..(i + 1) * n]);
                     }
                 }
-                let mut zero = vec![c <= 4; group.len()];
+                let mut zero = vec![include_zero; group.len()];
                 for (j, (p, route, lines)) in routes.iter().enumerate() {
                     let count = route.rank.len().div_ceil(page);
                     let n = widths[j];
@@ -237,5 +265,6 @@ impl Job {
                 }
             }
         });
+        "paged"
     }
 }

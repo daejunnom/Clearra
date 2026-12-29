@@ -4,7 +4,7 @@
 //! supported cover immediately. Conversely, checking a cleared vertex
 //! never requires loading any zero-clear layer: a supported predecessor
 //! and the edge to this vertex provide both certificates.
-use super::super::hydra_muse::{Dag, LayerOrder, LIVE, PROVISIONAL_SUFFIX};
+use super::super::hydra_muse::{Dag, LayerOrder, LIVE, PROVISIONAL_SUFFIX, SNAPSHOT};
 use super::boundary::{compact_rows, Choices, SupportTable};
 use super::strips::{Domain, Space};
 use super::*;
@@ -17,6 +17,12 @@ use std::sync::Mutex;
 mod compare;
 #[path = "hydra_join.rs"]
 mod join;
+#[path = "hydra_pack_test.rs"]
+mod pack_test;
+#[path = "hydra_packed.rs"]
+mod packed;
+#[path = "hydra_six.rs"]
+mod six;
 
 // Local research switches share one binary and separate resume namespaces.
 #[derive(Clone, Copy, Default)]
@@ -29,6 +35,7 @@ impl Plan {
     const PARALLEL: u8 = 16;
     const ALL: Self = Self(31);
     const PAGED: u8 = 32;
+    const PACKED: u8 = 64;
     fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -38,6 +45,8 @@ impl Plan {
             "all" => Self::ALL,
             // Force the out-of-core path on four rows.
             "paged" => Self(Self::ALL.0 | Self::PAGED),
+            "packed" => Self(Self::ALL.0 | Self::PACKED),
+            "packed-small" => Self(Self::ALL.0 | Self::PACKED | Self::PAGED),
             "history" => Self(Self::HISTORY),
             "contact" => Self(Self::CONTACT),
             "cut" => Self(Self::CUT),
@@ -59,7 +68,7 @@ const BLOCK: usize = 1usize << 24;
 const CHUNK: usize = 1usize << 22;
 const ENDPOINTS: &str = "353d1cdd01900faf629a86725137e822393e61f5809efed7d8339d48fdf371e2";
 const ZERO_TWELVE: &str = "6c2a41fc69bd681299f056f45c614346517cfb1578433ebb8f6614a03e7ca4c3";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Cell {
     k: usize,
     c: usize,
@@ -83,7 +92,12 @@ impl Cell {
     fn key(self) -> String {
         format!(
             "{}-k{:02}-c{}",
-            if self.kind == LIVE { "live" } else { "back" },
+            match self.kind {
+                LIVE => "live",
+                SNAPSHOT => "sample",
+                PROVISIONAL_SUFFIX => "back",
+                _ => unreachable!(),
+            },
             self.k,
             self.c
         )
@@ -385,6 +399,7 @@ struct Job {
     plan: Plan,
     link_visits: AtomicU64,
     parent_visits: AtomicU64,
+    parent_bytes: AtomicU64,
     read_bytes: AtomicU64,
 }
 impl Job {
@@ -430,6 +445,7 @@ impl Job {
             plan,
             link_visits: AtomicU64::new(0),
             parent_visits: AtomicU64::new(0),
+            parent_bytes: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
         }
     }
@@ -448,6 +464,14 @@ impl Job {
         (0..count).step_by(w).map(move |a| (a, count.min(a + w)))
     }
     fn checked(&self, id: Cell, line: &str) -> Dag {
+        self.read_shard(id, line, false)
+    }
+    fn parent_shard(&self, id: Cell, line: &str) -> Dag {
+        let d = self.read_shard(id, line, true);
+        self.parent_visits.fetch_add(d.fields(), Ordering::Relaxed);
+        d
+    }
+    fn read_shard(&self, id: Cell, line: &str, parent: bool) -> Dag {
         let mut fields = line.split('\t');
         let file = fields.next().unwrap();
         assert!(!file.contains('/') && !file.contains('\\') && file.ends_with(".dag"));
@@ -455,6 +479,10 @@ impl Job {
         let data = fs::read(self.root(id).join(file)).unwrap();
         self.read_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
+        if parent {
+            self.parent_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
         assert_eq!(
             Some(digest(&data).as_str()),
             fields.next(),
@@ -630,7 +658,7 @@ impl Job {
             }
         });
     }
-    fn compute(&self, id: Cell, action: impl Fn(&Window)) {
+    fn compute(&self, id: Cell, mut action: impl FnMut(&Window)) {
         if self.done(id) {
             return;
         }
@@ -1010,26 +1038,31 @@ fn hydra_generate_stream() {
     }
 }
 
+struct Disposable(PathBuf);
+impl Drop for Disposable {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("temporary graph cleanup: {e}");
+        }
+    }
+}
+// One fresh scratch tree per manager lease, even on repeated runs.
+fn disposable(base: &Path) -> Disposable {
+    let lease = std::env::var("CLEARRA_RUNTIME_RUN_ID").unwrap();
+    assert!(!lease.is_empty() && lease.bytes().all(|x| x.is_ascii_digit() || x == b'-'));
+    let dir = base.join(format!("comparison-{lease}"));
+    fs::create_dir_all(base).unwrap();
+    fs::create_dir(&dir).unwrap();
+    Disposable(dir)
+}
+
 // Compare from empty, isolated directories; verification runs after both clocks.
-// Run names include the manager lease; no saved work can shorten a sample.
 #[test]
 #[ignore = "supervised disposable end-to-end four-row A/B"]
 fn hydra_compare_plans() {
     let (workers, base) = membership::config();
-    let lease = std::env::var("CLEARRA_RUNTIME_RUN_ID").unwrap();
-    assert!(!lease.is_empty() && lease.bytes().all(|x| x.is_ascii_digit() || x == b'-'));
-    let dir = base.join(format!("comparison-{lease}"));
-    fs::create_dir_all(&base).unwrap();
-    fs::create_dir(&dir).unwrap();
-    struct Disposable(PathBuf);
-    impl Drop for Disposable {
-        fn drop(&mut self) {
-            if let Err(e) = fs::remove_dir_all(&self.0) {
-                eprintln!("temporary graph cleanup: {e}");
-            }
-        }
-    }
-    let _guard = Disposable(dir.clone());
+    let guard = disposable(&base);
+    let dir = &guard.0;
     let plans = std::env::var("CLEARRA_HYDRA_COMPARE").unwrap_or_else(|_| "baseline,all".into());
     let window = std::env::var("CLEARRA_HYDRA_WINDOW").map_or(1 << 25, |x| x.parse().unwrap());
     let mut jobs = Vec::new();
