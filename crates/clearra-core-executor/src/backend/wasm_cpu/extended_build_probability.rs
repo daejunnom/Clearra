@@ -18,7 +18,7 @@ use clearra_core_domain::{
 use clearra_coverage::{
     pattern::pattern_bitset::PatternBitSet,
     reducer::pattern_coverage_aggregation::{
-        PatternCoverageAggregation, PatternCoverageCompleteness,
+        CoverageWeightOrder, PatternCoverageAggregation, PatternCoverageCompleteness,
     },
     row::{coverage_row::CoverageRow, coverage_row_kind::CoverageRowKind},
 };
@@ -3280,6 +3280,7 @@ impl ExtendedBuildProbabilitySession {
                         && self.distributed_probability_complete,
                     true,
                 ),
+                CoverageWeightOrder::Native,
             )?)
         };
         let probability = coverage_aggregation.as_ref().map_or_else(

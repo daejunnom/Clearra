@@ -1245,6 +1245,72 @@ mod tests {
     }
 
     #[test]
+    fn fractional_b2b_worker_and_union_use_serialized_pattern_order() {
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+        let _resource_guard =
+            crate::execution_resource_test_support::execution_resource_test_guard();
+        // The I has to be first. Adding its six 1/24 weights in queue
+        // order differs from multiplying one weight by six in binary64.
+        let expected = (0..6).fold(0.0_f64, |sum, _| sum + 1.0 / 24.0);
+        assert_ne!(expected, 0.25);
+        for (policy, build_policy) in [
+            (
+                PcSolutionProbabilityPolicy::Omit,
+                BuildSolutionProbabilityPolicy::Omit,
+            ),
+            (
+                PcSolutionProbabilityPolicy::Include,
+                BuildSolutionProbabilityPolicy::Include,
+            ),
+        ] {
+            let query = PcScenarioQuery::new(
+                PcScenarioBoard::standard_10(4, 0),
+                PcQueueInput::pattern_expression(
+                    QueuePatternExpression::parse("[IOTL]!", 24).unwrap(),
+                ),
+                PieceWindow::new(4),
+            )
+            .with_exact_pieces(Some(1))
+            .with_allow_hold(false)
+            .with_solution_probability_policy(policy)
+            .with_objective(
+                ObjectivePolicy::unique()
+                    .with_back_to_back_preservation(SpinProfileSelection::TSpins),
+            )
+            .with_execution_policy(
+                PcExecutionPolicy::mvp_default()
+                    .with_workers(3)
+                    .with_worker_hardware_limit(3),
+            );
+            let result = run_native_build_probability_with_workers(
+                AppCoreExecutorService::wasm_cpu(),
+                &ProblemCompiler::compile_scenario_pc(&query).unwrap(),
+                one_piece_field(),
+                BuildProbabilityAggregation::Buildability,
+                FinesseMetric::Off,
+                FinessePatternKnowledge::Both,
+                build_policy,
+                3,
+                &ExecutionControl::default(),
+            )
+            .unwrap();
+            assert_eq!(result.unique_field("covered_pattern_count"), Some("6"));
+            for key in [
+                "coverage_probability",
+                "success_conditional_probability_denominator",
+                "b2b_preservation_probability",
+                "original_coverage_probability",
+            ] {
+                assert_eq!(
+                    result.unique_field(key),
+                    Some(expected.to_string().as_str()),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_ready_worker_keeps_b2b_evidence_without_finesse_replay() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();

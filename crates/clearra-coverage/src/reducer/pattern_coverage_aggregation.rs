@@ -14,8 +14,9 @@ use clearra_core_domain::probability::probability_value::{
 use crate::{
     matrix::coverage_matrix_error::CoverageMatrixError,
     pattern::{
-        pattern_bitset::PatternBitSet, pattern_id::PatternId,
-        weighted_pattern_set::WeightedPatternSet,
+        pattern_bitset::PatternBitSet,
+        pattern_id::PatternId,
+        weighted_pattern_set::{covered_weight_in_pattern_order, WeightedPatternSet},
     },
     universe::coverage_universe_guard::CoverageUniverseGuard,
 };
@@ -99,6 +100,14 @@ pub struct PatternCoverageAggregation {
     completeness: PatternCoverageCompleteness,
 }
 
+/// Serialized evidence fixes the summation order even when the local
+/// universe stores just one uniform weight and a count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoverageWeightOrder {
+    Native,
+    Serialized,
+}
+
 impl PatternCoverageAggregation {
     pub const CONTRACT_ID: &'static str = "pattern-coverage-aggregation.v1";
 
@@ -140,6 +149,24 @@ impl PatternCoverageAggregation {
         weights: &WeightedPatternSet,
         completeness: PatternCoverageCompleteness,
     ) -> Result<Self, PatternCoverageAggregationError> {
+        Self::from_success_coverage_with_order(
+            authority,
+            source_row_count,
+            success_coverage,
+            weights,
+            completeness,
+            CoverageWeightOrder::Native,
+        )
+    }
+
+    pub fn from_success_coverage_with_order(
+        authority: CoverageUniverseGuard,
+        source_row_count: usize,
+        success_coverage: &PatternBitSet,
+        weights: &WeightedPatternSet,
+        completeness: PatternCoverageCompleteness,
+        order: CoverageWeightOrder,
+    ) -> Result<Self, PatternCoverageAggregationError> {
         if authority.pattern_count() == 0 {
             return Err(PatternCoverageAggregationError::EmptyPatternUniverse);
         }
@@ -161,7 +188,10 @@ impl PatternCoverageAggregation {
             .pattern_count()
             .checked_sub(success_pattern_count)
             .ok_or(PatternCoverageAggregationError::CountOverflow)?;
-        let materialized_probability_mass = weights.total_weight();
+        let materialized_probability_mass = match order {
+            CoverageWeightOrder::Native => weights.total_weight(),
+            CoverageWeightOrder::Serialized => weights.total_weight_in_pattern_order(),
+        };
         // A full partition has the exact mass of the validated universe. For
         // example, adding 1/42 repeatedly can round above the uniform total.
         let (success_probability, failed_probability) = if failed_pattern_count == 0 {
@@ -169,7 +199,15 @@ impl PatternCoverageAggregation {
         } else if success_pattern_count == 0 {
             (ProbabilityValue::ZERO, materialized_probability_mass)
         } else {
-            let success_probability = weights.covered_weight(success_coverage).ok_or(
+            let success_probability = match order {
+                CoverageWeightOrder::Native => weights.covered_weight(success_coverage),
+                CoverageWeightOrder::Serialized => {
+                    covered_weight_in_pattern_order(weights.len(), success_coverage, |id| {
+                        weights.weight(id)
+                    })
+                }
+            }
+            .ok_or(
                 PatternCoverageAggregationError::PatternWeightCountMismatch {
                     expected: authority.pattern_count(),
                     actual: weights.len(),

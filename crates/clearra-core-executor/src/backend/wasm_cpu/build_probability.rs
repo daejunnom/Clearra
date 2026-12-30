@@ -25,7 +25,7 @@ use clearra_coverage::{
         weighted_pattern_set::WeightedPatternSet,
     },
     reducer::pattern_coverage_aggregation::{
-        PatternCoverageAggregation, PatternCoverageCompleteness,
+        CoverageWeightOrder, PatternCoverageAggregation, PatternCoverageCompleteness,
     },
     universe::coverage_universe_guard::CoverageUniverseGuard,
 };
@@ -1254,16 +1254,30 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
                 )
             },
         )?;
-    let original_aggregation = PatternCoverageAggregation::from_success_coverage(
-        guard,
+    // Candidate B2B evidence crosses the ordered weight boundary before
+    // merging. Preserve serial arithmetic for each pass and the bitset OR.
+    let order = if candidate_patterns_filtered && !constraints_filtered {
+        CoverageWeightOrder::Serialized
+    } else {
+        CoverageWeightOrder::Native
+    };
+    let aggregate = |row_count, coverage: &PatternBitSet| {
+        PatternCoverageAggregation::from_success_coverage_with_order(
+            guard,
+            row_count,
+            coverage,
+            pattern_weights,
+            coverage_completeness,
+            order,
+        )
+    };
+    let original_aggregation = aggregate(
         exact_usize_field(
             &primary,
             "coverage_aggregation_source_row_count",
             "wasm_build_probability_symmetry_coverage_source_count_invalid",
         )?,
         &original_coverage,
-        pattern_weights,
-        coverage_completeness,
     )
     .map_err(|_| {
         WasmExactSearchError::InvalidProblem(
@@ -1291,14 +1305,7 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
     let union_aggregation = if results.is_empty() {
         original_aggregation.clone()
     } else {
-        PatternCoverageAggregation::from_success_coverage(
-            guard,
-            union_source_row_count,
-            &union_coverage,
-            pattern_weights,
-            coverage_completeness,
-        )
-        .map_err(|_| {
+        aggregate(union_source_row_count, &union_coverage).map_err(|_| {
             WasmExactSearchError::InvalidProblem(
                 "wasm_build_probability_symmetry_union_aggregation_invalid",
             )
@@ -1318,16 +1325,13 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
             )
         })?;
         Some(
-            PatternCoverageAggregation::from_success_coverage(
-                guard,
+            aggregate(
                 exact_usize_field(
                     mirror,
                     "coverage_aggregation_source_row_count",
                     "wasm_build_probability_symmetry_coverage_source_count_invalid",
                 )?,
                 &coverage,
-                pattern_weights,
-                coverage_completeness,
             )
             .map_err(|_| {
                 WasmExactSearchError::InvalidProblem(
@@ -1975,11 +1979,12 @@ pub(super) fn build_pattern_coverage_aggregation(
     source_row_count: usize,
     success_coverage: &PatternBitSet,
     completeness: PatternCoverageCompleteness,
+    order: CoverageWeightOrder,
 ) -> Result<PatternCoverageAggregation, WasmExactSearchError> {
     let universe = problem.piece_source().materialized_universe().ok_or(
         WasmExactSearchError::InvalidProblem("wasm_piece_source_not_materialized"),
     )?;
-    PatternCoverageAggregation::from_success_coverage(
+    PatternCoverageAggregation::from_success_coverage_with_order(
         CoverageUniverseGuard::new(
             universe.pattern_universe_id(),
             universe.pattern_weight_model_id(),
@@ -1989,6 +1994,7 @@ pub(super) fn build_pattern_coverage_aggregation(
         success_coverage,
         universe.weights(),
         completeness,
+        order,
     )
     .map_err(|_| {
         WasmExactSearchError::InvalidProblem(
@@ -2146,15 +2152,17 @@ pub(super) fn validate_distributed_coverage_aggregation_surface(
     let universe = problem.piece_source().materialized_universe().ok_or(
         WasmExactSearchError::InvalidProblem("wasm_piece_source_not_materialized"),
     )?;
-    validate_exact_text_field(
-        result,
-        "materialized_probability_mass",
-        probability_text(universe.weights().total_weight().get()).as_str(),
-        "wasm_build_probability_distributed_materialized_probability_mass_invalid",
-        "wasm_build_probability_distributed_materialized_probability_mass_mismatch",
-    )?;
-
+    let validate_mass = |mass: f64| {
+        validate_exact_text_field(
+            result,
+            "materialized_probability_mass",
+            probability_text(mass).as_str(),
+            "wasm_build_probability_distributed_materialized_probability_mass_invalid",
+            "wasm_build_probability_distributed_materialized_probability_mass_mismatch",
+        )
+    };
     if aggregation.is_tiling_only() {
+        validate_mass(universe.weights().total_weight().get())?;
         if coverage.count_ones() != 0
             || exact_usize_field(
                 result,
@@ -2183,12 +2191,26 @@ pub(super) fn validate_distributed_coverage_aggregation_surface(
         return Ok(());
     }
 
+    // Only an authenticated candidate-pattern partition has passed the
+    // application's serialized B2B filter. Raw and lock-filtered workers
+    // still use the original representation. Never accept both encodings.
+    let constraints = problem.objective().execution_constraints();
+    let order = if constraints.requested()
+        && BuildConstraintEvidence::CandidatePatterns
+            .matches_partition(result, constraints.spin_profile().as_str())
+    {
+        CoverageWeightOrder::Serialized
+    } else {
+        CoverageWeightOrder::Native
+    };
     let summary = build_pattern_coverage_aggregation(
         problem,
         source_row_count,
         coverage,
         PatternCoverageCompleteness::new(true, probability_complete, true),
+        order,
     )?;
+    validate_mass(summary.materialized_probability_mass().get())?;
     if exact_usize_field(
         result,
         "covered_pattern_count",
@@ -4206,6 +4228,7 @@ impl CompactBuildProbabilitySession {
                     self.distributed_probability_complete && self.truncated_reason.is_none(),
                     true,
                 ),
+                CoverageWeightOrder::Native,
             )?)
         };
         let probability = coverage_aggregation.as_ref().map_or_else(

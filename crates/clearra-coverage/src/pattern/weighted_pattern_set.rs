@@ -176,6 +176,19 @@ impl WeightedPatternSet {
             .expect("constructor keeps total weight <= 1")
     }
 
+    /// Reproduce the total of the serialized weight sequence without
+    /// allocating an explicit table, including for partial uniform mass.
+    pub(crate) fn total_weight_in_pattern_order(&self) -> ProbabilityValue {
+        if matches!(self.storage, WeightStorage::Explicit(_)) {
+            return self.total_weight();
+        }
+        let total = (0..self.len())
+            .map(|i| self.weight(PatternId::new(i)).expect("in range").get())
+            .sum();
+        ProbabilityValue::new(normalize_total(total, self.len()))
+            .expect("validated weights have bounded mass")
+    }
+
     /// Heap payload retained by this canonical weight representation.
     ///
     /// Cloning explicit weights shares the same `Arc<[ProbabilityValue]>`, while
