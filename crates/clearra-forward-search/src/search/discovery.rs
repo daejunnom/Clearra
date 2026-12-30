@@ -926,6 +926,19 @@ pub fn discover_guaranteed_fields(
     query: ForwardSearchQuery,
     control: &ExecutionControl,
 ) -> Result<ForwardSearchReport, ForwardSearchError> {
+    dispatch_fields(
+        query,
+        control,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn dispatch_fields(
+    query: ForwardSearchQuery,
+    control: &ExecutionControl,
+    #[cfg(test)] window: Option<p7_profile::Window>,
+) -> Result<ForwardSearchReport, ForwardSearchError> {
     let result = Mutex::new(None);
     try_for_each_chunk(
         control,
@@ -951,16 +964,21 @@ pub fn discover_guaranteed_fields(
             .map(|a| Mutex::new(Some(a)))
             .collect();
             let gathered = Mutex::new((Metrics::default(), Fields::new()));
+            let count = roots.len();
+            #[cfg(test)]
+            let count = window.map_or(count, |w| w.count);
             // One private job per actual participant, reused across root
             // claims. Sample active roots independently of possible capacity.
             let activity = Mutex::new((0usize, 0usize));
             try_for_each_chunk(
                 control,
-                roots.len(),
+                count,
                 1,
                 || Discovery::empty(d.plan, Arc::clone(&d.proof)),
                 |job, range| {
                     for i in range {
+                        #[cfg(test)]
+                        let i = window.map_or(i, |w| i * w.stride);
                         let a = roots[i].lock().unwrap().take().unwrap();
                         {
                             let mut counts = activity.lock().unwrap();
@@ -972,7 +990,13 @@ pub fn discover_guaranteed_fields(
                             sample(counts.0);
                         }
                         job.packet_rank = Some(i);
-                        job.run_root(&query, a, control)?;
+                        job.run_root(
+                            &query,
+                            a,
+                            control,
+                            #[cfg(test)]
+                            window,
+                        )?;
                         let mut g = gathered.lock().unwrap();
                         g.0.merge(std::mem::take(&mut job.engine.metrics));
                         for (k, v) in std::mem::take(&mut job.fields) {

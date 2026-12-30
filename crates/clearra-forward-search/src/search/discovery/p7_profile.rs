@@ -5,6 +5,89 @@ mod hybrid;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::time::Instant;
 
+// Bound seed work, never the verifier. A new pruning rule in the
+// last two locks must not change the measured fifth-lock interval.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub(super) count: usize,
+    pub(super) stride: usize,
+    fifth: usize,
+}
+
+impl Window {
+    pub(super) fn finish(
+        self,
+        job: &mut Discovery,
+        query: &ForwardSearchQuery,
+        control: &ExecutionControl,
+    ) -> Result<(), ForwardSearchError> {
+        let mut left = self.fifth;
+        loop {
+            if job.check.is_none()
+                && job.seed.stack.len() == 5
+                && job.seed.stack.last().is_some_and(|s| !s.is_empty())
+            {
+                if left == 0 {
+                    job.seed.free.append(&mut job.seed.stack);
+                    job.seed.path.clear();
+                    job.seed.seen.clear();
+                    return Ok(());
+                }
+                left -= 1;
+            }
+            if job.tick(query, control)? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "fixed native P7 windows under the search supervisor"]
+fn empty_p7_native_windows() {
+    let control = ExecutionControl::default().with_parallelism(9);
+    let near = Window {
+        count: 9,
+        stride: 1,
+        fifth: 1600,
+    };
+    let spread = Window {
+        count: 18,
+        stride: 72,
+        fifth: 1200,
+    };
+    for (window, save, counts) in [
+        (near, false, [128, 681, 3514]),
+        (spread, false, [1, 461, 6992]),
+        (spread, true, [0, 0, 6992]),
+    ] {
+        let mut q = query_for(RuleProfileId::SrsPlus).with_guarantee(ForwardGuarantee {
+            kind: Kind::Build,
+            all_locks: true,
+        });
+        if save {
+            q = q.with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+        }
+        let start = Instant::now();
+        let r = dispatch_fields(q, &control, Some(window)).unwrap();
+        let elapsed = start.elapsed();
+        let mut groups = [0usize; 3];
+        for f in r.outcomes() {
+            assert_eq!(f.path().len(), 7);
+            let n = cells(ForwardBoard::from_words(f.final_board()));
+            assert!(matches!(n, 8 | 18 | 28));
+            groups[n / 10] += 1;
+        }
+        eprintln!(
+            "packets={} b2b={save} wall={elapsed:?} visits={} locks={} groups={groups:?}",
+            window.count,
+            r.visited_states(),
+            r.generated_locks()
+        );
+        assert_eq!(groups, counts);
+    }
+}
+
 fn query() -> ForwardSearchQuery {
     query_for(RuleProfileId::SrsPlus)
 }

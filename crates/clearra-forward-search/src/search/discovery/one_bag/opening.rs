@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 const COUNT: usize = 19;
 // piece_index order is I, O, T, S, Z, J, L. The table describes
 // reflection of geometry only, never of a kick or scored witness.
-const MIRROR: [usize; 7] = [0, 1, 2, 4, 3, 6, 5];
+pub(super) const MIRROR: [usize; 7] = [0, 1, 2, 4, 3, 6, 5];
 struct Catalog {
     fits: [[u32; 256]; 4],
     inside: [u32; BITS],
@@ -71,10 +71,11 @@ fn catalog() -> &'static Catalog {
 }
 
 #[derive(Default)]
-struct Openings {
+pub(super) struct Openings {
     tiles: [u128; 7],
     first: u8,
     second: [u8; 7],
+    may_clear_first: bool,
 }
 impl Catalog {
     #[inline]
@@ -94,6 +95,75 @@ impl Catalog {
             & self.fits[2][c as usize]
             & self.fits[3][d as usize]
     }
+    // With just one restored row a tile is either an ordinary footprint
+    // or crosses the missing row after that deletion. In the latter case
+    // it cannot be one of the first two locks if lock one cannot clear.
+    fn visit_cut(
+        &self,
+        free: u128,
+        remaining: u8,
+        ground: u8,
+        support: u128,
+        below: u128,
+        out: &mut Openings,
+    ) {
+        // At or below the cut there is no gap left to cross.
+        if free <= ((below << 10) | FULL) {
+            self.visit(free, remaining, ground, support, out);
+            return;
+        }
+        if !tiling::strips_fit(free) {
+            return;
+        }
+        let top = free.ilog2() as usize;
+        let mut options = self.options(free, remaining, top);
+        while options != 0 {
+            let k = options.trailing_zeros() as usize;
+            options &= options - 1;
+            let p = self.kind[k];
+            let bit = 1 << p;
+            let mask = self.masks[top][k];
+            out.tiles[p] = mask;
+            self.visit_cut(
+                free ^ mask,
+                remaining ^ bit,
+                if mask & support != 0 {
+                    ground | bit
+                } else {
+                    ground
+                },
+                support,
+                below,
+                out,
+            );
+        }
+        if (free & below) == 0 || top >= below.count_ones() as usize + 40 {
+            return;
+        }
+        let compact = (free & below) | ((free >> 10) & !below);
+        let mut options = self.options(compact, remaining, top - 10);
+        while options != 0 {
+            let k = options.trailing_zeros() as usize;
+            options &= options - 1;
+            let mask = self.masks[top - 10][k];
+            if mask & below == 0 {
+                continue;
+            }
+            let lifted = (mask & below) | ((mask & !below) << 10);
+            let p = self.kind[k];
+            // A zero footprint has no phase-zero support or contact.
+            out.tiles[p] = 0;
+            self.visit_cut(
+                free ^ lifted,
+                remaining ^ (1 << p),
+                ground,
+                support,
+                below,
+                out,
+            );
+        }
+    }
+
     fn visit(&self, free: u128, remaining: u8, ground: u8, support: u128, out: &mut Openings) {
         if free == 0 {
             out.first |= ground;
@@ -229,7 +299,19 @@ pub(super) fn at_top(free: u128, top: usize, mut add: impl FnMut(usize, u128)) {
 }
 
 impl Openings {
-    fn possible(&self, mirrored: bool) -> bool {
+    pub(super) fn add_cut(&mut self, free: u128, base: u128, row: u32) {
+        let support = FULL | (base << 10);
+        // A first clear can change the support and shape of the second
+        // physical lock. In that case only use the starter union.
+        self.may_clear_first |= ((free >> (row * 10)) & FULL).count_ones() <= 4;
+        if row == 0 {
+            catalog().visit(free, BAG, 0, support, self);
+        } else {
+            catalog().visit_cut(free, BAG, 0, support, (1u128 << (10 * row)) - 1, self);
+        }
+    }
+
+    pub(super) fn possible(&self, mirrored: bool) -> bool {
         let reflect = |bits: u8| catalog().reflected[bits as usize];
         let first = if mirrored {
             self.first | reflect(self.first)
@@ -238,6 +320,9 @@ impl Openings {
         };
         if first.count_ones() < 6 {
             return false;
+        }
+        if self.may_clear_first {
+            return true;
         }
         let edges: [u8; 7] = if mirrored {
             std::array::from_fn(|i| self.second[i] | reflect(self.second[MIRROR[i]]))
@@ -841,13 +926,29 @@ impl Suffix {
         for (i, r) in self.routes[..self.size].iter_mut().enumerate() {
             if !r.clear && !r.unbounded_last {
                 let next = b | r.mask;
+                let free_six = next ^ base;
+                let contacts = adjacent(free_six);
+                let supply = BAG ^ covers.pieces[usize::from(i < split)];
                 tiling::supported(if i < split { z } else { a }, next, FULL | (b << 10), |m| {
                     let rows = tiling::full_rows(next | m);
                     let keep = if rows != 0 {
                         may_clear(preserve, pieces[usize::from(i < split)], next, m, rows)
                     } else {
-                        let free = (next | m) ^ base;
-                        cache.first(free) && from_board(free, base, mirrored)
+                        let free = free_six | m;
+                        // This last pose is only grounded by the sixth tile.
+                        // A single contact forces its identity in every cover.
+                        // It cannot start. Reuse the six-tile starter union
+                        // already computed for the opposite order.
+                        let starters =
+                            if at_most_one(m & contacts) || at_most_one(adjacent(m) & free_six) {
+                                let starts = *r.six.get_or_insert_with(|| {
+                                    cache.rec::<6>(catalog(), free_six, supply)
+                                });
+                                cache.enough(starts)
+                            } else {
+                                cache.first(free)
+                            };
+                        starters && from_board(free, base, mirrored)
                     };
                     if keep {
                         r.last.push(tiling::board(m));
@@ -1012,6 +1113,74 @@ pub(in crate::search::discovery) fn single_cut_possible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_openings_keep_forward_witnesses_across_one_clear() {
+        // Sample actual grounded orders independently of the reverse catalog.
+        // Keep only trajectories fitting the compact verifier's frame.
+        let mut seed = 0x7ea2_9a46_136f_097du64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize % n
+        };
+        let mut observed = [0usize; 4];
+        let mut poses = Vec::new();
+        for base in [0u128, 3, 0x3f, 0x3fe, 0x3fc | (0x3fc << 20)] {
+            'order: for _ in 0..2000 {
+                let mut order = [0, 1, 2, 3, 4, 5, 6];
+                let mut b = base;
+                let mut cut: Option<(usize, u32)> = None;
+                let mut split = false;
+                for i in 0..7 {
+                    order.swap(i, i + pick(7 - i));
+                    poses.clear();
+                    tiling::placements(&tiling::catalog()[order[i]], b, |m| poses.push(m));
+                    if poses.is_empty() {
+                        continue 'order;
+                    }
+                    let mask = poses[pick(poses.len())];
+                    if let Some((_, y)) = cut {
+                        let below = (1u128 << (10 * y)) - 1;
+                        split |= mask & below != 0 && mask & !below != 0;
+                    }
+                    b |= mask;
+                    let rows = tiling::full_rows(b);
+                    if rows != 0 {
+                        if cut.is_some() || rows.count_ones() != 1 {
+                            continue 'order;
+                        }
+                        cut = Some((i, rows.trailing_zeros() / 10));
+                        b = tiling::packed(
+                            crate::board::place_and_clear(10, 24, tiling::board(b)).0,
+                        );
+                    }
+                }
+                let Some((i, y)) = cut else {
+                    continue;
+                };
+                if b >> (BITS - 10) != 0 {
+                    continue;
+                }
+                let below = (1u128 << (10 * y)) - 1;
+                let frame = (b & below) | ((b & !below) << 10) | (FULL << (10 * y));
+                assert_eq!(frame & base, base);
+                let mut out = Openings::default();
+                out.add_cut(frame ^ base, base, y);
+                assert_ne!(out.first & (1 << order[0]), 0);
+                if !out.may_clear_first {
+                    assert_ne!(out.second[order[0]] & (1 << order[1]), 0);
+                    observed[0] += 1;
+                }
+                if i == 0 {
+                    assert!(out.may_clear_first);
+                    observed[1] += 1;
+                }
+                observed[2] += usize::from(split);
+                observed[3] += usize::from(base == 0);
+            }
+        }
+        assert!(observed.iter().all(|&n| n > 0), "{observed:?}");
+    }
+
     #[test]
     fn every_in_bounds_shape_and_hole_matches_the_window() {
         let c = catalog();

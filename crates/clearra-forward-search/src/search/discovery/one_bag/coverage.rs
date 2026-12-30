@@ -181,6 +181,39 @@ const TRIPLES: [[usize; 3]; 35] = {
     groups
 };
 
+// For each opening triple, index the reflected four-draw tail in
+// lexicographic order among the other triple's remaining identities.
+// This table concerns supply only. It never reflects a physical lock.
+fn reflected_tails() -> &'static [[u32; 24]; 35] {
+    use super::opening::MIRROR;
+    static TABLE: std::sync::OnceLock<[[u32; 24]; 35]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        TRIPLES.map(|triple| {
+            let mut rest = (0..7).filter(|p| !triple.contains(p));
+            let names: [usize; 4] = std::array::from_fn(|_| rest.next().unwrap());
+            std::array::from_fn(|mut index| {
+                let mut pool = names;
+                let mut reflected = [0; 4];
+                for (i, step) in [6, 2, 1, 1].into_iter().enumerate() {
+                    let slot = index / step;
+                    index %= step;
+                    reflected[i] = MIRROR[pool[slot]];
+                    pool.copy_within(slot + 1..4 - i, slot);
+                }
+                let mut rank = 0;
+                for i in 0..4 {
+                    rank = rank * (4 - i)
+                        + reflected[i + 1..]
+                            .iter()
+                            .filter(|&&v| v < reflected[i])
+                            .count();
+                }
+                1 << rank
+            })
+        })
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Coverage {
     // Each bit comes from one complete path, including both opening locks.
@@ -273,6 +306,40 @@ impl Coverage {
         (self.start(a, b, c) | self.start(b, a, c)) & (1 << tail) != 0
     }
 
+    // A triple succeeds iff at least two of its three possible first
+    // locks succeed. Union each starter across orientations BEFORE taking
+    // that majority. A reflected tail is the same permutation after the
+    // two chiral pairs exchange names.
+    pub(super) fn complete_with_reflection(&self) -> bool {
+        use super::opening::MIRROR;
+        let tails = reflected_tails();
+        for (i, &[a, b, c]) in TRIPLES.iter().enumerate().skip(self.checked) {
+            let x = self.start(a, b, c);
+            let y = self.start(b, a, c);
+            let z = self.start(c, a, b);
+            let mut missing = TAILS & !((x & y) | ((x | y) & z));
+            if missing == 0 {
+                continue;
+            }
+            let [ma, mb, mc] = [MIRROR[a], MIRROR[b], MIRROR[c]];
+            let rx = self.start(ma, mb, mc);
+            let ry = self.start(mb, ma, mc);
+            let rz = self.start(mc, ma, mb);
+            while missing != 0 {
+                let bit = missing.isolate_lowest_one();
+                missing ^= bit;
+                let mirror = tails[i][bit.trailing_zeros() as usize];
+                let sx = x & bit != 0 || rx & mirror != 0;
+                let sy = y & bit != 0 || ry & mirror != 0;
+                let sz = z & bit != 0 || rz & mirror != 0;
+                if !(sx && sy || (sx || sy) && sz) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn complete(&mut self) -> bool {
         // Two absent starters would refute their opening pair. Previously
         // proved triples remain proved as more complete paths are added.
@@ -293,4 +360,23 @@ impl Coverage {
         }
         true
     }
+}
+
+#[test]
+fn reflection_maps_each_concrete_draw_to_its_tail_bit() {
+    use super::coverage_tests::{input_class, reflected_class};
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let source = QueuePatternExpression::parse("P7", 5040).unwrap();
+    let mut seen = [0u32; 35];
+    for i in 0..5040 {
+        let q = source.sequence_at(i);
+        let (mut first, tail) = input_class(&q);
+        let (other, flipped) = reflected_class(&q);
+        assert_eq!(first.map(|p| super::opening::MIRROR[p]), other);
+        first.sort_unstable();
+        let group = TRIPLES.iter().position(|&t| t == first).unwrap();
+        assert_eq!(reflected_tails()[group][tail], 1 << flipped);
+        seen[group] |= 1 << tail;
+    }
+    assert_eq!(seen, [TAILS; 35]);
 }

@@ -37,6 +37,17 @@ pub(super) fn input_class(q: &[PieceKind]) -> ([usize; 3], usize) {
     (first, rank)
 }
 
+pub(super) fn reflected_class(q: &[PieceKind]) -> ([usize; 3], usize) {
+    let mirror: [PieceKind; 7] = std::array::from_fn(|i| match q[i] {
+        PieceKind::J => PieceKind::L,
+        PieceKind::L => PieceKind::J,
+        PieceKind::S => PieceKind::Z,
+        PieceKind::Z => PieceKind::S,
+        p => p,
+    });
+    input_class(&mirror)
+}
+
 fn classes(bag: &OneBag) -> Vec<([usize; 3], usize)> {
     use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
     let source = QueuePatternExpression::parse("P7", 5040).unwrap();
@@ -107,6 +118,14 @@ fn empty_suffix_needs_no_second_lock_check() {
 fn subset_coverage_matches_explicit_orders_in_every_input_class() {
     let bag = tests::compile("P7", true).unwrap();
     let classes = classes(&bag);
+    let reflected: Vec<_> = {
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+        let source = QueuePatternExpression::parse("P7", 5040).unwrap();
+        bag.indices
+            .iter()
+            .map(|&i| reflected_class(&source.sequence_at(i)))
+            .collect()
+    };
     let mut masks = [0; 128];
     let mut seed = 0x1973_243f_e791_502bu64;
     for active in [1u8, 64, 3, 65, 31, 109, 63, 123, 127] {
@@ -129,6 +148,9 @@ fn subset_coverage_matches_explicit_orders_in_every_input_class() {
                     // The first two paths coalesce, but their input masks can differ.
                     4 if placed & pair != pair => left & pair,
                     4 => left.isolate_lowest_one(),
+                    // S and J cannot start, but the reflected Z and L can.
+                    5 if placed == 0 => left & !((1 << 3) | (1 << 5)),
+                    5 => left,
                     _ => {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                         left & (seed >> 56) as u8
@@ -141,6 +163,14 @@ fn subset_coverage_matches_explicit_orders_in_every_input_class() {
                 let mut coverage = coverage::Coverage::default();
                 let complete = include_graph(&mut coverage, active, &edges, &mut masks, pending);
                 verify(&classes, &coverage, complete, &missing);
+                let both = classes
+                    .iter()
+                    .zip(&reflected)
+                    .all(|(&(a, i), &(b, j))| coverage.covers(a, i) || coverage.covers(b, j));
+                assert_eq!(coverage.complete_with_reflection(), both);
+                if case == 5 && active == 127 {
+                    assert!(!complete && both);
+                }
             }
         }
     }

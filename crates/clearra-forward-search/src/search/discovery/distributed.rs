@@ -194,8 +194,13 @@ impl Discovery {
         query: &ForwardSearchQuery,
         task: FieldTask,
         control: &ExecutionControl,
+        #[cfg(test)] window: Option<p7_profile::Window>,
     ) -> Result<(), ForwardSearchError> {
         self.start_root(query, task, control)?;
+        #[cfg(test)]
+        if let Some(w) = window {
+            return w.finish(self, query, control);
+        }
         while !self.advance_root(query, usize::MAX, control)? {}
         Ok(())
     }

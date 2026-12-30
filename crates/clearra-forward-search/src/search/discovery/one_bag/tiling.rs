@@ -347,7 +347,7 @@ impl Rows {
 // prefix at such a cut must therefore have a multiple of four holes.
 // Fold the 12 rows without mixing the edge from x=9 to the next row.
 #[inline]
-fn strips_fit(free: u128) -> bool {
+pub(super) fn strips_fit(free: u128) -> bool {
     let edges = free & (free >> 1);
     let lo = (edges | (edges >> 60)) as u64;
     let lo = lo | (lo >> 30);
@@ -802,10 +802,27 @@ impl Solver {
                 return Ok(false);
             }
         }
+        // One clear on a full bag adds 4*7 - 10 cells. Even with
+        // partial stops, 18 extra cells require all seven locks.
+        // Collect the first two placements of complete geometric covers
+        // before solving each tile order. A failed opening pair refutes
+        // all orders. Reflection only renames shapes in this relaxation.
+        if field.count_ones() as usize == bag.start_cells + 4 * PIECES.len() - 10 {
+            let start = packed(bag.initial);
+            let top = bag.virtual_height(field.ilog2() as usize / 10 + 1, 1);
+            let mut openings = super::opening::Openings::default();
+            restorations(start, field, top, 1, |rows, frame| {
+                openings.add_cut(frame ^ start, start, rows.selected.trailing_zeros());
+                false
+            });
+            if !openings.possible(bag.reflected) {
+                return Ok(false);
+            }
+        }
         // Relaxing movement and rotation access adds edges. The first
         // pass can reject any target, but only the exact pass can prove it.
         let before = self.metrics.visited;
-        if !self.check::<true>(bag, reach, field, control, pc)? {
+        if !self.check::<true, true>(bag, reach, field, control, pc)? {
             return Ok(false);
         }
         // On a dense PC the relaxed pass can already visit more subsets
@@ -817,7 +834,7 @@ impl Solver {
                 return Ok(result);
             }
         }
-        self.check::<false>(bag, reach, field, control, pc)
+        self.check::<false, false>(bag, reach, field, control, pc)
     }
     #[cfg(test)]
     pub(super) fn accepts_input(
@@ -831,15 +848,15 @@ impl Solver {
         let (opening, tail) = super::coverage_tests::input_class(input);
         let pc = bag.pc_lines();
         // Inspect the actual bit even when another opening refutes P7.
-        self.check::<true>(bag, reach, field, control, pc)?;
+        self.check::<true, false>(bag, reach, field, control, pc)?;
         let relaxed = self.coverage.covers(opening, tail);
-        self.check::<false>(bag, reach, field, control, pc)?;
+        self.check::<false, false>(bag, reach, field, control, pc)?;
         let exact = self.coverage.covers(opening, tail);
         assert!(!exact || relaxed);
         Ok(exact)
     }
 
-    fn check<const SUPPORT_ONLY: bool>(
+    fn check<const SUPPORT_ONLY: bool, const FOLD: bool>(
         &mut self,
         bag: &OneBag,
         reach: &mut ReachabilityWorkspace,
@@ -892,8 +909,7 @@ impl Solver {
                         return true;
                     }
                     self.layout.prepare(frame ^ start, rows, physical_mask);
-                    if field == 0 {
-                        debug_assert_eq!((frame ^ start).count_ones() as usize, 4 * PIECES.len());
+                    if count != 0 {
                         return self.layout.tile::<SUPPORT_ONLY, true>(
                             frame ^ start,
                             BAG,
@@ -913,6 +929,17 @@ impl Solver {
                 }
                 if done {
                     return Ok(true);
+                }
+                // Support and row projection commute with reflection.
+                // Keep the second physical traversal for kicks and spin
+                // preservation, and for multiple historical stop depths.
+                if SUPPORT_ONLY
+                    && FOLD
+                    && field != other
+                    && shortest == max
+                    && (count == 0 || bag.preserve.is_none())
+                {
+                    return Ok(proof.coverage.complete_with_reflection());
                 }
                 if field == other {
                     break;
@@ -992,7 +1019,7 @@ fn support_alone_cannot_certify_a_common_field() {
     // Both fields cover every input if unreachable pockets are allowed.
     for field in [0x03f7_fffb, 0x5ff7_fffb] {
         assert!(solver
-            .check::<true>(&bag, &mut reach, field, &control, bag.pc_lines())
+            .check::<true, false>(&bag, &mut reach, field, &control, bag.pc_lines())
             .unwrap());
         assert_eq!(solver.metrics.locks, 0);
         assert!(!solver.accepts(&bag, &mut reach, field, &control).unwrap());
