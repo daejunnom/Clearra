@@ -109,7 +109,7 @@ impl Catalog {
     ) {
         // At or below the cut there is no gap left to cross.
         if free <= ((below << 10) | FULL) {
-            self.visit(free, remaining, ground, support, out);
+            self.visit(free, remaining, ground, support, out, None);
             return;
         }
         if !tiling::strips_fit(free) {
@@ -164,13 +164,22 @@ impl Catalog {
         }
     }
 
-    fn visit(&self, free: u128, remaining: u8, ground: u8, support: u128, out: &mut Openings) {
+    fn visit(
+        &self,
+        free: u128,
+        remaining: u8,
+        ground: u8,
+        support: u128,
+        out: &mut Openings,
+        prefix: Option<&Prefix>,
+    ) {
         self.walk(
             free,
             remaining,
             ground,
             support,
             &mut out.tiles,
+            prefix,
             &mut |remaining, ground, tiles| {
                 out.first |= ground;
                 // First two tiles must coexist in a single complete tiling.
@@ -194,6 +203,7 @@ impl Catalog {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         free: u128,
@@ -201,16 +211,23 @@ impl Catalog {
         ground: u8,
         support: u128,
         tiles: &mut [u128; 7],
+        prefix: Option<&Prefix>,
         visit: &mut impl FnMut(u8, u8, &[u128; 7]) -> bool,
     ) -> bool {
         if free == 0 {
             return visit(remaining, ground, tiles);
         }
-        if isolated(free) {
-            return false;
-        }
         let top = free.ilog2() as usize;
-        let mut options = self.options(free, remaining, top);
+        // A hit restores the outgoing branches, never a union of tiles
+        // from different covers. The visitor still sees one witness at a time.
+        let mut options = if let Some(summary) = prefix.and_then(|p| p.lookup(free, remaining)) {
+            summary.choices()
+        } else {
+            if isolated(free) {
+                return false;
+            }
+            self.options(free, remaining, top)
+        };
         while options != 0 {
             let k = options.trailing_zeros() as usize;
             options &= options - 1;
@@ -228,6 +245,7 @@ impl Catalog {
                 },
                 support,
                 tiles,
+                prefix,
                 visit,
             ) {
                 return true;
@@ -240,9 +258,15 @@ impl Catalog {
 // A no-clear target has no gap projections. Use the ordinary opening
 // catalog to visit each tiling directly, without per-cell pose buckets.
 pub(super) fn covers(free: u128, mut visit: impl FnMut(u8, &[u128; 7]) -> bool) -> bool {
-    catalog().walk(free, BAG, 0, 0, &mut [0; 7], &mut |remaining, _, tiles| {
-        visit(BAG ^ remaining, tiles)
-    })
+    catalog().walk(
+        free,
+        BAG,
+        0,
+        0,
+        &mut [0; 7],
+        None,
+        &mut |remaining, _, tiles| visit(BAG ^ remaining, tiles),
+    )
 }
 
 // Above the packed window keep peeling exact tiles off the highest
@@ -309,16 +333,20 @@ fn check_openings(
     cache: Option<&mut Prefix>,
 ) -> bool {
     let c = catalog();
-    if let Some(cache) = cache.filter(|_| low.count_ones() + high.count_ones() == 28) {
+    let cache = cache.filter(|_| low.count_ones() + high.count_ones() == 28);
+    let prefix = if let Some(cache) = cache {
         let starts = cache.residual(low, high, BAG);
         if !cache.enough(starts) {
             return false;
         }
-    }
+        Some(&*cache)
+    } else {
+        None
+    };
     let mut out = Openings::default();
     c.high(low, high, BAG, &mut |free, remaining| {
         out.tiles.fill(0);
-        c.visit(free, remaining, 0, FULL | (start << 10), &mut out)
+        c.visit(free, remaining, 0, FULL | (start << 10), &mut out, prefix)
     });
     out.possible(mirrored)
 }
@@ -342,7 +370,7 @@ impl Openings {
         // physical lock. In that case only use the starter union.
         self.may_clear_first |= ((free >> (row * 10)) & FULL).count_ones() <= 4;
         if row == 0 {
-            catalog().visit(free, BAG, 0, support, self);
+            catalog().visit(free, BAG, 0, support, self, None);
         } else {
             catalog().visit_cut(free, BAG, 0, support, (1u128 << (10 * row)) - 1, self);
         }
@@ -391,9 +419,29 @@ pub(in crate::search::discovery) fn possible(field: u128) -> bool {
 }
 pub(super) fn from_board(free: u128, base: u128, mirrored: bool) -> bool {
     let mut out = Openings::default();
-    catalog().visit(free, BAG, 0, FULL | (base << 10), &mut out);
+    catalog().visit(free, BAG, 0, FULL | (base << 10), &mut out, None);
     out.possible(mirrored)
 }
+
+// Low byte: union of grounded identities plus the existence bit.
+// Upper bits: exactly those top-cell shapes that admit a complete cover.
+// A successful child with no starter must keep its edge as well.
+#[derive(Clone, Copy, Default)]
+struct CoverSummary(u32);
+
+impl CoverSummary {
+    #[inline]
+    fn starters(self) -> u8 {
+        self.0 as u8
+    }
+
+    #[inline]
+    fn choices(self) -> u32 {
+        self.0 >> 8
+    }
+}
+
+const _: () = assert!(COUNT + 8 <= u32::BITS as usize);
 
 // Which pieces can start any exact cover of this residual mask?
 // Bit 7 records a nonempty set of covers even with no grounded piece.
@@ -402,7 +450,7 @@ pub(super) struct Prefix {
     support: u128,
     mirrored: bool,
     keys: Vec<u128>,
-    values: Vec<u8>,
+    values: Vec<CoverSummary>,
 }
 impl Prefix {
     pub(super) fn new() -> Self {
@@ -410,9 +458,30 @@ impl Prefix {
             support: FULL,
             mirrored: true,
             keys: vec![0; 4096],
-            values: vec![0; 4096],
+            values: vec![CoverSummary::default(); 4096],
         }
     }
+    #[inline]
+    fn location(free: u128, remaining: u8) -> (usize, u128) {
+        let key = free | ((remaining as u128) << BITS);
+        let idx = (((free as u64 ^ (free >> 35) as u64 ^ remaining as u64)
+            .wrapping_mul(0x9e3779b97f4a7c15))
+            >> 52) as usize;
+        (idx, key)
+    }
+
+    #[inline]
+    fn lookup(&self, free: u128, remaining: u8) -> Option<CoverSummary> {
+        let (idx, key) = Self::location(free, remaining);
+        (self.keys[idx] == key).then(|| self.values[idx])
+    }
+
+    fn openings(&self, free: u128) -> bool {
+        let mut out = Openings::default();
+        catalog().visit(free, BAG, 0, self.support, &mut out, Some(self));
+        out.possible(self.mirrored)
+    }
+
     // Peel every upper cover, taking the union of possible starters.
     // The remaining cells must use exactly the remaining identities.
     fn residual(&mut self, low: u128, high: u128, supply: u8) -> u8 {
@@ -443,7 +512,7 @@ impl Prefix {
         top: usize,
         mut choices: u32,
         mut child: impl FnMut(&mut Self, u128, u8) -> u8,
-    ) -> u8 {
+    ) -> CoverSummary {
         let mut found = 0;
         while choices != 0 {
             let k = choices.trailing_zeros() as usize;
@@ -451,12 +520,14 @@ impl Prefix {
             let bit = 1u8 << c.kind[k];
             let m = c.masks[top][k];
             let f = child(self, m, bit);
-            found |= f;
-            if f != 0 && m & self.support != 0 {
-                found |= bit;
+            if f != 0 {
+                found |= u32::from(f) | (1 << (8 + k));
+                if m & self.support != 0 {
+                    found |= u32::from(bit);
+                }
             }
         }
-        found
+        CoverSummary(found)
     }
 
     // Specialize on depth to remove bottom-level cache probes.
@@ -477,12 +548,9 @@ impl Prefix {
         if choices == 0 {
             return 0;
         }
-        let key = free | ((r as u128) << BITS);
-        let idx = (((free as u64 ^ (free >> 35) as u64 ^ r as u64)
-            .wrapping_mul(0x9e3779b97f4a7c15))
-            >> 52) as usize;
+        let (idx, key) = Self::location(free, r);
         if (2..=5).contains(&D) && self.keys[idx] == key {
-            return self.values[idx];
+            return self.values[idx].starters();
         }
         let found = self.collect(c, top, choices, |cache, m, bit| {
             let b = free ^ m;
@@ -501,7 +569,7 @@ impl Prefix {
             self.keys[idx] = key;
             self.values[idx] = found;
         }
-        found
+        found.starters()
     }
     // Even without a forced tile, one top choice can leave the exact
     // six-piece board already solved for this route. A newly supported
@@ -528,6 +596,7 @@ impl Prefix {
             }
             solve()
         })
+        .starters()
     }
 
     #[cfg(test)]
@@ -995,7 +1064,7 @@ impl Suffix {
                     let rows = tiling::full_rows(f);
                     if rows == 0 {
                         let starters = covers.starters(cache, x, y);
-                        if !cache.enough(starters) || !from_board(f ^ base, base, mirrored) {
+                        if !cache.enough(starters) || !cache.openings(f ^ base) {
                             continue;
                         }
                     }
@@ -1040,7 +1109,7 @@ impl Suffix {
                                 let starts = cache.paired(free, r, m, None);
                                 cache.enough(starts)
                             };
-                        starters && from_board(free, base, mirrored)
+                        starters && cache.openings(free)
                     };
                     if keep {
                         r.last.push(tiling::board(m));
@@ -1530,6 +1599,77 @@ mod tests {
             }
         });
         starts
+    }
+
+    #[test]
+    fn cached_choices_preserve_whole_covers_and_their_order() {
+        let c = catalog();
+        let mut prefix = Prefix::new();
+        let mut seen = [false; 3];
+        // Translate each residual above the ground as well. A nonempty
+        // cover with no starter is still a successful child of its parent.
+        for kinds in (1u8..=BAG).filter(|m| (2..=5).contains(&m.count_ones())) {
+            for shift in [0, 40, 80] {
+                let size = kinds.count_ones() * 4;
+                for width in 4..=9 {
+                    if shift / 10 + (size - 1) / width >= ROWS as u32 {
+                        continue;
+                    }
+                    let free = (0..size).fold(0u128, |acc, i| {
+                        acc | (1u128 << (shift + 10 * (i / width) + i % width))
+                    });
+                    let walk = |prior: Option<&Prefix>| {
+                        let mut result = Vec::new();
+                        c.walk(
+                            free,
+                            kinds,
+                            0,
+                            FULL,
+                            &mut [0; 7],
+                            prior,
+                            &mut |remaining, ground, tiles| {
+                                assert_eq!(remaining, 0);
+                                result.push((ground, *tiles));
+                                false
+                            },
+                        );
+                        result
+                    };
+                    let expected = walk(None);
+                    let result = match kinds.count_ones() {
+                        2 => prefix.rec::<2>(c, free, kinds),
+                        3 => prefix.rec::<3>(c, free, kinds),
+                        4 => prefix.rec::<4>(c, free, kinds),
+                        5 => prefix.rec::<5>(c, free, kinds),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(result, enumerate_starters(free, kinds, FULL));
+                    assert_eq!(walk(Some(&prefix)), expected);
+                    if let Some(summary) = prefix.lookup(free, kinds) {
+                        seen[if expected.is_empty() {
+                            0
+                        } else if result == 128 {
+                            1
+                        } else {
+                            2
+                        }] = true;
+                        let top = free.ilog2() as usize;
+                        let mut viable = 0;
+                        for (_, tiles) in &expected {
+                            let m = *tiles.iter().find(|&&m| m & (1u128 << top) != 0).unwrap();
+                            viable |= 1u32 << c.masks[top].iter().position(|&v| v == m).unwrap();
+                        }
+                        assert_eq!(summary.choices(), viable);
+                        // Evict this entry and leave unrelated payload behind.
+                        let (index, _) = Prefix::location(free, kinds);
+                        prefix.keys[index] = 0;
+                        prefix.values[index] = CoverSummary(u32::MAX);
+                        assert_eq!(walk(Some(&prefix)), expected);
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true; 3]);
     }
 
     #[test]

@@ -15,7 +15,11 @@ use super::{
 // fit in one native u128. Larger queries use the very same transfer algebra.
 pub(super) enum ForwardPlanes {
     Short(Box<Kernel<1>>),
-    Tall(Box<Kernel<3>>),
+    Tall {
+        full: Box<Kernel<3>>,
+        low: Box<Kernel<1>>,
+        max_roof: i16,
+    },
     Scalar,
 }
 
@@ -26,7 +30,13 @@ impl ForwardPlanes {
         match (ceiling as usize + 1) * 10 {
             0..=128 => Self::Short(Box::new(Kernel::new(height, ceiling, piece, profile))),
             129..=384 if height <= 25 => {
-                Self::Tall(Box::new(Kernel::new(height, ceiling, piece, profile)))
+                let full = Box::new(Kernel::<3>::new(height, ceiling, piece, profile));
+                let (low, max_roof) = full.low_anchors();
+                Self::Tall {
+                    full,
+                    low: Box::new(low),
+                    max_roof,
+                }
             }
             _ => Self::Scalar,
         }
@@ -39,15 +49,8 @@ impl ForwardPlanes {
         immobile: bool,
         output: &mut Vec<ReachableLock>,
     ) -> bool {
-        match self {
-            Self::Short(kernel) => {
-                kernel.solve::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
-            }
-            Self::Tall(kernel) => {
-                kernel.solve::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
-            }
-            Self::Scalar => false,
-        }
+        self.run::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
+            .unwrap_or(false)
     }
 
     pub(super) fn can_lock(
@@ -57,16 +60,33 @@ impl ForwardPlanes {
         require_rotation: bool,
     ) -> Option<bool> {
         // The membership specialization never emits locks or allocates.
-        let mut unused = Vec::new();
-        match self {
-            Self::Short(kernel) => {
-                Some(kernel.solve::<true>(board, require_rotation, false, &mut unused, &mask))
+        self.run::<true>(board, require_rotation, false, &mut Vec::new(), &mask)
+    }
+
+    #[inline]
+    fn run<const SINGLE: bool>(
+        &mut self,
+        board: ForwardBoard,
+        retain: bool,
+        immobile: bool,
+        output: &mut Vec<ReachableLock>,
+        mask: &ForwardBoard,
+    ) -> Option<bool> {
+        let kernel = match self {
+            Self::Short(kernel) => kernel,
+            Self::Tall {
+                full,
+                low,
+                max_roof,
+            } => {
+                if i16::from(board.occupied_height_10()) > *max_roof {
+                    return Some(full.solve::<SINGLE>(board, retain, immobile, output, mask));
+                }
+                low
             }
-            Self::Tall(kernel) => {
-                Some(kernel.solve::<true>(board, require_rotation, false, &mut unused, &mask))
-            }
-            Self::Scalar => None,
-        }
+            Self::Scalar => return None,
+        };
+        Some(kernel.solve::<SINGLE>(board, retain, immobile, output, mask))
     }
 }
 
@@ -210,6 +230,59 @@ pub(super) struct Kernel<const N: usize> {
     // Two rotation classes. Only slots marked in the current arrival
     // planes are read, so reuse requires no full-table initialization.
     witnesses: Vec<[[u8; 2]; 4]>,
+}
+
+impl Kernel<3> {
+    // Let h be the occupied height. All free anchors at y >= h can drop
+    // straight from the sky. Grounded destinations have y <= h. To keep
+    // a kick i into that region, retain its source y <= h - dy_i and
+    // every earlier destination y <= h + dy_j - dy_i for j < i. Omitting
+    // even an ungrounded earlier choice could admit a false late kick.
+    // One extra level also preserves downward edges and immobility.
+    fn low_anchors(&self) -> (Kernel<1>, i16) {
+        const ROWS: usize = 128 / 10;
+        let mut margin = 1i16;
+        for range in self.ranges.iter().flatten() {
+            let mut higher = 0;
+            for kick in &self.kicks[range.clone()] {
+                let dy = i16::from(kick.dy);
+                margin = margin.max(higher - dy);
+                higher = higher.max(dy);
+            }
+        }
+        let max_roof = ROWS as i16 - 1 - margin;
+        // Project anchors only. A shape can extend higher than the last
+        // anchor row. Its physical lock limit and full placement mask
+        // still come from the original kernel.
+        let clip = |p: Plane<3>| Plane([p.0[0] & ((1u128 << (10 * ROWS)) - 1)]);
+        let low = Kernel {
+            columns: self.columns.map(clip),
+            shapes: self.shapes.each_ref().map(|shape| Shape {
+                offsets: shape.offsets,
+                bits: shape.bits,
+                valid: clip(shape.valid),
+                inside: clip(shape.inside),
+            }),
+            kicks: self
+                .kicks
+                .iter()
+                .map(|k| Kick {
+                    columns: clip(k.columns),
+                    shift: k.shift,
+                    dx: k.dx,
+                    dy: k.dy,
+                    raw_x: k.raw_x,
+                    raw_y: k.raw_y,
+                    rank: k.rank,
+                    from: k.from,
+                    request: k.request,
+                })
+                .collect(),
+            ranges: self.ranges.clone(),
+            witnesses: vec![[[0; 2]; 4]; ROWS * 10],
+        };
+        (low, max_roof)
+    }
 }
 
 impl<const N: usize> Kernel<N> {
@@ -710,6 +783,85 @@ mod tests {
             }
         }
         assert!(saw_alias && saw_unreachable && saw_plain_only && saw_both);
+    }
+
+    #[test]
+    fn low_anchor_cut_preserves_full_evidence_and_membership() {
+        use crate::reachability::{grounded, ReachabilityTemplate};
+
+        let mut seed = 0x93faa64d_u64;
+        let mut above_word = false;
+        for rule in [
+            RuleProfileId::NoKick,
+            RuleProfileId::Srs,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::SrsX,
+            RuleProfileId::Jstris180,
+        ] {
+            let profile = builtin_kick_profile(rule).unwrap();
+            for piece in PieceKind::STANDARD_TETROMINOES {
+                for height in [10u8, 12, 24, 25] {
+                    let mut fast = ForwardPlanes::compile(height, piece, rule);
+                    let limit = match &fast {
+                        ForwardPlanes::Tall { max_roof, .. } => *max_roof,
+                        _ => continue,
+                    };
+                    let ceiling = source_ceiling(height, piece, profile.supports_180(), profile);
+                    let mut full = Kernel::<3>::new(height, ceiling, piece, profile);
+                    let template = ReachabilityTemplate::compile(height, piece, rule).unwrap();
+                    // Cross the same cutoff in both directions. Compare
+                    // the actual predecessor evidence and fallback bit.
+                    for h in [limit - 1, limit, limit + 1, limit] {
+                        if h < 1 || h > i16::from(height) {
+                            continue;
+                        }
+                        let mut board = ForwardBoard::EMPTY;
+                        let bits = 10 * h as u16;
+                        for bit in 0..bits {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            if seed >> 62 == 0 {
+                                board.insert(bit);
+                            }
+                        }
+                        board.insert(bits - 1);
+                        for (retain, immobile) in
+                            [(true, true), (false, false), (true, false), (false, true)]
+                        {
+                            let mut expected = Vec::new();
+                            let mut actual = Vec::new();
+                            let ok = full.solve::<false>(
+                                board,
+                                retain,
+                                immobile,
+                                &mut expected,
+                                &ForwardBoard::EMPTY,
+                            );
+                            assert_eq!(fast.solve(board, retain, immobile, &mut actual), ok);
+                            assert_eq!(actual, expected, "{rule:?} {piece:?} {height} {h}");
+                        }
+                        for (i, &mask) in template.state_masks.iter().enumerate() {
+                            if !template.lock_inside_field[i]
+                                || board.intersects_words::<4>(mask)
+                                || !grounded::<4>(&template, board, i)
+                            {
+                                continue;
+                            }
+                            above_word |= h <= limit && mask.words()[2] != 0;
+                            for spin in [false, true] {
+                                let expected =
+                                    full.solve::<true>(board, spin, false, &mut Vec::new(), &mask);
+                                assert_eq!(
+                                    fast.can_lock(board, mask, spin),
+                                    Some(expected),
+                                    "{rule:?} {piece:?} {height} {h} {mask:?} {spin}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(above_word);
     }
 
     #[test]
