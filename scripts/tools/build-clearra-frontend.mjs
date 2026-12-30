@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { enterManagedBuildOrRelaunch } from './clearra-build-policy.mjs';
+import { verifyGuiAssetExport } from './clearra-gui-assets.mjs';
 import { frontendPaths, stageFrontendAcceleratorAssets, stageFrontendPublicAssets, writeFrontendTypeForwarder } from './clearra-frontend-paths.mjs';
 
 const self = fileURLToPath(import.meta.url);
@@ -58,6 +59,7 @@ export function frontendPlan(options, paths) {
   if (options.mode) arguments_.push('--mode', options.mode);
   commands.push({ kind: 'vite', arguments: arguments_ });
   if (options.task === 'build' && options.app === 'web') commands.push({ kind: 'fallback', arguments: [] });
+  if (options.task === 'build') commands.push({ kind: 'verify-gui-assets', arguments: [] });
   return commands;
 }
 
@@ -110,6 +112,7 @@ export async function main(args = process.argv.slice(2)) {
   await executeFrontendPlan(frontendPlan(options, paths), {
     run: command => command.kind === 'public-assets' ? stageFrontendPublicAssets(paths)
       : command.kind === 'accelerator-assets' ? stageFrontendAcceleratorAssets(paths)
+      : command.kind === 'verify-gui-assets' ? verifyGuiAssetExport(paths)
       : runNode(scripts[command.kind], command.arguments, environment, paths.appRoot),
     afterSync: () => writeFrontendTypeForwarder(paths),
   });

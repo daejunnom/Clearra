@@ -7,6 +7,8 @@ import {
   buildWorkspaceCommandArguments,
   createDefaultWorkspaceRequest,
   normalizeWorkspaceInitialField,
+  normalizeWorkspaceRequest,
+  updateWorkspaceDraft,
   scenarioPieceWindow,
   clearCompletedRows,
   trimBoardMask,
@@ -201,7 +203,14 @@ test('extended workspace guards result and option capabilities separately from t
   for (const scoreMode of ['minimum-cover', 'score-minimals']) {
     assert.ok(workspaceValidationCodes({ ...visible, scoreMode }, 'web')
       .includes('visible-seven-minimum-cover-unsupported'), 'typed minimum policies remain oracle-only');
-    const corrected = { ...visible, scoreMode, queueKnowledge: 'oracle' };
+    const draft = updateWorkspaceDraft(visible, { scoreMode });
+    const corrected = normalizeWorkspaceRequest(draft);
+    assert.equal(corrected.queueKnowledge, 'oracle');
+    assert.ok(!buildWorkspaceCommandArguments(corrected).includes('visible-7'));
+    assert.deepEqual(workspaceRequestForDesktop(corrected, 'ko').arguments, buildWorkspaceCommandArguments(corrected));
+    const restored = normalizeWorkspaceRequest(updateWorkspaceDraft(draft, { scoreMode: 'off' }));
+    assert.equal(restored.queueKnowledge, 'visible-7');
+    assert.deepEqual(buildWorkspaceCommandArguments(restored), visibleArgs);
     assert.ok(!workspaceValidationCodes(corrected, 'web')
       .includes('visible-seven-minimum-cover-unsupported'));
     assert.ok(!workspaceValidationCodes(corrected, 'desktop')

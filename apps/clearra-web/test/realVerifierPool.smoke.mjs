@@ -28,8 +28,8 @@ import { decodeCtk3 }
 import { encodeCtkSolutionKeySegment, parseSolutionKey, solutionPageToCtk3Page }
   from '../../../packages/clearra-ui/src/lib/workspace/solutionExport.ts';
 
-const profiles = ['srs', 'srs-plus', 'srs-x', 'jstris-180', 'no-kick'];
-const counts = [245, 246, 289, 246, 175];
+const profiles = ['srs', 'srs-plus', 'srs-x', 'jstris-180'];
+const counts = [245, 246, 289, 246];
 const caps = { logicalProcessorCount: 4, webGpuAvailable: false, crossOriginIsolated: false,
   transferByteCap: 64 * 1024 * 1024, productRetentionByteCap: 128 * 1024 * 1024 };
 const withoutAccelerators = process.argv[2] === '--without-accelerators';
@@ -163,7 +163,7 @@ function productProjection(terminal) {
   const kind = terminal.response.result?.kind;
   const fields = new Map(report.summary_fields);
   assert.equal(report.count_complete, true, 'the product source must be complete');
-  const coverageOnly = kind === 'pc-failed-queue.v2' || kind === 'pc-probability.v2';
+  const coverageOnly = kind === 'pc-failed-queue.v2';
   const scoreProduct = ['pc-score-summary.v2', 'pc-fixed-score-witness.v2', 'pc-score-portfolio.v2'].includes(kind);
   if (coverageOnly) {
     // CoverageSummary proves the original queue universe, not a materialized
@@ -177,7 +177,7 @@ function productProjection(terminal) {
     }
     assert.deepEqual(report.normalized_solution_keys, []);
     assert.equal(terminal.response.solution_set_artifact ?? null, null);
-    if (kind === 'pc-failed-queue.v2') assert.equal(fields.get('failed_queue_contract'), 'exact-coverage-complement');
+    assert.equal(fields.get('failed_queue_contract'), 'exact-coverage-complement');
   } else if (scoreProduct) {
     // App validates the complete score derivation under its parent lease, then
     // drops private Core keys/graphs. The typed public payload owns fields,
@@ -209,7 +209,7 @@ function productProjection(terminal) {
     keys: report.normalized_solution_keys,
     hash: report.normalized_solution_set_hash,
     count: report.unique_solution_count,
-    total: coverageOnly ? report.total_possible_pattern_count : null,
+    total: coverageOnly || kind === 'pc-scenario' ? report.total_possible_pattern_count : null,
     covered: report.covered_pattern_count,
     probability: report.coverage_probability
   };
@@ -328,14 +328,14 @@ function assertFullHeightScoreReadback(projection, expectedKeys) {
     default: assert.fail(`unreviewed score readback: ${projection.kind}`);
   }
 }
-function command(profile, workers, legal, relation, input = 'existing') {
+// The product selects accelerators automatically. Keep argv identical and
+// vary only the assets admitted into the WASM owner and its peers.
+function command(profile, workers, input = 'existing') {
   const args = input === 'existing'
     ? '--board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty'
     : '--board-mask 0 --pieces 10 --queue IIOOOIIOOO --no-hold';
-  return `clearra pc --lines 4 --height 4 ${args} --objective unique --count unique ` +
-    `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} ` +
-    (legal ? '--legal-board ' : '--no-legal-board ') +
-    (relation ? '--conditioned-reachability' : '--no-conditioned-reachability');
+  return `clearra pc --lines 4 --height 4 ${args} --count unique ` +
+    `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile}`;
 }
 async function assets(profile, legal, relation) {
   assert.notEqual(assetRoot, null, 'the signed asset matrix is not part of the asset-free mode');
@@ -423,7 +423,7 @@ async function guaranteedFieldWorkers() {
     // Three open rows. Force second-lock partitioning and overlapping witnesses.
     '--board-mask 0x1fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe7f9fe --queue OOOOO --no-hold --spin-profile all-mini-plus'
   ]) {
-    const base = `clearra damage --guarantee build --guarantee-depth within --rule srs-plus ${options}`;
+    const base = `clearra build-100 --rule srs-plus ${options}`;
     const baseline = await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {});
     assert.equal(baseline.response.status, 'success');
     assert.ok(baseline.search_report.forward_outcomes.length > 0);
@@ -452,8 +452,7 @@ async function guaranteedFieldWorkers() {
 
 async function oneIProductWithoutAccelerators() {
   const base = 'clearra pc --lines 1 --height 1 --board-mask 0x3f0 --pieces 1 --queue I --no-hold ' +
-    '--rule srs-plus --objective unique --count unique --queue-knowledge oracle --backend cpu ' +
-    '--no-legal-board --no-conditioned-reachability';
+    '--rule srs-plus --count unique --queue-knowledge oracle --backend cpu';
   const serial = await new ClearraProductJobRunner(wasm, jobId++, '', caps)
     .run(`${base} --workers 1`, () => {});
   assert.equal(serial.response.result?.kind, 'pc-scenario');
@@ -489,7 +488,7 @@ async function extendedBuildProductWithoutAccelerators() {
     assert.ok(BigInt(`0x${targetHex}`) > 0xffffffffffffffffn);
     const base = `clearra build-probability --base-mask 0x${baseHex} ` +
       `--target-mask 0x${targetHex} --height ${height} --queue I --source-pieces 1 ` +
-      '--no-hold --queue-knowledge oracle --aggregate buildability ' +
+      '--no-hold --aggregate buildability ' +
       '--result-mode all-solutions --rule srs-plus --backend cpu --no-backend-fallback';
     const projectBuild = (terminal, workers) => {
       const projection = result(terminal);
@@ -549,7 +548,7 @@ async function extendedBuildTilingWithoutAccelerators() {
     assert.ok(BigInt(`0x${targetHex}`) > 0xffffffffffffffffn);
     const base = `clearra build-probability --base-mask 0x${baseHex} ` +
       `--target-mask 0x${targetHex} --height ${height} --queue I --source-pieces 1 ` +
-      '--no-hold --queue-knowledge oracle --aggregate tiling ' +
+      '--no-hold --aggregate tiling ' +
       '--result-mode all-solutions --backend cpu --no-backend-fallback';
     const baseline = projectTiling(await new WasmJobRunner(wasm).run(
       `${base} --workers 1`, () => {}), 1);
@@ -574,11 +573,11 @@ async function signedAcceleratorCases() {
     for (const input of ['existing', 'empty']) {
       await assets(profile, false, false);
       const baseline = result(await new WasmJobRunner(wasm).run(
-        command(profiles[profile], 1, false, false, input), () => {}));
+        command(profiles[profile], 1, input), () => {}));
       assert.equal(baseline.keys.length, input === 'existing' ? counts[profile] : 159);
       for (const [legal, relation] of [[false, false], [true, false], [false, true], [true, true]]) {
         const activated = await assets(profile, legal, relation);
-        const actual = await distributed(command(profiles[profile], 3, legal, relation, input), activated);
+        const actual = await distributed(command(profiles[profile], 3, input), activated);
         assert.deepEqual(actual, baseline, `${profiles[profile]}/${input}/${legal}/${relation}`);
         console.log(`real_web_verifier_case=passed profile=${profiles[profile]} input=${input} legal=${legal} relation=${relation}`);
       }
@@ -586,13 +585,13 @@ async function signedAcceleratorCases() {
     for (const kind of [0, 1]) wasm.accelerator_remove(kind, profile);
   }
   const activated = await assets(1, true, true);
-  await distributed(command('srs-plus', 3, true, true), activated, { cancel: true });
+  await distributed(command('srs-plus', 3), activated, { cancel: true });
   // Browser Worker.terminate stops synchronously from the host's perspective;
   // Node's transport adapter has an asynchronous exit. Drain that owned boundary
   // before creating replacement transports, without altering solver scheduling.
   await Promise.all(transports.map(transport => transport.exited));
   for (const kind of [0, 1]) wasm.accelerator_remove(kind, 1);
-  const restarted = await distributed(command('srs-plus', 3, false, false), { synopsis: null, pack: null });
+  const restarted = await distributed(command('srs-plus', 3), { synopsis: null, pack: null });
   assert.equal(restarted.keys.length, 246);
   assert.ok(exchanges > 0, 'actual relation broker queries must be observed');
   const sent = transports.flatMap(transport => transport.sent);
@@ -603,7 +602,7 @@ async function signedAcceleratorCases() {
   assert.ok(received.includes('conditioned-queries'));
   assert.ok(sent.includes('conditioned-reply'));
   assert.ok(received.includes('delegation-accepted'));
-  console.log(`real_web_verifier_pool=passed profiles=5 completed=${jobs - cancelledJobs} cancelled=${cancelledJobs} relation_exchanges=${exchanges}`);
+  console.log(`real_web_verifier_pool=passed profiles=${profiles.length} completed=${jobs - cancelledJobs} cancelled=${cancelledJobs} relation_exchanges=${exchanges}`);
 }
 
 try {
@@ -618,7 +617,7 @@ try {
   // The older smoke always requested per-solution probabilities and therefore
   // bypassed the ordinary GUI's PcRoots producer entirely. Use real solver
   // results, reuse one pool, and vary readiness independently of input.
-  const ordinaryText = command('srs-plus', 3, false, false)
+  const ordinaryText = command('srs-plus', 3)
     .replace('--solution-probabilities ', '');
   const ordinaryBaseline = result(await new WasmJobRunner(wasm).run(
     ordinaryText.replace('--workers 3', '--workers 1'), () => {}));
@@ -647,8 +646,7 @@ try {
   // above, its multiset domain has only one root. Exercise the GUI command
   // builder, then the real independently initialized Web verifier transports.
   const singleBagRequest = { ...createDefaultWorkspaceRequest(), lines: 4,
-    boardMask: 0x30080f67n, queue: 'P7', workers: 3,
-    legalBoardEnabled: false, conditionedReachabilityEnabled: false };
+    boardMask: 0x30080f67n, queue: 'P7', workers: 3 };
   const singleBagText = buildWorkspaceCommand(singleBagRequest);
   assert.match(singleBagText, /--backend cpu(?:\s|$)/u,
     'the GUI command must select CPU without inheriting automatic GPU selection');
@@ -692,7 +690,7 @@ try {
     for (const profile of profiles) {
       const base = `clearra pc --lines ${height} --height ${height} --board-mask 0x${boardHex} ` +
         `--pieces ${pieces} --queue ${queue} --no-hold --count unique --backend cpu ` +
-        `--rule ${profile} --no-legal-board --no-conditioned-reachability`;
+        `--rule ${profile}`;
       const baseline = result(await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {}));
       assert.ok(baseline.keys.length > 0, `${id}/${profile} must execute the connected physical family`);
       assert.ok(baseline.keys.every(key => key.startsWith(`ctk2|height=${height}|initial=`)),
@@ -751,7 +749,7 @@ try {
       // FixedSequence in WebCommandRequest, not a seven-bag opening preset.
       const request = { ...createDefaultWorkspaceRequest(), lines: Number(height),
         boardMask: BigInt(`0x${boardHex}`), queue, holdEnabled: false, scoreMode,
-        backend: 'cpu', rule: 'srs-plus', legalBoardEnabled: false, conditionedReachabilityEnabled: false };
+        backend: 'cpu', rule: 'srs-plus' };
       const serial = buildWorkspaceCommand({ ...request, workers: 1 });
       const parallel = buildWorkspaceCommand({ ...request, workers: 3 });
       const baseline = await productProjectionWithLazyCopy(await new WasmJobRunner(wasm).run(serial, () => {}));
@@ -768,25 +766,22 @@ try {
       assert.deepEqual(actual, baseline, `${id}/${mode}/full-height Web product and export`);
       console.log(`real_web_full_height_product=passed fixture=${id} mode=${mode} workers=3`);
     }
-    // Chance remains a canonical command, not the GUI's ordinary PC mode.
-    // Pair it with the exact failed-queue complement on the same fixed-supply
-    // universe. Changing only the supply to O makes these I-column holes
-    // impossible; a complete empty candidate stream need not consume a task.
+    // Check ordinary coverage and its failed-queue complement for the same
+    // fixed supply. The solvable failed-queue case was exercised just above.
     const missedQueue = 'O'.repeat(queue.length);
     for (const [mode, kind, supply, missed] of [
-      ['chance', 'pc-probability.v2', queue, null],
-      ['chance', 'pc-probability.v2', missedQueue, missedQueue],
+      ['off', 'pc-scenario', queue, null],
+      ['off', 'pc-scenario', missedQueue, missedQueue],
       ['failed-queue', 'pc-failed-queue.v2', missedQueue, missedQueue]
     ]) {
-      const base = `clearra pc ${mode} --lines ${height} --height ${height} --board-mask 0x${boardHex} ` +
-        `--pieces ${pieces} --queue ${supply} --no-hold --backend cpu --rule srs-plus ` +
-        '--no-legal-board --no-conditioned-reachability' +
-        (mode === 'failed-queue' ? ' --failed-count 1' : '');
+      const request = { ...createDefaultWorkspaceRequest(), lines: Number(height),
+        boardMask: BigInt(`0x${boardHex}`), queue: supply, holdEnabled: false, scoreMode: mode,
+        solutionProbabilities: mode === 'off' };
       const label = `${id}/${mode}/${missed === null ? 'solvable' : 'impossible'}`;
-      const baseline = productProjection(await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {}));
+      const baseline = productProjection(await new WasmJobRunner(wasm).run(buildWorkspaceCommand({ ...request, workers: 1 }), () => {}));
       assertFixedQueueCoverage(baseline, kind, missed, label);
       const sentBefore = verifierConsumes();
-      const actual = await distributed(`${base} --workers 3`, { synopsis: null, pack: null },
+      const actual = await distributed(buildWorkspaceCommand({ ...request, workers: 3 }), { synopsis: null, pack: null },
         { expectedFullHeight: true, projectTerminal: productProjection });
       assert.deepEqual(actual, baseline, label);
       if (missed === null) assert.ok(verifierConsumes() > sentBefore, `${label}/actual remote coverage task`);
@@ -795,7 +790,7 @@ try {
     if (height === '7') {
       const request = { ...createDefaultWorkspaceRequest(), lines: 7, boardMask: BigInt(`0x${boardHex}`),
         queue, holdEnabled: false, scoreMode: 'minimum-cover', preserveB2B: true, spinProfile: 'all-spin',
-        backend: 'cpu', legalBoardEnabled: false, conditionedReachabilityEnabled: false };
+        backend: 'cpu' };
       const baseline = productProjection(await new WasmJobRunner(wasm).run(
         buildWorkspaceCommand({ ...request, workers: 1 }), () => {}));
       assert.equal(baseline.kind, 'pc-minimum-cover.v2');
@@ -816,7 +811,7 @@ try {
         'the asset-free mode must not install or broker an accelerator');
       assert.ok(!transport.received.includes('conditioned-queries'));
     }
-    console.log(`real_web_verifier_pool_without_accelerators=passed source=${process.env.CLEARRA_SOURCE_COMMIT} heights=1,7,8,12,24 profiles=5 completed_distributed=${jobs - cancelledJobs} cancelled=${cancelledJobs}`);
+    console.log(`real_web_verifier_pool_without_accelerators=passed source=${process.env.CLEARRA_SOURCE_COMMIT} heights=1,7,8,12,24 profiles=${profiles.length} completed_distributed=${jobs - cancelledJobs} cancelled=${cancelledJobs}`);
   } else {
     await signedAcceleratorCases();
   }

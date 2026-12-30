@@ -33,9 +33,7 @@
   $: fixedScoreProduct = isWorkspaceScoreProduct(request.scoreMode);
   // The extended failure complement also has B2B-filtered rows.
   $: coverageOptionsAvailable = request.scoreMode === 'off' || request.scoreMode === 'minimum-cover';
-  // Minimum products reject visible-seven rather than silently substituting
-  // oracle semantics, so their visibility control must remain editable.
-  $: queueKnowledgeAvailable = coverageOptionsAvailable || request.scoreMode === 'score-minimals';
+  $: queueKnowledgeAvailable = request.scoreMode === 'off';
 
   function patch(change: Partial<SolverWorkspaceRequest>) {
     const next = updateWorkspaceDraft(request, change);
@@ -59,7 +57,7 @@
       <span>{label('queueKnowledge')}</span>
       <select
         data-pc-control="queue-visibility"
-        value={queueKnowledgeAvailable ? request.queueKnowledge : 'oracle'}
+        value={active.queueKnowledge}
         disabled={!queueKnowledgeAvailable}
         on:change={(event) => patch({
           queueKnowledge: (event.currentTarget as HTMLSelectElement).value as SolverWorkspaceRequest['queueKnowledge']

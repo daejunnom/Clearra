@@ -90,8 +90,8 @@ try {
       assert.equal(args[args.indexOf('--spin-profile') + 1], base.spinProfile);
       assert.equal(args[args.indexOf('--auto-workers') + 1], '9');
       assert.ok(args.includes('--use-all-cpu-threads'));
-      if (tool === 'spin-finder') assert.ok(!args.includes('--initial-b2b'));
-      else assert.equal(args[args.indexOf('--initial-b2b') + 1], tool === 'damage' ? '3' : '0');
+      if (tool === 'damage') assert.equal(args[args.indexOf('--initial-b2b') + 1], '3');
+      else assert.ok(!args.includes('--initial-b2b'));
       updateWasmCommandText(buildForwardSearchCommand(request, 9));
       runWasmCommand(worker as Worker, 9);
       assert.equal(commands.pop(), args.join(' '));
@@ -147,10 +147,11 @@ for (const [queue, sourceOption] of [
     const request = { ...common, queue, preserveB2B, boardMask: tallMask };
     assert.deepEqual(forwardSearchValidationCodes(request, forwardSourcePieceCount(request)), []);
     const args = buildForwardSearchCommandArguments(request, 9);
-    assert.equal(args[1], 'damage');
+    assert.equal(args[1], 'build-100');
     assert.equal(args[args.indexOf(sourceOption) + 1], queue);
-    assert.equal(args[args.indexOf('--guarantee') + 1], 'build');
-    assert.equal(args[args.indexOf('--guarantee-depth') + 1], 'within');
+    for (const flag of ['--guarantee', '--guarantee-depth', '--initial-b2b', '--initial-combo']) {
+      assert.ok(!args.includes(flag));
+    }
     assert.equal(args.includes('--preserve-b2b'), preserveB2B);
     assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), tallMask);
     assert.deepEqual(forwardSearchRequestForDesktop(request, 'ko', 9).arguments, args);

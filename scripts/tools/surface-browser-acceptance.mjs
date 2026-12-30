@@ -592,17 +592,12 @@ try {
         ['summary', true], ['score-finder', false], ['score-minimals', true]
       ]) {
         await resultMode.selectOption(scoreMode);
+        assert.equal(await queueVisibility.isDisabled(), true);
+        assert.equal(await queueVisibility.inputValue(), 'oracle',
+          `${scoreMode} must display its actual queue policy`);
         if (scoreMode === 'score-minimals') {
-          assert.equal(await queueVisibility.isEnabled(), true,
-            'minimum-score validation must not trap an uneditable visibility draft');
-          assert.equal(await queueVisibility.inputValue(), 'visible-7');
-          assert.equal(await page.locator('.workspace-validation li').count(), 1);
-          await queueVisibility.selectOption('oracle');
-          await page.locator('.workspace-validation li').waitFor({ state: 'hidden' });
-        } else {
-          assert.equal(await queueVisibility.isDisabled(), true);
-          assert.equal(await queueVisibility.inputValue(), 'oracle',
-            `${scoreMode} must display its actual queue policy`);
+          assert.equal(await page.locator('.workspace-validation li').count(), 0);
+          assert.ok(await page.getByRole('button', { name: 'Run search', exact: true }).isEnabled());
         }
         assert.equal(await solutionProbabilities.isDisabled(), true,
           `${scoreMode} must not offer a probability option its command rejects`);
@@ -617,7 +612,13 @@ try {
         expectedWorkers);
         assert.equal(await workerAuthority.getAttribute('data-workers-requested'), String(expectedWorkers));
       }
+      await resultMode.selectOption('minimum-cover');
+      assert.ok(await queueVisibility.isDisabled());
+      assert.equal(await queueVisibility.inputValue(), 'oracle');
+      assert.ok(await page.getByRole('button', { name: 'Run search', exact: true }).isEnabled());
       await resultMode.selectOption('off');
+      assert.equal(await queueVisibility.inputValue(), 'visible-7');
+      await queueVisibility.selectOption('oracle');
       assert.equal(await solutionProbabilities.isEnabled(), true);
       assert.equal(await solutionProbabilities.isChecked(), true,
         'returning to all solutions must restore the retained supported choice');

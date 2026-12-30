@@ -325,7 +325,7 @@ test('Build result UI separates ordinary families from exact portfolio paging', 
 
   assert.match(pager, /payload_kind === 'build-v2'/u);
   assert.match(pager, /payload_kind === 'build-coverage-portfolio-v2'/u);
-  assert.match(pager, /payload_kind === 'build-setup-family-v1'/u);
+  assert.doesNotMatch(pager, /build-setup-family-v1/u);
   assert.match(pager, /loadInitialBuildPortfolioPage/u);
   const initialBuildLoaderStart = pager.indexOf('async function loadInitialBuildPortfolioPage');
   const initialBuildLoaderEnd = pager.indexOf('\n  function releaseHandle', initialBuildLoaderStart);

@@ -30,6 +30,8 @@ const paths = frontendPaths('web', { sourceRoot: fakeSource,
 test('frontend compiler and cache paths are selected inside the validated transaction', () => {
   assert.equal(paths.kitOutDir, resolve(transaction, 'frontend/web/svelte-kit'));
   assert.equal(paths.viteCacheDir, resolve(transaction, 'frontend/web/vite-cache'));
+  assert.equal(paths.compiledDir, resolve(transaction, 'frontend/web/compiled'));
+  assert.equal(paths.guiAssetsPath, resolve(transaction, 'frontend/web/clearra-gui-assets.bin'));
   assert.equal(paths.publicDir, resolve(transaction, 'frontend/web/public'));
   assert.equal(paths.exportDir, resolve(fakeSource, 'apps/clearra-web/build'));
   const desktop = frontendPaths('desktop', { sourceRoot: fakeSource,
@@ -62,7 +64,7 @@ test('web build, WSL build, dev, sync and tests keep one ordered owner payload',
     const options = frontendOptions(['--app', 'web', '--task', task, '--environment', 'wsl']);
     const plan = frontendPlan(options, paths);
     assert.deepEqual(plan.map(command => command.kind), task === 'build'
-      ? ['sync', 'public-assets', 'accelerator-assets', 'wasm', 'vite', 'fallback']
+      ? ['sync', 'public-assets', 'accelerator-assets', 'wasm', 'vite', 'fallback', 'verify-gui-assets']
       : ['sync', 'public-assets', 'wasm', 'vite']);
     assert.deepEqual(plan.find(command => command.kind === 'wasm').arguments,
       ['--environment', 'wsl', '--destination', resolve(paths.publicDir, 'wasm')]);
@@ -73,7 +75,7 @@ test('web build, WSL build, dev, sync and tests keep one ordered owner payload',
   assert.deepEqual(frontendPlan(frontendOptions(['--app', 'web', '--task', 'test']), paths).map(command => command.kind),
     ['typecheck', 'contracts']);
   assert.deepEqual(frontendPlan(frontendOptions(['--app', 'web', '--task', 'sync']), paths).map(command => command.kind), ['sync']);
-  assert.deepEqual(frontendPlan(frontendOptions(['--app', 'desktop']), paths).map(command => command.kind), ['sync', 'vite']);
+  assert.deepEqual(frontendPlan(frontendOptions(['--app', 'desktop']), paths).map(command => command.kind), ['sync', 'vite', 'verify-gui-assets']);
 });
 
 test('login recovery preserves published WASM and only starts the requested loopback listener', () => {
@@ -226,7 +228,7 @@ test('type forwarding follows successful sync and every failed payload stops lat
   const commands = frontendPlan(frontendOptions(['--app', 'web']), paths);
   const order = [];
   await executeFrontendPlan(commands, { run: async command => order.push(command.kind), afterSync: async () => order.push('types-forwarded') });
-  assert.deepEqual(order, ['sync', 'types-forwarded', 'public-assets', 'accelerator-assets', 'wasm', 'vite', 'fallback']);
+  assert.deepEqual(order, ['sync', 'types-forwarded', 'public-assets', 'accelerator-assets', 'wasm', 'vite', 'fallback', 'verify-gui-assets']);
   for (const failure of commands.map(command => command.kind)) {
     const seen = [];
     await assert.rejects(executeFrontendPlan(commands, {
@@ -245,7 +247,8 @@ test('both packages route lifecycle work through the owner and keep only final a
     for (const task of ['predev', 'prebuild', 'pretest']) assert.equal(package_.scripts[task], undefined);
     const svelte = await readFile(resolve(root, `apps/clearra-${app}/svelte.config.js`), 'utf8');
     assert.match(svelte, /outDir: frontend\.kitOutDir/u);
-    assert.match(svelte, /pages: frontend\.exportDir, assets: frontend\.exportDir/u);
+    assert.match(svelte, /adapter: guiAssetAdapter\(adapter\(/u);
+    assert.match(svelte, /pages: frontend\.compiledDir, assets: frontend\.compiledDir/u);
     const vite = await readFile(resolve(root, `apps/clearra-${app}/vite.config.ts`), 'utf8');
     assert.match(vite, /requireOwner: true/u);
     assert.match(vite, /cacheDir: frontend\.viteCacheDir/u);

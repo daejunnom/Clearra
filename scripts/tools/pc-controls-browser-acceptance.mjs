@@ -58,8 +58,15 @@ export async function checkPcControls(context) {
     await toggle(field('all-logical-processors'), '--use-all-cpu-threads');
     await field('queue-visibility').selectOption('visible-7');
     assert.ok((await argv()).includes('visible-7'));
-    await mode.selectOption('failed-queue');
-    assert.ok(!(await argv()).includes('visible-7'));
+    for (const action of ['minimum-cover', 'score-minimals', 'failed-queue']) {
+      await mode.selectOption(action);
+      assert.ok(await field('queue-visibility').isDisabled(), action);
+      assert.equal(await field('queue-visibility').inputValue(), 'oracle', action);
+      assert.ok(!(await argv()).includes('visible-7'), action);
+      await mode.selectOption('off');
+      assert.equal(await field('queue-visibility').inputValue(), 'visible-7', action);
+      assert.ok((await argv()).includes('visible-7'), action);
+    }
     assert.deepEqual(errors, []);
     console.log('chromium_pc_controls=passed modes=' + actions.length);
   } finally {

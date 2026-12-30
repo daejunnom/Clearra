@@ -177,11 +177,12 @@ class PeerClient {
   async stop() { await this.worker.terminate(); }
 }
 
-function command(profile, active) {
+// Only asset admission varies. A product PC request always uses the
+// qualified assets available in the current WASM realm.
+function command(profile) {
   return `clearra pc --lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 ` +
-    `--patterns P7 --hold empty --objective unique --count unique --solution-probabilities ` +
-    `--backend cpu --workers 1 --rule ${profile} --no-legal-board ` +
-    (active ? '--conditioned-reachability' : '--no-conditioned-reachability');
+    `--patterns P7 --hold empty --count unique --solution-probabilities ` +
+    `--backend cpu --workers 1 --rule ${profile}`;
 }
 
 async function exchange(owner, peer, profile) {
@@ -244,7 +245,8 @@ if (!isMainThread) {
       for (const name of profiles) {
         const startBatches = totalBatches;
         const profile = profileIds[name];
-        const baseline = owner.run(command(name, false));
+        // No-kick remains a qualified catalog profile for other tools.
+        const baseline = name === 'no-kick' ? null : owner.run(command(name));
         const bytes = await readFile(join(assets, `conditioned-${name}.cllr`));
         const plan = JSON.parse(new TextDecoder().decode(owner.mutation('clearra_wasm_accelerator_catalog', 1, profile)));
         assert.equal(plan.state, 'qualified');
@@ -254,28 +256,36 @@ if (!isMainThread) {
         owner.admit(profile, bytes);
         const seed = owner.mutation('clearra_wasm_accelerator_peer_seed', profile);
         assert.ok(seed.length > 0 && seed.length <= 256 * 1024 && seed.length < bytes.length);
-        assert.deepEqual(owner.run(command(name, true)), baseline);
+        if (baseline === null) {
+          for (const peer of peers) {
+            await peer.call('admit', { profile, seed });
+            await peer.call('remove', { profile });
+          }
+          owner.mutation('clearra_wasm_accelerator_remove', 1, profile);
+          continue;
+        }
+        assert.deepEqual(owner.run(command(name)), baseline);
         for (const peer of peers) {
           await peer.call('admit', { profile, seed });
-          assert.deepEqual(await peer.call('run', { command: command(name, true) }), baseline);
+          assert.deepEqual(await peer.call('run', { command: command(name) }), baseline);
           totalBatches += await exchange(owner, peer, profile);
-          assert.deepEqual(await peer.call('run', { command: command(name, true) }), baseline);
+          assert.deepEqual(await peer.call('run', { command: command(name) }), baseline);
           totalBatches += await exchange(owner, peer, profile);
           if (name === 'srs-plus') {
-            assert.deepEqual(await peer.call('run', { command: command(name, true), cancel: true }), { cancelled: true });
-            assert.deepEqual(await peer.call('run', { command: command(name, true) }), baseline);
+            assert.deepEqual(await peer.call('run', { command: command(name), cancel: true }), { cancelled: true });
+            assert.deepEqual(await peer.call('run', { command: command(name) }), baseline);
             totalBatches += await exchange(owner, peer, profile);
           }
           await peer.call('remove', { profile });
-          assert.deepEqual(await peer.call('run', { command: command(name, false) }), baseline);
+          assert.deepEqual(await peer.call('run', { command: command(name) }), baseline);
         }
         owner.mutation('clearra_wasm_accelerator_remove', 1, profile);
-        assert.deepEqual(owner.run(command(name, false)), baseline);
+        assert.deepEqual(owner.run(command(name)), baseline);
         assert.ok(totalBatches > startBatches, `${name}: the real solver must exchange peer queries`);
         context.diagnostic(`${name}: ${baseline.keys.length} exact identities, ` +
           `${totalBatches - startBatches} bounded peer query/reply batches`);
       }
-      assert.ok(totalBatches > 0, 'real BuildUp must exercise peer query/reply, not only admission');
+      assert.ok(totalBatches > 0, 'the solver must exercise peer query/reply, not only admission');
     } finally { await Promise.all(peers.map(peer => peer.stop())); }
   });
 
@@ -292,13 +302,13 @@ if (!isMainThread) {
       ['outside-initial-1L', '--lines 1 --height 1 --board-mask 0x3f --pieces 1 --queue I --no-hold'],
       ['outside-initial-4L', '--lines 4 --height 4 --board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty']
     ];
-    const pc = (name, input, enabled) => `clearra pc ${input} --objective unique --count unique ` +
-      `--solution-probabilities --backend cpu --workers 1 --rule ${name} ` +
-      `--no-conditioned-reachability ${enabled ? '--legal-board' : '--no-legal-board'}`;
+    const pc = (name, input) => `clearra pc ${input} --count unique ` +
+      `--solution-probabilities --backend cpu --workers 1 --rule ${name}`;
     try {
       for (const name of profiles) {
         const profile = profileIds[name];
-        const baseline = inputs.map(([, input]) => owner.run(pc(name, input, false)));
+        const cases = name === 'no-kick' ? [] : inputs;
+        const baseline = cases.map(([, input]) => owner.run(pc(name, input)));
         const bytes = await readFile(join(assets, `legal-board-${name}-v2.cllb`));
         const plan = JSON.parse(new TextDecoder().decode(owner.mutation('clearra_wasm_accelerator_catalog', 0, profile)));
         assert.equal(plan.state, 'qualified');
@@ -308,8 +318,8 @@ if (!isMainThread) {
         owner.admit(profile, bytes, false, 0);
         const wire = owner.mutation('clearra_wasm_accelerator_export_negative_synopsis', profile, 256 * 1024);
         assert.ok(wire.length > 0 && wire.length <= 256 * 1024 && wire.length < bytes.length);
-        for (let index = 0; index < inputs.length; index++) {
-          assert.deepEqual(owner.run(pc(name, inputs[index][1], true)), baseline[index]);
+        for (let index = 0; index < cases.length; index++) {
+          assert.deepEqual(owner.run(pc(name, cases[index][1])), baseline[index]);
         }
         for (const peer of peers) {
           await assert.rejects(peer.call('synopsis', { profile: (profile + 1) % 5, wire }),
@@ -319,20 +329,20 @@ if (!isMainThread) {
           corrupt[corrupt.length - 1] ^= 1;
           await assert.rejects(peer.call('synopsis', { profile, wire: corrupt }),
             /legal_board_asset_not_qualified/u);
-          for (let index = 0; index < inputs.length; index++) {
-            assert.deepEqual(await peer.call('run', { command: pc(name, inputs[index][1], true) }), baseline[index]);
+          for (let index = 0; index < cases.length; index++) {
+            assert.deepEqual(await peer.call('run', { command: pc(name, cases[index][1]) }), baseline[index]);
           }
           if (name === 'srs-plus') {
-            assert.deepEqual(await peer.call('run', { command: pc(name, inputs[0][1], true), cancel: true }), { cancelled: true });
-            assert.deepEqual(await peer.call('run', { command: pc(name, inputs[0][1], true) }), baseline[0]);
+            assert.deepEqual(await peer.call('run', { command: pc(name, cases[0][1]), cancel: true }), { cancelled: true });
+            assert.deepEqual(await peer.call('run', { command: pc(name, cases[0][1]) }), baseline[0]);
           }
           await peer.call('remove', { profile, kind: 0 });
-          assert.deepEqual(await peer.call('run', { command: pc(name, inputs[0][1], true) }), baseline[0]);
+          if (cases.length) assert.deepEqual(await peer.call('run', { command: pc(name, cases[0][1]) }), baseline[0]);
         }
         owner.mutation('clearra_wasm_accelerator_remove', 0, profile);
-        assert.deepEqual(owner.run(pc(name, inputs[0][1], true)), baseline[0]);
+        if (cases.length) assert.deepEqual(owner.run(pc(name, cases[0][1])), baseline[0]);
         context.diagnostic(`${name}: ${wire.length} synopsis bytes; ` +
-          inputs.map(([scope], index) => `${scope}=${baseline[index].keys.length}`).join(', '));
+          cases.map(([scope], index) => `${scope}=${baseline[index].keys.length}`).join(', '));
       }
     } finally { await Promise.all(peers.map(peer => peer.stop())); }
   });

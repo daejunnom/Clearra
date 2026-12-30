@@ -104,10 +104,10 @@ function workspaceCommands(includeOptions = false) {
       forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
   }
   // Keep the full-height build projection in the live desktop and browser matrix.
-  const common = check('damage', { ...forward.createDefaultForwardSearchRequest('build-100'),
+  const common = check('build-100', { ...forward.createDefaultForwardSearchRequest('build-100'),
     boardMask: 1n << 80n, queue: 'I' }, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
   assert.ok(!common.includes('--height'));
-  assert.equal(common[common.indexOf('--guarantee') + 1], 'build');
+  assert.ok(!common.includes('--initial-b2b'));
   assert.equal(BigInt(common[common.indexOf('--board-mask') + 1]), 1n << 80n);
   for (const mode of ['search', 'cover', 'guaranteed']) {
     check(`spin-structure ${mode}`, { ...spin.createDefaultSpinStructureRequest(), mode, workers: 1 },
@@ -326,12 +326,14 @@ function optionCases(check, field, target, finder) {
       queue: i % 2 ? 'TI' : '[IJ]!', spinProfile, rule: rules[i % rules.length],
       holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2 };
     assert.deepEqual(forward.forwardSearchValidationCodes(request), []);
-    const tokens = check('damage', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+    const tokens = check('build-100', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
     has(tokens, i % 2 ? '--queue' : '--patterns', request.queue);
     has(tokens, '--spin-profile', spinProfile);
     has(tokens, '--hold', request.holdEnabled);
     has(tokens, '--no-hold', !request.holdEnabled);
-    has(tokens, '--guarantee', 'build');
+    has(tokens, '--initial-b2b', false);
+    has(tokens, '--initial-combo', false);
+    has(tokens, '--representative-per-queue', false);
     has(tokens, '--preserve-b2b', request.preserveB2B);
     has(tokens, '--height', false);
   }
@@ -399,7 +401,7 @@ if (process.argv.includes('--emit-argv') || process.argv.includes('--emit-option
   test('GUI controls use canonical commands, active flags and equivalent host arguments', () => {
     for (const argv of workspaceCommands(true)) {
       assert.ok(!argv.some(arg => ['--score', '--paths', '--tiling-only', '--build-dependency-dag',
-        '--no-build-dependency-dag', 'sfinder'].includes(arg)), argv.join(' '));
+        '--no-build-dependency-dag', '--guarantee', '--guarantee-depth', 'sfinder'].includes(arg)), argv.join(' '));
     }
   });
   test('Discord search routes are a subset of the GUI with no compatibility commands', () => {
@@ -408,6 +410,7 @@ if (process.argv.includes('--emit-argv') || process.argv.includes('--emit-option
       return path.startsWith('utility fumen ') ? 'utility fumen' : path;
     }));
     const discord = new Set(activeDiscordSearchCapabilities().map(row => commandPath(row.engine.argvPrefix)));
+    assert.ok(discord.has('build-100'));
     assert.deepEqual(gui.difference(discord), new Set([
       'pc pinned-minimals', 'build pinned-minimals', 'recovery build', 'setup-finder'
     ]));

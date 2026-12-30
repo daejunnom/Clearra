@@ -417,6 +417,7 @@ test('capabilities keep algorithm authority, timeout policy, effects, and public
   assert.ok(publicPaths.includes('pc path'));
   assert.ok(publicPaths.includes('build cover'));
   assert.ok(publicPaths.includes('build finesse-score'));
+  assert.ok(publicPaths.includes('forward build-100'));
   assert.ok(publicPaths.includes('forward spin'));
   assert.ok(publicPaths.includes('spin-structure search'));
   assert.ok(!publicPaths.includes('search'));
@@ -668,6 +669,7 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     'build.finesse-score',
     'build.probability',
     'diagnostic.verify',
+    'forward.build-100',
     'forward.damage',
     'forward.ren',
     'forward.spin',
@@ -851,6 +853,7 @@ test('problem families with different inputs or results cannot be declared alias
 
   assert.notEqual(capability('pc.path').problem_contract_id, capability('build.cover').problem_contract_id);
   assert.notEqual(capability('pc.path').input_schema_id, capability('build.cover').input_schema_id);
+  assert.notEqual(capability('forward.build-100').problem_contract_id, capability('forward.damage').problem_contract_id);
   assert.notEqual(capability('forward.spin').problem_contract_id, capability('spin-structure.search').problem_contract_id);
   assert.notEqual(capability('forward.spin').algorithm_family, capability('spin-structure.search').algorithm_family);
   assert.notEqual(capability('pc.allspin-sol').input_schema_id, capability('pc.allspin-pres-chance').input_schema_id);
@@ -907,6 +910,7 @@ test('family topology and current GUI option exposure requirements are implement
   assert.ok(publicPaths.includes('pc path'));
   assert.ok(publicPaths.includes('build cover'));
   assert.ok(publicPaths.includes('setup joint'));
+  assert.ok(publicPaths.includes('forward build-100'));
   assert.ok(publicPaths.includes('forward spin'));
   assert.ok(publicPaths.includes('spin-structure search'));
   assert.ok(

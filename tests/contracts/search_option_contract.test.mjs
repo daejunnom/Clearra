@@ -36,13 +36,14 @@ function contractRows() {
     });
 }
 
-test("v2 splits forward damage, ordered spin, and unordered structure option authority", () => {
+test("v2 separates forward tools and unordered spin structure options", () => {
   assert.deepEqual(
     [...new Set(contractRows().map(({ family }) => family))].sort(),
     [
       "build",
-      "finesse-score",
+      "forward-build-100",
       "forward-damage",
+      "forward-ren",
       "forward-spin",
       "pc",
       "sequence",
@@ -114,12 +115,12 @@ test("v2 freezes compatibility defaults and fail-closed dependencies", () => {
     return value;
   };
   assert.equal(row("pc", "lines").discordDefault, "auto");
-  assert.equal(row("pc", "lines").nativeDefault, "2");
-  assert.equal(row("pc", "objective").discordDefault, "all");
-  assert.equal(row("pc", "objective").nativeDefault, "all");
+  assert.equal(row("pc", "lines").nativeDefault, "4");
+  assert.equal(row("pc", "objective").discordDefault, "unique");
+  assert.equal(row("pc", "objective").nativeDefault, "unique");
   assert.match(
     row("pc", "queue-knowledge").dependencies,
-    /visible-7-incompatible-with-objective=minimum-cover/u,
+    /visible-7-only-for-solutions/u,
   );
   assert.equal(row("pc", "queue-knowledge").disposition, "named");
   assert.equal(row("pc", "spin-profile").disposition, "named");
@@ -144,6 +145,12 @@ test("v2 freezes compatibility defaults and fail-closed dependencies", () => {
   assert.equal(row("forward-damage", "spin-profile").discordDefault, "all-mini-plus");
   assert.equal(row("forward-damage", "spin-profile").nativeDefault, "all-mini-plus");
   assert.equal(row("forward-spin", "category").exposure, "spin-category");
+  assert.equal(row("forward-build-100", "source").dependencies, "same-piece-multiset-across-queues");
+  assert.equal(row("forward-ren", "height").nativeDefault, "8");
+  assert.deepEqual(rows.filter(({ family, disposition }) =>
+    family === "forward-build-100" && disposition === "named").map(({ option }) => option),
+  ["source", "hold", "rule", "spin-profile", "preserve-b2b"]);
+  assert.ok(!rows.some(({ option }) => ["guarantee", "guarantee-depth"].includes(option)));
   assert.equal(row("spin-structure", "minimality").exposure, "minimality");
 });
 

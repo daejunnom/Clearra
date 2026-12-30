@@ -373,7 +373,7 @@ function applyRisk(request, risk, representative) {
 
 test('shared fixture defaults remain explicit beside the actual Web/Desktop projections', () => {
   assert.equal(contractRow('pc', 'lines').discordDefault, 'auto');
-  assert.equal(contractRow('pc', 'lines').nativeDefault, '2');
+  assert.equal(contractRow('pc', 'lines').nativeDefault, '4');
   assert.equal(contractRow('pc', 'backend').discordDefault, 'cpu');
   assert.equal(contractRow('pc', 'fallback').discordDefault, 'default');
   assert.equal(contractRow('build', 'backend').discordDefault, 'cpu');
@@ -381,7 +381,7 @@ test('shared fixture defaults remain explicit beside the actual Web/Desktop proj
   assert.equal(contractRow('build', 'aggregation').disposition, 'named');
   assert.equal(
     contractRow('build', 'aggregation').lowering,
-    '--aggregate|--tiling-only'
+    '--aggregate'
   );
 
   const pc = {

@@ -45,9 +45,9 @@ export function frontendPaths(app, { sourceRoot = repositoryRoot, environment = 
   }
   // The unowned view is for editor config loading only. Vite and the sync CLI
   // require an active owner before they may write anything to these paths.
-  const selectedTransactionRoot = hasOwner
-    ? validateOwner({ environment, sourceRoot }).transaction
-    : resolve(canonicalBuildRoot(environment), 'experiments', buildSourceId(sourceRoot), 'current');
+  const owner = hasOwner ? validateOwner({ environment, sourceRoot }) : null;
+  const selectedTransactionRoot = owner?.transaction ??
+    resolve(canonicalBuildRoot(environment), 'experiments', buildSourceId(sourceRoot), 'current');
   // The owner identity is case-insensitive, but Vite manifest keys are not.
   const transactionRoot = resolveBuildFilesystemPath(selectedTransactionRoot);
   const frontendRoot = resolveBuildFilesystemPath(resolve(transactionRoot, 'frontend', app));
@@ -55,7 +55,12 @@ export function frontendPaths(app, { sourceRoot = repositoryRoot, environment = 
   assertNoBuildLinks(frontendRoot);
   const appRoot = resolve(sourceRoot, 'apps', `clearra-${app}`);
   return {
-    appRoot, transactionRoot, frontendRoot,
+    app, appRoot, transactionRoot, frontendRoot,
+    // SvelteKit's default Date.now() version otherwise changes the UI bytes
+    // on every production build of the very same compiler inputs.
+    assetVersion: owner?.purpose === 'product' ? owner.compiler_snapshot_sha256 : undefined,
+    compiledDir: resolve(frontendRoot, 'compiled'),
+    guiAssetsPath: resolve(frontendRoot, 'clearra-gui-assets.bin'),
     kitOutDir: resolve(frontendRoot, 'svelte-kit'),
     viteCacheDir: resolve(frontendRoot, 'vite-cache'),
     publicDir: resolve(frontendRoot, 'public'),

@@ -81,7 +81,10 @@
   let resultScoreMode = request.scoreMode;
   let executedSourceIdentity = '';
   let pinError = false;
-  $: sourceIdentity = pcMandatorySource(normalizeWorkspaceRequest(request));
+  // Validate the same options shown in the controls. A disabled preference
+  // stays in the draft so it is restored when its mode becomes active again.
+  $: activeRequest = normalizeWorkspaceRequest(request);
+  $: sourceIdentity = pcMandatorySource(activeRequest);
   $: if (request.pinnedSolutionKeys.length && sourceIdentity !== executedSourceIdentity) {
     clearMandatorySelection();
   }
@@ -114,7 +117,7 @@
   $: runtimeView = runtime === 'web'
     ? workspaceViewFromWasm($wasmWorkerState)
     : workspaceViewFromDesktop($desktopJobState);
-  $: validationCodes = workspaceValidationCodes(request, runtime);
+  $: validationCodes = workspaceValidationCodes(activeRequest, runtime);
   $: active = runtimeView.status === 'running' || runtimeView.status === 'cancelling';
   $: label = (
     key: Parameters<typeof workspaceMessage>[1],

@@ -953,7 +953,7 @@ assert.deepEqual(serialAuthority.snapshot().available, sharedCapacity);
     await new ClearraProductJobRunner(auto, 46, 'quota-product-runner', {
       logicalProcessorCount: 3, webGpuAvailable: false, crossOriginIsolated: false,
       transferByteCap: 32 * 1024 * 1024
-    }, serialAuthority, 100).run('clearra damage --guarantee build --queue III --auto-workers 2',
+    }, serialAuthority, 100).run('clearra build-100 --board-mask 0 --queue III --hold --rule srs-plus --spin-profile all-mini-plus --auto-workers 2',
       event => events.push(event));
     assert.equal(attempts, 1);
     assert.equal(serialResetCount, 2);

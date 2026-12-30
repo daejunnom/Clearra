@@ -162,7 +162,7 @@ export function buildForwardSearchCommandArguments(
   if (request.tool === 'build-100' && !queue) throw new Error('forward_queue_invalid');
   const tokens = [
     'clearra',
-    request.tool === 'build-100' ? 'damage' : request.tool,
+    request.tool,
     '--board-mask',
     boardMaskHex(trimForwardBoardMask(
       request.boardMask, request.tool === 'build-100' ? MAX_FORWARD_HEIGHT : request.height
@@ -179,10 +179,7 @@ export function buildForwardSearchCommandArguments(
   if (queue?.kind === 'pattern' && useForwardRepresentative(request)) {
     tokens.push('--representative-per-queue');
   }
-  if (request.tool === 'build-100') {
-    // The shared field engine uses damage as its entry point, without a score target.
-    tokens.push('--guarantee', 'build', '--guarantee-depth', 'within', '--initial-b2b', '0');
-  } else if (request.tool === 'damage') {
+  if (request.tool === 'damage') {
     if (request.initialCombo > 0) tokens.push('--initial-combo', String(request.initialCombo));
     tokens.push('--initial-b2b', String(request.initialB2B));
     if (request.damageAggregation === 'at-least') {

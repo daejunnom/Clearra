@@ -193,8 +193,8 @@ test('solution subsets reuse the ordinary gallery while portfolio export stays b
   assert.match(pager, /allScoreWinnerSolutionKeys/u);
   assert.equal(
     (pager.match(/<SolutionSubsetPage/gu) ?? []).length,
-    5,
-    'coverage, Build score evidence, Build candidate, Build setup, and PC score winners'
+    4,
+    'coverage, Build score evidence, Build candidate, and PC score winners'
   );
   assert.doesNotMatch(pager, /solutionBoardPreviewFromKey/u);
   assert.doesNotMatch(pager, /rawKey=\{(?:winner|candidate)\.(?:candidate_key|normalized_solution_key)\}/u);
@@ -207,7 +207,7 @@ test('solution subsets reuse the ordinary gallery while portfolio export stays b
   assert.match(members, /exportSetIdentity=\{coverageExportIdentity\}/u);
   assert.equal(
     (pager.match(/exportSetIdentity=/gu) ?? []).length,
-    5,
+    (pager.match(/<SolutionSubsetPage/gu) ?? []).length,
     'every product solution page separates its full-export identity from its visible page'
   );
 });
