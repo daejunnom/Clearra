@@ -11,7 +11,21 @@ const COUNT: usize = 19;
 // piece_index order is I, O, T, S, Z, J, L. The table describes
 // reflection of geometry only, never of a kick or scored witness.
 pub(super) const MIRROR: [usize; 7] = [0, 1, 2, 4, 3, 6, 5];
+
+// Relative to the highest occupied bit, a connected tetromino can
+// occupy only offsets -1..-3, -8..-12, -19..-21 and -30. Normalize
+// the highest bit to 30 and gather the other twelve possible bits.
+// The four runs land at bits 52..54, 55..59, 60..62 and 63. Cross
+// terms below these runs cannot carry through the unused bit 50.
+#[inline(always)]
+fn vicinity(window: u32) -> usize {
+    const MASK: u32 = (7 << 27) | (31 << 18) | (7 << 9) | 1;
+    const PACK: u64 = (1 << 25) | (1 << 37) | (1 << 51) | (1 << 63);
+    (u64::from(window & MASK).wrapping_mul(PACK) >> 52) as usize
+}
+
 struct Catalog {
+    projected: Box<[u32]>,
     fits: [[u32; 256]; 4],
     inside: [u32; BITS],
     allowed: [u32; 128],
@@ -22,7 +36,9 @@ struct Catalog {
 fn catalog() -> &'static Catalog {
     static TABLE: OnceLock<Catalog> = OnceLock::new();
     TABLE.get_or_init(|| {
+        let mut patterns = [0u32; COUNT];
         let mut c = Catalog {
+            projected: vec![0; 1 << 12].into_boxed_slice(),
             fits: [[0; 256]; 4],
             inside: [0; BITS],
             allowed: [0; 128],
@@ -50,6 +66,7 @@ fn catalog() -> &'static Catalog {
                 // shape's highest cell with bit 30 for the lookup.
                 assert!(pose.cells.ilog2() - pose.cells.trailing_zeros() <= 30);
                 let pattern = ((pose.cells << 30) >> pose.cells.ilog2()) as u32;
+                patterns[k] = pattern;
                 for (row, want) in c.fits.iter_mut().zip(pattern.to_le_bytes()) {
                     for (i, a) in row.iter_mut().enumerate() {
                         if i as u8 & want == want {
@@ -66,6 +83,7 @@ fn catalog() -> &'static Catalog {
             }
         }
         assert_eq!(k, COUNT);
+        c.project(&patterns);
         c
     })
 }
@@ -73,11 +91,61 @@ fn catalog() -> &'static Catalog {
 #[derive(Default)]
 pub(super) struct Openings {
     tiles: [u128; 7],
-    first: u8,
-    second: [u8; 7],
+    pairs: Pairs,
     may_clear_first: bool,
 }
 impl Catalog {
+    // Suppose the top tile has identity p. Every other tile has a
+    // strictly lower highest bit, and its intersection with this window
+    // avoids p. These intersections partition all remaining visible cells.
+    // Ignore overlap outside the window and allow repeats of kinds other
+    // than p. Even this relaxation must succeed for any ordinary cover.
+    // Never use it where another tile could cross a restored gap.
+    fn project(&mut self, patterns: &[u32; COUNT]) {
+        let mut parts: [Vec<(usize, u8)>; 12] = std::array::from_fn(|_| Vec::new());
+        for (k, &pattern) in patterns.iter().enumerate() {
+            for delta in 1..=30 {
+                let cells = vicinity(pattern >> delta);
+                if cells != 0 {
+                    parts[cells.trailing_zeros() as usize].push((cells, BAG ^ (1 << self.kind[k])));
+                }
+            }
+        }
+        // avoid[s] contains p if at least one partition of s avoids p.
+        // The part covering the first set bit has that same first bit.
+        let mut avoid = [0u8; 1 << 12];
+        avoid[0] = BAG;
+        for cells in 1usize..avoid.len() {
+            let mut possible = 0;
+            for &(part, kinds) in &parts[cells.trailing_zeros() as usize] {
+                if part & cells == part {
+                    possible |= avoid[cells ^ part] & kinds;
+                    if possible == BAG {
+                        break;
+                    }
+                }
+            }
+            avoid[cells] = possible;
+        }
+        for (k, &pattern) in patterns.iter().enumerate() {
+            let tile = vicinity(pattern);
+            debug_assert_eq!(tile.count_ones(), 3);
+            let bit = 1u8 << self.kind[k];
+            for (cells, allowed) in self.projected.iter_mut().enumerate() {
+                if cells & tile == tile && avoid[cells ^ tile] & bit != 0 {
+                    *allowed |= 1 << k;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn complete_options(&self, free: u128, remaining: u8, top: usize) -> u32 {
+        // Move the top cell to bit 30 even if fewer than 30 bits precede it.
+        let window = ((free << (127 - top)) >> 97) as u32;
+        self.inside[top] & self.allowed[remaining as usize] & self.projected[vicinity(window)]
+    }
+
     #[inline]
     fn options(&self, free: u128, remaining: u8, top: usize) -> u32 {
         // There are no occupied bits higher than top. Intersect byte
@@ -181,23 +249,7 @@ impl Catalog {
             &mut out.tiles,
             prefix,
             &mut |remaining, ground, tiles| {
-                out.first |= ground;
-                // First two tiles must coexist in a single complete tiling.
-                let mut first = ground;
-                while first != 0 {
-                    let p = first.trailing_zeros() as usize;
-                    first &= first - 1;
-                    let mut second = ground & !(1 << p);
-                    let mut elevated = BAG & !remaining & !ground & !out.second[p];
-                    while elevated != 0 {
-                        let q = elevated.trailing_zeros() as usize;
-                        elevated &= elevated - 1;
-                        if (tiles[p] << 10) & tiles[q] != 0 {
-                            second |= 1 << q
-                        }
-                    }
-                    out.second[p] |= second;
-                }
+                out.pairs.include(BAG ^ remaining, ground, tiles);
                 false
             },
         );
@@ -377,6 +429,38 @@ impl Openings {
     }
 
     pub(super) fn possible(&self, mirrored: bool) -> bool {
+        self.pairs.possible(mirrored, self.may_clear_first)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pairs {
+    first: u8,
+    second: [u8; 7],
+}
+
+impl Pairs {
+    fn include(&mut self, active: u8, ground: u8, tiles: &[u128; 7]) {
+        self.first |= ground;
+        // First two tiles must coexist in a single complete tiling.
+        let mut first = ground;
+        while first != 0 {
+            let p = first.trailing_zeros() as usize;
+            first &= first - 1;
+            let mut second = ground & !(1 << p);
+            let mut elevated = active & !ground & !self.second[p];
+            while elevated != 0 {
+                let q = elevated.trailing_zeros() as usize;
+                elevated &= elevated - 1;
+                if (tiles[p] << 10) & tiles[q] != 0 {
+                    second |= 1 << q
+                }
+            }
+            self.second[p] |= second;
+        }
+    }
+
+    fn possible(self, mirrored: bool, may_clear_first: bool) -> bool {
         let reflect = |bits: u8| catalog().reflected[bits as usize];
         let first = if mirrored {
             self.first | reflect(self.first)
@@ -386,7 +470,7 @@ impl Openings {
         if first.count_ones() < 6 {
             return false;
         }
-        if self.may_clear_first {
+        if may_clear_first {
             return true;
         }
         let edges: [u8; 7] = if mirrored {
@@ -537,7 +621,7 @@ impl Prefix {
         if D <= 6 && isolated(free) {
             return 0;
         }
-        let choices = c.options(free, r, top);
+        let choices = c.complete_options(free, r, top);
         if D == 1 {
             return if choices == 0 {
                 0
@@ -584,18 +668,23 @@ impl Prefix {
     ) -> u8 {
         let c = catalog();
         let top = free.ilog2() as usize;
-        self.collect(c, top, c.options(free, BAG, top), |cache, m, bit| {
-            let mut solve = || cache.rec::<6>(c, free ^ m, BAG ^ bit);
-            if m == y {
-                return *x.six.get_or_insert_with(solve);
-            }
-            if m == x.mask {
-                if let Some(six) = opposite.as_deref_mut() {
-                    return *six.get_or_insert_with(solve);
+        self.collect(
+            c,
+            top,
+            c.complete_options(free, BAG, top),
+            |cache, m, bit| {
+                let mut solve = || cache.rec::<6>(c, free ^ m, BAG ^ bit);
+                if m == y {
+                    return *x.six.get_or_insert_with(solve);
                 }
-            }
-            solve()
-        })
+                if m == x.mask {
+                    if let Some(six) = opposite.as_deref_mut() {
+                        return *six.get_or_insert_with(solve);
+                    }
+                }
+                solve()
+            },
+        )
         .starters()
     }
 
@@ -614,6 +703,69 @@ impl Prefix {
     }
 }
 
+// If every cover contains a fixed tile Y, deleting it gives a bijection
+// with covers of the other six pieces. Retain their first-two relation.
+// Only edges incident to Y need a new test, each involving just ONE
+// residual tile. Thus per-identity unions suffice for those contacts.
+#[derive(Default)]
+struct Attachment {
+    pairs: Pairs,
+    above_starters: [u128; 7],
+    occupied: [u128; 7],
+}
+
+impl Attachment {
+    fn collect(cache: &Prefix, free: u128, supply: u8) -> Self {
+        let mut result = Self::default();
+        catalog().walk(
+            free,
+            supply,
+            0,
+            cache.support,
+            &mut [0; 7],
+            Some(cache),
+            &mut |remaining, ground, tiles| {
+                debug_assert_eq!(remaining, 0);
+                result.pairs.include(supply, ground, tiles);
+                for (p, &tile) in tiles.iter().enumerate() {
+                    result.occupied[p] |= tile;
+                    if ground & (1 << p) != 0 {
+                        result.above_starters[p] |= tile << 10;
+                    }
+                }
+                false
+            },
+        );
+        result
+    }
+
+    fn with_tile(&self, support: u128, bit: u8, tile: u128) -> Pairs {
+        let mut pairs = self.pairs;
+        let y = bit.trailing_zeros() as usize;
+        if tile & support != 0 {
+            // Y and any original starter can appear in either order.
+            pairs.first |= bit;
+            pairs.second[y] = self.pairs.first;
+            for p in 0..7 {
+                if self.pairs.first & (1 << p) != 0 {
+                    pairs.second[p] |= bit;
+                }
+                if (tile << 10) & self.occupied[p] != 0 {
+                    pairs.second[y] |= 1 << p;
+                }
+            }
+        } else {
+            // Y can only follow a starter supporting it directly.
+            for p in 0..7 {
+                if self.above_starters[p] & tile != 0 {
+                    pairs.second[p] |= bit;
+                }
+            }
+        }
+        pairs
+    }
+}
+
 // The depth-first seed finishes both orders of this suffix before
 // returning to another five-lock field. Keep the reverse edges locally.
 #[derive(Default)]
@@ -622,10 +774,20 @@ struct Route {
     adjacent: u128,
     thin: bool,
     six: Option<u8>,
+    attachment: Option<Attachment>,
     clear: bool,
     unbounded_last: bool,
     stop: bool,
     last: Vec<ForwardBoard>,
+}
+
+impl Route {
+    // Called after the starter check has proved a residual cover exists.
+    fn attach(&mut self, cache: &Prefix, free: u128, bit: u8, tile: u128) -> Pairs {
+        self.attachment
+            .get_or_insert_with(|| Attachment::collect(cache, free, BAG ^ bit))
+            .with_tile(cache.support, bit, tile)
+    }
 }
 
 // Orthogonal contact only. A row boundary cannot connect columns 0 and 9.
@@ -674,6 +836,7 @@ impl PairCovers {
         r.adjacent = adjacent(mask);
         r.thin = at_most_one(r.adjacent & self.free) || at_most_one(mask & self.adjacent);
         r.six = None;
+        r.attachment = None;
     }
 
     #[inline]
@@ -687,9 +850,14 @@ impl PairCovers {
     // A forced tile can be peeled regardless of the highest remaining
     // cell. Each route has just one opposite piece and one prefix board.
     // Keep the existence bit even if no residual tile can start.
-    fn starters(&mut self, cache: &mut Prefix, x: &mut Route, y: &mut Route) -> u8 {
+    fn starters(
+        &mut self,
+        cache: &mut Prefix,
+        x: &mut Route,
+        y: &mut Route,
+        [a, b]: [bool; 2],
+    ) -> u8 {
         let [p, q] = self.pieces;
-        let (a, b) = (self.forced(x, y), self.forced(y, x));
         let c = catalog();
         let free = self.free;
         let (mx, my) = (x.mask, y.mask);
@@ -715,6 +883,23 @@ impl PairCovers {
             starters |= q;
         }
         starters
+    }
+
+    fn admits(&mut self, cache: &mut Prefix, x: &mut Route, y: &mut Route) -> bool {
+        let forced = [self.forced(x, y), self.forced(y, x)];
+        let starts = self.starters(cache, x, y, forced);
+        if !cache.enough(starts) {
+            return false;
+        }
+        // If both are forced either deletion preserves the complete relation.
+        let pairs = if forced[0] {
+            y.attach(cache, self.free | y.mask, self.pieces[0], x.mask)
+        } else if forced[1] {
+            x.attach(cache, self.free | x.mask, self.pieces[1], y.mask)
+        } else {
+            return cache.openings(self.free | x.mask | y.mask);
+        };
+        pairs.possible(cache.mirrored, false)
     }
 }
 
@@ -1062,11 +1247,8 @@ impl Suffix {
                 if x.mask & y.mask == 0 {
                     let f = b | x.mask | y.mask;
                     let rows = tiling::full_rows(f);
-                    if rows == 0 {
-                        let starters = covers.starters(cache, x, y);
-                        if !cache.enough(starters) || !cache.openings(f ^ base) {
-                            continue;
-                        }
+                    if rows == 0 && !covers.admits(cache, x, y) {
+                        continue;
                     }
                     if !x.clear
                         && !x.unbounded_last
@@ -1088,7 +1270,8 @@ impl Suffix {
                 let next = b | r.mask;
                 let free_six = next ^ base;
                 let contacts = adjacent(free_six);
-                let supply = BAG ^ covers.pieces[usize::from(i < split)];
+                let last = covers.pieces[usize::from(i < split)];
+                let supply = BAG ^ last;
                 tiling::supported(if i < split { z } else { a }, next, FULL | (b << 10), |m| {
                     let rows = tiling::full_rows(next | m);
                     let keep = if rows != 0 {
@@ -1097,19 +1280,18 @@ impl Suffix {
                         let free = free_six | m;
                         // This last pose is only grounded by the sixth tile.
                         // A single contact forces its identity in every cover.
-                        // It cannot start. Reuse the six-tile starter union
-                        // already computed for the opposite order.
-                        let starters =
-                            if at_most_one(m & contacts) || at_most_one(adjacent(m) & free_six) {
-                                let starts = *r.six.get_or_insert_with(|| {
-                                    cache.rec::<6>(catalog(), free_six, supply)
-                                });
-                                cache.enough(starts)
-                            } else {
-                                let starts = cache.paired(free, r, m, None);
-                                cache.enough(starts)
-                            };
-                        starters && cache.openings(free)
+                        // Reuse both the six-tile starter union and any
+                        // opening relation built for the opposite order.
+                        if at_most_one(m & contacts) || at_most_one(adjacent(m) & free_six) {
+                            let starts = *r
+                                .six
+                                .get_or_insert_with(|| cache.rec::<6>(catalog(), free_six, supply));
+                            cache.enough(starts)
+                                && r.attach(cache, free_six, last, m).possible(mirrored, false)
+                        } else {
+                            let starts = cache.paired(free, r, m, None);
+                            cache.enough(starts) && cache.openings(free)
+                        }
                     };
                     if keep {
                         r.last.push(tiling::board(m));
@@ -1326,9 +1508,9 @@ mod tests {
                 assert_eq!(frame & base, base);
                 let mut out = Openings::default();
                 out.add_cut(frame ^ base, base, y);
-                assert_ne!(out.first & (1 << order[0]), 0);
+                assert_ne!(out.pairs.first & (1 << order[0]), 0);
                 if !out.may_clear_first {
-                    assert_ne!(out.second[order[0]] & (1 << order[1]), 0);
+                    assert_ne!(out.pairs.second[order[0]] & (1 << order[1]), 0);
                     observed[0] += 1;
                 }
                 if i == 0 {
@@ -1340,6 +1522,54 @@ mod tests {
             }
         }
         assert!(observed.iter().all(|&n| n > 0), "{observed:?}");
+    }
+
+    #[test]
+    fn top_projection_rejects_a_tile_before_it_isolates_its_neighbor() {
+        let c = catalog();
+        let vertical = (1u128 << 34) | (1 << 24) | (1 << 14) | (1 << 4);
+        // Cell 33 only touches cell 34. The I fits, but taking it
+        // strands cell 33 even if every cell outside the window is free.
+        let free = vertical | (1 << 33) | 0b111;
+        assert!(!isolated(free));
+        let k = c.masks[34].iter().position(|&m| m == vertical).unwrap();
+        assert_ne!(c.options(free, BAG, 34) & (1 << k), 0);
+        assert_eq!(c.complete_options(free, BAG, 34) & (1 << k), 0);
+    }
+
+    #[test]
+    fn top_projection_preserves_all_local_bit_patterns_and_pair_covers() {
+        let c = catalog();
+        let bits = [27, 28, 29, 18, 19, 20, 21, 22, 9, 10, 11, 0];
+        for pattern in 0usize..4096 {
+            let window = bits.iter().enumerate().fold(0u32, |w, (i, &bit)| {
+                w | (((pattern >> i) & 1) as u32) << bit
+            });
+            assert_eq!(vicinity(window), pattern);
+            assert_eq!(vicinity(window | (1 << 30)), pattern);
+        }
+        let mut pairs = Vec::new();
+        for (p, poses) in tiling::catalog().iter().enumerate() {
+            for pose in poses {
+                pose.contained((1 << 40) - 1, |mask| pairs.push((1u8 << p, mask)));
+            }
+        }
+        for &(p, first) in &pairs {
+            for &(q, second) in &pairs {
+                if p == q || first & second != 0 || first < second {
+                    continue;
+                }
+                for shift in [0, 40, 80] {
+                    let free = (first | second) << shift;
+                    let top = free.ilog2() as usize;
+                    let k = c.masks[top]
+                        .iter()
+                        .position(|&m| m == first << shift)
+                        .unwrap();
+                    assert_ne!(c.complete_options(free, p | q, top) & (1 << k), 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1376,15 +1606,16 @@ mod tests {
         let mut flags = [false; 2];
         for _ in 0..512 {
             let mut o = Openings::default();
-            for (i, q) in o.second.iter_mut().enumerate() {
+            for (i, q) in o.pairs.second.iter_mut().enumerate() {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                 *q = (seed >> 57) as u8 & !(1 << i);
                 if *q != 0 {
-                    o.first |= 1 << i;
+                    o.pairs.first |= 1 << i;
                 }
             }
             let edge = |a: usize, b: usize| {
-                o.second[a] & (1 << b) != 0 || o.second[MIRROR[a]] & (1 << MIRROR[b]) != 0
+                o.pairs.second[a] & (1 << b) != 0
+                    || o.pairs.second[MIRROR[a]] & (1 << MIRROR[b]) != 0
             };
             let mut all = true;
             for a in 0..7 {
@@ -1722,7 +1953,28 @@ mod tests {
                         usize::from(covers.forced(x, y)) + 2 * usize::from(covers.forced(y, x));
                     branches[branch] = true;
                     let expected = enumerate_starters(board ^ base, BAG, cache.support);
-                    assert_eq!(covers.starters(&mut cache, x, y), expected, "{board:x}");
+                    let forced = [branch & 1 != 0, branch & 2 != 0];
+                    assert_eq!(
+                        covers.starters(&mut cache, x, y, forced),
+                        expected,
+                        "{board:x}"
+                    );
+                    if branch != 0 && expected != 0 {
+                        let mut reference = Openings::default();
+                        catalog().visit(board ^ base, BAG, 0, cache.support, &mut reference, None);
+                        if forced[0] {
+                            assert_eq!(
+                                y.attach(&cache, covers.free | y.mask, covers.pieces[0], x.mask),
+                                reference.pairs
+                            );
+                        }
+                        if forced[1] {
+                            assert_eq!(
+                                x.attach(&cache, covers.free | x.mask, covers.pieces[1], y.mask),
+                                reference.pairs
+                            );
+                        }
+                    }
                 }
                 // The last piece gains its first support only after x.
                 // Exercise x's cached value across both orderings.
@@ -1739,6 +1991,18 @@ mod tests {
                             let free = (next | m) ^ base;
                             let expected = enumerate_starters(free, BAG, cache.support);
                             assert_eq!(cache.paired(free, x, m, None), expected, "{free:x}");
+                            let six = next ^ base;
+                            if expected != 0
+                                && (at_most_one(m & adjacent(six))
+                                    || at_most_one(six & adjacent(m)))
+                            {
+                                let mut reference = Openings::default();
+                                catalog().visit(free, BAG, 0, cache.support, &mut reference, None);
+                                assert_eq!(
+                                    x.attach(&cache, six, covers.pieces[1], m),
+                                    reference.pairs
+                                );
+                            }
                         },
                     );
                 }

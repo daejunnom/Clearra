@@ -330,6 +330,109 @@ $h+m\le 11$일 때 원점 12행을 120비트에 담는다. 여유 1행은 아래
 - No Kick, SRS, SRS+, SRS-X, Jstris 180의 각 미노에 대해 높이 10, 12, 24, 25를 대상으로 전체 범위 커널을 쓰는 조건에서 전환 경계 양쪽을 대조했다. 도착 순서, 회전 증거, 이동 불가 판정, 회전을 요구할 때의 도달성, 한 워드를 넘어가는 출력 마스크를 확인했다.
 - 일곱 측정 구간의 모든 결과를 순서대로 기록해 대표 경로까지 바이트 단위로 대조했다. 각 구간에서 일치했다. 첫 9개 작업의 덤프 크기는 각각 424,937,956바이트였다.
 
+## 가장 높은 칸 주변의 분할 검사와 강제 타일의 첫 두 배치 관계
+
+기준은 `f5b3a93`이다. 다섯 번 놓은 뒤 남은 두 미노를 검사할 때 같은 필드를 두 번 볼 일이 있다. 첫 순회는 잔여 도형을 덮을 수 있는지와 처음 놓을 수 있는 미노 종류를 구한다. 두 번째 순회는 첫 두 미노를 **같은 덮개**에서 놓을 수 있는지 구한다. 기존 캐시는 완성된 부분 문제의 분기를 저장한다. 이번에는 첫 순회에서 실패할 자식을 만들기 전에 거르고, 두 번째 순회에서 고정된 한 타일을 떼어 내고 남은 관계를 공유한다.
+
+### 상단 12칸을 이용한 필요조건
+
+10열 보드에서 남은 칸 중 비트 번호가 가장 큰 칸을 $t$라 하자. 이를 포함하는 테트로미노의 나머지 칸은 연결 거리 3 이내다. $t$에서 뺄 수 있는 양의 비트 차이는 다음 12개로 한정된다.
+
+$$
+W=\{1,2,3,8,9,10,11,12,19,20,21,30\}.
+$$
+
+각 칸을 $t$에 상대적인 위치로 옮겨 점유를 12비트로 모은다. 경계 밖의 모양은 원래의 보드 경계 검사로 제외한다. $t$를 덮는 타일 $Y$의 종류가 $p$라면 다른 모든 타일의 최상단 비트는 $t$보다 작다. 그 차이가 30을 넘는 타일은 관측한 칸을 덮을 수 없다. 19개 방향별 모양을 각각 1~30칸 낮춰 $W$에 들어오는 비어 있지 않은 조각 $F$와 원래 종류 $q$를 모은다.
+
+칸 집합 $U$에 대해 $D(U)$는 그 칸들을 조각으로 분할할 때 사용하지 않아도 되는 종류의 집합이다. $B$는 일곱 종류의 집합이다. 각 분할에서 $U$의 첫 비트를 포함하는 조각은 정확히 하나이므로 다음 점화식이 성립한다.
+
+$$
+D(\varnothing)=B,\qquad
+D(U)=\bigcup_{(F,q),\ F\subseteq U,\ \min U\in F}
+\bigl(D(U\setminus F)\setminus\{q\}\bigr).
+$$
+
+후보 $Y$가 차지하는 세 칸을 뺀 뒤 $p\notin D(U)$이면 그 자식을 만들지 않는다. 실제 전체 덮개가 있다면 나머지 타일과 $W$의 교집합들이 서로 겹치지 않고 $U$를 전부 덮는다. 한 종류가 한 번씩만 제공되므로 이들은 $p$를 쓰지 않는다. 따라서 전체 덮개가 존재하면 반드시 통과한다. 이 검사에서는 $p$ 이외 종류의 재사용, 창 밖의 중첩, 남은 공급에 없는 종류까지 허용한다. 통과한 후보에는 원래의 정확 검사를 수행한다.
+
+4,096개 상태마다 19개 방향의 허용 비트를 한 단어에 넣어 16 KiB를 모든 워커에서 공유한다. 초기화는 모양 목록을 만드는 시점에 한 번 수행한다. 이 검사는 서로 다른 종류로 연속된 도형을 덮는 잔여 타일링에만 적용한다. 삭제한 줄을 가로질러 타일이 갈라질 수 있거나, 마지막 미노가 아직 정해지지 않아 주변 칸이 더해질 수 있는 검사에서는 기존 모양 목록을 사용한다.
+
+### 강제된 배치를 뺀 관계의 재사용
+
+마지막 두 미노 중 하나의 네 칸 $Y$가 나머지 칸과 만나는 경계에서 어느 한쪽의 접촉 칸이 1개 이하이면 $Y$는 모든 덮개에서 한 타일이다. 네 칸이 여러 타일로 나뉜다면 적어도 두 타일이 그 경계를 가로질러야 한다. 각 타일은 경계 양쪽에서 서로 다른 칸을 하나 이상 필요로 하므로 모순이다. 최초 필드의 점유는 이 경계에서 제외하며, 지지 여부에는 포함한다.
+
+$Y$의 모양은 종류 $y$를 정한다. 전체 덮개에서 $Y$를 빼면 나머지 여섯 종류의 덮개가 된다. 역으로 잔여 덮개에 $Y$를 붙이면 전체 덮개가 된다. 두 타일이 모두 강제된 경우에도 어느 쪽을 먼저 떼어 내든 이 대응이 성립한다. 잔여 덮개 존재와 첫 배치 수에 대한 검사를 통과한 경우에만 아래 자료를 만든다.
+
+- 첫 두 배치가 모두 잔여 타일이면 같은 덮개에서 얻은 방향 있는 쌍을 그대로 쓴다.
+- $Y$가 처음부터 지지되면 원래의 첫 미노들과 양방향으로 연결한다. 또한 $Y$의 바로 위 칸과 종류별 점유의 합집합이 만나면 그 종류를 $y$ 다음에 놓을 수 있다.
+- $Y$가 처음부터 지지되지 않으면 $y$로 시작할 수 없다. 이미 지지된 각 종류가 차지하는 칸들의 바로 위에 $Y$가 닿을 때만 그 종류 다음에 $y$를 놓을 수 있다.
+
+마지막 두 항목에서 $Y$는 고정되어 있고 상대 한 타일만 변한다. 이때는 위치 합집합과 교집합을 취해도 실제로 해당 접촉을 만드는 잔여 덮개가 존재한다. 잔여 두 타일 사이의 관계를 만들 때 서로 다른 덮개의 위치를 섞으면 이 성질이 깨진다. 반전 합산은 전체 관계를 복원한 뒤 수행한다. 이 관계는 지지에 관한 필요조건이며, 실제 이동과 킥, 줄 삭제, B2B 보존, 일곱 미노의 전량 소모와 대표 경로 선택은 기존 단계에서 처리한다.
+
+캐시는 다섯 번 놓은 필드, 해당 경로의 여섯 번째 배치와 남은 상대 종류가 고정된 동안에만 유효하다. 반대 순서에서 먼저 구한 관계를 여섯 번째 미노가 새로 지지하는 마지막 배치에도 쓴다. 접두 필드가 바뀌면 재사용하는 경로 슬롯의 관계를 비운다. 강제 배치를 증명하지 못하면 기존과 같이 전체 덮개에서 첫 두 배치의 관계를 구한다.
+
+### 분할 검사와 관계 재사용의 분리 측정
+
+같은 계산 서버에서 Rust 1.98.1, 최적화 단계 2, LTO 끔, 코드 생성 단위 32로 실행했다. 다른 실험 및 빌드와 시간을 겹치지 않았다. 접두 필드 17,831개를 단일 워커에서 같은 순서로 재생했다. 아래는 후보 선별만 수행한 실험본의 두 차례 측정값이다. 별도 출력 비교에서는 순서까지 포함한 여섯 번째 후보 188,720개와 일곱 번째 배치 목록이 일치했다.
+
+| 실험본 | 1회차 초 | 2회차 초 |
+| --- | ---: | ---: |
+| 기준 | 4.032 | 4.962 |
+| 12비트로 모양만 조회 | 4.174 | 3.955 |
+| 12칸 분할 검사 | 3.189 | 3.213 |
+| 강제 타일 관계 재사용만 | 4.040 | 3.805 |
+| 분할 검사와 관계 재사용 | 3.022 | 2.965 |
+| 분할 검사에서 다른 모든 종류의 중복까지 금지 | 3.128 | 3.173 |
+
+12비트 주소만 도입했을 때의 효과는 일정하지 않았다. 다른 모든 종류의 중복을 막는 방법은 분할 검사만 적용한 버전보다 두 번 모두 조금 빨랐다. 초기화할 때 4,096개 상태마다 128가지 공급을 유지해 임시 배열이 4 KiB에서 64 KiB로 커진다. 이 추가 조건은 제품의 전체 구간에서 이득을 따로 검증하지 않아 채택을 보류했다.
+
+단일 목표의 물리 이동을 도착점에서 역추적하는 방법과 같은 필드의 물리 도달 판정을 128칸에 저장하는 방법도 각각 시험했다. 아래 다섯 구간 중 빈 필드의 B2B 보존 구간을 뺀 네 구간의 합은 기준 3.632~3.762초, 역추적 3.611~3.764초, 저장 3.624~3.740초였다. 기준 세 번과 각 대안 두 번의 편차 안에서 결과가 겹쳐 두 대안은 제품에 넣지 않았다.
+
+### 제품 탐색 구간
+
+SRS+, All Mini+, 홀드 켬, P7 전량 소모, 9워커 상한을 사용했다. `dispatch_fields`의 작업 분배부터 검증과 결과 병합까지 측정했다. 구간은 `p7_profile::Window`의 작업 수, 간격, 작업당 다섯 번째 배치 후보 수로 정했다. 분산 구간의 간격은 72, 앞쪽은 1이다. 초기 점유 값은 `0x0040381e1fc7`이다. 아래 세 빌드의 실행 순서는 기준·분할·결합, 결합·분할·기준, 분할·기준·결합이다. 시간은 각 세 번의 중앙값이며 단위는 초다.
+
+| 구간 | B2B 보존 | 기준 | 분할만 | 두 기법 결합 | 결과 수 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 빈 필드 앞쪽 9 × 1,600 | 끔 | 1.465 | 1.326 | 1.397 | 4,323 |
+| 빈 필드 분산 18 × 1,200 | 끔 | 1.601 | 1.439 | 1.314 | 7,454 |
+| 빈 필드 분산 18 × 1,200 | 켬 | 1.506 | 1.283 | 1.304 | 6,992 |
+| 초기 점유 앞쪽 9 × 400 | 끔 | 0.530 | 0.451 | 0.400 | 2 |
+| 초기 점유 앞쪽 9 × 400 | 켬 | 0.260 | 0.240 | 0.240 | 0 |
+| 회차별 합계의 중앙값 | 혼합 | 5.343 | 4.730 | 4.660 | |
+
+두 기법을 합쳐 기준 대비 12.8% 줄었다. 분할만 적용한 버전과의 차이는 1.5%였고, 앞쪽 구간과 B2B 보존 구간에서는 결합 시 중앙값이 더 컸다. 초기 점유 표본의 결과 수가 적어 이 표본으로 모든 필드에서의 성능을 일반화하기 어렵다.
+
+관계 재사용의 기여를 더 살펴보기 위해 빈 필드에서 분할만 사용한 버전과 두 기법의 결합을 교차해 각 네 번 측정했다. 분산 18 × 5,000, B2B 보존 끔의 중앙값은 4.805초와 4.798초로 거의 같았고, 결합 쪽이 빨랐던 경우는 한 번이었다. 분산 18 × 4,000, 보존 켬에서는 3.942초와 3.555초였으며 결합 쪽이 네 번 모두 빨랐다. 두 구간을 합친 회차별 중앙값은 8.689초에서 8.431초로 3.0% 줄었다. 보존 여부 외에 후보 한도도 달라 효과 차이를 옵션 하나로 설명할 수 없다.
+
+### 재귀 호출과 메모리 비용
+
+위 접두 입력 17,831개에서 시간 측정과 별도로 카운터를 추가했다. 세 실행에서 후보와 후속 배치의 순서가 모두 일치했다.
+
+| 선별 단계 | 기준 | 분할만 | 두 기법 결합 |
+| --- | ---: | ---: | ---: |
+| 잔여 덮개와 시작 종류 계산의 재귀 진입 | 127,845,750 | 84,806,049 | 84,806,049 |
+| 첫 두 배치 관계 계산의 재귀 진입 | 21,864,737 | 22,115,155 | 9,362,028 |
+| 관계 계산에서 실제 방문한 완성 덮개 | 1,376,893 | 1,376,893 | 657,720 |
+
+분할 검사로 첫 순회의 재귀가 33.7% 줄었다. 첫 순회에서 덜 탐색하므로 나중에 사용할 캐시 내용도 달라진다. 분할만 사용하면 두 번째 순회의 재귀가 1.1% 증가했다. 결합하면 두 번째 순회의 재귀도 기준보다 57.2% 감소했다. 결합 버전에서는 여섯 미노로 구한 관계 98,994개를 704,006번 사용했다. 방문한 완성 덮개 수에는 이런 잔여 덮개가 포함되므로 최종 해법 수와 구별해야 한다.
+
+네이티브 경로 슬롯은 64바이트에서 320바이트로 늘었다. 관계를 실제로 구성하기 전에도 이 공간은 예약된다. 재생에서 경로 벡터의 최대 용량은 128개였다. 이때 슬롯의 추가 공간은 벡터당 32 KiB이며, 마지막 배치 목록은 별도다. 모든 목표를 영구 저장하지 않고 현재 다섯 배치에 국한해 유지한다.
+
+### 긴 구간과 결과 비교
+
+다섯 번째 후보 수의 상한을 없앤 첫 9개 작업과 B2B 보존을 켠 확장 구간은 순서를 바꿔 두 번씩 비교했다. 결과를 저장하는 시간은 탐색 시간에서 제외했다.
+
+| 구간 | 실행 순서 | 기준 초 | 결합 초 | 결과 수 |
+| --- | --- | ---: | ---: | ---: |
+| 빈 필드 앞쪽 9개 작업, 보존 끔 | 기준 → 결합 | 64.893 | 54.745 | 200,183 |
+| 빈 필드 앞쪽 9개 작업, 보존 끔 | 결합 → 기준 | 61.601 | 55.600 | 200,183 |
+| 빈 필드 분산 18 × 4,000, 보존 켬 | 결합 → 기준 | 4.016 | 3.387 | 18,299 |
+| 빈 필드 분산 18 × 4,000, 보존 켬 | 기준 → 결합 | 4.188 | 3.307 | 18,299 |
+
+앞 9개 작업의 평균은 63.247초에서 55.173초로 12.8% 줄었다. B2B 보존 확장 구간의 평균은 4.102초에서 3.347초로 18.4% 줄었다. 전체 1,404개 작업은 서로 비용이 달라 이 표본으로 완주 시간을 추정하지 않는다. 앞 9개 작업의 감독기 표본 최대 메모리는 기준과 결합 순으로 첫 비교가 282.89와 283.47 MiB, 두 번째 비교가 273.75와 275.96 MiB였다.
+
+기준과 결합 버전에서 위 일곱 구간의 결과를 순서대로 저장했다. 일곱 번의 잠금, 최종 필드, 대표 경로를 포함한 결과 덤프가 구간마다 바이트 단위로 일치했다. 첫 9개 작업의 덤프는 각각 424,937,956바이트였다. 병렬 분배 시 방문 수와 생성한 잠금 수는 같은 빌드의 반복 간에도 조금 달라진다. 별도로 4,096개 비트 패턴의 압축과 4행 안에서 겹치지 않는 서로 다른 두 미노의 배치를 세 높이에서 대조했다. 강제 타일이 왼쪽, 오른쪽, 양쪽에 있는 경우와 여섯 번째 배치로 새 지지를 얻은 경우에는 합성한 첫 두 배치 관계 전체를 직접 열거와 비교했다.
+
 ## 이전 측정 기록
 
 아래 측정은 중간 종료를 허용했던 버전에 관한 기록이다. 현재의 전량 소모 결과 수나 성능 기준으로 사용하지 않는다.
@@ -378,3 +481,7 @@ The follow-up comparison against `695c1ab` reuses six-piece proofs whenever the 
 For a fixed no-clear tiling of seven distinct pieces with hold, support is monotone. After two locks, a failure occurs exactly when two unsupported draws precede all of their external supporters, provided every piece can eventually obtain support. A 2,560-byte table combines those events. Physical reachability is checked separately. The four bounded windows took 3.7% less time by the median of per-run sums. Two longer comparisons gave opposite results. Their mean increased by 3.3%. All five ordered dumps including representative paths were byte-identical.
 
 The comparison against `c68a6f9` saves the exact set of viable top-cell shapes alongside the existing starter bits. A later traversal restores branches from the same residual mask and inventory and keeps witnesses separate. For motion, an ordered-kick bound includes the source, earlier competing kick destinations and a level of translation space. Low stacks can use a single word for anchors while preserving full physical masks. On nine workers the median sum of five bounded samples fell by 17.7%. Two order-reversed comparisons of the first nine packets averaged 75.509 s and 57.319 s. The expanded B2B sample averaged 5.323 s and 4.084 s. The opening relation traversal used 56.2% fewer recursive visits and enumerated all 1,376,893 covers in the replay. All seven ordered result dumps including representative paths matched. These measurements cover portions of the search.
+
+Against `f5b3a93`, the next comparison filters the candidate covering the highest cell by checking a partition of twelve surrounding bits. A 16 KiB shared table rejects candidates for which the remaining visible cells cannot be partitioned without reusing that piece. Where every tiling contains the same four-cell tile, removing it preserves a bijection with the six-piece covers. Only edges incident to the fixed tile can be recovered from per-piece position unions. All other edges still require two placements from the same cover.
+
+On 17,831 recorded prefixes, the first traversal made 33.7% fewer recursive calls. With the partition filter alone the second traversal made 1.1% more calls. Composing the opening relations reduced those calls by 57.2% against the baseline. Each route slot grew by 256 bytes. The nine-worker mean for the first nine packets fell from 63.247 s to 55.173 s. The extended sample preserving B2B fell from 4.102 s to 3.347 s. All seven ordered outcome dumps, including representative paths, matched byte for byte. Neither measurement covers all 1,404 packets.
