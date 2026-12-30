@@ -41,6 +41,8 @@ pub(super) fn covered_backwards(
     1 + rank % block_size(source, draws)
 }
 
+pub(super) const MAX_RANKS: usize = 65_536;
+
 pub(super) struct Orders {
     // (step, occurrence slot) -> queues with that occurrence already available.
     ready: Vec<u64>,
@@ -69,11 +71,68 @@ impl Orders {
         let steps = width.saturating_sub(1 + lookahead);
         let stride = block_size(source, width);
         let count = plan.total / stride;
-        let words = count.div_ceil(64);
-        // Bound the shared acceleration table, never the accepted input.
-        // Larger products retain the streaming, exact queue verifier.
-        let slots = steps.saturating_mul(width).saturating_mul(words);
-        if count > 65_536 || slots > 262_144 {
+        // Preserve the source ordinals. Exchanging the first two draws with
+        // empty hold preserves every playable order, including short stops.
+        // Only omit a rank when its representative is present in this input.
+        let pair = hold && width >= 2;
+        let pair_atom = expr
+            .factorized_shape()
+            .and_then(|shape| shape.atoms().next())
+            .filter(|atom| pair && atom.draw_count() >= 2);
+        let capacity = if pair_atom.is_some() {
+            count / 2
+        } else {
+            count
+        };
+        // Bound the rank vector before filtering. Larger products retain
+        // the streaming verifier, never a sampled input universe.
+        let table_size = |n: usize| steps.saturating_mul(width).saturating_mul(n.div_ceil(64));
+        if capacity > MAX_RANKS
+            || table_size(1) > 262_144
+            || expr.is_factorized() && table_size(capacity) > 262_144
+        {
+            return Ok(None);
+        }
+        let mut ranks = Vec::new();
+        if ranks.try_reserve_exact(capacity).is_err() {
+            return Ok(None);
+        }
+        if let Some(explicit) = expr.explicit_sequences() {
+            // Single products and explicit unions both have lexicographic
+            // rank order. A projection may repeat a visible sequence.
+            for (i, q) in explicit.iter().enumerate() {
+                if control.is_cancelled() {
+                    return Err(ForwardSearchError::Cancelled);
+                }
+                if i > 0 && q == &explicit[i - 1] {
+                    continue;
+                }
+                if pair
+                    && q[0] > q[1]
+                    && explicit[..i]
+                        .binary_search_by(|p| (p[0], p[1], &p[2..]).cmp(&(q[1], q[0], &q[2..])))
+                        .is_ok()
+                {
+                    continue;
+                }
+                ranks.push(i);
+            }
+        } else if let Some(atom) = pair_atom {
+            // One permutation atom supplies both draws without replacement.
+            // For first index a and second index b in the reduced alphabet,
+            // the first draw precedes the second exactly when a <= b.
+            let radix = atom.choices().len() - 1;
+            let suffix = block_size(source, 2);
+            ranks.extend((0..count).map(|i| i * stride).filter(|index| {
+                let head = index / suffix;
+                head / radix <= head % radix
+            }));
+        } else {
+            ranks.extend((0..count).map(|i| i * stride));
+        }
+        let words = ranks.len().div_ceil(64);
+        let slots = table_size(ranks.len());
+        if slots > 262_144 {
             return Ok(None);
         }
         let mut offsets = [0; 7];
@@ -87,7 +146,6 @@ impl Orders {
             start += size;
         }
 
-        let mut ranks: Vec<_> = (0..count).map(|i| i * stride).collect();
         ranks.sort_unstable_by_key(|&i| (i as u32).wrapping_mul(0x9e37_79b9));
         let mut ready = Vec::new();
         if ready.try_reserve_exact(slots).is_err() {
@@ -166,6 +224,9 @@ impl Orders {
         Some(self.ranks[(missing.len() - 1) * 64 + last.trailing_zeros() as usize])
     }
 }
+
+#[cfg(test)]
+mod supply_proof;
 
 #[cfg(test)]
 mod tests {

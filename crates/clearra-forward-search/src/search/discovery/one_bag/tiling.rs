@@ -2,7 +2,7 @@
 //! The final occupancy alone does not specify when a line disappeared.
 //! Insert the deleted rows back into the target. A subset of a fixed
 //! tiling determines both occupancy and which rows have disappeared.
-//! Each tile carries the phases in which it is a legal physical shape.
+//! A tile only records the internal rows that must disappear before use.
 #[cfg(test)]
 use super::Missing;
 use super::{
@@ -185,10 +185,13 @@ impl Pose {
     }
 }
 
-// A packed proof is used only when every possible restoration fits.
-// Other boards retain the unrestricted physical queue verifier.
-const MAX_DELETIONS: usize = 4;
+// Grounded, connected locks cannot introduce empty rows below the roof.
+// Empty survivors above the last occupied survivor come from initial gaps.
 impl OneBag {
+    fn virtual_height(&self, height: usize, deleted: usize) -> usize {
+        (height + self.initial_gaps).min(height.max(self.initial.occupied_height_10() as usize))
+            + deleted
+    }
     pub(in crate::search::discovery) fn frame(
         &self,
         field: ForwardBoard,
@@ -198,140 +201,149 @@ impl OneBag {
             return frame(field, end);
         }
         let (_, max) = crate::search::discovery_target::last_stop(self.start_cells, end, 7)?;
-        let height = usize::from(
-            self.initial
-                .occupied_height_10()
-                .max(field.occupied_height_10()),
-        );
-        if max > MAX_DELETIONS || height + max > ROWS || has_line(packed(self.initial)) {
+        if self.initial_full_row
+            || usize::from(self.initial.occupied_height_10()) > ROWS
+            || self.virtual_height(field.occupied_height_10() as usize, max) > ROWS
+        {
             return None;
         }
         Some(packed(field))
     }
 }
-
 #[derive(Clone, Copy)]
 struct Tile {
     mask: u128,
     piece: usize,
-    phases: u16,
+    gaps: u16,
 }
-
-// Bit p of SUBSETS[m] is set iff phase p is a subset of m.
-const SUBSETS: [u16; 1 << MAX_DELETIONS] = {
-    let mut sets = [0; 1 << MAX_DELETIONS];
-    let mut i = 0;
-    while i < sets.len() {
-        let mut sub = i;
-        loop {
-            sets[i] |= 1u16 << sub;
-            if sub == 0 {
-                break;
-            }
-            sub = (sub - 1) & i;
-        }
-        i += 1;
-    }
-    sets
-};
-
-// Each bit names a deleted virtual row. Keep the original cells in
-// every subset and remove only rows already full at that subset.
-// A tile may span a gap precisely after that row has disappeared.
 #[derive(Clone, Copy, Default)]
 struct Rows {
-    lines: [u128; MAX_DELETIONS],
-    count: usize,
     selected: u16,
+    physical_mask: u128,
 }
 impl Rows {
-    fn new(mut selected: u16) -> Self {
-        let mut rows = Self {
+    fn new(selected: u16) -> Self {
+        Self {
             selected,
-            ..Self::default()
-        };
-        while selected != 0 {
-            rows.lines[rows.count] = FULL << (10 * selected.trailing_zeros());
-            rows.count += 1;
-            selected &= selected - 1;
+            physical_mask: (1 << BITS) - 1,
         }
-        rows
     }
-    // Enumerate only distinct four-row windows, preserving the full
-    // phase labels for later physical checks. The anchor row must survive.
-    // Cuts above it cannot change a pose. Of n lower cuts, at most n-1
-    // others can close the gap to a particular cut. If its distance is
-    // greater than 3+(n-1), it can only translate the entire pose.
-    // Keep all lower cuts when translation can bring the anchor in bounds.
     #[inline]
-    fn top_phases(&self, y: usize, inside: bool) -> (u16, u16) {
-        if self.count == 0 {
-            return (1, 1);
-        }
-        let anchor = 1u16 << y;
-        let below = self.selected & (anchor - 1);
-        let n = below.count_ones() as usize;
-        let distant = if inside {
-            let low = y.saturating_sub(n + 2);
-            (below & ((1u16 << low) - 1)).count_ones()
-        } else {
-            0
-        };
-        let varying = (1usize << n) - (1usize << distant);
-        let excluded = usize::from(self.selected & anchor != 0) << n;
-        let ignored = ((1usize << self.count) - 1) & !(varying | excluded);
-        (SUBSETS[varying], SUBSETS[ignored])
-    }
-
-    fn phase(self, b: u128) -> usize {
+    fn phase(self, b: u128) -> u16 {
+        let mut selected = self.selected;
         let mut phase = 0;
-        for i in 0..self.count {
-            let line = self.lines[i];
-            phase |= usize::from(b & line == line) << i;
+        while selected != 0 {
+            let bit = selected.isolate_lowest_one();
+            selected ^= bit;
+            let line = FULL << (10 * bit.trailing_zeros());
+            if b & line == line {
+                phase |= bit;
+            }
         }
         phase
     }
     #[inline]
-    fn project(self, mut b: u128, mut phase: usize) -> u128 {
-        // Cut from the top down, leaving lower row numbers unchanged.
+    fn project(self, mut b: u128, mut phase: u16) -> u128 {
         while phase != 0 {
-            let i = phase.ilog2() as usize;
+            let i = phase.ilog2();
             phase ^= 1 << i;
-            let low = self.lines[i].isolate_lowest_one() - 1;
+            let low = (1u128 << (10 * i)) - 1;
             b = (b & low) | ((b >> 10) & !low);
         }
         b
     }
     #[inline]
-    fn lift(self, mut b: u128, mut phase: usize) -> u128 {
+    fn lift(self, mut b: u128, mut phase: u16) -> u128 {
         while phase != 0 {
-            let i = phase.trailing_zeros() as usize;
+            let i = phase.trailing_zeros();
             phase &= phase - 1;
-            let low = self.lines[i].isolate_lowest_one() - 1;
+            let low = (1u128 << (10 * i)) - 1;
             b = (b & low) | ((b & !low) << 10);
         }
         b
     }
     fn restore(self, field: u128) -> u128 {
-        let mut b = self.lift(field, (1 << self.count) - 1);
-        for &line in &self.lines[..self.count] {
-            b |= line;
+        let mut b = self.lift(field, self.selected);
+        let mut selected = self.selected;
+        while selected != 0 {
+            b |= FULL << (10 * selected.trailing_zeros());
+            selected &= selected - 1;
         }
         b
     }
 }
+
+impl Rows {
+    // A gap needs at most three surviving rows above and one below.
+    // Visit O(h^3) windows, never the power set of all deleted rows.
+    fn windows(self, free: u128, top: usize, list: &mut Vec<Tile>) {
+        let row = top / 10;
+        self.window(free, top, 0, list);
+        if self.selected & ((1 << row) - 1) == 0 {
+            return;
+        }
+        fn descend(
+            rows: Rows,
+            free: u128,
+            top: usize,
+            list: &mut Vec<Tile>,
+            mut y: usize,
+            mut live: u8,
+            gaps: u16,
+        ) {
+            while y > 1 && live < 4 {
+                y -= 1;
+                if rows.selected & (1 << y) != 0 {
+                    let next = gaps | (1 << y);
+                    rows.window(free, top, next, list);
+                    descend(rows, free, top, list, y, live, next);
+                }
+                live += 1;
+            }
+        }
+        descend(self, free, top, list, row, 1, 0);
+    }
+
+    #[inline]
+    fn window(self, free: u128, top: usize, gaps: u16, list: &mut Vec<Tile>) {
+        let anchor = top - 10 * gaps.count_ones() as usize;
+        super::opening::at_top(self.project(free, gaps), anchor, |piece, m| {
+            let mask = self.lift(m, gaps);
+            // Cuts below the tile produce no new virtual placement.
+            if gaps != 0 && mask.trailing_zeros() >= 10 * gaps.trailing_zeros() {
+                return;
+            }
+            if mask & !self.physical_mask != 0 {
+                let below = (1u16 << (mask.trailing_zeros() / 10)) - 1;
+                let lowest = self.project(mask, gaps | (self.selected & below));
+                if lowest & !self.physical_mask != 0 {
+                    return;
+                }
+            }
+            list.push(Tile { mask, piece, gaps });
+        });
+    }
+}
+
 struct Layout {
     at: [Vec<Tile>; BITS],
     rows: Rows,
     free: u128,
-    physical_mask: u128,
     built: u128,
 }
 impl Layout {
     fn prepare(&mut self, free: u128, rows: Rows, physical_mask: u128) {
+        // Reuse the lazily materialized buckets between support and
+        // exact passes when both see the same restored occupancy.
+        if self.free == free
+            && self.rows.selected == rows.selected
+            && self.rows.physical_mask == physical_mask
+        {
+            return;
+        }
         self.rows = rows;
         self.free = free;
-        self.physical_mask = physical_mask;
+        self.rows.physical_mask = physical_mask;
         self.built = 0;
     }
 
@@ -348,33 +360,7 @@ impl Layout {
         let rows = self.rows;
         let list = &mut self.at[top];
         list.clear();
-        let (mut phases, copies) = rows.top_phases(top / 10, anchor & self.physical_mask != 0);
-        while phases != 0 {
-            let phase = phases.trailing_zeros() as usize;
-            phases &= phases - 1;
-            // Ignored bits and the representative are disjoint, so
-            // adding phase to each index is the same as bitwise union.
-            let labels = copies << phase;
-            let target = rows.project(anchor, phase) & self.physical_mask;
-            if target == 0 {
-                continue;
-            }
-            let free = rows.project(self.free, phase) & self.physical_mask;
-            super::opening::at_top(free, target.ilog2() as usize, |piece, m| {
-                let mask = rows.lift(m, phase);
-                if phase != 0 {
-                    if let Some(t) = list.iter_mut().find(|t| t.piece == piece && t.mask == mask) {
-                        t.phases |= labels;
-                        return;
-                    }
-                }
-                list.push(Tile {
-                    mask,
-                    piece,
-                    phases: labels,
-                });
-            });
-        }
+        rows.windows(self.free, top, list);
     }
 
     // Cover the highest remaining cell. It must be the highest cell
@@ -399,16 +385,10 @@ impl Layout {
             let bit = 1 << tile.piece;
             if remaining & bit != 0 && tile.mask & !free == 0 {
                 fixed.tiles[tile.piece] = tile.mask;
-                let old = fixed.allowed;
-                let mut phases = tile.phases;
-                while phases != 0 {
-                    fixed.allowed[phases.trailing_zeros() as usize] |= bit;
-                    phases &= phases - 1;
-                }
+                fixed.gaps[tile.piece] = tile.gaps;
                 if self.tile::<SUPPORT_ONLY>(free ^ tile.mask, remaining ^ bit, fixed, proof) {
                     return true;
                 }
-                fixed.allowed = old;
             }
         }
         false
@@ -418,7 +398,7 @@ impl Layout {
 #[derive(Default)]
 struct Fixed {
     tiles: [u128; 7],
-    allowed: [u8; 1 << MAX_DELETIONS],
+    gaps: [u16; 7],
 }
 struct ProofRun<'a> {
     base: u128,
@@ -487,7 +467,7 @@ impl Contacts {
 
 struct Arrival {
     field: u128,
-    phase: usize,
+    phase: u16,
     rotations: u8,
 }
 
@@ -501,7 +481,7 @@ impl Fixed {
         // All tiles in this completed cover were legal in phase zero
         // when no rows were restored. A subset cannot complete a line
         // absent from the final board.
-        let contacts = (rows.count == 0 && active.count_ones() >= 6)
+        let contacts = (rows.selected == 0 && active.count_ones() >= 6)
             .then(|| Contacts::compile::<RELAXED>(proof.base, &self.tiles, active));
         let mut confirmed = 0;
         let complete = proof.coverage.include(
@@ -511,8 +491,14 @@ impl Fixed {
             proof.masks,
             |used, b| {
                 proof.metrics.visited += 1;
-                let edges =
-                    self.choices::<RELAXED>(rows, contacts.as_ref(), proof.preserve, used, b);
+                let edges = self.choices::<RELAXED>(
+                    rows,
+                    contacts.as_ref(),
+                    proof.preserve,
+                    active,
+                    used,
+                    b,
+                );
                 if !RELAXED {
                     proof.metrics.locks += u64::from(edges.ready.count_ones());
                 }
@@ -542,6 +528,7 @@ impl Fixed {
         rows: Rows,
         contacts: Option<&Contacts>,
         preserve: Option<SpinProfileId>,
+        active: u8,
         used: u8,
         b: u128,
     ) -> Choices<Arrival> {
@@ -552,14 +539,19 @@ impl Fixed {
             table.at(used)
         } else {
             let support = FULL | (field << 10);
-            let mut left = self.allowed[phase] & !used;
+            let mut left = active & !used;
             let mut grounded = 0;
             while left != 0 {
                 let bit = left.isolate_lowest_one();
                 left ^= bit;
                 let p = bit.trailing_zeros() as usize;
+                // A row of an unplaced tile cannot be full. Only its
+                // internal gaps and the physical ceiling require tests.
+                if self.gaps[p] & !phase != 0 {
+                    continue;
+                }
                 let mask = rows.project(self.tiles[p], phase);
-                if mask & support == 0 {
+                if mask & support == 0 || mask & !rows.physical_mask != 0 {
                     continue;
                 }
                 if let Some(profile) = preserve {
@@ -694,7 +686,6 @@ impl Solver {
             layout: Layout {
                 at: std::array::from_fn(|_| vec![]),
                 free: 0,
-                physical_mask: 0,
                 built: 0,
                 rows: Rows::default(),
             },
@@ -703,12 +694,24 @@ impl Solver {
             metrics: Metrics::default(),
         }
     }
+    #[cfg(test)]
     pub(in crate::search::discovery) fn accepts(
         &mut self,
         bag: &OneBag,
         reach: &mut ReachabilityWorkspace,
         field: u128,
         control: &ExecutionControl,
+    ) -> Result<bool, ForwardSearchError> {
+        self.accepts_or(bag, reach, field, control, |_| Ok(None))
+    }
+
+    pub(in crate::search::discovery) fn accepts_or(
+        &mut self,
+        bag: &OneBag,
+        reach: &mut ReachabilityWorkspace,
+        field: u128,
+        control: &ExecutionControl,
+        inverse: impl FnOnce(&mut Metrics) -> Result<Option<bool>, ForwardSearchError>,
     ) -> Result<bool, ForwardSearchError> {
         // For a no-clear target, the original cells remain untouched.
         if !bag.initial.is_empty()
@@ -726,8 +729,18 @@ impl Solver {
         }
         // Relaxing movement and rotation access adds edges. The first
         // pass can reject any target, but only the exact pass can prove it.
+        let before = self.metrics.visited;
         if !self.check::<true>(bag, reach, field, control)? {
             return Ok(false);
+        }
+        // On a dense PC the relaxed pass can already visit more subsets
+        // than there are input classes. Instead of repeating that traversal
+        // with rotations, offer the exact job to the compact PC engine.
+        // This crossover is a cost hint only, never a rejection.
+        if field == 0 && self.metrics.visited - before >= super::CLASSES as u64 {
+            if let Some(result) = inverse(&mut self.metrics)? {
+                return Ok(result);
+            }
         }
         self.check::<false>(bag, reach, field, control)
     }
@@ -774,67 +787,116 @@ impl Solver {
             metrics: &mut self.metrics,
         };
         let other = if bag.reflected { mirror(field) } else { field };
-        let occupied = field | start;
-        let height = if occupied == 0 {
+        let height = if field == 0 {
             0
         } else {
-            occupied.ilog2() as usize / 10 + 1
+            field.ilog2() as usize / 10 + 1
         };
-        // Every occupied virtual row above the starting stack has support
-        // below it. At most d additional rows can lie above max(h_F,h_B).
-        // Empty starts alone admit the adjacent-two-deletions theorem.
-        let max = if start == 0 { 2 } else { MAX_DELETIONS };
-        for count in 0..=max {
-            let Some(total) = (cells + 10 * count).checked_sub(bag.start_cells) else {
-                continue;
-            };
-            if total == 0 || total > 28 || total % 4 != 0 || bag.all_locks && total != 28 {
+        let Some((unused, max)) =
+            crate::search::discovery_target::last_stop(bag.start_cells, cells, 7)
+        else {
+            return Ok(false);
+        };
+        // The only other positive stopping depth is five locks earlier.
+        // Never reset the supply union between depths or orientations.
+        if bag.all_locks && unused != 0 {
+            return Ok(false);
+        }
+        let shortest = if !bag.all_locks && unused < 2 && max >= 2 {
+            max - 2
+        } else {
+            max
+        };
+        for count in (shortest..=max).step_by(2) {
+            if cells + 10 * count < bag.start_cells + 4 {
                 continue;
             }
-            let mut selected = (1u16 << count) - 1;
-            let top = 1u16 << (height + count);
-            while selected < top {
-                let rows = Rows::new(selected);
-                for side in [field, other] {
+            let top = bag.virtual_height(height, count);
+            if top < bag.initial.occupied_height_10() as usize {
+                continue;
+            }
+            debug_assert!(top <= ROWS);
+            for side in [field, other] {
+                let done = restorations(start, side, top, count, |rows, frame| {
                     if control.is_cancelled() {
-                        return Err(ForwardSearchError::Cancelled);
+                        return true;
                     }
-                    let frame = rows.restore(side);
-                    if frame & start == start {
-                        let free = frame ^ start;
-                        self.layout.prepare(free, rows, physical_mask);
-                        let done = self.layout.tile::<SUPPORT_ONLY>(
-                            free,
-                            BAG,
-                            &mut Fixed::default(),
-                            &mut proof,
-                        );
-                        if control.is_cancelled() {
-                            return Err(ForwardSearchError::Cancelled);
-                        }
-                        if done {
-                            return Ok(true);
-                        }
-                    }
-                    if field == other {
-                        break;
-                    }
+                    self.layout.prepare(frame ^ start, rows, physical_mask);
+                    self.layout.tile::<SUPPORT_ONLY>(
+                        frame ^ start,
+                        BAG,
+                        &mut Fixed::default(),
+                        &mut proof,
+                    )
+                });
+                if control.is_cancelled() {
+                    return Err(ForwardSearchError::Cancelled);
                 }
-                if count == 0 {
+                if done {
+                    return Ok(true);
+                }
+                if field == other {
                     break;
-                }
-                if start == 0 {
-                    selected <<= 1;
-                } else {
-                    // Next subset of the same cardinality (Gosper).
-                    let unit = selected.isolate_lowest_one();
-                    let next = selected + unit;
-                    selected = next | (((next ^ selected) >> 2) / unit);
                 }
             }
         }
         Ok(false)
     }
+}
+
+// A surviving row has to contain the corresponding initial cells. Test
+// that immediately, before assigning any higher positions. The frontier
+// contains one path, with no list of candidate targets or phase tables.
+fn restorations(
+    start: u128,
+    field: u128,
+    top: usize,
+    cuts: usize,
+    mut visit: impl FnMut(Rows, u128) -> bool,
+) -> bool {
+    if cuts == 0 {
+        return start & !field == 0 && visit(Rows::new(0), field);
+    }
+    if start == 0 || cuts == 1 {
+        // With an empty P7 start the two deleted rows must be adjacent.
+        let mut selected = (1u16 << cuts) - 1;
+        while selected < 1u16 << top {
+            let rows = Rows::new(selected);
+            let frame = rows.restore(field);
+            if start & !frame == 0 && visit(rows, frame) {
+                return true;
+            }
+            selected <<= 1;
+        }
+        return false;
+    }
+    fn walk(
+        base: u128,
+        target: u128,
+        y: usize,
+        ceiling: usize,
+        left: usize,
+        mask: u16,
+        visit: &mut impl FnMut(Rows, u128) -> bool,
+    ) -> bool {
+        if left == 0 || y + left == ceiling {
+            let rows = Rows::new(mask | (((1u16 << left) - 1) << y));
+            let frame = rows.restore(target);
+            return base & !frame == 0 && visit(rows, frame);
+        }
+        let prev = y - mask.count_ones() as usize;
+        let compatible = ((base >> (10 * y)) & !(target >> (10 * prev))) & FULL == 0;
+        walk(
+            base,
+            target,
+            y + 1,
+            ceiling,
+            left - 1,
+            mask | (1 << y),
+            visit,
+        ) || compatible && walk(base, target, y + 1, ceiling, left, mask, visit)
+    }
+    walk(start, field, 0, top, cuts, 0, &mut visit)
 }
 
 #[cfg(test)]
@@ -917,17 +979,17 @@ fn b2b_uses_the_arrival_of_the_clearing_tile() {
     assert!(allows(&mut reach, save, before, t, mask));
     let mut fixed = Fixed::default();
     fixed.tiles[t] = mask;
-    fixed.allowed[0] = 1 << t;
+
     let rows = Rows::new(1);
-    let exact = fixed.choices::<false>(rows, None, save, 0, before);
+    let exact = fixed.choices::<false>(rows, None, save, 1 << t, 0, before);
     assert_eq!(exact.ready, 0);
     assert_eq!(exact.pending, 1 << t);
     assert_eq!(exact.parent.rotations, 1 << t);
-    let relaxed = fixed.choices::<true>(rows, None, save, 0, before);
+    let relaxed = fixed.choices::<true>(rows, None, save, 1 << t, 0, before);
     assert_eq!(relaxed.ready, 1 << t);
     assert_eq!(relaxed.pending, 0);
     let disabled = Some(SpinProfileId::Disabled);
-    let rejected = fixed.choices::<false>(rows, None, disabled, 0, before);
+    let rejected = fixed.choices::<false>(rows, None, disabled, 1 << t, 0, before);
     assert_eq!(rejected.ready | rejected.pending, 0);
     assert!(!allows(
         &mut reach,
@@ -940,71 +1002,22 @@ fn b2b_uses_the_arrival_of_the_clearing_tile() {
 
 #[cfg(test)]
 #[test]
-fn phase_groups_partition_all_surviving_top_windows() {
-    for selected in 0u16..(1 << ROWS) {
-        if selected.count_ones() as usize > MAX_DELETIONS {
-            continue;
-        }
-        let rows = Rows::new(selected);
-        for y in 0..ROWS {
-            let anchor = 1u128 << (10 * y);
-            for inside in [false, true] {
-                let (mut groups, copies) = rows.top_phases(y, inside);
-                let mut seen = 0u16;
-                while groups != 0 {
-                    let repr = groups.trailing_zeros() as usize;
-                    groups &= groups - 1;
-                    let mut labels = copies << repr;
-                    assert_eq!(seen & labels, 0);
-                    seen |= labels;
-                    let window = |phase| {
-                        let at = rows.project(anchor, phase);
-                        let four = at | (at >> 10) | (at >> 20) | (at >> 30);
-                        (
-                            rows.lift(four, phase),
-                            inside || at == rows.project(anchor, repr),
-                        )
-                    };
-                    while labels != 0 {
-                        let phase = labels.trailing_zeros() as usize;
-                        labels &= labels - 1;
-                        assert_eq!(window(phase), window(repr));
-                    }
-                }
-                for phase in 0..(1usize << rows.count) {
-                    assert_eq!(seen & (1 << phase) != 0, rows.project(anchor, phase) != 0);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
 fn projected_top_buckets_match_full_pose_enumeration() {
-    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     let mut solver = Solver::new();
     let mut random = 1_u128;
-    for selected in [0, 1, 8, 5, 0x108, 0x25, 0x512, 0x80b] {
-        let rows = Rows::new(selected);
+    for selected in [
+        0u16, 1, 8, 5, 0x108, 0x25, 0x512, 0x80b, 0x1f, 0x55b, 0x3ff, 0xfff,
+    ] {
         for height in [6, 8, ROWS] {
-            for _ in 0..4 {
+            let limit = (1u128 << (10 * height)) - 1;
+            let mut rows = Rows::new(selected);
+            rows.physical_mask = limit;
+            for _ in 0..if selected.count_ones() > 7 { 1 } else { 4 } {
                 random = random.wrapping_mul(0xda942042e4dd58b5).wrapping_add(1);
                 let free = (random | random.rotate_right(19)) & ((1 << BITS) - 1);
-                let limit = (1 << (10 * height)) - 1;
-                let mut expected = BTreeMap::new();
-                for phase in 0..1usize << rows.count {
-                    for (piece, poses) in catalog().iter().enumerate() {
-                        for &pose in poses {
-                            pose.contained(rows.project(free, phase) & limit, |m| {
-                                *expected.entry((piece, rows.lift(m, phase))).or_insert(0u16) |=
-                                    1 << phase;
-                            });
-                        }
-                    }
-                }
                 solver.layout.prepare(free, rows, limit);
-                let mut actual = BTreeMap::new();
+                let mut tiles = vec![];
                 let mut todo = free;
                 while todo != 0 {
                     let top = todo.trailing_zeros() as usize;
@@ -1012,11 +1025,68 @@ fn projected_top_buckets_match_full_pose_enumeration() {
                     solver.layout.prepare_top(top);
                     for tile in &solver.layout.at[top] {
                         assert_eq!(tile.mask.ilog2() as usize, top);
-                        assert_eq!(actual.insert((tile.piece, tile.mask), tile.phases), None);
+                        tiles.push(*tile);
                     }
                 }
-                assert_eq!(actual, expected);
+                let mut phase = selected;
+                loop {
+                    let mut expected = BTreeSet::new();
+                    for (piece, poses) in catalog().iter().enumerate() {
+                        for &pose in poses {
+                            pose.contained(rows.project(free, phase) & limit, |m| {
+                                expected.insert((piece, rows.lift(m, phase)));
+                            });
+                        }
+                    }
+                    let mut actual = BTreeSet::new();
+                    for tile in &tiles {
+                        let physical = rows.project(tile.mask, phase);
+                        if tile.gaps & !phase == 0
+                            && physical.count_ones() == 4
+                            && physical & !limit == 0
+                        {
+                            assert!(actual.insert((tile.piece, tile.mask)));
+                        }
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "rows={selected:x} phase={phase:x} height={height}"
+                    );
+                    if phase == 0 {
+                        break;
+                    }
+                    phase = (phase - 1) & selected;
+                }
             }
+        }
+    }
+}
+
+#[test]
+fn surviving_rows_match_literal_restorations_with_gaps() {
+    for height in 1..=ROWS {
+        let mut base = 0u128;
+        let mut field = 0u128;
+        for y in 0..height {
+            if y % 4 != 2 {
+                base |= 1u128 << (10 * y + y % 3);
+            }
+            field |= 7u128 << (10 * y);
+        }
+        for d in 0..=height {
+            let target = field >> (10 * d);
+            let mut actual = Vec::new();
+            restorations(base, target, height, d, |rows, b| {
+                actual.push((rows.selected, b));
+                false
+            });
+            actual.sort_unstable();
+            let expected: Vec<_> = (0u16..(1 << height))
+                .filter(|v| v.count_ones() as usize == d)
+                .map(|m| (m, Rows::new(m).restore(target)))
+                .filter(|&(_, b)| base & !b == 0)
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 }
@@ -1046,7 +1116,7 @@ fn projected_preservation_matches_concrete_scoring_edges() {
                     let mask = pose.cells << x;
                     let mut fixed = Fixed::default();
                     fixed.tiles[p] = mask;
-                    fixed.allowed[0] = 1 << p;
+
                     // Fill the bottom row except the tile, then vary the
                     // overhang and the cells adjacent to the clearing lock.
                     for roof in [0, (seed as u128 & 0x7efc_bedf) << 10] {

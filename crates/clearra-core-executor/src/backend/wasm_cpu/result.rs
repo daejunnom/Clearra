@@ -1585,6 +1585,25 @@ impl WasmExactSearchSession {
         )
     }
 
+    // A common-field caller only needs existential coverage. Every bit
+    // already has a physical witness, including any requested per-lock
+    // constraint. Returning early is safe only in that filtered language.
+    pub(crate) fn saturated_pc_work(&self, count: usize) -> Option<(u64, u64)> {
+        if self.truncated_reason.is_some()
+            || self.covered_patterns.pattern_count() != count
+            // Constrained calls must also validate the final typed evidence.
+            || self.problem.objective().execution_constraints().requested()
+            || !(self.buildup_workspace.standard_bag_coverage_complete()
+                || self.covered_patterns.count_ones() as usize == count)
+        {
+            return None;
+        }
+        Some((
+            self.geometry.expanded_nodes() as u64,
+            self.buildup_workspace.reachability_metrics().lock_queries as u64,
+        ))
+    }
+
     fn external_geometry_identity_parts(
         &self,
         identity: StandardBoard64TilingIdentity,

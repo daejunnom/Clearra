@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 pub(super) struct Target {
     pub pair: [ForwardBoard; 2],
-    max_one_clear: bool,
+    max_deletions: usize,
     end: usize,
     unused: usize,
     before: Vec<ForwardBoard>,
@@ -56,7 +56,7 @@ impl Target {
         let end = cells(pair[0]);
         let mut target = Self {
             pair,
-            max_one_clear: false,
+            max_deletions: usize::MAX,
             end,
             unused: usize::MAX,
             before: Vec::new(),
@@ -69,10 +69,10 @@ impl Target {
             return target;
         };
         target.unused = unused;
+        target.max_deletions = clears;
         if clears >= 2 {
             return target;
         }
-        target.max_one_clear = true;
         if clears == 0 {
             return target;
         }
@@ -173,7 +173,54 @@ impl Target {
 
     // True if we have already checked every child before scoring.
     pub fn compiled(&self) -> bool {
-        self.max_one_clear
+        self.max_deletions <= 1
+    }
+
+    // A surviving old row can only gain cells. Compaction keeps its order,
+    // so survivors match a bottom prefix of the target. At most d deletions
+    // require a match of length h-d. Greedily take the first fitting old row
+    // for each target row. Inductively the j-th greedy match is no later
+    // than the j-th match in any other embedding: all rows after the latter's
+    // previous match are still available. This computes the same optimistic
+    // test as enumerating deletion subsets, in one pass, even with holes.
+    #[inline]
+    pub(super) fn embeds(&self, board: ForwardBoard, d: usize) -> bool {
+        if d == 0 {
+            return subset(board, self.pair[0])
+                || (self.pair[0] != self.pair[1] && subset(board, self.pair[1]));
+        }
+        let height = board.occupied_height_10();
+        if d >= usize::from(height) {
+            return true;
+        }
+        let needed = height - d as u8;
+        let fits = |field: ForwardBoard| {
+            let mut kept = 0;
+            for y in 0..height {
+                if board.row_10(y) & !field.row_10(kept) == 0 {
+                    kept += 1;
+                    if kept == needed {
+                        return true;
+                    }
+                } else if y - kept == d as u8 {
+                    return false;
+                }
+            }
+            false
+        };
+        fits(self.pair[0]) || (self.pair[0] != self.pair[1] && fits(self.pair[1]))
+    }
+
+    #[inline]
+    fn allows_start(&self, board: ForwardBoard, piece: PieceKind, cleared: u8) -> bool {
+        if self.compiled() {
+            return self.allows(board, piece, cleared);
+        }
+        // Every earlier stop removes at most this many rows. A successful
+        // first lock itself embeds with no further locks or deletions.
+        self.max_deletions
+            .checked_sub(usize::from(cleared))
+            .is_some_and(|remaining| self.embeds(board, remaining))
     }
 
     // The caller tests the current lock for success before asking whether
@@ -196,12 +243,12 @@ impl Target {
     // A deletion changes bit 1 of the occupied count. When at most
     // one is possible, equal residues rule out any subsequent clear.
     pub(super) fn no_more_clears(&self, board: ForwardBoard) -> bool {
-        self.max_one_clear && (cells(board) & 2) == (self.end & 2)
+        self.compiled() && (cells(board) & 2) == (self.end & 2)
     }
 
     #[inline]
     pub fn allows(&self, board: ForwardBoard, piece: PieceKind, cleared: u8) -> bool {
-        if !self.max_one_clear {
+        if !self.compiled() {
             return true;
         }
         if cleared > 1 || (self.require_t && cleared == 1 && piece != PieceKind::T) {
@@ -210,8 +257,7 @@ impl Target {
         // Each lock adds 4 and each cleared row removes 10. Matching
         // residues means the sole deletion has already taken place.
         if (cells(board) & 2) == (self.end & 2) {
-            subset(board, self.pair[0])
-                || (self.pair[0] != self.pair[1] && subset(board, self.pair[1]))
+            self.embeds(board, 0)
         } else {
             cleared == 0 && self.before.iter().any(|&open| subset(board, open))
         }
@@ -221,11 +267,13 @@ impl Target {
 // Every input must have at least one legal first lock compatible with the
 // target. There are only seven active pieces and at most two choices per
 // input. Test each piece at most once, even across 5,040 different queues.
-// Ignore B2B and spin evidence here, since they can only remove choices.
+// Apply the configured B2B rule to the first lock. Future lock constraints
+// only narrow the optimistic set of compatible starts.
 #[derive(Default)]
 pub(super) struct FirstLocks {
     choices: Vec<u8>,
     starts: [Vec<(ForwardBoard, u8)>; 7],
+    erase_all: usize,
 }
 impl FirstLocks {
     pub(super) fn add_input(&mut self, q: &[PieceKind], hold: bool) {
@@ -243,6 +291,7 @@ impl FirstLocks {
         reach: &mut ReachabilityWorkspace,
     ) {
         let needed = self.choices.iter().fold(0, |a, b| a | b);
+        let mut erase = [usize::MAX; 7];
         for piece in PieceKind::STANDARD_TETROMINOES {
             let i = piece_index(piece);
             if needed & (1 << i) == 0 {
@@ -276,13 +325,27 @@ impl FirstLocks {
                     continue;
                 }
                 if !self.starts[i].contains(&(next, lines)) {
+                    erase[i] =
+                        erase[i].min(usize::from(next.occupied_height_10()) + usize::from(lines));
                     self.starts[i].push((next, lines));
                 }
             }
         }
+        // Every first choice has a witness whose entire post-clear stack
+        // can optimistically disappear at this budget. Compute once.
+        self.erase_all = self
+            .choices
+            .iter()
+            .map(|&mask| {
+                let a = mask.trailing_zeros() as usize;
+                let b = mask.ilog2() as usize;
+                erase[a].min(erase[b])
+            })
+            .max()
+            .unwrap_or(0);
     }
     pub(super) fn possible(&self, target: &Target) -> bool {
-        if !target.compiled() {
+        if !target.compiled() && target.max_deletions >= self.erase_all {
             return true;
         }
         let mut tested = 0u8;
@@ -300,7 +363,7 @@ impl FirstLocks {
                 let piece = PieceKind::STANDARD_TETROMINOES[i];
                 if self.starts[i]
                     .iter()
-                    .any(|&(b, n)| target.allows(b, piece, n))
+                    .any(|&(b, n)| target.allows_start(b, piece, n))
                 {
                     allowed |= bit;
                     break;
@@ -317,6 +380,77 @@ impl FirstLocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(pair: [ForwardBoard; 2], max_deletions: usize) -> Target {
+        Target {
+            pair,
+            max_deletions,
+            end: cells(pair[0]),
+            unused: 0,
+            before: Vec::new(),
+            require_t: false,
+        }
+    }
+
+    #[test]
+    fn greedy_embedding_matches_every_subset_with_internal_empty_rows() {
+        // All occupancies on three rows of two columns. The oracle chooses
+        // deleted rows explicitly and compacts once in the original order.
+        let field = |code: u64| {
+            let rows = (0..3).fold(0, |b, y| b | ((code >> (2 * y)) & 3) << (10 * y));
+            ForwardBoard::from_words([rows, 0, 0, 0])
+        };
+        for before in (0..64).map(field) {
+            for after in (0..64).map(field) {
+                let candidate = target([after; 2], 3);
+                let minimum = (0u8..8)
+                    .filter(|&deleted| {
+                        let mut dest = 0;
+                        for y in 0..3 {
+                            if deleted & (1 << y) == 0 {
+                                if before.row_10(y) & !after.row_10(dest) != 0 {
+                                    return false;
+                                }
+                                dest += 1;
+                            }
+                        }
+                        true
+                    })
+                    .map(u8::count_ones)
+                    .min()
+                    .unwrap();
+                for budget in 0..=3 {
+                    assert_eq!(candidate.embeds(before, budget), budget >= minimum as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiclear_starts_charge_prior_deletions_and_keep_first_hits_and_mirrors() {
+        let mut left = ForwardBoard::EMPTY;
+        let mut right = ForwardBoard::EMPTY;
+        for row in [6, 12, 19, 23] {
+            left.insert(10 * row);
+            right.insert(10 * row + 9);
+        }
+        let i = PieceKind::I;
+        let o = PieceKind::O;
+        let mut first = FirstLocks {
+            erase_all: usize::MAX,
+            ..Default::default()
+        };
+        first.add_input(&[i, o], true);
+        first.starts[piece_index(i)].push((left, 2));
+        first.starts[piece_index(o)].push((right, 3));
+        assert!(!first.possible(&target([right; 2], 2)));
+        assert!(first.possible(&target([right, left], 2)));
+        assert!(first.possible(&target([left; 2], 4)));
+        first.starts[piece_index(o)].push((right, 2));
+        assert!(first.possible(&target([right; 2], 2)));
+        first.add_input(&[i, o], false);
+        assert!(!first.possible(&target([right; 2], 2)));
+    }
 
     #[test]
     fn invariant_stop_depth_matches_direct_row_counts() {
@@ -338,7 +472,7 @@ mod tests {
                         pair: [ForwardBoard::EMPTY; 2],
                         end,
                         unused,
-                        max_one_clear: max < 2,
+                        max_deletions: max,
                         require_t: false,
                         before: Vec::new(),
                     };

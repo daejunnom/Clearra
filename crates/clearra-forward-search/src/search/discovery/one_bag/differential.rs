@@ -215,6 +215,22 @@ fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
         (split, compacted, Any, "IOTJLSZ", true),
         (split, compacted, Save, "IOTJLSZ", false),
         (rows(&[0x3fe; 4]), rows(&[31, 11]), Save, "IOTJLSZ", true),
+        // A nonempty target after six cuts. The I drops through the
+        // two wide openings, then O clears and T survives on the floor.
+        (
+            rows(&[1022, 1022, 1022, 1022, 1020, 1020]),
+            rows(&[7, 2]),
+            Any,
+            "IOTJLSZ",
+            true,
+        ),
+        (
+            rows(&[1022, 1022, 1022, 1022, 1020, 1020]),
+            rows(&[7, 2]),
+            Any,
+            "LJSZIOT",
+            false,
+        ),
     ] {
         let query = ForwardSearchQuery::new_with_source(
             Board256Mask::from_words([initial as u64, 0, 0, 0]),
@@ -260,4 +276,69 @@ fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
             "{initial:x} -> {field:x} {policy:?} {input}"
         );
     }
+}
+
+// By comparing the compact inverse executor to the independent physical
+// tiling verifier, exercise the five-row branch in both directions.
+#[test]
+fn full_bag_inverse_coverage_matches_sparse_tiling_with_and_without_b2b() {
+    let ctl = ExecutionControl::default().with_parallelism(1);
+    let initial = [0xc0383f3fc7, 0, 0, 0];
+    for (preserve, expected) in [(None, true), (Some(SpinProfileId::AllMiniPlus), false)] {
+        let mut bag = super::tests::compile("P7", true).unwrap();
+        bag.initial = ForwardBoard::from_words(initial);
+        bag.start_cells = 22;
+        bag.reflected = false;
+        bag.preserve = preserve;
+        assert_eq!(bag.frame(ForwardBoard::EMPTY, 0), Some(0));
+        let mut reach = ReachabilityWorkspace::new(24, RuleProfileId::SrsPlus).unwrap();
+        let sparse = tiling::Solver::new()
+            .accepts(&bag, &mut reach, 0, &ctl)
+            .unwrap();
+        assert_eq!(sparse, expected);
+        let verdict = clearra_core_executor::prove_compact_pc(
+            initial,
+            &QueuePatternExpression::parse("P7", 0).unwrap(),
+            true,
+            RuleProfileId::SrsPlus,
+            preserve,
+            &ctl,
+        );
+        assert_eq!(
+            verdict.map(|v| v.0),
+            Some(sparse),
+            "{preserve:?} {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_permutation_supply_reaches_the_compact_executor() {
+    let ctl = ExecutionControl::default().with_parallelism(1);
+    // A literal subset of the successful seven-piece universe above.
+    let expr = QueuePatternExpression::parse("[IOTSLJ]!Z", 0).unwrap();
+    let query = ForwardSearchQuery::new_with_source(
+        Board256Mask::from_words([0xc0383f3fc7, 0, 0, 0]),
+        crate::FORWARD_BOARD_HEIGHT,
+        ForwardPieceSource::pattern(expr),
+        true,
+        RuleProfileId::SrsPlus,
+        SpinProfileId::AllMiniPlus,
+        None,
+        None,
+        ForwardSearchMode::MaximumDamage,
+    )
+    .with_guarantee(ForwardGuarantee {
+        kind: Kind::Build,
+        all_locks: false,
+    });
+    let plan = Plan::new(&query, &ctl).unwrap();
+    let mut metrics = Metrics::default();
+    assert_eq!(plan.total, 720);
+    assert_eq!(
+        plan.inverse_pc(query.piece_source(), &mut metrics, &ctl)
+            .unwrap(),
+        Some(true)
+    );
+    assert!(metrics.visited > 0);
 }

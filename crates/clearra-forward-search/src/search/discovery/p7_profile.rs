@@ -1,6 +1,7 @@
 //! Fixed work prefix for timing the real discovery and verification loops.
 //! Start and finish with no pending probes, even on the fallback path.
 use super::*;
+mod hybrid;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 use std::time::Instant;
 
@@ -60,7 +61,11 @@ fn discovery_prefix<const STEPS: usize>(query: ForwardSearchQuery) {
                 .rev()
                 .map(|a| Mutex::new(Some(a)))
                 .collect();
-            assert_eq!(roots.len(), 26);
+            if query.line_clear_policy() == ForwardLineClearPolicy::Any {
+                assert_eq!(roots.len(), 26);
+            } else {
+                assert!(!roots.is_empty());
+            }
             let totals = Mutex::new((0_u64, 0_usize));
             let start = Instant::now();
             try_for_each_chunk(

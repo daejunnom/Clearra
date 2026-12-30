@@ -2,6 +2,7 @@
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
 pub(crate) mod distributed;
+mod memo;
 mod one_bag;
 mod orders;
 #[cfg(test)]
@@ -116,6 +117,45 @@ impl Plan {
         };
         [board.min(other), board.max(other)]
     }
+    // Never discover targets here. Only prove an already witnessed PC
+    // when the compact engine represents the entire stopping language.
+    fn inverse_pc(
+        self,
+        source: &ForwardPieceSource,
+        metrics: &mut Metrics,
+        control: &ExecutionControl,
+    ) -> Result<Option<bool>, ForwardSearchError> {
+        // Projected products can have a small order table but millions
+        // of raw ranks. Do not re-materialize their hidden suffixes.
+        if self.condition.kind != Kind::Build
+            || self.config.height != crate::FORWARD_BOARD_HEIGHT
+            || self.total > orders::MAX_RANKS
+        {
+            return Ok(None);
+        }
+        let ForwardPieceSource::Pattern(supply) = source else {
+            return Ok(None);
+        };
+        let preserve = (self.config.line_clear_policy
+            == ForwardLineClearPolicy::PreserveBackToBack)
+            .then_some(self.config.spin_profile);
+        let proof = clearra_core_executor::prove_compact_pc(
+            self.config.board.words(),
+            supply,
+            self.config.hold_enabled,
+            self.config.rule_profile,
+            preserve,
+            control,
+        );
+        if control.is_cancelled() {
+            return Err(ForwardSearchError::Cancelled);
+        }
+        Ok(proof.map(|(accepted, nodes, locks)| {
+            metrics.visited += nodes;
+            metrics.locks += locks;
+            accepted
+        }))
+    }
     fn accepts(self, s: &ForwardPathStep, done: bool) -> bool {
         if self.condition.all_locks && !done {
             return false;
@@ -131,41 +171,6 @@ impl Plan {
             _ => false,
         }
     }
-}
-
-// After t locks, exactly d=(|B|+4t-|F|)/10 rows were deleted.
-// Each old row is either removed or survives intact inside a target row.
-// Bit k says that exactly k of the rows already scanned were removed.
-fn embeds(board: ForwardBoard, target: ForwardBoard, d: usize) -> bool {
-    if d == 0 {
-        return board
-            .words()
-            .into_iter()
-            .zip(target.words())
-            .all(|(x, y)| x & !y == 0);
-    }
-    let height = board.occupied_height_10();
-    if d >= usize::from(height) {
-        return true;
-    }
-    let mask = (1u32 << (d + 1)) - 1;
-    let mut states = 1u32;
-    for y in 0..height {
-        let r = board.row_10(y);
-        let mut next = (states << 1) & mask;
-        while states != 0 {
-            let bit = states.isolate_lowest_one();
-            states ^= bit;
-            if r & !target.row_10(y - bit.trailing_zeros() as u8) == 0 {
-                next |= bit;
-            }
-        }
-        if next == 0 {
-            return false;
-        }
-        states = next;
-    }
-    true
 }
 
 #[derive(Default)]
@@ -395,7 +400,7 @@ impl Walk {
                     }
                     _ => 0,
                 };
-                if t.compiled() {
+                if t.compiled() || plan.condition.kind == Kind::Build {
                     // The inverse-row filter already validated this lock.
                     // Avoid another popcount for pure build continuations.
                     return t.has_locks(left)
@@ -408,8 +413,7 @@ impl Walk {
                     return false;
                 }
                 // More deletions only relax the row embedding condition.
-                let [a, b] = t.pair;
-                embeds(board, a, d) || (a != b && embeds(board, b, d))
+                t.embeds(board, d)
             });
             if !plausible {
                 return Ok(Step::Pending);
@@ -485,6 +489,7 @@ struct Proof {
     bag: Option<OneBag>,
     orders: Option<Orders>,
     first: FirstLocks,
+    memo: memo::Memo,
 }
 
 fn compile_proof(
@@ -504,7 +509,13 @@ fn compile_proof(
         None
     };
     first.compile(plan.config, reach);
-    Ok(Arc::new(Proof { bag, orders, first }))
+    let memo = memo::Memo::new(plan, source.sequence_len());
+    Ok(Arc::new(Proof {
+        bag,
+        orders,
+        first,
+        memo,
+    }))
 }
 
 pub(super) struct Discovery {
@@ -518,6 +529,8 @@ pub(super) struct Discovery {
     requirements: Vec<usize>,
     solver: Option<Box<one_bag::tiling::Solver>>,
     check: Option<Check>,
+    packet_rank: Option<usize>,
+    claim: Option<memo::Ticket>,
     failed: HashSet<ForwardBoard>,
     fields: Fields,
     completed: Option<ForwardSearchReport>,
@@ -568,12 +581,17 @@ impl Discovery {
             requirements: Vec::new(),
             solver: None,
             check: None,
+            packet_rank: None,
+            claim: None,
             failed: HashSet::new(),
             fields: Fields::new(),
             completed: None,
         }
     }
     fn refuted(&mut self, key: ForwardBoard) {
+        if let Some(ticket) = self.claim.take() {
+            self.proof.memo.finish(ticket, key, false);
+        }
         if self.failed.len() >= 65536 {
             self.failed.clear();
         }
@@ -637,6 +655,23 @@ impl Discovery {
                     if self.failed.contains(&pair[0]) || self.fields.contains_key(&pair[0]) {
                         return Ok(false);
                     }
+                    // step() has already scheduled the descendants. Sharing
+                    // this stop must never prune a continuation of the seed.
+                    if let Some(rank) = self.packet_rank.filter(|_| self.proof.memo.admits(count)) {
+                        debug_assert!(self.claim.is_none());
+                        match self.proof.memo.lookup(pair[0], rank) {
+                            memo::Decision::Check(ticket) => self.claim = Some(ticket),
+                            memo::Decision::EarlierPacket => return Ok(false),
+                            memo::Decision::Known(accepted) => {
+                                if accepted {
+                                    self.record(pair[0]);
+                                } else {
+                                    self.refuted(pair[0]);
+                                }
+                                return Ok(false);
+                            }
+                        }
+                    }
                     let frame = self.proof.bag.as_ref().and_then(|bag| bag.frame(b, count));
                     // A prefix may have bypassed suffix pruning. In that
                     // case stop() computes the necessary condition directly.
@@ -652,8 +687,13 @@ impl Discovery {
                         let solver = self
                             .solver
                             .get_or_insert_with(|| Box::new(one_bag::tiling::Solver::new()));
-                        let accepted =
-                            solver.accepts(bag, &mut self.engine.reach, bits, control)?;
+                        let accepted = solver.accepts_or(
+                            bag,
+                            &mut self.engine.reach,
+                            bits,
+                            control,
+                            |metrics| self.plan.inverse_pc(query.piece_source(), metrics, control),
+                        )?;
                         self.engine
                             .metrics
                             .merge(std::mem::take(&mut solver.metrics));
@@ -680,6 +720,9 @@ impl Discovery {
                         self.plan.condition.kind == Kind::Damage,
                     );
                     if !self.proof.first.possible(&target) {
+                        if self.claim.is_some() {
+                            self.refuted(pair[0]);
+                        }
                         return Ok(false);
                     }
                     if let Some(bag) = &self.proof.bag {
@@ -704,6 +747,25 @@ impl Discovery {
                             self.seed.path.iter().map(ForwardPathStep::piece),
                             &mut self.requirements,
                         );
+                        // A single supply word is cheaper to probe. Amortize
+                        // PC compilation only over a larger residual set.
+                        if count == 0
+                            && self.uncovered.iter().map(|w| w.count_ones()).sum::<u32>()
+                                > u64::BITS
+                        {
+                            if let Some(accepted) = self.plan.inverse_pc(
+                                query.piece_source(),
+                                &mut self.engine.metrics,
+                                control,
+                            )? {
+                                if accepted {
+                                    self.record(pair[0]);
+                                } else {
+                                    self.refuted(pair[0]);
+                                }
+                                return Ok(false);
+                            }
+                        }
                     }
                     self.check = Some(Check { target, next: 0 });
                 }
@@ -735,6 +797,9 @@ impl Discovery {
     }
 
     fn record(&mut self, field: ForwardBoard) {
+        if let Some(ticket) = self.claim.take() {
+            self.proof.memo.finish(ticket, field, true);
+        }
         let step = self.seed.path.last().unwrap();
         let spin = step.spin();
         let group =
@@ -883,6 +948,7 @@ pub fn discover_guaranteed_fields(
                             counts.0 += 1;
                             sample(counts.0);
                         }
+                        job.packet_rank = Some(i);
                         job.run_root(&query, a, control)?;
                         let mut g = gathered.lock().unwrap();
                         g.0.merge(std::mem::take(&mut job.engine.metrics));

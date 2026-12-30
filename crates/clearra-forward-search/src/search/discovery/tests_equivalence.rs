@@ -246,3 +246,18 @@ fn reordered_hold_intervals_preserve_the_earliest_witness_across_roots() {
         }
     }
 }
+
+#[test]
+fn six_deleted_rows_match_unfiltered_queue_intersection() {
+    // A vertical I and an O can clear all six rows in two locks.
+    let base = [1022u64, 1022, 1022, 1022, 1020, 1020]
+        .into_iter()
+        .rev()
+        .fold(0, |b, row| (b << 10) | row);
+    for all_locks in [false, true] {
+        let q = query("[IO]!", base, 8, Kind::Build, all_locks);
+        assert!(compare(q.clone(), false).contains(&ForwardBoard::EMPTY));
+        let keep = q.with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+        compare(keep, false);
+    }
+}

@@ -1796,6 +1796,23 @@ fn expand_locks<const DISCOVER: bool>(
     }
     let spin_search = matches!(config.mode, ForwardSearchMode::SpinFinder(_));
     let unconstrained = matches!(config.mode, ForwardSearchMode::DamageAtLeast(0));
+    // A target probe knows the latest admissible stop. Before choosing
+    // active vs hold, every lock spends four cells of the same budget.
+    // Fold it once per parent, then filter BEFORE scoring or creating an
+    // action. Any shorter stop only reduces the deletion allowance.
+    let multi = if DISCOVER && unconstrained {
+        if let Some(t) = target.filter(|t| !t.compiled()) {
+            let remaining = 1 + queue.len() - key.cursor as usize + usize::from(key.hold.is_some());
+            let Some(d) = t.clear_budget(key.board, remaining) else {
+                return Ok(0);
+            };
+            Some((t, d))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // A pure probe never reports a path. If the target forces zero
     // further clears, no surviving edge can break the B2B condition.
     let geometry_only = DISCOVER
@@ -1896,11 +1913,18 @@ fn expand_locks<const DISCOVER: bool>(
             if needs_clear && cleared_lines == 0 {
                 continue;
             }
-            if DISCOVER
-                && target
+            if DISCOVER {
+                if let Some((t, d)) = multi {
+                    if usize::from(cleared_lines) > d
+                        || !t.embeds(board_after, d - usize::from(cleared_lines))
+                    {
+                        continue;
+                    }
+                } else if target
                     .is_some_and(|filter| !filter.allows(board_after, source.piece, cleared_lines))
-            {
-                continue;
+                {
+                    continue;
+                }
             }
             let needs_t_corners = !geometry_only
                 && t_spin_acceleration.map_or_else(

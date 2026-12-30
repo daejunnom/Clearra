@@ -50,6 +50,7 @@ pub mod tiling_solution_store;
 
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 pub use backend::bag_split;
+pub use backend::prove_compact_pc;
 pub use backend::{
     any_pc4_ilc_target_field, canonical_wasm_candidate_packet_batch_sha256,
     encode_canonical_wasm_candidate_packet_batch, enumerate_pc4_ilc_geometric_predecessor_fields,

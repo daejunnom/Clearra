@@ -102,6 +102,9 @@ impl FieldPartitions {
     ) -> Result<Self, ForwardSearchError> {
         let mut job = Discovery::prepare(query, control)?;
         job.seed.queue = query.piece_source().sequence_at(job.plan.seed_index);
+        // One isolate handles consecutive packets. Their DFS ranks are
+        // assigned by the coordinator, so only completed proofs are shared.
+        job.packet_rank = Some(0);
         Ok(Self {
             job,
             tasks: Vec::new().into_iter(),

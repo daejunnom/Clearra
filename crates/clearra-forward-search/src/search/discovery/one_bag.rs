@@ -17,8 +17,10 @@ pub(super) struct OneBag {
     initial: ForwardBoard,
     reflected: bool,
     start_cells: usize,
+    initial_gaps: usize,
+    initial_full_row: bool,
     all_locks: bool,
-    preserve: Option<SpinProfileId>,
+    pub(super) preserve: Option<SpinProfileId>,
     ready: Box<[[[u64; 7]; 6]]>,
 }
 
@@ -68,8 +70,20 @@ impl OneBag {
                 }
             }
         }
+        let height = plan.config.board.occupied_height_10();
+        let mut initial_gaps = 0;
+        let mut initial_full_row = false;
+        for y in 0..height {
+            match plan.config.board.row_10(y) {
+                0 => initial_gaps += 1,
+                1023 => initial_full_row = true,
+                _ => {}
+            }
+        }
         Ok(Some(Self {
             indices,
+            initial_gaps,
+            initial_full_row,
             initial: plan.config.board,
             reflected: plan.mirror,
             start_cells: cells(plan.config.board),
