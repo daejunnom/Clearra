@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.9.4 - 2026-12-31
+
+- Add Build 100% to the GUI, CLI and Discord. Find common fields after
+  every queue has used all its pieces, including hold. Fixed inventories
+  such as `P7` and `[IOSZ]!` support optional B2B preservation.
+- Select a common field to use it as the next starting field. Back restores
+  the previous field. The editor starts at eight rows for Build 100%.
+- Share the inverse and forward search engines across the native and web
+  applications. Align product commands with GUI options and retire legacy
+  Discord command aliases.
 - Use a shared CPU search path for compact and larger perfect clears. Reuse
   row dependencies and equivalent suffixes, and reject impossible placement
   orders before checking movement. Tiling-only results still include geometric
@@ -16,9 +26,10 @@
 - Keep B2B coverage evidence when merging parallel Build results. Report
   generic tiling aliases as incomplete while preserving raw packing progress.
   Use `pc tiling` to request the complete geometry family.
-- Retire WebGPU search, GPU postprocessing and adapter warmup. Legacy GPU
-  requests still report CPU fallback or an unavailable backend according to
-  the requested policy. Hybrid requests select CPU.
+- Retire WebGPU search, GPU postprocessing, adapter warmup and the online
+  PC4 tablebase from the product interface.
+- Large Build 100% results can exceed the Discord worker's output limit.
+  The GUI and CLI can display or export these results directly.
 
 ## 0.9.3 - 2026-11-26
 
