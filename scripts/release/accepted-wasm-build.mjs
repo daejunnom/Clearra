@@ -81,6 +81,27 @@ export async function verifyAcceptedWasmBuild(
     expectedRunId,
     expectedRunAttempt,
   );
+  return verifyWasmReceipt(buildPath, expected);
+}
+
+// Capture only. The 0.9.3 manifest describes the retired standalone finesse
+// commands. Pin the complete original manifest, including both payload hashes,
+// to the run that published it. Never admit that contract for a new build,
+// rebind, or deployment. The receipt and file checks below still apply.
+export async function verifyPreservedPagesWasmBuild(buildPath, authority) {
+  const expected = validateAuthority(
+    authority.sourceCommit, authority.acceptedRunId, authority.acceptedRunAttempt,
+  );
+  const archivedManifest =
+    authority.version === "0.9.3" && authority.basePath === "/Clearra" &&
+    expected.sourceCommit === "8ac5cc548488a740edd82eb02268f8b4faf8d60f" &&
+    expected.runId === "45738686129" && expected.runAttempt === "1"
+      ? "cbed40135ca8fcdb976d7e89b9ba970577ffa1f83d9e80bac2126cc687567a9f"
+      : undefined;
+  return verifyWasmReceipt(buildPath, expected, archivedManifest);
+}
+
+async function verifyWasmReceipt(buildPath, expected, archivedManifest) {
   const root = resolve(buildPath);
   await requireDirectory(root);
   const receiptPath = resolve(root, ACCEPTED_WASM_BUILD_RECEIPT);
@@ -138,7 +159,7 @@ export async function verifyAcceptedWasmBuild(
   if (!manifest || manifest.sha256 !== receipt.manifest_sha256) {
     throw new Error("accepted WASM manifest differs from its sealed digest");
   }
-  await validateWasmPayload(root, expected.sourceCommit);
+  await validateWasmPayload(root, expected.sourceCommit, archivedManifest);
   return Object.freeze({ ...receipt, toolchains: tools });
 }
 
@@ -296,7 +317,7 @@ function validateProducerToolchains(value) {
   return Object.freeze(tools);
 }
 
-async function validateWasmPayload(root, expectedSourceCommit) {
+async function validateWasmPayload(root, expectedSourceCommit, archivedManifest) {
   const manifestBytes = await readRequiredFile(resolve(root, WASM_MANIFEST), "WASM manifest");
   let manifest;
   try {
@@ -309,7 +330,10 @@ async function validateWasmPayload(root, expectedSourceCommit) {
     ["bindings", "build", "schema_version", "wasm"],
     "accepted WASM manifest",
   );
-  if (manifest.schema_version !== 1 || !isClearraWasmBuildContract(manifest.build)) {
+  const matchesContract = archivedManifest === undefined
+    ? isClearraWasmBuildContract(manifest.build)
+    : sha256(manifestBytes) === archivedManifest;
+  if (manifest.schema_version !== 1 || !matchesContract) {
     throw new Error("accepted WASM manifest build contract is invalid");
   }
   const identity = manifest.build.runtime_identity;

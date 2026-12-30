@@ -8,7 +8,7 @@ import {
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { verifyAcceptedWasmBuild } from "./accepted-wasm-build.mjs";
+import { verifyAcceptedWasmBuild, verifyPreservedPagesWasmBuild } from "./accepted-wasm-build.mjs";
 import { frontendAcceleratorAssets } from "../tools/clearra-frontend-paths.mjs";
 
 export const PAGES_IDENTITY_FILE = "clearra-build-identity.json";
@@ -183,13 +183,15 @@ async function validateDeployableSurfaces(root, authority, preservationOnly = fa
   // A present receipt is always verified. Absence is allowed only for the
   // historical preservation adapter; the exact identity-listed file set below
   // still rejects deleting a receipt that belonged to the accepted artifact.
-  if (!preservationOnly || await pathExists(resolve(root, "wasm", "clearra-accepted-wasm-build.v1.json"))) {
+  if (!preservationOnly) {
     await verifyAcceptedWasmBuild(
       resolve(root, "wasm"),
       authority.sourceCommit,
       authority.acceptedRunId,
       authority.acceptedRunAttempt,
     );
+  } else if (await pathExists(resolve(root, "wasm", "clearra-accepted-wasm-build.v1.json"))) {
+    await verifyPreservedPagesWasmBuild(resolve(root, "wasm"), authority);
   }
 
   const manifestPath = resolve(root, "wasm", "clearra_wasm.manifest.json");

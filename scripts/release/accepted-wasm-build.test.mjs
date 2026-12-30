@@ -13,6 +13,7 @@ import {
   rebindAcceptedWasmBuild,
   sealAcceptedWasmBuild,
   verifyAcceptedWasmBuild,
+  verifyPreservedPagesWasmBuild,
 } from "./accepted-wasm-build.mjs";
 import {
   CLEARRA_ARTIFACT_SCHEMA_VERSION,
@@ -346,7 +347,29 @@ test("Linux producer toolchain capture uses pwsh without a command shell", () =>
   assert.equal(calls.some(([command]) => command === "powershell"), false);
 });
 
-async function createFixture() {
+test("Pages capture rejects a different valid payload under the exact 0.9.3 identity", async () => {
+  const archived = {
+    sourceCommit: "8ac5cc548488a740edd82eb02268f8b4faf8d60f",
+    acceptedRunId: "45738686129", acceptedRunAttempt: "1",
+    version: "0.9.3", basePath: "/Clearra",
+  };
+  const fixture = await createFixture(archived.sourceCommit);
+  try {
+    const args = [fixture.root, archived.sourceCommit, archived.acceptedRunId, archived.acceptedRunAttempt];
+    await sealAcceptedWasmBuild(...args, TOOLCHAINS);
+    // Even a self-consistent receipt for the current contract cannot replace
+    // the manifest that actually shipped with this release.
+    await verifyAcceptedWasmBuild(...args);
+    await assert.rejects(verifyPreservedPagesWasmBuild(fixture.root, archived),
+      /manifest build contract is invalid/u);
+    await assert.rejects(verifyPreservedPagesWasmBuild(fixture.root,
+      { ...archived, acceptedRunAttempt: "2" }), /attempt mismatch/u);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+async function createFixture(sourceCommit = SOURCE_COMMIT) {
   const root = await mkdtemp(join(tmpdir(), "clearra-accepted-wasm-"));
   const bindings = Buffer.from("export const ready = true;", "utf8");
   const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
@@ -362,8 +385,8 @@ async function createFixture() {
       source_file_count: 1,
       capabilities_sha256: clearraWasmCapabilitiesSha256(),
       runtime_identity: {
-        source_commit: SOURCE_COMMIT,
-        engine_build_id: SOURCE_COMMIT,
+        source_commit: sourceCommit,
+        engine_build_id: sourceCommit,
         contract_schema_version: CLEARRA_CONTRACT_SCHEMA_VERSION,
         supply_semantics_id: CLEARRA_SUPPLY_SEMANTICS_ID,
         artifact_schema_version: CLEARRA_ARTIFACT_SCHEMA_VERSION,
