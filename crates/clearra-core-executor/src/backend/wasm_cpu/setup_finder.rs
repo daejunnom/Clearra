@@ -2695,337 +2695,67 @@ impl SetupCoverageSession {
         &mut self,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        if self.observation_evaluator.is_none() {
+        let Some(evaluator) = self.observation_evaluator.as_mut() else {
             return Ok(());
-        }
-        let shape_indexes = self
-            .graph
-            .shapes
+        };
+        let shape_indexes: Vec<_> = self
+            .accumulators
             .iter()
             .enumerate()
-            .filter(|(shape_index, _)| {
-                let coverage = &self.accumulators[*shape_index];
+            .filter(|(_, coverage)| {
                 coverage.joint_covered_patterns != 0
                     && coverage.min_covered_locks <= self.max_setup_pieces
             })
-            .map(|(shape_index, _)| shape_index)
-            .collect::<Vec<_>>();
-        #[cfg(not(target_arch = "wasm32"))]
-        let diagnostics = std::env::var_os("CLEARRA_SETUP_POLICY_DIAGNOSTICS").is_some();
-        self.observation_evaluator
-            .as_mut()
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "setup_observation_evaluator_missing",
-            ))?
-            .set_terminal_supply_target(None);
-
-        // Build coverage is target-specific and never shares memo states. Run
-        // every build first so switching to the terminal-aware joint oracle
-        // cannot invalidate its shared target-independent suffix cache.
-        #[cfg(not(target_family = "wasm"))]
-        let parallel_build = self.observation_worker_count > 1 && shape_indexes.len() > 1;
-        #[cfg(target_family = "wasm")]
-        let parallel_build = false;
-        #[cfg(not(target_family = "wasm"))]
-        if parallel_build {
-            // fork_empty shares a prepared, immutable observation trie.
-            // In serial runs evaluate() prepares it at the first target.
-            self.observation_evaluator
-                .as_mut()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_observation_evaluator_missing",
-                ))?
-                .prepare_trie(control)?;
-            self.apply_build_observation_policy_parallel(&shape_indexes, diagnostics, control)?;
-        }
-        if !parallel_build {
-            #[cfg(not(target_arch = "wasm32"))]
-            let mut diagnostic_ordinal = 0;
-            for shape_index in shape_indexes.iter().copied() {
-                if control.is_cancelled() {
-                    return Err(WasmExactSearchError::Cancelled);
-                }
-                let target_shape = u32::try_from(shape_index).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("setup_observation_shape_index_overflow")
-                })?;
-                let reachability = SetupTargetLanguageReachability::compile(
-                    &self.coverage_graph,
-                    target_shape,
-                    control,
-                )?;
-                let build_language = SetupTargetBuildLanguage::compile(
-                    &self.coverage_graph,
-                    target_shape,
-                    &reachability,
-                    control,
-                )?;
-                #[cfg(not(target_arch = "wasm32"))]
-                let started = diagnostics.then(Instant::now);
-                let build = {
-                    let evaluator = self.observation_evaluator.as_mut().ok_or(
-                        WasmExactSearchError::InvalidProblem("setup_observation_evaluator_missing"),
-                    )?;
-                    evaluator.evaluate(&build_language, control)?
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(started) = started {
-                    report_setup_policy_diagnostics(
-                        "build",
-                        diagnostic_ordinal,
-                        shape_indexes.len(),
-                        shape_index,
-                        started,
-                        &build,
-                    );
-                    diagnostic_ordinal += 1;
-                }
-                let accumulator = &mut self.accumulators[shape_index];
-                accumulator.build_covered_patterns = build.covered_pattern_count;
-                accumulator.min_covered_locks = build.min_accepted_depth.unwrap_or(u8::MAX);
-                accumulator.max_covered_locks = build.max_accepted_depth.unwrap_or(0);
-                accumulator.joint_covered_patterns = 0;
-                accumulator.witness = None;
-            }
-        }
-
-        // Joint coverage is a subset of visible build coverage. Targets with
-        // no buildable observed queue can be rejected without evaluating the
-        // substantially larger PC continuation language.
-        let joint_shape_indexes = shape_indexes
-            .into_iter()
-            .filter(|shape_index| self.accumulators[*shape_index].build_covered_patterns != 0)
-            .collect::<Vec<_>>();
-        if joint_shape_indexes.is_empty() {
+            .map(|(i, _)| i)
+            .collect();
+        if shape_indexes.is_empty() {
             return Ok(());
         }
-        let joint_seen = SetupJointSeenLanguageClasses::compile(&self.coverage_graph, control)?;
-        #[cfg(not(target_family = "wasm"))]
-        if self.observation_worker_count > 1 && joint_shape_indexes.len() > 1 {
-            return self.apply_joint_observation_policy_parallel(
-                joint_shape_indexes,
-                &joint_seen,
-                diagnostics,
-                control,
-            );
-        }
-        let joint_memo_domain =
-            {
-                let evaluator = self.observation_evaluator.as_mut().ok_or(
-                    WasmExactSearchError::InvalidProblem("setup_observation_evaluator_missing"),
-                )?;
-                evaluator.set_terminal_supply_target(self.terminal_supply_target);
-                evaluator.begin_reusable_memo_domain()
-            };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let joint_target_count = joint_shape_indexes.len();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut diagnostic_ordinal = 0;
-        for shape_index in joint_shape_indexes {
-            if control.is_cancelled() {
-                return Err(WasmExactSearchError::Cancelled);
-            }
-            let target_shape = u32::try_from(shape_index).map_err(|_| {
-                WasmExactSearchError::InvalidProblem("setup_observation_shape_index_overflow")
-            })?;
-            let reachability = SetupTargetLanguageReachability::compile(
-                &self.coverage_graph,
-                target_shape,
-                control,
-            )?;
-            let joint_language = SetupTargetJointLanguage::compile(
-                &self.coverage_graph,
-                target_shape,
-                &reachability,
-                &joint_seen,
-                joint_memo_domain,
-                control,
-            )?;
-            #[cfg(not(target_arch = "wasm32"))]
-            let started = diagnostics.then(Instant::now);
-            let joint = {
-                let evaluator = self.observation_evaluator.as_mut().ok_or(
-                    WasmExactSearchError::InvalidProblem("setup_observation_evaluator_missing"),
-                )?;
-                evaluator.evaluate(&joint_language, control)?
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(started) = started {
-                report_setup_policy_diagnostics(
-                    "joint",
-                    diagnostic_ordinal,
-                    joint_target_count,
-                    shape_index,
-                    started,
-                    &joint,
-                );
-                diagnostic_ordinal += 1;
-            }
-            let witness = setup_witness_for_coverage(&self.pattern_index, &joint.covered_patterns);
-            let accumulator = &mut self.accumulators[shape_index];
-            accumulator.joint_covered_patterns = joint.covered_pattern_count;
-            accumulator.witness = witness;
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn apply_build_observation_policy_parallel(
-        &mut self,
-        shape_indexes: &[usize],
-        diagnostics: bool,
-        control: &ExecutionControl,
-    ) -> Result<(), WasmExactSearchError> {
-        let worker_count = self
-            .observation_worker_count
-            .max(1)
-            .min(if control.has_parallelism_binding() {
-                control.parallelism()
-            } else {
-                usize::MAX
-            })
-            .min(shape_indexes.len());
-        self.observation_workers_used = self.observation_workers_used.max(worker_count);
-        let failed = Arc::new(AtomicBool::new(false));
-        let evaluator =
-            self.observation_evaluator
-                .as_ref()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_observation_evaluator_missing",
-                ))?;
-        let graph = self.coverage_graph.as_ref();
-        let completed = run_setup_observation_worker_jobs(
-            worker_count,
-            shape_indexes.len(),
-            Arc::clone(&failed),
-            control,
-            #[cfg(test)]
-            None,
-            |_| {
-                let mut worker = evaluator.fork_empty()?;
-                worker.set_terminal_supply_target(None);
-                worker.set_peer_abort(Arc::clone(&failed));
-                Ok(worker)
-            },
-            |_, evaluator, ordinal| {
-                let shape_index = shape_indexes[ordinal];
-                let target = u32::try_from(shape_index).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("setup_observation_shape_index_overflow")
-                })?;
-                let reachability =
-                    SetupTargetLanguageReachability::compile(graph, target, control)?;
-                let language =
-                    SetupTargetBuildLanguage::compile(graph, target, &reachability, control)?;
-                let started = diagnostics.then(Instant::now);
-                let coverage = evaluator.evaluate(&language, control)?;
-                if let Some(started) = started {
-                    report_setup_policy_diagnostics(
-                        "build",
-                        ordinal,
-                        shape_indexes.len(),
-                        shape_index,
-                        started,
-                        &coverage,
-                    );
-                }
-                // Release each target's pattern bitset before claiming the next job.
-                Ok((
-                    shape_index,
-                    coverage.covered_pattern_count,
-                    coverage.min_accepted_depth,
-                    coverage.max_accepted_depth,
-                ))
-            },
-        )?;
-        for (_, (shape_index, count, min_depth, max_depth)) in completed {
-            let accumulator = &mut self.accumulators[shape_index];
-            accumulator.build_covered_patterns = count;
-            accumulator.min_covered_locks = min_depth.unwrap_or(u8::MAX);
-            accumulator.max_covered_locks = max_depth.unwrap_or(0);
-            accumulator.joint_covered_patterns = 0;
-            accumulator.witness = None;
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn apply_joint_observation_policy_parallel(
-        &mut self,
-        shape_indexes: Vec<usize>,
-        joint_seen: &SetupJointSeenLanguageClasses,
-        diagnostics: bool,
-        control: &ExecutionControl,
-    ) -> Result<(), WasmExactSearchError> {
-        let worker_count = self
-            .observation_worker_count
-            .max(1)
-            .min(if control.has_parallelism_binding() {
-                control.parallelism()
-            } else {
-                usize::MAX
-            })
-            .min(shape_indexes.len());
-        self.observation_workers_used = self.observation_workers_used.max(worker_count);
-        let failed = Arc::new(AtomicBool::new(false));
-        let evaluator =
-            self.observation_evaluator
-                .as_mut()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_observation_evaluator_missing",
-                ))?;
+        evaluator.prepare_trie(control)?;
         evaluator.set_terminal_supply_target(self.terminal_supply_target);
-
-        let target_count = shape_indexes.len();
         let graph = self.coverage_graph.as_ref();
-        let pattern_index = &self.pattern_index;
-        let completed = run_setup_observation_worker_jobs(
-            worker_count,
-            target_count,
-            Arc::clone(&failed),
-            control,
-            #[cfg(test)]
-            None,
-            |_| {
-                let mut worker = evaluator.fork_empty()?;
-                worker.set_peer_abort(Arc::clone(&failed));
-                let domain = worker.begin_reusable_memo_domain();
-                Ok((worker, domain))
-            },
-            |_, (evaluator, memo_domain), ordinal| {
-                let shape_index = shape_indexes[ordinal];
-                let target_shape = u32::try_from(shape_index).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("setup_observation_shape_index_overflow")
-                })?;
-                let reachability =
-                    SetupTargetLanguageReachability::compile(graph, target_shape, control)?;
-                let language = SetupTargetJointLanguage::compile(
-                    graph,
-                    target_shape,
-                    &reachability,
-                    joint_seen,
-                    *memo_domain,
-                    control,
-                )?;
-                let started = diagnostics.then(Instant::now);
-                let coverage = evaluator.evaluate(&language, control)?;
-                if let Some(started) = started {
-                    report_setup_policy_diagnostics(
-                        "joint",
-                        ordinal,
-                        target_count,
-                        shape_index,
-                        started,
-                        &coverage,
-                    );
-                }
-                let witness = setup_witness_for_coverage(pattern_index, &coverage.covered_patterns);
-                Ok((shape_index, coverage.covered_pattern_count, witness))
-            },
-        )?;
-        for (_, (shape_index, count, witness)) in completed {
-            let accumulator = &mut self.accumulators[shape_index];
-            accumulator.joint_covered_patterns = count;
-            accumulator.witness = witness;
+        let targets = ObservationTargets {
+            graph,
+            pattern_index: &self.pattern_index,
+            joint_seen: SetupJointSeenLanguageClasses::compile(graph, control)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            diagnostics: std::env::var_os("CLEARRA_SETUP_POLICY_DIAGNOSTICS").is_some(),
+            #[cfg(not(target_arch = "wasm32"))]
+            count: shape_indexes.len(),
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if self.observation_worker_count > 1
+            && shape_indexes.len() > 1
+            && (!control.has_parallelism_binding() || control.parallelism() > 1)
+        {
+            let failed = Arc::new(AtomicBool::new(false));
+            let (participating, completed) = run_setup_observation_worker_jobs(
+                self.observation_worker_count,
+                shape_indexes.len(),
+                Arc::clone(&failed),
+                control,
+                #[cfg(test)]
+                None,
+                |_| {
+                    let mut worker = evaluator.fork_empty()?;
+                    worker.set_peer_abort(Arc::clone(&failed));
+                    let domain = worker.begin_reusable_memo_domain();
+                    Ok((worker, domain))
+                },
+                |_, (worker, domain), ordinal| {
+                    targets.evaluate(worker, *domain, ordinal, shape_indexes[ordinal], control)
+                },
+            )?;
+            self.observation_workers_used = participating;
+            for (shape, result) in shape_indexes.into_iter().zip(completed) {
+                self.accumulators[shape] = result;
+            }
+            return Ok(());
+        }
+        let domain = evaluator.begin_reusable_memo_domain();
+        for (ordinal, shape) in shape_indexes.into_iter().enumerate() {
+            self.accumulators[shape] =
+                targets.evaluate(evaluator, domain, ordinal, shape, control)?;
         }
         Ok(())
     }
@@ -3168,6 +2898,7 @@ impl SetupCoverageSession {
     ) -> Result<Vec<Vec<crate::CorePathStep>>, WasmExactSearchError> {
         let resolver = SetupRepresentativeResolver::new(
             &self.condition,
+            Some(&self.pattern_index),
             &self.graph,
             &self.coverage_graph,
             self.candidate_priority,
@@ -3198,6 +2929,73 @@ impl SetupCoverageSession {
     }
 }
 
+// One target owns both evaluations. The reverse flags are valid for this
+// graph and shape only. Retain them through the joint decision, then drop
+// them before taking another target, independent of the number of workers.
+struct ObservationTargets<'a> {
+    graph: &'a SetupCoverageGraph,
+    pattern_index: &'a PatternPiecePositionIndex,
+    joint_seen: SetupJointSeenLanguageClasses,
+    #[cfg(not(target_arch = "wasm32"))]
+    diagnostics: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    count: usize,
+}
+
+impl ObservationTargets<'_> {
+    fn evaluate(
+        &self,
+        evaluator: &mut QueueObservationPolicyEvaluator,
+        domain: u64,
+        _ordinal: usize,
+        shape: usize,
+        control: &ExecutionControl,
+    ) -> Result<ShapeCoverageAccumulator, WasmExactSearchError> {
+        let target = u32::try_from(shape).map_err(|_| {
+            WasmExactSearchError::InvalidProblem("setup_observation_shape_index_overflow")
+        })?;
+        let reachable = SetupTargetLanguageReachability::compile(self.graph, target, control)?;
+        let mut result = ShapeCoverageAccumulator::default();
+        {
+            let language =
+                SetupTargetBuildLanguage::compile(self.graph, target, &reachable, control)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = self.diagnostics.then(Instant::now);
+            let build = evaluator.evaluate_setup_build(&language, control)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(started) = started {
+                report_setup_policy_diagnostics(
+                    "build", _ordinal, self.count, shape, started, &build,
+                );
+            }
+            if build.covered_pattern_count == 0 {
+                return Ok(result);
+            }
+            result.build_covered_patterns = build.covered_pattern_count;
+            result.min_covered_locks = build.min_accepted_depth.unwrap_or(u8::MAX);
+            result.max_covered_locks = build.max_accepted_depth.unwrap_or(0);
+        }
+        let language = SetupTargetJointLanguage::compile(
+            self.graph,
+            target,
+            &reachable,
+            &self.joint_seen,
+            domain,
+            control,
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = self.diagnostics.then(Instant::now);
+        let joint = evaluator.evaluate(&language, control)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(started) = started {
+            report_setup_policy_diagnostics("joint", _ordinal, self.count, shape, started, &joint);
+        }
+        result.joint_covered_patterns = joint.covered_pattern_count;
+        result.witness = setup_witness_for_coverage(self.pattern_index, &joint.covered_patterns);
+        Ok(result)
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn run_setup_observation_worker_jobs<State, Output, Initialize, RunJob>(
     worker_count: usize,
@@ -3207,10 +3005,10 @@ fn run_setup_observation_worker_jobs<State, Output, Initialize, RunJob>(
     #[cfg(test)] test_hook: Option<Arc<ObservationParallelTestHook>>,
     initialize: Initialize,
     run_job: RunJob,
-) -> Result<Vec<(usize, Output)>, WasmExactSearchError>
+) -> Result<(usize, Vec<Output>), WasmExactSearchError>
 where
     State: Send,
-    Output: Send,
+    Output: Send + Sync,
     Initialize: Fn(usize) -> Result<State, WasmExactSearchError> + Sync,
     RunJob: Fn(usize, &mut State, usize) -> Result<Output, WasmExactSearchError> + Sync,
 {
@@ -3227,11 +3025,18 @@ where
             ));
         }
     }
-    use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
-    use std::sync::Mutex;
+    use clearra_core_domain::parallel_work::{try_for_each_chunk_with_limit, ParallelWorkError};
+    use std::sync::OnceLock;
     let control = control.clone().with_parallelism_if_unbound(worker_count);
-    let next = AtomicUsize::new(0);
-    let outcomes = Mutex::new(Vec::new());
+    let initialized = AtomicUsize::new(0);
+    let participating = AtomicUsize::new(0);
+    let mut outcomes = Vec::new();
+    outcomes.try_reserve_exact(target_count).map_err(|_| {
+        WasmExactSearchError::InvalidProblem(
+            "setup_observation_parallel_result_storage_unavailable",
+        )
+    })?;
+    outcomes.resize_with(target_count, OnceLock::new);
     struct AbortPeersOnUnwind<'a>(&'a AtomicBool);
     impl Drop for AbortPeersOnUnwind<'_> {
         fn drop(&mut self) {
@@ -3240,89 +3045,87 @@ where
             }
         }
     }
-    let execution = try_for_each_chunk(
+    // The shared scheduler owns the only queue. Workers initialize once
+    // before claiming an ordinal, so a slow initializer pins no work.
+    let execution = try_for_each_chunk_with_limit(
         &control,
-        worker_count,
+        target_count,
         1,
-        || Ok(()),
-        |_, range| {
-            for worker_index in range {
-                let _abort = AbortPeersOnUnwind(&failed);
-                // Initialization belongs to this admitted compute owner. A
-                // ready evaluator starts taking targets immediately without
-                // waiting for every other private workspace to be prepared.
-                let mut worker = initialize(worker_index).map_err(|error| {
-                    failed.store(true, AtomicOrdering::Release);
-                    error
-                })?;
-                #[cfg(test)]
-                let _active_worker = test_hook.as_ref().map(ObservationParallelTestHook::enter);
-                #[cfg(test)]
-                if let Some(test_hook) = test_hook.as_ref() {
-                    if test_hook.injection == ObservationParallelTestInjection::Panic
-                        && worker_index == 0
-                    {
-                        failed.store(true, AtomicOrdering::Release);
-                        panic!("injected setup observation worker panic");
-                    }
-                    if test_hook.injection == ObservationParallelTestInjection::CancelBarrier {
-                        while !control.is_cancelled() {
-                            std::thread::yield_now();
-                        }
+        worker_count,
+        || {
+            let _abort = AbortPeersOnUnwind(&failed);
+            let id = initialized.fetch_add(1, AtomicOrdering::Relaxed);
+            let worker = initialize(id).map_err(|err| {
+                failed.store(true, AtomicOrdering::Release);
+                err
+            })?;
+            #[cfg(test)]
+            let active = test_hook.as_ref().map(ObservationParallelTestHook::enter);
+            #[cfg(test)]
+            if let Some(hook) = test_hook.as_ref() {
+                if hook.injection == ObservationParallelTestInjection::Panic && id == 0 {
+                    panic!("injected setup observation worker panic");
+                }
+                if hook.injection == ObservationParallelTestInjection::CancelBarrier {
+                    while !control.is_cancelled() {
+                        std::thread::yield_now();
                     }
                 }
-                while !failed.load(AtomicOrdering::Acquire) && !control.is_cancelled() {
-                    let ordinal = match next.fetch_update(
-                        AtomicOrdering::AcqRel,
-                        AtomicOrdering::Acquire,
-                        |index| (index < target_count).then(|| index + 1),
-                    ) {
-                        Ok(index) => index,
-                        Err(_) => break,
-                    };
-                    let result = run_job(worker_index, &mut worker, ordinal);
-                    if result.is_err() {
-                        failed.store(true, AtomicOrdering::Release);
-                    }
-                    let mut outcomes = outcomes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    outcomes.try_reserve(1).map_err(|_| {
-                        WasmExactSearchError::InvalidProblem(
-                            "setup_observation_parallel_result_storage_unavailable",
-                        )
-                    })?;
-                    outcomes.push((ordinal, result));
+            }
+            Ok((
+                id,
+                worker,
+                false,
+                #[cfg(test)]
+                active,
+            ))
+        },
+        |state, range| {
+            let _abort = AbortPeersOnUnwind(&failed);
+            if failed.load(AtomicOrdering::Acquire) {
+                // The originating worker will stop the scheduler. Reporting
+                // its peer's cancellation first would mask an init error or
+                // a panic still unwinding into the scheduler.
+                return Ok(());
+            }
+            if !state.2 {
+                participating.fetch_add(1, AtomicOrdering::Relaxed);
+                state.2 = true;
+            }
+            for ordinal in range {
+                let result = run_job(state.0, &mut state.1, ordinal);
+                let stop = result.is_err();
+                outcomes[ordinal].set(result).map_err(|_| {
+                    WasmExactSearchError::InvalidProblem(
+                        "setup_observation_parallel_duplicate_result",
+                    )
+                })?;
+                if stop && !failed.swap(true, AtomicOrdering::AcqRel) {
+                    // Retrieve the error by source ordinal after joining all
+                    // workers. Only the first failing worker signals stop.
+                    return Err(WasmExactSearchError::Cancelled);
                 }
             }
             Ok(())
         },
     );
-    let mut outcomes = outcomes
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    outcomes.sort_by_key(|(ordinal, _)| *ordinal);
     let mut completed = Vec::new();
-    let mut substantive_error = None;
-    let mut cancelled = false;
-    for (ordinal, result) in outcomes {
-        match result {
-            Ok(output) => completed.push((ordinal, output)),
-            Err(WasmExactSearchError::Cancelled) => cancelled = true,
-            Err(error) => {
-                if substantive_error.is_none() {
-                    substantive_error = Some(error);
-                }
-            }
+    completed.try_reserve_exact(target_count).map_err(|_| {
+        WasmExactSearchError::InvalidProblem(
+            "setup_observation_parallel_result_storage_unavailable",
+        )
+    })?;
+    for slot in outcomes {
+        match slot.into_inner() {
+            Some(Ok(output)) => completed.push(output),
+            Some(Err(WasmExactSearchError::Cancelled)) | None => {}
+            Some(Err(error)) => return Err(error),
         }
-    }
-    if let Some(error) = substantive_error {
-        return Err(error);
     }
     match execution {
         Ok(()) => {}
         Err(ParallelWorkError::Worker(error)) => return Err(error),
-        Err(ParallelWorkError::Cancelled) => cancelled = true,
+        Err(ParallelWorkError::Cancelled) => return Err(WasmExactSearchError::Cancelled),
         Err(ParallelWorkError::ThreadSpawnFailed) => {
             return Err(WasmExactSearchError::InvalidProblem(
                 "setup_observation_parallel_worker_spawn_failed",
@@ -3334,7 +3137,7 @@ where
             ))
         }
     }
-    if cancelled || control.is_cancelled() {
+    if control.is_cancelled() {
         return Err(WasmExactSearchError::Cancelled);
     }
     if completed.len() != target_count {
@@ -3342,7 +3145,7 @@ where
             "setup_observation_parallel_result_incomplete",
         ));
     }
-    Ok(completed)
+    Ok((participating.into_inner(), completed))
 }
 
 fn setup_witness_for_coverage(

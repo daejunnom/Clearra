@@ -12,7 +12,9 @@ use std::{
 
 use clearra_core_domain::execution_cancellation::ExecutionControl;
 #[cfg(not(target_family = "wasm"))]
-use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
+use clearra_core_domain::parallel_work::{
+    try_for_each_chunk, try_for_each_chunk_with_limit, ParallelWorkError,
+};
 #[cfg(not(target_family = "wasm"))]
 use clearra_core_domain::solution::normalized_tiling_solution::StandardBoard64TilingIdentity;
 use clearra_problem::{
@@ -45,8 +47,6 @@ use super::{
     WasmExactSearchError,
 };
 
-#[cfg(not(target_family = "wasm"))]
-use super::setup_finder::compile_setup_pattern_index;
 #[cfg(not(target_family = "wasm"))]
 use super::setup_graph_builder::replace_setup_graph_cache;
 
@@ -206,7 +206,6 @@ impl WasmSetupParallelCoordinator {
                 SetupGraphBuildAdvance::Pending => Ok(WasmSetupParallelProduce::Pending),
                 SetupGraphBuildAdvance::Cancelled => Ok(WasmSetupParallelProduce::Cancelled),
                 SetupGraphBuildAdvance::Complete(shared) => {
-                    self.install_task_plan(&shared.condition_pattern_word_counts)?;
                     let initialization = encode_initialization(
                         &shared.query,
                         &shared.coverage_graph,
@@ -236,6 +235,8 @@ impl WasmSetupParallelCoordinator {
         shared: SetupSharedGraph,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
+        // A compact cached prefix must rebuild the detail graph to enumerate
+        // paths. Its nonzero word counts do not imply coverage needs rerunning.
         if let Some(result) = finish_cached_setup_path_detail(&shared, control)? {
             if !self.tasks.is_empty()
                 || !self.pending_results.is_empty()
@@ -245,11 +246,13 @@ impl WasmSetupParallelCoordinator {
                     "setup_parallel_cached_result_task_plan_not_empty",
                 ));
             }
+            self.task_count_hint = 0;
             self.ready_result = Some(result);
             self.shared = Some(shared);
             self.builder = None;
             return Ok(());
         }
+        self.install_task_plan(&shared.condition_pattern_word_counts)?;
         self.solution_paths = shared
             .query
             .path_detail()
@@ -386,8 +389,20 @@ impl WasmSetupParallelCoordinator {
     }
 
     pub(crate) fn finish_with_control(
+        self,
+        workers_used: usize,
+        control: &ExecutionControl,
+    ) -> Result<CoreExecutionResult, WasmExactSearchError> {
+        // Distributed hosts report their own worker usage. Preserve their
+        // existing distinction between a task plan and an empty result.
+        let parallel = !self.tasks.is_empty();
+        self.finish_with_worker_usage(workers_used, parallel, control)
+    }
+
+    fn finish_with_worker_usage(
         mut self,
         workers_used: usize,
+        parallel: bool,
         control: &ExecutionControl,
     ) -> Result<CoreExecutionResult, WasmExactSearchError> {
         if control.is_cancelled() {
@@ -475,14 +490,6 @@ impl WasmSetupParallelCoordinator {
                     "setup_parallel_global_pattern_count_mismatch",
                 ));
             }
-            let resolver = SetupRepresentativeResolver::new(
-                condition,
-                &shared.graph,
-                &shared.coverage_graph,
-                shared.query.candidate_priority(),
-                shared.query.length_preference(),
-                shared.query.max_setup_pieces(),
-            )?;
             let targets = result
                 .selected_shapes
                 .iter()
@@ -495,7 +502,20 @@ impl WasmSetupParallelCoordinator {
                     )
                 })
                 .collect::<Vec<_>>();
-            let paths = resolver.paths_with_control(&targets, control)?;
+            let paths = if targets.is_empty() {
+                Vec::new()
+            } else {
+                SetupRepresentativeResolver::new(
+                    condition,
+                    shared.condition_pattern_indices.get(condition_index),
+                    &shared.graph,
+                    &shared.coverage_graph,
+                    shared.query.candidate_priority(),
+                    shared.query.length_preference(),
+                    shared.query.max_setup_pieces(),
+                )?
+                .paths_with_control(&targets, control)?
+            };
             if control.is_cancelled() {
                 return Err(WasmExactSearchError::Cancelled);
             }
@@ -545,7 +565,6 @@ impl WasmSetupParallelCoordinator {
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
         }
-        let parallel = !self.tasks.is_empty();
         let result = finish_setup_result(
             &shared.query,
             &shared.graph,
@@ -562,8 +581,10 @@ impl WasmSetupParallelCoordinator {
             parallel,
             if parallel {
                 "setup-family-quotient-segmented-task-multiworker"
-            } else {
+            } else if self.tasks.is_empty() {
                 "setup-empty-pattern-task-plan"
+            } else {
+                "setup-family-quotient-segmented-task-single-worker"
             },
             control,
         )?;
@@ -632,6 +653,7 @@ fn execute_setup_parallel_native_owned(
     control: &ExecutionControl,
 ) -> Result<CoreExecutionResult, WasmExactSearchError> {
     let control = control.clone().with_parallelism_if_unbound(worker_count);
+    let worker_limit = worker_count.max(1).min(control.parallelism());
     let result = Mutex::new(None);
     // The graph cache belongs to the caller's continuation, not the temporary
     // OS worker. Transfer it in both directions, including failed execution.
@@ -653,11 +675,11 @@ fn execute_setup_parallel_native_owned(
                 let coordinator = if let Some(candidates) = &candidates {
                     WasmSetupParallelCoordinator::new_with_complete_candidates(
                         query,
-                        control.parallelism(),
+                        worker_limit,
                         Arc::clone(candidates),
                     )?
                 } else {
-                    WasmSetupParallelCoordinator::new(query, control.parallelism())?
+                    WasmSetupParallelCoordinator::new(query, worker_limit)?
                 };
                 execute_setup_parallel_native_coordinator(coordinator, &control)
             }))
@@ -700,26 +722,33 @@ fn execute_setup_parallel_native_coordinator(
         return coordinator.finish_with_control(1, control);
     }
     let tasks = coordinator.tasks.clone();
-    let workers_used = control.parallelism().min(tasks.len());
+    let worker_limit = coordinator.worker_count;
     let initialization = native_setup_worker_initialization(&coordinator)?;
-    let owner = Mutex::new(&mut coordinator);
-    try_for_each_chunk(
+    let owner = Mutex::new((&mut coordinator, 0_usize));
+    try_for_each_chunk_with_limit(
         control,
         tasks.len(),
         1,
-        || create_native_setup_worker(&initialization),
-        |worker, range| {
+        worker_limit,
+        || create_native_setup_worker(&initialization).map(|workspace| (workspace, false)),
+        |(workspace, counted), range| {
             for task_index in range {
                 let mut lease = NativeSetupTaskLease {
                     task_index,
                     retry_count: 0,
                 };
                 let result = loop {
-                    match consume_native_setup_task(worker, lease, &tasks, control) {
+                    match consume_native_setup_task(
+                        workspace,
+                        lease,
+                        &tasks,
+                        &initialization.runtimes,
+                        control,
+                    ) {
                         NativeSetupTaskAttempt::Result(result) => break result,
                         NativeSetupTaskAttempt::Retry(retry) => {
                             lease = retry;
-                            *worker = create_native_setup_worker(&initialization)?;
+                            *workspace = create_native_setup_worker(&initialization)?;
                         }
                         NativeSetupTaskAttempt::Failed(error) => return Err(error),
                     }
@@ -728,18 +757,26 @@ fn execute_setup_parallel_native_coordinator(
                 // This preserves streaming retirement without adding an N+1th
                 // calculating coordinator or retaining every result at once.
                 let mut owner = owner.lock().map_err(|_| native_setup_result_lock_error())?;
-                absorb_native_setup_result(&mut owner, result)?;
+                absorb_native_setup_result(owner.0, result)?;
+                // A ready owner can drain the queue before another owner
+                // claims any work. Retry replaces only its private workspace.
+                if !*counted {
+                    owner.1 += 1;
+                    *counted = true;
+                }
             }
             Ok(())
         },
     )
     .map_err(native_setup_parallel_error)?;
-    drop(owner);
+    let (_, workers_used) = owner
+        .into_inner()
+        .map_err(|_| native_setup_result_lock_error())?;
 
     control.report_progress("setup-finalize", 4, Some(4));
     coordinator.next_task = coordinator.tasks.len();
     coordinator.merge_ready_results()?;
-    coordinator.finish_with_control(workers_used, control)
+    coordinator.finish_with_worker_usage(workers_used, workers_used > 1, control)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -769,7 +806,6 @@ fn prepare_native_setup_graph(
             SetupGraphBuildAdvance::Pending => {}
             SetupGraphBuildAdvance::Cancelled => return Err(WasmExactSearchError::Cancelled),
             SetupGraphBuildAdvance::Complete(shared) => {
-                coordinator.install_task_plan(&shared.condition_pattern_word_counts)?;
                 coordinator.install_shared(shared, control)?;
             }
         }
@@ -815,10 +851,9 @@ fn native_setup_worker_initialization(
                 Arc::clone(pattern_index),
             )
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .into();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(NativeSetupWorkerInitialization {
-        query: shared.query.clone(),
+        state_layout: SetupSupplyStateLayout::new(shared.query.hold_policy().is_enabled(), 0),
         graph: Arc::clone(&shared.coverage_graph),
         shape_count: shared.graph.shapes.len(),
         runtimes,
@@ -835,20 +870,20 @@ enum NativeSetupTaskAttempt {
 #[cfg(not(target_family = "wasm"))]
 fn create_native_setup_worker(
     initialization: &NativeSetupWorkerInitialization,
-) -> Result<WasmSetupParallelWorker, WasmExactSearchError> {
-    WasmSetupParallelWorker::from_native_shared(
-        initialization.query.clone(),
+) -> Result<SegmentedCoverageWorkspace, WasmExactSearchError> {
+    SegmentedCoverageWorkspace::new(
         Arc::clone(&initialization.graph),
         initialization.shape_count,
-        Arc::clone(&initialization.runtimes),
+        initialization.state_layout,
     )
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn consume_native_setup_task(
-    worker: &mut WasmSetupParallelWorker,
+    workspace: &mut SegmentedCoverageWorkspace,
     lease: NativeSetupTaskLease,
     tasks: &[SetupParallelTask],
+    runtimes: &[SetupParallelConditionRuntime],
     control: &ExecutionControl,
 ) -> NativeSetupTaskAttempt {
     let Some(task) = tasks.get(lease.task_index).copied() else {
@@ -856,7 +891,17 @@ fn consume_native_setup_task(
             "setup_parallel_task_lease_out_of_range",
         ));
     };
-    match catch_unwind(AssertUnwindSafe(|| worker.consume_task(task, control))) {
+    if control.is_cancelled() {
+        return NativeSetupTaskAttempt::Failed(WasmExactSearchError::Cancelled);
+    }
+    let Some(runtime) = runtimes.get(task.condition_index as usize) else {
+        return NativeSetupTaskAttempt::Failed(WasmExactSearchError::InvalidProblem(
+            "setup_parallel_worker_condition_out_of_range",
+        ));
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        workspace.run_task(task, runtime, control)
+    })) {
         Ok(Ok(result)) => NativeSetupTaskAttempt::Result(result),
         Ok(Err(error)) => NativeSetupTaskAttempt::Failed(error),
         Err(_) if lease.retry_count < NATIVE_SETUP_TASK_RETRY_LIMIT => {
@@ -1186,8 +1231,6 @@ pub(crate) struct WasmSetupParallelWorker {
     query: SetupSearchQuery,
     runtimes: Vec<Option<SetupParallelConditionRuntime>>,
     runtime_compilers: Vec<Option<SetupParallelConditionCompileSession>>,
-    #[cfg(not(target_family = "wasm"))]
-    shared_runtimes: Option<Arc<[SetupParallelConditionRuntime]>>,
     workspace: SegmentedCoverageWorkspace,
     pending_tasks: Vec<SetupParallelTask>,
     pending_task_cursor: usize,
@@ -1195,12 +1238,11 @@ pub(crate) struct WasmSetupParallelWorker {
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[derive(Clone)]
 struct NativeSetupWorkerInitialization {
-    query: SetupSearchQuery,
+    state_layout: SetupSupplyStateLayout,
     graph: Arc<SetupCoverageGraph>,
     shape_count: usize,
-    runtimes: Arc<[SetupParallelConditionRuntime]>,
+    runtimes: Vec<SetupParallelConditionRuntime>,
 }
 
 impl WasmSetupParallelWorker {
@@ -1238,30 +1280,11 @@ impl WasmSetupParallelWorker {
             query,
             runtimes,
             runtime_compilers,
-            #[cfg(not(target_family = "wasm"))]
-            shared_runtimes: None,
             workspace,
             pending_tasks: Vec::new(),
             pending_task_cursor: 0,
             pending_results: Vec::new(),
         })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn from_native_shared(
-        query: SetupSearchQuery,
-        graph: Arc<SetupCoverageGraph>,
-        shape_count: usize,
-        runtimes: Arc<[SetupParallelConditionRuntime]>,
-    ) -> Result<Self, WasmExactSearchError> {
-        let mut worker = Self::from_shared(query, graph, shape_count)?;
-        if runtimes.len() != worker.runtimes.len() {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "setup_parallel_shared_runtime_count_mismatch",
-            ));
-        }
-        worker.shared_runtimes = Some(runtimes);
-        Ok(worker)
     }
 
     pub(crate) fn consume(
@@ -1327,24 +1350,6 @@ impl WasmSetupParallelWorker {
             });
         };
         let condition_index = task.condition_index as usize;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(runtimes) = self.shared_runtimes.as_ref() {
-            let runtime =
-                runtimes
-                    .get(condition_index)
-                    .ok_or(WasmExactSearchError::InvalidProblem(
-                        "setup_parallel_worker_condition_out_of_range",
-                    ))?;
-            self.pending_results
-                .push(self.workspace.run_task(task, runtime, control)?);
-            self.pending_task_cursor += 1;
-            return if self.has_pending_work() {
-                Ok(WasmSetupParallelWorkerAdvance::Pending)
-            } else {
-                self.advance_pending(work_budget, control)
-            };
-        }
-
         let runtime_slot =
             self.runtimes
                 .get_mut(condition_index)
@@ -1395,58 +1400,6 @@ impl WasmSetupParallelWorker {
         } else {
             self.advance_pending(work_budget, control)
         }
-    }
-
-    // Native workers consume a complete task synchronously; browser workers
-    // advance the incremental compiler through `advance_pending` instead.
-    #[cfg(not(target_family = "wasm"))]
-    fn consume_task(
-        &mut self,
-        task: SetupParallelTask,
-        control: &ExecutionControl,
-    ) -> Result<SetupParallelTaskResult, WasmExactSearchError> {
-        if control.is_cancelled() {
-            return Err(WasmExactSearchError::Cancelled);
-        }
-        let condition_index = task.condition_index as usize;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(runtimes) = self.shared_runtimes.as_ref() {
-            let runtime =
-                runtimes
-                    .get(condition_index)
-                    .ok_or(WasmExactSearchError::InvalidProblem(
-                        "setup_parallel_worker_condition_out_of_range",
-                    ))?;
-            return self.workspace.run_task(task, runtime, control);
-        }
-        let runtime_slot =
-            self.runtimes
-                .get_mut(condition_index)
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_parallel_worker_condition_out_of_range",
-                ))?;
-        if runtime_slot.is_none() {
-            let condition = compile_setup_search_condition(&self.query, condition_index)
-                .map_err(|_| {
-                    WasmExactSearchError::InvalidProblem(
-                        "setup_parallel_worker_condition_compile_failed",
-                    )
-                })?
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_parallel_worker_condition_out_of_range",
-                ))?;
-            *runtime_slot = Some(SetupParallelConditionRuntime::compile(
-                condition_index,
-                &condition,
-                self.query.max_setup_pieces(),
-            )?);
-        }
-        let runtime = runtime_slot
-            .as_ref()
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "setup_parallel_worker_runtime_missing",
-            ))?;
-        self.workspace.run_task(task, runtime, control)
     }
 }
 
@@ -1524,18 +1477,6 @@ struct SetupParallelConditionRuntime {
 }
 
 impl SetupParallelConditionRuntime {
-    // This eager compiler backs the native synchronous worker path. Browser
-    // workers use `SetupParallelConditionCompileSession` cooperatively.
-    #[cfg(not(target_family = "wasm"))]
-    fn compile(
-        condition_index: usize,
-        condition: &SetupSearchCondition,
-        max_setup_pieces: u8,
-    ) -> Result<Self, WasmExactSearchError> {
-        let pattern_index = Arc::new(compile_setup_pattern_index(condition)?);
-        Self::from_pattern_index(condition_index, condition, max_setup_pieces, pattern_index)
-    }
-
     fn from_pattern_index(
         condition_index: usize,
         condition: &SetupSearchCondition,

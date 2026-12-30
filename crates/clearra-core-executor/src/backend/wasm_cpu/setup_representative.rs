@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_problem::{
@@ -23,6 +23,8 @@ const NO_RECORD: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SetupWitness {
+    // Dense position in this condition's QB-filtered index. Observation
+    // coverage converts its global witness before it reaches this resolver.
     pub(super) pattern_id: u32,
 }
 
@@ -224,7 +226,7 @@ impl CoverageTransitionSet {
 pub(super) struct SetupRepresentativeResolver<'a> {
     graph: &'a PartialBuildGraph,
     coverage_graph: &'a SetupCoverageGraph,
-    pattern_index: PatternPiecePositionIndex,
+    pattern_index: Arc<PatternPiecePositionIndex>,
     initial_hold: Option<clearra_core_domain::piece::piece_kind::PieceKind>,
     hold_enabled: bool,
     projects_unplaced_lookahead: bool,
@@ -240,6 +242,7 @@ pub(super) struct SetupRepresentativeResolver<'a> {
 impl<'a> SetupRepresentativeResolver<'a> {
     pub(super) fn new(
         condition: &SetupSearchCondition,
+        retained_index: Option<&Arc<PatternPiecePositionIndex>>,
         graph: &'a PartialBuildGraph,
         coverage_graph: &'a SetupCoverageGraph,
         candidate_priority: SetupCandidatePriority,
@@ -247,7 +250,12 @@ impl<'a> SetupRepresentativeResolver<'a> {
         max_setup_pieces: u8,
     ) -> Result<Self, WasmExactSearchError> {
         let problem = condition.problem();
-        let pattern_index = compile_setup_pattern_index(condition)?;
+        // The distributed WASM coordinator discards its indices after
+        // prefix compilation. Its workers use this same condition compiler.
+        let pattern_index = match retained_index {
+            Some(index) => Arc::clone(index),
+            None => Arc::new(compile_setup_pattern_index(condition)?),
+        };
         Ok(Self {
             graph,
             coverage_graph,
@@ -272,6 +280,9 @@ impl<'a> SetupRepresentativeResolver<'a> {
     ) -> Result<Vec<Vec<CorePathStep>>, WasmExactSearchError> {
         if control.is_cancelled() {
             return Err(WasmExactSearchError::Cancelled);
+        }
+        if targets.is_empty() {
+            return Ok(Vec::new());
         }
         let mut cancellation_work = 0_usize;
         let mut paths = vec![Vec::new(); targets.len()];
@@ -953,4 +964,64 @@ fn record_compact_path_equivalence_comparison() {
     COMPACT_PATH_EQUIVALENCE_COMPARISONS.with(|comparisons| {
         comparisons.set(comparisons.get().saturating_add(1));
     });
+}
+
+#[test]
+fn representative_reuses_the_filtered_qb_index_and_local_witness_ids() {
+    use super::setup_finder::{
+        SetupAdmissiblePrefixCompileAdvance, SetupAdmissiblePrefixCompileSession,
+    };
+    use clearra_core_domain::piece::piece_kind::PieceKind;
+    use clearra_problem::{compile_setup_search_conditions, SetupPathDetail, SetupSearchQuery};
+
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z]);
+    let conditions = compile_setup_search_conditions(&query).unwrap();
+    let condition = &conditions[0];
+    let control = ExecutionControl::default();
+    let mut compiler = SetupAdmissiblePrefixCompileSession::new(&conditions).unwrap();
+    let indices = loop {
+        match compiler.advance(1024, &control).unwrap() {
+            SetupAdmissiblePrefixCompileAdvance::Pending => {}
+            SetupAdmissiblePrefixCompileAdvance::Cancelled => panic!("unexpected cancellation"),
+            SetupAdmissiblePrefixCompileAdvance::Complete {
+                pattern_indices, ..
+            } => break pattern_indices,
+        }
+    };
+    let index = &indices[0];
+    let detail = SetupPathDetail::new(1, 0, 1, condition.condition_id()).unwrap();
+    let graph = PartialBuildGraph::cached_path_detail_fixture(&detail);
+    let coverage = SetupCoverageGraph::compile(&graph).unwrap();
+    let resolve = |retained| {
+        SetupRepresentativeResolver::new(
+            condition,
+            retained,
+            &graph,
+            &coverage,
+            query.candidate_priority(),
+            query.length_preference(),
+            query.max_setup_pieces(),
+        )
+        .unwrap()
+    };
+    let reused = resolve(Some(index));
+    let rebuilt = resolve(None);
+    assert!(Arc::ptr_eq(index, &reused.pattern_index));
+    assert_eq!(reused.pattern_index, rebuilt.pattern_index);
+    let local = index.local_pattern_count() - 1;
+    let global = index.global_pattern_index(local).unwrap();
+    assert_ne!(global, local);
+    assert_eq!(index.local_pattern_index(global), Some(local));
+    let targets = [(
+        0,
+        SetupWitness {
+            pattern_id: local as u32,
+        },
+    )];
+    assert_eq!(
+        reused.paths_with_control(&targets, &control).unwrap(),
+        rebuilt.paths_with_control(&targets, &control).unwrap()
+    );
 }

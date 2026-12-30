@@ -901,6 +901,10 @@ mod tests {
         )
         .expect("second language");
         shared.evaluate(&first, &control).expect("first coverage");
+        let build = SetupTargetBuildLanguage::compile(&graph, 8, &second_reachability, &control)
+            .expect("interleaved build language");
+        let unconditional = shared.evaluate_setup_build(&build, &control).unwrap();
+        assert!(unconditional.covered_pattern_count > 0);
         let reused = shared.evaluate(&second, &control).expect("reused coverage");
 
         let mut fresh = QueueObservationPolicyEvaluator::new(
@@ -938,6 +942,37 @@ mod tests {
         assert_eq!(reused.min_accepted_depth, expected.min_accepted_depth);
         assert_eq!(reused.max_accepted_depth, expected.max_accepted_depth);
         assert!(reused.metrics.action_checks < expected.metrics.action_checks);
+
+        use clearra_problem::{compile_setup_search_conditions, SetupSearchQuery};
+        use PieceKind::{I, O, S, T, Z};
+        let terminal = compile_setup_search_conditions(
+            &SetupSearchQuery::default()
+                .with_remaining_pieces(vec![I, O, T, S])
+                .with_next_cycle_remaining_pieces(vec![Z]),
+        )
+        .unwrap()
+        .remove(0)
+        .terminal_supply_target()
+        .unwrap();
+        shared.set_terminal_supply_target(Some(terminal));
+        let restricted = SetupTargetJointLanguage::compile(
+            &graph,
+            8,
+            &second_reachability,
+            &seen,
+            shared.begin_reusable_memo_domain(),
+            &control,
+        )
+        .unwrap();
+        let before = shared.evaluate(&restricted, &control).unwrap();
+        let interleaved = shared.evaluate_setup_build(&build, &control).unwrap();
+        let after = shared.evaluate(&restricted, &control).unwrap();
+        assert_eq!(before.covered_pattern_count, 0);
+        assert_eq!(after.covered_pattern_count, before.covered_pattern_count);
+        assert_eq!(
+            interleaved.covered_patterns.covered_patterns(),
+            unconditional.covered_patterns.covered_patterns()
+        );
     }
 
     #[test]

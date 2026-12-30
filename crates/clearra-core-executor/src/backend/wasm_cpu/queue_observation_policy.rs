@@ -1274,6 +1274,20 @@ impl QueueObservationPolicyEvaluator {
         })
     }
 
+    /// Build accepts before the terminal inventory is known. This language
+    /// never uses shared classes. Only its private memo is reset, preserving
+    /// the terminal-aware joint suffixes for the next target.
+    pub(super) fn evaluate_setup_build(
+        &mut self,
+        language: &super::setup_observation_language::SetupTargetBuildLanguage<'_>,
+        control: &ExecutionControl,
+    ) -> Result<QueueObservationCoverage, WasmExactSearchError> {
+        let terminal = self.terminal_supply_target.take();
+        let result = self.evaluate(language, control);
+        self.terminal_supply_target = terminal;
+        result
+    }
+
     pub fn set_terminal_supply_target(&mut self, target: Option<SetupTerminalSupplyTarget>) {
         if self.terminal_supply_target != target && self.shared_memo_domain.is_some() {
             self.shared_known.clear();

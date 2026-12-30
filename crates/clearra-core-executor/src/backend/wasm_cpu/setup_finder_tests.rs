@@ -268,6 +268,109 @@ fn serial_setup_progress_maps_graph_passes_to_stable_ui_phases() {
     assert_eq!(setup_build_progress_phase(3), ("setup-graph", 2));
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visible_policy_nested_owner_keeps_computing_during_peer_startup() {
+    use clearra_core_domain::parallel_work::with_compute_worker;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let control = ExecutionControl::default().with_parallelism(6);
+    let owner = std::thread::current().id();
+    let permit = control.compute_budget().try_acquire_worker().unwrap();
+    let peers_initializing = AtomicUsize::new(0);
+    let leader_claimed = AtomicBool::new(false);
+    let peer_claims = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wait_for = |ready: &dyn Fn() -> bool| {
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "no progress during staged startup"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let (count, outputs) = with_compute_worker(permit, || {
+        super::run_setup_observation_worker_jobs(
+            3,
+            64,
+            Arc::new(AtomicBool::new(false)),
+            &control,
+            None,
+            |_| {
+                let leader = std::thread::current().id() == owner;
+                if !leader {
+                    peers_initializing.fetch_add(1, Ordering::AcqRel);
+                    wait_for(&|| leader_claimed.load(Ordering::Acquire));
+                }
+                Ok((leader, false))
+            },
+            |_, (leader, worked), ordinal| {
+                if *leader && !*worked {
+                    assert_eq!(ordinal, 0);
+                    wait_for(&|| peers_initializing.load(Ordering::Acquire) == 2);
+                    leader_claimed.store(true, Ordering::Release);
+                } else if !*leader && !*worked {
+                    peer_claims.fetch_add(1, Ordering::AcqRel);
+                }
+                if !*worked {
+                    wait_for(&|| peer_claims.load(Ordering::Acquire) == 2);
+                }
+                *worked = true;
+                Ok(ordinal)
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(peers_initializing.load(Ordering::Acquire), 2);
+    assert_eq!(outputs, (0..64).collect::<Vec<_>>());
+    let slots: Vec<_> = (0..6)
+        .map(|_| control.compute_budget().try_acquire_worker().unwrap())
+        .collect();
+    assert!(control.compute_budget().try_acquire_worker().is_none());
+    drop(slots);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visible_policy_busy_siblings_leave_one_real_participant() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    let control = ExecutionControl::default().with_parallelism(4);
+    let siblings: Vec<_> = (0..3)
+        .map(|_| control.compute_budget().try_acquire_worker().unwrap())
+        .collect();
+    let permit = control.compute_budget().try_acquire_worker().unwrap();
+    let initialized = AtomicUsize::new(0);
+    let (participants, jobs) =
+        clearra_core_domain::parallel_work::with_compute_worker(permit, || {
+            super::run_setup_observation_worker_jobs(
+                9,
+                21,
+                Arc::new(AtomicBool::new(false)),
+                &control,
+                None,
+                |_| {
+                    initialized.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |_, _, ordinal| Ok(ordinal),
+            )
+        })
+        .unwrap();
+    assert_eq!(participants, 1);
+    assert_eq!(initialized.into_inner(), 1);
+    assert_eq!(jobs, (0..21).collect::<Vec<_>>());
+    drop(siblings);
+}
+
 #[test]
 #[cfg(not(target_family = "wasm"))]
 #[ignore = "release parity for the full visible-window setup finalizer"]
@@ -381,10 +484,7 @@ fn visible_policy_ready_worker_runs_before_slow_peer_initializes() {
         },
     );
     assert_eq!(initialized.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        result,
-        Ok((0..16).map(|ordinal| (ordinal, ordinal)).collect())
-    );
+    assert_eq!(result.map(|(_, outputs)| outputs), Ok((0..16).collect()));
     let first = control.compute_budget().try_acquire_worker().unwrap();
     let second = control.compute_budget().try_acquire_worker().unwrap();
     assert!(control.compute_budget().try_acquire_worker().is_none());
@@ -554,8 +654,8 @@ fn visible_policy_parallel_test_hook_is_per_invocation() {
         ))
     );
     assert_eq!(
-        normal_result,
-        Ok((0..16).map(|ordinal| (ordinal, ordinal)).collect())
+        normal_result.map(|(_, outputs)| outputs),
+        Ok((0..16).collect())
     );
     assert_eq!(panic_hook.active_worker_count(), 0);
 }

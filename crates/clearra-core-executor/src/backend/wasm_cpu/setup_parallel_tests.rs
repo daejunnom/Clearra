@@ -109,11 +109,22 @@ fn scheduled_setup_worker_matches_atomic_task_result_and_yields() {
     let batch = encode_tasks(&[task]);
     let control = ExecutionControl::default();
 
-    let mut atomic = WasmSetupParallelWorker::new(&initialization).expect("atomic worker");
-    let expected = encode_results(&[atomic
-        .consume_task(task, &control)
-        .expect("atomic setup task")])
-    .expect("atomic result");
+    // Reference the synchronous native kernel with an independently
+    // prepared condition. The wire worker compiles its own index below.
+    let condition = compile_setup_search_conditions(&query).unwrap().remove(0);
+    let index = super::super::setup_finder::compile_setup_pattern_index(&condition).unwrap();
+    let runtime = SetupParallelConditionRuntime::from_pattern_index(
+        0,
+        &condition,
+        query.max_setup_pieces(),
+        Arc::new(index),
+    )
+    .unwrap();
+    let mut atomic =
+        SegmentedCoverageWorkspace::new(Arc::new(graph), shapes.len(), runtime.state_layout)
+            .unwrap();
+    let expected = encode_results(&[atomic.run_task(task, &runtime, &control).unwrap()])
+        .expect("atomic result");
 
     let mut scheduled = WasmSetupParallelWorker::new(&initialization).expect("scheduled worker");
     scheduled.enqueue(&batch).expect("enqueue task");
@@ -326,27 +337,108 @@ fn native_multiworker_matches_serial_setup_result() {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn native_two_worker_cached_path_detail_matches_single_worker_result() {
-    fn run_serial(
-        query: &SetupSearchQuery,
-        control: &ExecutionControl,
-    ) -> crate::CoreExecutionResult {
-        let mut session =
-            super::super::WasmSetupSearchSession::new(query).expect("single-worker setup session");
-        loop {
-            match session
-                .advance(8_192, control)
-                .expect("single-worker setup advance")
-            {
-                super::super::WasmSetupSearchAdvance::Pending => {}
-                super::super::WasmSetupSearchAdvance::Completed(result) => return result,
-                super::super::WasmSetupSearchAdvance::Cancelled => {
-                    panic!("single-worker setup was not cancelled")
-                }
-            }
+fn native_setup_counts_only_workers_that_claimed_tasks() {
+    // The cached graph has no report. Every coverage task must still run.
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_hold_policy(SetupHoldPolicy::Disabled);
+    let condition = compile_setup_search_conditions(&query).unwrap().remove(0);
+    let detail = SetupPathDetail::new(1, 0, 1, condition.condition_id()).unwrap();
+    let graph = Arc::new(PartialBuildGraph::cached_path_detail_fixture(&detail));
+    let coverage = Arc::new(SetupCoverageGraph::compile(&graph).unwrap());
+    install_setup_graph_cache_for_test(&query, graph, coverage, Vec::new());
+    let query = query.with_path_detail(detail);
+
+    // Siblings already occupy three of four slots. The remaining owner
+    // processes the entire dynamic queue without replacing the shared budget.
+    let control = ExecutionControl::default().with_parallelism(4);
+    let siblings = (0..3)
+        .map(|_| control.compute_budget().try_acquire_worker().unwrap())
+        .collect::<Vec<_>>();
+    let result = execute_setup_parallel_native(&query, 4, &control).unwrap();
+    drop(siblings);
+    clear_setup_graph_cache_for_test();
+    assert!(result.usize_field("setup_parallel_task_count").unwrap() > 1);
+    assert_eq!(result.field("workers_used"), Some("1"));
+    assert_eq!(result.field("cpu_parallel_execution"), Some("false"));
+    assert_eq!(
+        result.field("cpu_parallel_decision_reason"),
+        Some("setup-family-quotient-segmented-task-single-worker")
+    );
+    let report = &result.setup_finder_report().unwrap().hold_conditions()[0];
+    assert_eq!(
+        report.candidates()[0].joint_covered_patterns(),
+        report.pattern_count()
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "full empty-4L compact prefix and selected detail rebuild"]
+fn native_compact_detail_rebuild_reuses_cached_coverage() {
+    clear_setup_graph_cache_for_test();
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_max_setup_pieces(1)
+        .with_tablebase_requested(false);
+    let control = ExecutionControl::default();
+    let search = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    let report = &search.setup_finder_report().unwrap().hold_conditions()[0];
+    let candidate = report.candidates().first().expect("one-lock setup");
+    let detail =
+        SetupPathDetail::from_setup_id(candidate.setup_id(), report.condition_id()).unwrap();
+    let query = query.with_path_detail(detail);
+    let check = |result: &CoreExecutionResult| {
+        assert_eq!(
+            result.field("cpu_parallel_decision_reason"),
+            Some("setup-path-detail-graph-cache")
+        );
+        let condition = &result.setup_finder_report().unwrap().hold_conditions()[0];
+        let target = &condition.candidates()[0];
+        assert_eq!(target.setup_id(), candidate.setup_id());
+        assert_eq!(
+            target.joint_covered_patterns(),
+            candidate.joint_covered_patterns()
+        );
+        assert!(target.solution_paths_complete() && target.solution_path_count() > 0);
+    };
+    check(&execute_setup_parallel_native(&query, 2, &control).unwrap());
+
+    // The distributed coordinator must still signal initialization before
+    // completion, even though it has no coverage batches to issue.
+    let mut producer = WasmSetupParallelCoordinator::new(&query, 2).unwrap();
+    assert_eq!(
+        producer.task_count(),
+        2,
+        "compact detail requires a rebuild"
+    );
+    loop {
+        match producer.advance(8_192, 1, &control).unwrap() {
+            WasmSetupParallelProduce::Pending => {}
+            WasmSetupParallelProduce::Initialization(_) => break,
+            _ => panic!("missing setup graph initialization"),
         }
     }
+    assert!(
+        producer
+            .shared
+            .as_ref()
+            .unwrap()
+            .condition_pattern_word_counts[0]
+            > 0
+    );
+    assert_eq!(producer.task_count(), 0);
+    assert_eq!(producer.task_count_hint, 0);
+    assert!(matches!(
+        producer.advance(1, 1, &control).unwrap(),
+        WasmSetupParallelProduce::Completed
+    ));
+    check(&producer.finish_with_control(2, &control).unwrap());
+    clear_setup_graph_cache_for_test();
+}
 
+#[cfg(not(target_family = "wasm"))]
+fn install_cached_detail_fixture() -> SetupSearchQuery {
     clear_setup_graph_cache_for_test();
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
@@ -393,8 +485,73 @@ fn native_two_worker_cached_path_detail_matches_single_worker_result() {
             observation_workers_used: 1,
         }],
     );
+    query.with_path_detail(detail)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn rebuilt_detail_with_nonempty_words_skips_task_planning() {
+    let query = install_cached_detail_fixture();
+    let control = ExecutionControl::default();
+    let mut producer = WasmSetupParallelCoordinator::new(&query, 4).unwrap();
+    let mut shared = loop {
+        match producer
+            .builder
+            .as_mut()
+            .unwrap()
+            .advance(8192, &control)
+            .unwrap()
+        {
+            SetupGraphBuildAdvance::Pending => {}
+            SetupGraphBuildAdvance::Complete(shared) => break shared,
+            SetupGraphBuildAdvance::Cancelled => panic!("unexpected cancellation"),
+        }
+    };
+    // Model exactly the graph handed off after a compact rebuild. In
+    // contrast to a direct graph hit, the condition index is populated.
+    let index =
+        super::super::setup_finder::compile_setup_pattern_index(&shared.conditions[0]).unwrap();
+    assert!(index.word_count() > 0);
+    shared.condition_pattern_word_counts = vec![index.word_count()];
+    shared.condition_pattern_indices = vec![Arc::new(index)];
+    producer.install_shared(shared, &control).unwrap();
+    assert_eq!(producer.task_count_hint, 0);
+    assert!(producer.producer_completed());
+    assert_eq!(producer.task_count(), 0);
+    assert!(producer.condition_merges.is_none());
+    let result = producer.finish_with_control(4, &control).unwrap();
+    assert_eq!(
+        result.field("cpu_parallel_decision_reason"),
+        Some("setup-path-detail-graph-cache")
+    );
+    clear_setup_graph_cache_for_test();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn native_two_worker_cached_path_detail_matches_single_worker_result() {
+    fn run_serial(
+        query: &SetupSearchQuery,
+        control: &ExecutionControl,
+    ) -> crate::CoreExecutionResult {
+        let mut session =
+            super::super::WasmSetupSearchSession::new(query).expect("single-worker setup session");
+        loop {
+            match session
+                .advance(8_192, control)
+                .expect("single-worker setup advance")
+            {
+                super::super::WasmSetupSearchAdvance::Pending => {}
+                super::super::WasmSetupSearchAdvance::Completed(result) => return result,
+                super::super::WasmSetupSearchAdvance::Cancelled => {
+                    panic!("single-worker setup was not cancelled")
+                }
+            }
+        }
+    }
+
+    let detail_query = install_cached_detail_fixture();
     let control = ExecutionControl::new(ExecutionCancellationToken::new());
-    let detail_query = query.with_path_detail(detail);
 
     let single_worker = run_serial(&detail_query, &control);
     let two_workers = execute_setup_parallel_native(&detail_query, 2, &control)

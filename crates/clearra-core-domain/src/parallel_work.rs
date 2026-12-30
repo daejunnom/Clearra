@@ -120,6 +120,31 @@ where
     S: Send,
     E: Send,
 {
+    try_for_each_chunk_with_limit(
+        control,
+        len,
+        chunk_size,
+        control.parallelism(),
+        initialize,
+        visit,
+    )
+}
+
+/// Restrict this stage to at most `worker_limit` participants without
+/// detaching it from an already bound request budget. A zero limit uses
+/// one slot, matching ExecutionControl's minimum width.
+pub fn try_for_each_chunk_with_limit<S, E>(
+    control: &ExecutionControl,
+    len: usize,
+    chunk_size: usize,
+    worker_limit: usize,
+    initialize: impl Fn() -> Result<S, E> + Sync,
+    visit: impl Fn(&mut S, Range<usize>) -> Result<(), E> + Sync,
+) -> Result<(), ParallelWorkError<E>>
+where
+    S: Send,
+    E: Send,
+{
     if control.is_cancelled() {
         return Err(ParallelWorkError::Cancelled);
     }
@@ -174,63 +199,27 @@ where
     };
 
     #[cfg(not(target_family = "wasm"))]
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let budget_id = std::sync::Arc::as_ptr(control.compute_budget()) as usize;
-        let already_worker = ACTIVE_BUDGET.with(|active| active.get() == Some(budget_id));
-        // Admissions count only workspaces that can own a chunk in this stage.
-        // Keep the request's full budget, but do not race N initializers for a
-        // short terminal batch containing fewer than N chunks.
-        let workers = control.parallelism().min(len.div_ceil(chunk_size));
-        let additional = workers.saturating_sub(usize::from(already_worker));
-        for index in 0..additional {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let permit = if already_worker {
-                control.compute_budget().try_acquire_worker()
-            } else {
-                control
-                    .compute_budget()
-                    .acquire_worker(&control.cancellation)
-            };
-            let Some(permit) = permit else {
-                break;
-            };
-            let run_ref = &run;
-            let record_error_ref = &record_error;
-            let handle = std::thread::Builder::new()
-                .name(format!("clearra-product-{index}"))
-                .spawn_scoped(scope, move || {
-                    with_compute_worker(permit, || {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_ref)).is_err()
-                        {
-                            record_error_ref(ParallelWorkError::WorkerPanicked);
-                        }
-                    });
-                });
-            match handle {
-                Ok(handle) => handles.push(handle),
-                Err(_) => {
-                    record_error(ParallelWorkError::ThreadSpawnFailed);
-                    break;
-                }
-            }
-        }
-        // Reuse an existing compute worker's slot for nested work. The request
-        // coordinator never enters this path, even for a one-worker request.
-        if already_worker && std::panic::catch_unwind(std::panic::AssertUnwindSafe(&run)).is_err() {
-            record_error(ParallelWorkError::WorkerPanicked);
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                record_error(ParallelWorkError::WorkerPanicked);
-            }
-        }
-    });
+    run_native_workers(
+        control,
+        control
+            .parallelism()
+            .min(worker_limit.max(1))
+            .min(len.div_ceil(chunk_size)),
+        &|| !stop.load(Ordering::Acquire) && next.load(Ordering::Relaxed) < len,
+        &run,
+        &|error| {
+            record_error(match error {
+                LaunchFailure::Spawn => ParallelWorkError::ThreadSpawnFailed,
+                LaunchFailure::Panic => ParallelWorkError::WorkerPanicked,
+            })
+        },
+    );
 
     #[cfg(target_family = "wasm")]
-    run();
+    {
+        let _ = worker_limit;
+        run();
+    }
 
     match error
         .into_inner()
@@ -240,6 +229,108 @@ where
         None if control.is_cancelled() => Err(ParallelWorkError::Cancelled),
         None => Ok(()),
     }
+}
+
+// Erase only the cold thread entry point. Initializers, chunk claims and
+// visits stay monomorphized inside each worker's run loop.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+enum LaunchFailure {
+    Spawn,
+    Panic,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+fn run_native_workers(
+    control: &ExecutionControl,
+    width: usize,
+    has_work: &(dyn Fn() -> bool + Sync),
+    run: &(dyn Fn() + Sync),
+    fail: &(dyn Fn(LaunchFailure) + Sync),
+) {
+    use std::thread::{self, Builder};
+
+    let budget = control.compute_budget();
+    let id = std::sync::Arc::as_ptr(budget) as usize;
+    let nested = ACTIVE_BUDGET.with(|active| active.get() == Some(id));
+    let run_here = || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            fail(LaunchFailure::Panic);
+        }
+    };
+    let spawn_peers = |indices: Range<usize>| {
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for index in indices {
+                if !has_work() {
+                    break;
+                }
+                // Nested invocations never wait on their own request.
+                let permit = if nested {
+                    budget.try_acquire_worker()
+                } else {
+                    budget.acquire_worker(&control.cancellation)
+                };
+                let Some(permit) = permit else { break };
+                let task = Builder::new()
+                    .name(format!("clearra-product-{index}"))
+                    .spawn_scoped(scope, move || with_compute_worker(permit, run_here));
+                match task {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        fail(LaunchFailure::Spawn);
+                        break;
+                    }
+                }
+            }
+            if nested {
+                run_here();
+            }
+            for handle in handles {
+                if handle.join().is_err() {
+                    fail(LaunchFailure::Panic);
+                }
+            }
+        });
+    };
+    if !nested {
+        // Ordinary request coordinators never compute.
+        spawn_peers(0..width);
+        return;
+    }
+    if width == 1 || !has_work() {
+        run_here();
+        return;
+    }
+    let Some(permit) = budget.try_acquire_worker() else {
+        run_here();
+        return;
+    };
+    // Let the existing owner work while the first peer provisions the
+    // remaining slots. No extra calculating thread or startup barrier.
+    thread::scope(|scope| {
+        let task = Builder::new()
+            .name("clearra-product-0".into())
+            .spawn_scoped(scope, move || {
+                with_compute_worker(permit, || {
+                    if width > 2 {
+                        spawn_peers(1..width - 1);
+                    } else {
+                        run_here();
+                    }
+                });
+            });
+        match task {
+            Ok(handle) => {
+                run_here();
+                if handle.join().is_err() {
+                    fail(LaunchFailure::Panic);
+                }
+            }
+            Err(_) => fail(LaunchFailure::Spawn),
+        }
+    });
 }
 
 #[cfg(test)]
