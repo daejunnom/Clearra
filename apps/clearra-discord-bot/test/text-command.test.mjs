@@ -192,6 +192,12 @@ test("build-100 shows its shared field count instead of damage", async () => {
     assert.match(result.payload.content, /5040.*공통 필드 0개/u);
     assert.match(result.payload.content, /마지막 배치 직후.*좌우 반전 포함/u);
     assert.doesNotMatch(result.payload.content, /최대 대미지/u);
+    const stale = JSON.parse(stdout);
+    stale.summary.guarantee.depth = "within";
+    const denied = await bot.buildResultMessage(
+      { exitCode: 0, stdout: JSON.stringify(stale) }, false, { resultKind, locale: "en" },
+    );
+    assert.match(denied.payload.content, /inconsistent result/u);
   }
 });
 
@@ -533,6 +539,7 @@ test("real build-100 result reaches the Discord runner and common-field attachme
   assert.equal(native.runtime_identity.source_commit, process.env.CLEARRA_PARITY_SOURCE_COMMIT);
   assert.equal(native.kind, "damage");
   assert.equal(native.summary.guarantee.kind, "build");
+  assert.equal(native.summary.guarantee.depth, "all");
   assert.equal(native.summary.guarantee.total_patterns, 2);
   assert.ok(native.summary.guarantee.covered_fields > 0);
   const message = await bot.buildResultMessage(result, false, {

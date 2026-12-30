@@ -23,29 +23,26 @@ use clearra_rules::profile::rule_profile::{RuleProfile, RuleProfileId};
 use clearra_scoring::profile::SpinProfileId;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 
-/// For n positive locks and d clears, the next shorter stopping depth
-/// would consume n-5 locks and d-2 clears. Each initially occupied row
-/// must disappear. With grounded, connected locks, a gap-free stack stays
-/// gap-free. No successful path needs to lock above the d-row frame.
+/// Every supplied piece must lock, even if a prefix could already clear
+/// the board. A grounded lock on a gap-free stack leaves it gap-free, so
+/// all occupied rows must fit the unique full-supply rectangle.
 fn compact_frame([board, hi, upper, top]: [u64; 4], n: usize) -> Option<u16> {
-    if !(1..=15).contains(&n) {
-        return None;
-    }
-    let area = board.count_ones() + 4 * n as u32;
-    let d = area / 10;
-    if hi | upper | top != 0 || !area.is_multiple_of(10) || d > 6 || board >> (10 * d) != 0 {
+    let d = clearra_core_domain::board::standard_pc_board::exact_supply_lines(
+        board.count_ones() as usize,
+        0,
+        n,
+    )?;
+    if hi | upper | top != 0 || d > 6 || board >> (10 * d) != 0 {
         return None;
     }
     let height = (64 - board.leading_zeros()).div_ceil(10);
-    if (n > 5 && height <= d - 2)
-        || (0..height).any(|i| matches!((board >> (10 * i)) & 1023, 0 | 1023))
-    {
+    if (0..height).any(|i| matches!((board >> (10 * i)) & 1023, 0 | 1023)) {
         return None;
     }
     Some(d as u16)
 }
 
-/// Prove a common empty field using the original, fixed-multiset supply.
+/// Prove a common empty field after consuming the complete fixed-multiset supply.
 /// Returns (covered, geometry nodes, reachability lock queries). None
 /// means the caller must continue its own solver or propagate cancellation.
 /// The caller owns the representative and the physical ceiling check.
@@ -172,10 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_frame_requires_a_unique_stop_and_contiguous_initial_stack() {
-        // All have 22 cells, but only the first admits an exclusive 5-line frame.
+    fn compact_frame_uses_every_piece_and_a_contiguous_initial_stack() {
+        // Even when two pieces might clear the stack, the endpoint
+        // after seven locks needs all five lines.
         assert_eq!(full_bag_frame(field(&[127, 255, 31, 3])), Some(5));
-        assert_eq!(full_bag_frame(field(&[127, 255, 127])), None);
+        assert_eq!(full_bag_frame(field(&[127, 255, 127])), Some(5));
         assert_eq!(full_bag_frame(field(&[127, 0, 255, 31, 3])), None);
         assert_eq!(full_bag_frame(field(&[1023, 15, 15, 15])), None);
         assert_eq!(full_bag_frame(field(&[127, 255, 31, 1, 0, 1])), None);

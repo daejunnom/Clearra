@@ -2807,11 +2807,11 @@ fn parse_forward_command(
     let spin_finder = route == "spin-finder";
     let ren = route == "ren";
     let damage = route == "damage";
-    // Build-100 shares the damage result transport, but has no score target,
-    // no initial chain and no public guarantee kind/depth selectors.
+    // Build-100 shares the damage transport. Only the post-clear field
+    // after consuming the whole queue is a product result.
     let guarantee = (route == "build-100").then_some(ForwardGuarantee {
         kind: ForwardGuaranteeKind::Build,
-        all_locks: false,
+        all_locks: true,
     });
     let mut representative = false;
     let mut hold_enabled = true;

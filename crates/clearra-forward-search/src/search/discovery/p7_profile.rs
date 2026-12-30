@@ -190,7 +190,13 @@ fn pruning_keeps_stops_clears_and_exact_witnesses() {
     ] {
         let a = suffix(&mut fast, &q, &ctl, id, cap).unwrap().unwrap();
         let b = suffix(&mut reference, &q, &ctl, id, cap).unwrap().unwrap();
-        assert!(fast.fields.keys().any(|&k| cells(k) == cnt), "{id}");
+        if cnt == 24 {
+            // Six locks are an intermediate state on a full seven-bag.
+            assert!(fast.fields.keys().all(|&k| cells(k) != cnt));
+        } else {
+            assert!(fast.fields.keys().any(|&k| cells(k) == cnt), "{id}");
+        }
+        assert!(fast.fields.values().all(|out| out.path().len() == 7));
         if id == 1254 {
             assert!(fast.fields.keys().any(|b| b.occupied_height_10() == 10));
         }

@@ -3,6 +3,76 @@
 //! The j-th use of p can therefore be named by one common slot across queues.
 use super::*;
 
+// A terminal run of independent drops can consume any permutation of
+// the remaining inventory. Trim only the order constraints, never the
+// witness. A tile must drop through the final board minus itself. Two
+// passing tiles cannot share a column: the upper one would block the
+// lower. Their original supports therefore belong to the fixed prefix
+// or floor. Every intermediate union is a subset of the line-free final
+// board, so no ordering changes a clear or a B2B preservation decision.
+pub(super) fn constrained_order(
+    condition: ForwardGuarantee,
+    path: &[ForwardPathStep],
+) -> &[ForwardPathStep] {
+    if condition.kind != Kind::Build || !condition.all_locks || path.len() < 2 {
+        return path;
+    }
+    let final_board = path.last().unwrap().board_after();
+    let mut n = path.len();
+    for step in path.iter().rev() {
+        if step.cleared_lines() != 0 || !drops_through(final_board, step.placement_mask()) {
+            break;
+        }
+        n -= 1;
+    }
+    &path[..n]
+}
+
+#[inline]
+fn drops_through([a, b, c, d]: [u64; 4], [x, y, z, w]: [u64; 4]) -> bool {
+    let before = u128::from(a ^ x) | (u128::from(b ^ y) << 64);
+    let mask = u128::from(x) | (u128::from(y) << 64);
+    if c | d == 0 {
+        return crate::reachability::drop_shadow(before) & mask == 0;
+    }
+    // The 128-bit boundary bisects a row. Scan real ten-cell rows
+    // when the final field extends past that boundary.
+    let board = ForwardBoard::from_words([a ^ x, b ^ y, c ^ z, d ^ w]);
+    let tile = ForwardBoard::from_words([x, y, z, w]);
+    let mut shadow = 0;
+    for row in (0..crate::FORWARD_BOARD_HEIGHT).rev() {
+        shadow |= board.row_10(row);
+        if shadow & tile.row_10(row) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn drop_certificate_checks_every_column_across_board_words() {
+    for y in 0..crate::FORWARD_BOARD_HEIGHT {
+        let mut tile = ForwardBoard::EMPTY;
+        for x in 2..6 {
+            tile.insert(10 * u16::from(y) + x);
+        }
+        for r in 0..crate::FORWARD_BOARD_HEIGHT {
+            for x in [0, 2, 4, 5, 6, 9] {
+                let same_column = (2..6).contains(&x);
+                if y == r && same_column {
+                    continue;
+                }
+                let mut board = tile;
+                board.insert(10 * u16::from(r) + x);
+                assert_eq!(
+                    drops_through(board.words(), tile.words()),
+                    !same_column || r < y
+                );
+            }
+        }
+    }
+}
+
 // Factorized ranks are mixed-radix numbers. Fixing each observed draw
 // divides the aligned block by its number of remaining choices. Alternatives
 // have explicit ranks and no corresponding block-size guarantee.

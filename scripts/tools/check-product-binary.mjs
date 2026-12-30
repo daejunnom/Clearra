@@ -202,7 +202,7 @@ for (const [name, command, expected] of cases) {
   if (name === "forward-build-100") {
     const guarantee = response.summary.guarantee;
     assert.equal(guarantee.kind, "build");
-    assert.equal(guarantee.depth, "within");
+    assert.equal(guarantee.depth, "all");
     assert.equal(guarantee.total_patterns, 1);
     assert.ok(guarantee.covered_fields > 0);
     if (target === "discord") {

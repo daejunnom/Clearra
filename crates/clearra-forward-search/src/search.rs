@@ -1800,26 +1800,49 @@ fn expand_locks<const DISCOVER: bool>(
     // active vs hold, every lock spends four cells of the same budget.
     // Fold it once per parent, then filter BEFORE scoring or creating an
     // action. Any shorter stop only reduces the deletion allowance.
-    let multi = if DISCOVER && unconstrained {
-        if let Some(t) = target.filter(|t| !t.compiled()) {
+    let mut footprints = allowed_masks.map(discovery_target::Footprints::Listed);
+    let mut after_lock = target;
+    let mut no_more = false;
+    let mut multi = None;
+    if let Some(t) = target.filter(|_| DISCOVER && unconstrained) {
+        let d = if t.compiled() {
+            usize::from(!t.no_more_clears(key.board))
+        } else {
             let remaining = 1 + queue.len() - key.cursor as usize + usize::from(key.hold.is_some());
             let Some(d) = t.clear_budget(key.board, remaining) else {
                 return Ok(0);
             };
-            Some((t, d))
-        } else {
-            None
+            d
+        };
+        no_more = d == 0;
+        if no_more && t.pair[0] == t.pair[1] {
+            // All remaining cells survive, including after an intermediate PC.
+            let Some(free) = t.surviving_holes(key.board) else {
+                return Ok(0);
+            };
+            debug_assert!(footprints.is_none());
+            footprints = Some(discovery_target::Footprints::Free(free));
+            after_lock = None;
+        } else if t.gap_free_pc {
+            // Beyond the physical ceiling every lock fits.
+            if d <= usize::from(config.height) {
+                let Some(free) = t.pc_holes(key.board, d) else {
+                    return Ok(0);
+                };
+                debug_assert!(footprints.is_none());
+                footprints = Some(discovery_target::Footprints::Free(free));
+            }
+            after_lock = None;
+        } else if !t.compiled() {
+            multi = Some((t, d));
         }
-    } else {
-        None
-    };
+    }
     // A pure probe never reports a path. If the target forces zero
     // further clears, no surviving edge can break the B2B condition.
     let geometry_only = DISCOVER
         && unconstrained
-        && target.is_some_and(|t| {
-            config.line_clear_policy == ForwardLineClearPolicy::Any || t.no_more_clears(key.board)
-        });
+        && target.is_some()
+        && (config.line_clear_policy == ForwardLineClearPolicy::Any || no_more);
     if spin_search
         && (key.cursor == 1 || config.hold_enabled)
         && (key.hold.is_some() || (key.cursor as usize) < queue.len())
@@ -1895,7 +1918,7 @@ fn expand_locks<const DISCOVER: bool>(
                     ForwardSearchMode::MaximumRen => true,
                 };
         for lock in locks.iter().copied() {
-            if DISCOVER && allowed_masks.is_some_and(|masks| !masks.contains(&lock.mask)) {
+            if DISCOVER && footprints.as_ref().is_some_and(|f| !f.admits(lock.mask)) {
                 continue;
             }
             if needs_rotation && !lock.evidence.last_action_was_rotation() {
@@ -1920,7 +1943,7 @@ fn expand_locks<const DISCOVER: bool>(
                     {
                         continue;
                     }
-                } else if target
+                } else if after_lock
                     .is_some_and(|filter| !filter.allows(board_after, source.piece, cleared_lines))
                 {
                     continue;

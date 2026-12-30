@@ -30,9 +30,13 @@ impl ForwardGuarantee {
             (_, Some("spin")) => return Err("--guarantee spin requires spin-finder"),
             _ => return Err("--guarantee accepts build, damage or spin"),
         };
-        let all_locks = match depth.unwrap_or("within") {
-            "within" => false,
-            "all" => true,
+        let all_locks = match depth {
+            None => kind == ForwardGuaranteeKind::Build,
+            Some("within") if kind == ForwardGuaranteeKind::Build => {
+                return Err("build requires every supplied piece to be locked");
+            }
+            Some("within") => false,
+            Some("all") => true,
             _ => return Err("--guarantee-depth accepts within or all"),
         };
         Ok(Some(Self { kind, all_locks }))

@@ -16,6 +16,7 @@ use crate::{
     ForwardSearchError,
 };
 use clearra_core_domain::{
+    board::standard_pc_board::exact_supply_lines,
     execution_cancellation::ExecutionControl,
     piece::{piece_kind::PieceKind, rotation::RotationState},
 };
@@ -188,6 +189,21 @@ impl Pose {
 // Grounded, connected locks cannot introduce empty rows below the roof.
 // Empty survivors above the last occupied survivor come from initial gaps.
 impl OneBag {
+    #[cfg(test)]
+    fn pc_lines(&self) -> Option<usize> {
+        exact_supply_lines(self.start_cells, 0, PIECES.len())
+    }
+    // Only historical test fixtures compare partial placement languages.
+    fn clear_range(&self, end: usize) -> Option<(usize, usize)> {
+        #[cfg(test)]
+        if !self.all_locks {
+            let (unused, max) =
+                crate::search::discovery_target::last_stop(self.start_cells, end, PIECES.len())?;
+            return Some((if unused < 2 && max >= 2 { max - 2 } else { max }, max));
+        }
+        let d = exact_supply_lines(self.start_cells, end, PIECES.len())?;
+        Some((d, d))
+    }
     fn virtual_height(&self, height: usize, deleted: usize) -> usize {
         (height + self.initial_gaps).min(height.max(self.initial.occupied_height_10() as usize))
             + deleted
@@ -200,7 +216,7 @@ impl OneBag {
         if self.initial.is_empty() {
             return frame(field, end);
         }
-        let (_, max) = crate::search::discovery_target::last_stop(self.start_cells, end, 7)?;
+        let (_, max) = self.clear_range(end)?;
         if self.initial_full_row
             || usize::from(self.initial.occupied_height_10()) > ROWS
             || self.virtual_height(field.occupied_height_10() as usize, max) > ROWS
@@ -325,6 +341,56 @@ impl Rows {
     }
 }
 
+// Adjacent occupied cells in a physical piece stay in the same
+// virtual row across a horizontal edge. If no empty pair bridges
+// boundary x, every remaining piece lies entirely on one side. Each
+// prefix at such a cut must therefore have a multiple of four holes.
+// Fold the 12 rows without mixing the edge from x=9 to the next row.
+#[inline]
+fn strips_fit(free: u128) -> bool {
+    let edges = free & (free >> 1);
+    let lo = (edges | (edges >> 60)) as u64;
+    let lo = lo | (lo >> 30);
+    let bridges = (lo | (lo >> 10) | (lo >> 20)) as u16;
+    let mut cuts = !bridges & 0x1ff;
+    while cuts != 0 {
+        let width = cuts.trailing_zeros() + 1;
+        cuts &= cuts - 1;
+        if (free & (COLUMN * ((1 << width) - 1))).count_ones() & 3 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn folded_horizontal_cuts_match_per_row_boundaries() {
+    // Mix sparse and dense windows, including cuts across the word boundary.
+    let mut state = 1u128;
+    for height in 0..=ROWS {
+        for _ in 0..256 {
+            state ^= state << 23;
+            state ^= state >> 17;
+            state ^= state << 31;
+            for bits in [state, state & (state >> 7), state | (state >> 5)] {
+                let free = bits & ((1u128 << (10 * height)) - 1);
+                let possible = (1..10).all(|x| {
+                    let mut left = 0;
+                    for y in 0..height {
+                        let row = (free >> (y * 10)) & FULL;
+                        if (row >> (x - 1)) & 3 == 3 {
+                            return true;
+                        }
+                        left += (row & ((1 << x) - 1)).count_ones();
+                    }
+                    left % 4 == 0
+                });
+                assert_eq!(strips_fit(free), possible, "{free:x}");
+            }
+        }
+    }
+}
+
 struct Layout {
     at: [Vec<Tile>; BITS],
     rows: Rows,
@@ -365,7 +431,7 @@ impl Layout {
 
     // Cover the highest remaining cell. It must be the highest cell
     // of its own tile, so each tiling is visited exactly once.
-    fn tile<const SUPPORT_ONLY: bool>(
+    fn tile<const SUPPORT_ONLY: bool, const CHECK_STRIPS: bool>(
         &mut self,
         free: u128,
         remaining: u8,
@@ -378,6 +444,9 @@ impl Layout {
             }
             return fixed.covers::<SUPPORT_ONLY>(BAG ^ remaining, self.rows, proof);
         }
+        if CHECK_STRIPS && !strips_fit(free) {
+            return false;
+        }
         let top = free.ilog2() as usize;
         self.prepare_top(top);
         for i in 0..self.at[top].len() {
@@ -386,7 +455,12 @@ impl Layout {
             if remaining & bit != 0 && tile.mask & !free == 0 {
                 fixed.tiles[tile.piece] = tile.mask;
                 fixed.gaps[tile.piece] = tile.gaps;
-                if self.tile::<SUPPORT_ONLY>(free ^ tile.mask, remaining ^ bit, fixed, proof) {
+                if self.tile::<SUPPORT_ONLY, CHECK_STRIPS>(
+                    free ^ tile.mask,
+                    remaining ^ bit,
+                    fixed,
+                    proof,
+                ) {
                     return true;
                 }
             }
@@ -702,7 +776,7 @@ impl Solver {
         field: u128,
         control: &ExecutionControl,
     ) -> Result<bool, ForwardSearchError> {
-        self.accepts_or(bag, reach, field, control, |_| Ok(None))
+        self.accepts_or(bag, reach, field, control, bag.pc_lines(), |_| Ok(None))
     }
 
     pub(in crate::search::discovery) fn accepts_or(
@@ -711,6 +785,7 @@ impl Solver {
         reach: &mut ReachabilityWorkspace,
         field: u128,
         control: &ExecutionControl,
+        pc: Option<usize>,
         inverse: impl FnOnce(&mut Metrics) -> Result<Option<bool>, ForwardSearchError>,
     ) -> Result<bool, ForwardSearchError> {
         // For a no-clear target, the original cells remain untouched.
@@ -730,19 +805,19 @@ impl Solver {
         // Relaxing movement and rotation access adds edges. The first
         // pass can reject any target, but only the exact pass can prove it.
         let before = self.metrics.visited;
-        if !self.check::<true>(bag, reach, field, control)? {
+        if !self.check::<true>(bag, reach, field, control, pc)? {
             return Ok(false);
         }
         // On a dense PC the relaxed pass can already visit more subsets
         // than there are input classes. Instead of repeating that traversal
         // with rotations, offer the exact job to the compact PC engine.
         // This crossover is a cost hint only, never a rejection.
-        if field == 0 && self.metrics.visited - before >= super::CLASSES as u64 {
+        if field == 0 && pc.is_some() && self.metrics.visited - before >= super::CLASSES as u64 {
             if let Some(result) = inverse(&mut self.metrics)? {
                 return Ok(result);
             }
         }
-        self.check::<false>(bag, reach, field, control)
+        self.check::<false>(bag, reach, field, control, pc)
     }
     #[cfg(test)]
     pub(super) fn accepts_input(
@@ -754,10 +829,11 @@ impl Solver {
         control: &ExecutionControl,
     ) -> Result<bool, ForwardSearchError> {
         let (opening, tail) = super::coverage_tests::input_class(input);
+        let pc = bag.pc_lines();
         // Inspect the actual bit even when another opening refutes P7.
-        self.check::<true>(bag, reach, field, control)?;
+        self.check::<true>(bag, reach, field, control, pc)?;
         let relaxed = self.coverage.covers(opening, tail);
-        self.check::<false>(bag, reach, field, control)?;
+        self.check::<false>(bag, reach, field, control, pc)?;
         let exact = self.coverage.covers(opening, tail);
         assert!(!exact || relaxed);
         Ok(exact)
@@ -769,6 +845,7 @@ impl Solver {
         reach: &mut ReachabilityWorkspace,
         field: u128,
         control: &ExecutionControl,
+        pc: Option<usize>,
     ) -> Result<bool, ForwardSearchError> {
         let cells = field.count_ones() as usize;
         // A restored row can lie outside a bounded research field even
@@ -792,20 +869,13 @@ impl Solver {
         } else {
             field.ilog2() as usize / 10 + 1
         };
-        let Some((unused, max)) =
-            crate::search::discovery_target::last_stop(bag.start_cells, cells, 7)
-        else {
-            return Ok(false);
-        };
-        // The only other positive stopping depth is five locks earlier.
-        // Never reset the supply union between depths or orientations.
-        if bag.all_locks && unused != 0 {
-            return Ok(false);
-        }
-        let shortest = if !bag.all_locks && unused < 2 && max >= 2 {
-            max - 2
+        let range = if field == 0 {
+            pc.map(|d| (d, d))
         } else {
-            max
+            bag.clear_range(cells)
+        };
+        let Some((shortest, max)) = range else {
+            return Ok(false);
         };
         for count in (shortest..=max).step_by(2) {
             if cells + 10 * count < bag.start_cells + 4 {
@@ -822,7 +892,16 @@ impl Solver {
                         return true;
                     }
                     self.layout.prepare(frame ^ start, rows, physical_mask);
-                    self.layout.tile::<SUPPORT_ONLY>(
+                    if field == 0 {
+                        debug_assert_eq!((frame ^ start).count_ones() as usize, 4 * PIECES.len());
+                        return self.layout.tile::<SUPPORT_ONLY, true>(
+                            frame ^ start,
+                            BAG,
+                            &mut Fixed::default(),
+                            &mut proof,
+                        );
+                    }
+                    self.layout.tile::<SUPPORT_ONLY, false>(
                         frame ^ start,
                         BAG,
                         &mut Fixed::default(),
@@ -913,7 +992,7 @@ fn support_alone_cannot_certify_a_common_field() {
     // Both fields cover every input if unreachable pockets are allowed.
     for field in [0x03f7_fffb, 0x5ff7_fffb] {
         assert!(solver
-            .check::<true>(&bag, &mut reach, field, &control)
+            .check::<true>(&bag, &mut reach, field, &control, bag.pc_lines())
             .unwrap());
         assert_eq!(solver.metrics.locks, 0);
         assert!(!solver.accepts(&bag, &mut reach, field, &control).unwrap());

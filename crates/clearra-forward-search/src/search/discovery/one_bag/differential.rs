@@ -55,7 +55,11 @@ fn reverse_tilings_agree_with_concrete_hold_walks() {
         kind: Kind::Build,
         all_locks: false,
     });
-    let plan = Plan::new(&query, &control).unwrap();
+    // This low-level comparison also exercises the historical prefix
+    // language. Public Build requests always require the final lock.
+    let mut plan = Plan::new(&query, &control).unwrap();
+    assert!(plan.condition.all_locks);
+    plan.condition.all_locks = false;
     assert!(plan.mirror);
     let bag = OneBag::compile(
         plan,
@@ -248,7 +252,11 @@ fn prefilled_tilings_match_physical_locks_before_and_after_clears() {
             kind: Kind::Build,
             all_locks: false,
         });
-        let plan = Plan::new(&query, &control).unwrap();
+        // This low-level comparison also exercises the historical prefix
+        // language. Public Build requests always require the final lock.
+        let mut plan = Plan::new(&query, &control).unwrap();
+        assert!(plan.condition.all_locks);
+        plan.condition.all_locks = false;
         assert!(!plan.mirror);
         let mut engine = Engine::new(plan).unwrap();
         assert_eq!(reaches(plan, &mut engine, &control, field, input), expected);
@@ -312,16 +320,12 @@ fn full_bag_inverse_coverage_matches_sparse_tiling_with_and_without_b2b() {
     }
 }
 
-#[test]
-fn partial_permutation_supply_reaches_the_compact_executor() {
-    let ctl = ExecutionControl::default().with_parallelism(1);
-    // A literal subset of the successful seven-piece universe above.
-    let expr = QueuePatternExpression::parse("[IOTSLJ]!Z", 0).unwrap();
-    let query = ForwardSearchQuery::new_with_source(
-        Board256Mask::from_words([0xc0383f3fc7, 0, 0, 0]),
+fn build_on(mask: u64, pattern: &str, hold: bool) -> ForwardSearchQuery {
+    ForwardSearchQuery::new_with_source(
+        Board256Mask::from_words([mask, 0, 0, 0]),
         crate::FORWARD_BOARD_HEIGHT,
-        ForwardPieceSource::pattern(expr),
-        true,
+        ForwardPieceSource::pattern(QueuePatternExpression::parse(pattern, 0).unwrap()),
+        hold,
         RuleProfileId::SrsPlus,
         SpinProfileId::AllMiniPlus,
         None,
@@ -330,8 +334,15 @@ fn partial_permutation_supply_reaches_the_compact_executor() {
     )
     .with_guarantee(ForwardGuarantee {
         kind: Kind::Build,
-        all_locks: false,
-    });
+        all_locks: false, // Legacy callers must also consume the entire queue.
+    })
+}
+
+#[test]
+fn partial_permutation_supply_reaches_the_compact_executor() {
+    let ctl = ExecutionControl::default().with_parallelism(1);
+    // A literal subset of the successful seven-piece universe above.
+    let query = build_on(0xc0383f3fc7, "[IOTSLJ]!Z", true);
     let plan = Plan::new(&query, &ctl).unwrap();
     let mut metrics = Metrics::default();
     assert_eq!(plan.total, 720);
@@ -341,4 +352,142 @@ fn partial_permutation_supply_reaches_the_compact_executor() {
         Some(true)
     );
     assert!(metrics.visited > 0);
+}
+
+#[test]
+fn pc_gate_accounts_for_inventory_and_actual_first_choices() {
+    let ctl = ExecutionControl::default();
+    let low = rows(&[1020, 1020]) as u64;
+    let tall = rows(&[990, 1022, 1022, 798]) as u64;
+    for (initial, source, hold, expected) in [
+        (0, "P7", true, None),
+        (low, "O", false, Some(2)),
+        (low, "OI", true, None),
+        (low, "OOOOOO", true, Some(4)),
+        // L cannot enter the four-row frame first. Hold lets both start with I.
+        (tall, "[IL]!", false, None),
+        (tall, "[IL]!", true, Some(4)),
+        (0, "P7P7I", true, Some(6)),
+    ] {
+        let q = build_on(initial, source, hold);
+        let plan = Plan::new(&q, &ctl).unwrap();
+        let mut e = Engine::new(plan).unwrap();
+        let proof = compile_proof(plan, q.piece_source(), &ctl, &mut e.reach).unwrap();
+        assert_eq!(proof.pc_lines, expected, "{source} hold={hold}");
+    }
+}
+
+#[test]
+fn every_ol_permutation_continues_after_the_double_pc() {
+    // ctk3_w0kCIBgw_uAR7w. The two holes form O and L without a hold.
+    let q = build_on(rows(&[0x3e3, 0x383]) as u64, "OL[^OL]!", true);
+    let ctl = ExecutionControl::default();
+    let plan = Plan::new(&q, &ctl).unwrap();
+    let mut engine = Engine::new(plan).unwrap();
+    let proof = compile_proof(plan, q.piece_source(), &ctl, &mut engine.reach).unwrap();
+    assert_eq!(plan.total, 120);
+    assert!(plan.condition.all_locks && proof.bag.is_none());
+    assert_eq!(proof.pc_lines, Some(4));
+    // Give each remaining piece a private two-column lane. Vertical I
+    // leaves one column empty, so the five pieces can never clear a row.
+    let mut masks = [0u128; 7];
+    masks[piece_index(PieceKind::O)] = rows(&[12, 12]);
+    masks[piece_index(PieceKind::L)] = rows(&[16, 112]);
+    let mut final_field = 0;
+    for (lane, c) in "ITSZJ".chars().enumerate() {
+        let index = piece_index(PieceKind::from_ascii(c).unwrap());
+        let pose = tiling::catalog()[index]
+            .iter()
+            .find(|pose| pose.cells & !(3 * tiling::COLUMN) == 0)
+            .unwrap();
+        masks[index] = pose.cells << (2 * lane);
+        final_field |= masks[index];
+    }
+    assert_eq!(final_field.count_ones(), 20);
+    let goal = tiling::board(final_field);
+    let target = Target::new(plan.orientations(goal), plan.config, 7, false);
+    let mut walk = Walk::default();
+    for filter in [None, Some(&target)] {
+        for rank in 0..plan.total {
+            let queue = q.piece_source().sequence_at(rank);
+            walk.start(queue, filter, plan, &mut engine, &ctl).unwrap();
+            for i in 0..7 {
+                let expected = tiling::board(masks[piece_index(walk.queue[i])]);
+                let actions = walk.stack.last_mut().unwrap();
+                let choice = actions
+                    .iter()
+                    .position(|a| match a {
+                        ExpandedAction::Child { step, .. }
+                        | ExpandedAction::DamageTerminal { step, .. } => {
+                            step.hold_decision() == "none"
+                                && step.placement_mask() == expected.words()
+                        }
+                        _ => false,
+                    })
+                    .expect("the ordinary expansion must include each physical lock");
+                let last = actions.len() - 1;
+                actions.swap(choice, last);
+                if filter.is_none() && rank == plan.seed_index && i == 6 {
+                    // Let discovery process the last physical lock. The
+                    // ordinary order table can account for all 120 ranks
+                    // immediately, while the report keeps all seven locks.
+                    let mut job = Discovery::new(&q, &ctl).unwrap();
+                    job.seed = std::mem::take(&mut walk);
+                    assert!(!job.tick(&q, &ctl).unwrap());
+                    assert!(job.check.is_none() && job.probe.queue.is_empty());
+                    let path = job.fields.get(&goal).unwrap().path();
+                    assert_eq!(path.len(), 7);
+                    assert_eq!(orders::constrained_order(plan.condition, path).len(), 2);
+                    let table = job.proof.orders.as_ref().unwrap();
+                    let mut missing = Vec::new();
+                    table.reset(&mut missing);
+                    table.prove(
+                        &mut missing,
+                        path.iter().map(ForwardPathStep::piece),
+                        &mut Vec::new(),
+                    );
+                    let uncovered: u32 = missing.iter().map(|w| w.count_ones()).sum();
+                    assert_eq!(uncovered, 120 - 16);
+                    assert!(job.uncovered.is_empty());
+                    break;
+                }
+                let result = walk.step(plan, filter, &mut engine, &ctl).unwrap();
+                if i == 1 {
+                    assert_eq!(walk.path[1].board_after(), [0; 4]);
+                    assert_eq!(walk.path[1].cleared_lines(), 2);
+                }
+                if i < 6 {
+                    assert!(matches!(result, Step::Pending));
+                } else {
+                    assert!(matches!(result, Step::Found(b) if b == goal));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "enumerate 120 physical seven-lock PC probes under the search supervisor"]
+fn final_pc_coverage_excludes_the_ol_prefix() {
+    let q = build_on(0xe0fe3, "OL[^OL]!", true);
+    let ctl = ExecutionControl::default().with_parallelism(1);
+    let plan = Plan::new(&q, &ctl).unwrap();
+    let mut engine = Engine::new(plan).unwrap();
+    let covered = (0..plan.total)
+        .filter(|&rank| {
+            let word: String = q
+                .piece_source()
+                .sequence_at(rank)
+                .iter()
+                .map(|p| p.as_ascii())
+                .collect();
+            reaches(plan, &mut engine, &ctl, 0, &word)
+        })
+        .count();
+    assert_eq!(covered, 39);
+    assert_eq!(
+        plan.inverse_pc(q.piece_source(), &mut engine.metrics, &ctl)
+            .unwrap(),
+        Some(false)
+    );
 }

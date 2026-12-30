@@ -26,7 +26,8 @@ export function matchesForwardReport(
 ): boolean {
   // The build screen and ordinary damage search share the engine command.
   if (tool === 'build-100') {
-    return report?.forward_search_kind === 'damage' && report.forward_guarantee?.kind === 'build';
+    return report?.forward_search_kind === 'damage' &&
+      report.forward_guarantee?.kind === 'build' && report.forward_guarantee.depth === 'all';
   }
   return report?.forward_search_kind === tool && !report.forward_guarantee;
 }

@@ -3710,6 +3710,7 @@ fn build_100_uses_fixed_inventory_on_the_whole_board_across_hosts() {
         ("--queue IIOT", 1),
         ("--patterns [IOSZ]!", 24),
         ("--patterns P7", 5040),
+        ("--patterns OL[^OL]!", 120),
     ] {
         let command = format!(
             "clearra build-100 --board-mask 0 {supply} --no-hold --rule srs-plus --spin-profile all-mini-plus --preserve-b2b"
@@ -3725,7 +3726,7 @@ fn build_100_uses_fixed_inventory_on_the_whole_board_across_hosts() {
             let query = cmd.query();
             let goal = query.guarantee().expect("typed build goal");
             assert_eq!(goal.kind, ForwardGuaranteeKind::Build);
-            assert!(!goal.all_locks);
+            assert!(goal.all_locks);
             assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
             assert_eq!(query.piece_source().pattern_count(), queues);
             assert!(!query.hold_enabled());

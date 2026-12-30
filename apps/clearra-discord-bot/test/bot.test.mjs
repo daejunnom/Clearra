@@ -1957,7 +1957,7 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
         async execute() {
           if (requestedCapabilityId === "forward.build-100") {
             return { exitCode: 0, stderr: "", stdout: JSON.stringify({ kind: engineKind,
-              summary: { guarantee: { kind: "build", depth: "within", mirror: "fixed",
+              summary: { guarantee: { kind: "build", depth: "all", mirror: "fixed",
                 total_patterns: 1, covered_fields: 0 } },
             }) };
           }

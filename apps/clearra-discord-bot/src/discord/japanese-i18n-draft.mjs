@@ -117,7 +117,6 @@ export const JAPANESE_DISCORD_MESSAGES = Object.freeze({
   "summary.mini_count": "ミニスピンの構造数",
   "summary.minimum_placements": "最小配置数",
   "summary.guarantee_build": "構築100% · 全{queues}順の共通盤面{fields}件",
-  "summary.guarantee_within": "任意の配置直後",
   "summary.guarantee_all": "最後の配置直後",
   "summary.guarantee_fixed": "向きを固定",
   "summary.guarantee_either": "左右反転を含む",

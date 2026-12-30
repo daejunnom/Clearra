@@ -3879,17 +3879,26 @@ fn visible_seven_pc_uses_the_global_serial_policy_finalizer() {
 fn build_100_keeps_the_shared_forward_result_and_typed_field_report() {
     let runtime = WasmCommandRuntime::default();
     let result = runtime
-        .run_command_text("clearra build-100 --board-mask 0 --queue I --hold --rule srs-plus --spin-profile t-spins --workers 1")
+        .run_command_text("clearra build-100 --board-mask 0x3f --queue IO --no-hold --rule srs-plus --spin-profile t-spins --workers 1")
         .expect("build-100 product request");
     assert_eq!(result.app_response().status(), AppStatus::Success);
     let report = result.search_report().expect("forward search report");
     assert_eq!(report.forward_search_kind.as_deref(), Some("damage"));
     let goal = report.forward_guarantee.as_ref().expect("common fields");
     assert_eq!(goal.kind, "build");
-    assert_eq!(goal.depth, "within");
+    assert_eq!(goal.depth, "all");
     assert_eq!(goal.total_patterns, 1);
     assert!(goal.covered_fields > 0);
     assert!(!report.forward_outcomes.is_empty());
+    // I can clear the starting row. The O still has to be placed.
+    assert!(report
+        .forward_outcomes
+        .iter()
+        .all(|out| out.path.len() == 2));
+    assert!(report
+        .forward_outcomes
+        .iter()
+        .any(|out| out.path[0].cleared_lines == 1 && out.path[1].piece == "O"));
     assert!(runtime
         .compile_command_text("clearra damage --queue I --guarantee build")
         .is_err());

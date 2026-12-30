@@ -8,9 +8,14 @@ import {
 } from '../src/lib/workspace/forwardPlacementBoard.ts';
 
 test('only the build screen accepts common-field results from the damage engine', () => {
-  const common = { forward_search_kind: 'damage', forward_guarantee: { kind: 'build' } };
+  const common = { forward_search_kind: 'damage', forward_guarantee: { kind: 'build', depth: 'all' } };
   assert.equal(matchesForwardReport('build-100', common), true);
   assert.equal(matchesForwardReport('build-100', null), false);
+  for (const depth of ['within', undefined]) {
+    assert.equal(matchesForwardReport('build-100', {
+      ...common, forward_guarantee: { kind: 'build', depth }
+    }), false);
+  }
   for (const tool of ['damage', 'spin-finder', 'ren']) {
     const ordinary = { forward_search_kind: tool };
     assert.equal(matchesForwardReport(tool, common), false);

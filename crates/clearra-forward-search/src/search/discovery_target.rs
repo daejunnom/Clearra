@@ -7,6 +7,7 @@ use super::{
     SpinProfileId,
 };
 use crate::reachability::{piece_index, ReachabilityWorkspace};
+use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use std::sync::OnceLock;
 
 pub(super) struct Target {
@@ -16,6 +17,24 @@ pub(super) struct Target {
     unused: usize,
     before: Vec<ForwardBoard>,
     require_t: bool,
+    pub(super) gap_free_pc: bool,
+}
+
+// The seed's explicit suffix filter and the PC probe's free-cell filter
+// never run on the same expansion. Keep a single optional hot-loop test.
+pub(super) enum Footprints<'a> {
+    Listed(&'a [ForwardBoard]),
+    Free(ForwardBoard),
+}
+
+impl Footprints<'_> {
+    #[inline]
+    pub(super) fn admits(&self, mask: ForwardBoard) -> bool {
+        match self {
+            Self::Listed(masks) => masks.contains(&mask),
+            Self::Free(free) => subset(mask, *free),
+        }
+    }
 }
 
 #[inline]
@@ -61,6 +80,7 @@ impl Target {
             unused: usize::MAX,
             before: Vec::new(),
             require_t: false,
+            gap_free_pc: false,
         };
         // A lock moves four cells from the remaining supply to the board.
         // Only a clear changes their sum, by ten. Thus the largest feasible
@@ -70,6 +90,11 @@ impl Target {
         };
         target.unused = unused;
         target.max_deletions = clears;
+        // A supported, connected piece cannot create a new empty row
+        // under the roof. Clearing rows preserves that invariant as well.
+        target.gap_free_pc = end == 0
+            && pair[1].is_empty()
+            && (0..config.board.occupied_height_10()).all(|y| config.board.row_10(y) != 0);
         if clears >= 2 {
             return target;
         }
@@ -240,6 +265,32 @@ impl Target {
         Some((extra / 10) as usize)
     }
 
+    #[inline]
+    fn holes_in(frame: ForwardBoard, board: ForwardBoard) -> Option<ForwardBoard> {
+        subset(board, frame).then(|| {
+            ForwardBoard::from_mask(
+                Board256Mask::from_words(frame.words())
+                    .without(Board256Mask::from_words(board.words())),
+            )
+        })
+    }
+
+    #[inline]
+    pub(super) fn surviving_holes(&self, board: ForwardBoard) -> Option<ForwardBoard> {
+        Self::holes_in(self.pair[0], board)
+    }
+
+    // If the pre-clear roof is h and this lock clears c rows, a gap-free
+    // stack still needs at least h-c deletions. Thus h <= d, even for
+    // shorter stops. At the latest stop exactly four cells remain free,
+    // so containment of a legal tetromino forces the exact complement.
+    #[inline]
+    pub(super) fn pc_holes(&self, board: ForwardBoard, d: usize) -> Option<ForwardBoard> {
+        debug_assert!(self.gap_free_pc && d <= crate::FORWARD_BOARD_HEIGHT as usize);
+        let frame = Board256Mask::all_cells((10 * d) as u16).ok()?;
+        Self::holes_in(ForwardBoard::from_mask(frame), board)
+    }
+
     // A deletion changes bit 1 of the occupied count. When at most
     // one is possible, equal residues rule out any subsequent clear.
     pub(super) fn no_more_clears(&self, board: ForwardBoard) -> bool {
@@ -344,6 +395,23 @@ impl FirstLocks {
             .max()
             .unwrap_or(0);
     }
+    // Compute once per request. The exact supply determines a single
+    // possible clear count even for repeated pieces and multiple bags.
+    pub(super) fn pc_lines(&self, initial: ForwardBoard, len: usize) -> Option<usize> {
+        let d = clearra_core_domain::board::standard_pc_board::exact_supply_lines(
+            cells(initial),
+            0,
+            len,
+        )?;
+        let height = initial.occupied_height_10();
+        let occupied = (0..height).filter(|&y| initial.row_10(y) != 0).count();
+        // With initial gaps the post-lock roof can include empty rows.
+        if d < occupied || (occupied == usize::from(height) && d < self.erase_all) {
+            return None;
+        }
+        Some(d)
+    }
+
     pub(super) fn possible(&self, target: &Target) -> bool {
         if !target.compiled() && target.max_deletions >= self.erase_all {
             return true;
@@ -389,7 +457,68 @@ mod tests {
             unused: 0,
             before: Vec::new(),
             require_t: false,
+            gap_free_pc: false,
         }
+    }
+
+    #[test]
+    fn pc_preclear_mask_matches_postclear_embedding_including_intermediate_clears() {
+        use crate::ForwardSearchQuery;
+        use clearra_rules::profile::rule_profile::RuleProfileId;
+
+        let query = ForwardSearchQuery::new(
+            Board256Mask::EMPTY,
+            24,
+            vec![PieceKind::O, PieceKind::I],
+            true,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::AllMiniPlus,
+            None,
+            None,
+            ForwardSearchMode::MaximumDamage,
+        );
+        let mut config = ForwardSearchConfig::from_query(&query);
+        let pc = [ForwardBoard::EMPTY; 2];
+        let low = ForwardBoard::from_words([1020 | (1020 << 10), 0, 0, 0]);
+        let mut wide = ForwardBoard::EMPTY;
+        for y in 0..7 {
+            for x in 0..10 {
+                if x != 4 && (y != 6 || x != 5) {
+                    wide.insert(10 * y + x);
+                }
+            }
+        }
+        let mut reach = ReachabilityWorkspace::new(config.height, config.rule_profile).unwrap();
+        // A PC on lock one can be terminal (one draw) or intermediate
+        // (six draws). The last board spans two words.
+        for (board, len, d) in [(low, 1, 2), (low, 6, 4), (wide, 2, 7)] {
+            config.board = board;
+            let t = Target::new(pc, config, len, false);
+            assert!(t.gap_free_pc);
+            assert_eq!(t.clear_budget(board, len), Some(d));
+            let free = t.pc_holes(board, d).unwrap();
+            let filter = Footprints::Free(free);
+            for piece in PieceKind::STANDARD_TETROMINOES {
+                for lock in reach.forward_locks(board, piece, false, false) {
+                    let (after, _, cleared) =
+                        super::super::place_and_clear(10, config.height, board.union(lock.mask));
+                    let possible = d
+                        .checked_sub(usize::from(cleared))
+                        .is_some_and(|left| t.embeds(after, left));
+                    assert_eq!(filter.admits(lock.mask), possible);
+                }
+            }
+            if board == low {
+                let square = ForwardBoard::from_words([3 | (3 << 10), 0, 0, 0]);
+                assert!(filter.admits(square));
+                if len == 1 {
+                    assert_eq!(free, square);
+                }
+            }
+        }
+        assert!(!Target::new([low; 2], config, 1, false).gap_free_pc);
+        config.board = ForwardBoard::from_words([1020 | (1020 << 20), 0, 0, 0]);
+        assert!(!Target::new(pc, config, 2, false).gap_free_pc);
     }
 
     #[test]
@@ -474,6 +603,7 @@ mod tests {
                         unused,
                         max_deletions: max,
                         require_t: false,
+                        gap_free_pc: false,
                         before: Vec::new(),
                     };
                     for used in 1..len {

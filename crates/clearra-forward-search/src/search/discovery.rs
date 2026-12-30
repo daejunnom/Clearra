@@ -489,6 +489,7 @@ struct Proof {
     bag: Option<OneBag>,
     orders: Option<Orders>,
     first: FirstLocks,
+    pc_lines: Option<usize>,
     memo: memo::Memo,
 }
 
@@ -499,7 +500,11 @@ fn compile_proof(
     reach: &mut ReachabilityWorkspace,
 ) -> Result<Arc<Proof>, ForwardSearchError> {
     if plan.total <= 1 {
-        return Ok(Arc::default());
+        let mut proof = Proof::default();
+        proof.pc_lines = proof
+            .first
+            .pc_lines(plan.config.board, source.sequence_len());
+        return Ok(Arc::new(proof));
     }
     let mut first = FirstLocks::default();
     let bag = OneBag::compile(plan, source, &mut first, control)?;
@@ -509,11 +514,13 @@ fn compile_proof(
         None
     };
     first.compile(plan.config, reach);
+    let pc_lines = first.pc_lines(plan.config.board, source.sequence_len());
     let memo = memo::Memo::new(plan, source.sequence_len());
     Ok(Arc::new(Proof {
         bag,
         orders,
         first,
+        pc_lines,
         memo,
     }))
 }
@@ -618,19 +625,20 @@ impl Discovery {
                     return Ok(false);
                 }
                 Step::Found(_) => {
+                    let order = orders::constrained_order(self.plan.condition, &self.probe.path);
                     if let Some(bag) = &self.proof.bag {
-                        bag.prove(&mut self.missing, &self.probe.path);
+                        bag.prove(&mut self.missing, order);
                     } else if let Some(orders) = &self.proof.orders {
                         orders.prove(
                             &mut self.uncovered,
-                            self.probe.path.iter().map(ForwardPathStep::piece),
+                            order.iter().map(ForwardPathStep::piece),
                             &mut self.requirements,
                         );
                     } else {
                         let covered = orders::covered_backwards(
                             query.piece_source(),
                             check.rank(self.plan),
-                            self.probe.path.len(),
+                            order.len(),
                             self.plan.config.hold_enabled,
                         );
                         check.next = check.next.saturating_add(covered);
@@ -643,6 +651,14 @@ impl Discovery {
                 Step::Pending => return Ok(false),
                 Step::Found(b) => {
                     let count = cells(b);
+                    // This test only concerns the final empty field. A PC
+                    // inside the queue is an ordinary state in Walk::step.
+                    if count == 0
+                        && self.plan.condition.kind == Kind::Build
+                        && self.proof.pc_lines.is_none()
+                    {
+                        return Ok(false);
+                    }
                     if self
                         .proof
                         .bag
@@ -692,6 +708,7 @@ impl Discovery {
                             &mut self.engine.reach,
                             bits,
                             control,
+                            self.proof.pc_lines,
                             |metrics| self.plan.inverse_pc(query.piece_source(), metrics, control),
                         )?;
                         self.engine
@@ -739,17 +756,23 @@ impl Discovery {
                             return Ok(false);
                         }
                         self.missing = OneBag::missing();
-                        bag.prove(&mut self.missing, &self.seed.path);
+                        bag.prove(
+                            &mut self.missing,
+                            orders::constrained_order(self.plan.condition, &self.seed.path),
+                        );
                     } else if let Some(orders) = &self.proof.orders {
                         orders.reset(&mut self.uncovered);
                         orders.prove(
                             &mut self.uncovered,
-                            self.seed.path.iter().map(ForwardPathStep::piece),
+                            orders::constrained_order(self.plan.condition, &self.seed.path)
+                                .iter()
+                                .map(ForwardPathStep::piece),
                             &mut self.requirements,
                         );
                         // A single supply word is cheaper to probe. Amortize
                         // PC compilation only over a larger residual set.
                         if count == 0
+                            && self.proof.pc_lines.is_some()
                             && self.uncovered.iter().map(|w| w.count_ones()).sum::<u32>()
                                 > u64::BITS
                         {
@@ -1344,10 +1367,33 @@ mod tests {
             .all(|o| o.path().last().unwrap().spin().is_some()));
     }
     #[test]
-    fn partial_stops_are_distinct_and_real_double_counts() {
+    fn partitions_reject_a_stale_prefix_even_with_a_matching_last_board() {
+        let q = request("OI", 0, ForwardSearchMode::MaximumDamage, Kind::Build, true);
+        let ctl = ExecutionControl::default();
+        let mut coordinator = distributed::FieldPartitions::coordinator(&q, 2).unwrap();
+        let mut old = Discovery::new(&q, &ctl).unwrap();
+        old.plan.condition.all_locks = false;
+        while old.fields.is_empty() {
+            assert!(!old.tick(&q, &ctl).unwrap());
+        }
+        let fields = std::mem::take(&mut old.fields);
+        let report = old.report(1, fields.into_values());
+        assert_eq!(report.outcomes()[0].path().len(), 1);
+        assert!(matches!(
+            coordinator.merge(0, report, &ctl),
+            Err(ForwardSearchError::UnsupportedRuleProfile(
+                "field partition witness mismatch"
+            ))
+        ));
+    }
+
+    #[test]
+    fn builds_consume_all_draws_and_damage_still_counts_a_real_double() {
         let mode = ForwardSearchMode::MaximumDamage;
         let within = compare(request("OIT;OTI", 1, mode, Kind::Build, false));
-        assert!(within.outcomes().iter().any(|o| o.path().len() == 1));
+        assert_eq!(within.guarantee().unwrap().depth, "all");
+        assert!(!within.outcomes().is_empty());
+        assert!(within.outcomes().iter().all(|o| o.path().len() == 3));
         assert!(compare(request("OIT;OTI", 1, mode, Kind::Build, true))
             .outcomes()
             .iter()

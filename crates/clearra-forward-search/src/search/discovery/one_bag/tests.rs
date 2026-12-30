@@ -22,7 +22,10 @@ pub(super) fn compile(pattern: &str, hold: bool) -> Option<OneBag> {
         all_locks: false,
     });
     let control = ExecutionControl::default();
-    let plan = Plan::new(&query, &control).unwrap();
+    let mut plan = Plan::new(&query, &control).unwrap();
+    // Historical prefix fixtures are private verifier inputs only.
+    assert!(plan.condition.all_locks);
+    plan.condition.all_locks = false;
     assert_eq!(plan.total, 5040);
     assert_eq!(query.piece_source().sequence_len(), 7);
     OneBag::compile(

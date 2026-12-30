@@ -2095,7 +2095,7 @@ function resultMessage(result, tilingOnly = false, options = {}) {
 
 function validBuildCoverage(guarantee) {
   return isPlainObject(guarantee) && guarantee.kind === "build" &&
-    ["within", "all"].includes(guarantee.depth) &&
+    guarantee.depth === "all" &&
     ["fixed", "either"].includes(guarantee.mirror) &&
     Number.isSafeInteger(guarantee.covered_fields) && guarantee.covered_fields >= 0 &&
     Number.isSafeInteger(guarantee.total_patterns) && guarantee.total_patterns > 0;
@@ -2270,7 +2270,7 @@ function structuredResultSummary(
         fields: guarantee.covered_fields, queues: guarantee.total_patterns,
       }));
       lines.push([
-        t(locale, `summary.guarantee_${guarantee.depth}`),
+        t(locale, "summary.guarantee_all"),
         t(locale, `summary.guarantee_${guarantee.mirror}`),
       ].join(" · "));
     }

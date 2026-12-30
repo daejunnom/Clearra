@@ -334,6 +334,7 @@ mod cli_request_parser {
                 };
                 let query = command.query();
                 assert_eq!(query.guarantee().unwrap().kind, ForwardGuaranteeKind::Build);
+                assert!(query.guarantee().unwrap().all_locks);
                 assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
                 assert!(query.board().contains_index(80));
                 assert!(query.hold_enabled());

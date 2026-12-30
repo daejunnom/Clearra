@@ -168,6 +168,7 @@ impl FieldPartitions {
             }
             if outcome.source_pattern_index() as usize != plan.seed_index
                 || outcome.source_queue() != job.seed.queue
+                || (plan.condition.all_locks && outcome.path().len() != job.seed.queue.len())
                 || outcome.path().last().map(ForwardPathStep::board_after)
                     != Some(outcome.final_board())
             {

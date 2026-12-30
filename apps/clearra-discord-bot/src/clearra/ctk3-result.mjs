@@ -194,6 +194,10 @@ export function buildCtk3Result(jsonOrObject, { forwardPatterns = false } = {}) 
   }
 
   if (plan.forward) {
+    const commonField = summary?.guarantee?.kind === "build";
+    if (commonField && summary.guarantee.depth !== "all") {
+      fail("invalid-forward", "summary.guarantee.depth", "build-100 requires the full queue");
+    }
     const initialMask = parseBoardWordsMask(
       plan.forward.value.initial_board,
       "artifacts.forward.initial_board",
@@ -205,7 +209,7 @@ export function buildCtk3Result(jsonOrObject, { forwardPatterns = false } = {}) 
           plan.forward.outcomes[index],
           `artifacts.forward.outcomes[${index}]`,
           index + 1,
-          summary?.guarantee?.kind === "build",
+          commonField,
         ),
       );
     }
@@ -1436,6 +1440,9 @@ function forwardOutcomePage(initialMask, outcome, path, displayIndex, commonFiel
     `${path}.final_board`,
   );
   const steps = requiredArray(value, "path", `${path}.path`);
+  if (commonField && steps.length !== requiredString(value, "source_queue", `${path}.source_queue`).length) {
+    fail("invalid-forward", `${path}.path`, "build-100 must place every supplied piece");
+  }
   const logicalRows = emptyRows(FORWARD_HEIGHT);
   const displayRows = emptyRows(FORWARD_HEIGHT);
   const logicalToDisplay = Array.from(

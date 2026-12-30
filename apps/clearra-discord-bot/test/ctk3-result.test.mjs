@@ -925,10 +925,17 @@ test("forward exact masks preserve cleared history colors and validate the final
     },
   };
   const result = buildCtk3Result(artifacts);
-  const common = buildCtk3Result({
+  const input = {
     kind: "damage", artifacts,
     summary: { guarantee: { kind: "build", depth: "all", mirror: "fixed", covered_fields: 1, total_patterns: 1 } },
-  });
+  };
+  const common = buildCtk3Result(input);
+  const partial = structuredClone(input);
+  partial.artifacts.forward.outcomes[0].source_queue = "IOT";
+  assert.throws(() => buildCtk3Result(partial), /must place every supplied piece/u);
+  const stale = structuredClone(input);
+  stale.summary.guarantee.depth = "within";
+  assert.throws(() => buildCtk3Result(stale), /requires the full queue/u);
   const field = decodeCtk3(common.source).pages[0];
   assert.equal(field.height, 2);
   assert.deepEqual(field.cells.slice(0, 3), ["G", "G", null]);

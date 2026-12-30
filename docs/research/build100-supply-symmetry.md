@@ -7,10 +7,10 @@
 줄 삭제 후의 목표 점유 $F$에 대해 허용되는 방향 집합을 $A(F)$라 하자. $w$는 홀드 동작을 제외한 미노 종류의 잠금 순서다. $C(w)$는 이 순서를 공급할 수 있는 입력 큐 집합이다. $W_k(H)$는 $k$회 잠금으로 $H$에 도달하는 물리적으로 유효한 순서들의 집합이다. 모든 잠금이 요청한 이동 규칙과 B2B 보존 조건을 만족해야 한다. 구축 100%의 조건은
 
 $$
-Q=\bigcup_{H\in A(F)}\ \bigcup_{k=1}^{n}\ \bigcup_{w\in W_k(H)} C(w).
+Q=\bigcup_{H\in A(F)}\ \bigcup_{w\in W_n(H)} C(w).
 $$
 
-특정 $k$나 타일링 하나에서 전체를 충족할 필요는 없다. 서로 다른 깊이와 타일링에서 얻은 **완성된** 증명을 합친다. 서로 다른 타일링의 중간 간선을 임의로 이어 붙이면 실제로 존재하지 않는 경로가 생길 수 있다. $k=0$은 결과에서 제외한다.
+공급을 모두 잠근 경로만 결과에 포함한다. 큐마다 다른 타일링과 순서를 사용할 수 있다. 한 경로의 중간 결과는 뒤의 배치를 검증할 때만 쓴다. 서로 다른 타일링의 중간 간선을 임의로 이어 붙이면 실제로 존재하지 않는 경로가 생길 수 있다.
 
 ## 한 칸 홀드의 공급 정리
 
@@ -33,18 +33,24 @@ $$
 
 ## 일반 공급의 동치류
 
-- 홀드를 켜고 $n\ge2$이면 첫 두 미노의 순서를 바꾸어도 식에서 읽는 모든 접두 개수 벡터가 같다. 첫 쌍은 순서 없는 다중집합이고 나머지 미노는 순서를 유지한다. 이 규칙은 반복 미노와 중간 종료에도 성립한다.
+- 홀드를 켜고 $n\ge2$이면 첫 두 미노의 순서를 바꾸어도 식에서 읽는 모든 접두 개수 벡터가 같다. 첫 쌍은 순서 없는 다중집합이고 나머지 미노는 순서를 유지한다. 이 규칙은 반복 미노와 각 접두 구간에도 성립한다.
 - 홀드를 끄면 $j=1$부터 차이가 난다. 예를 들어 `IO`와 `OI`가 허용하는 첫 잠금은 다르다. 이 경우 보이는 큐가 완전히 같은 경우에만 한 번 검사한다.
 - `orders.rs`의 `Orders`는 각 종류의 $r$번째 사용 시점에 해당 종류가 $r$회 이상 나타난 큐의 비트만 남긴다. 앞선 잠금에서 다른 종류의 부등식은 이미 확인했고, 읽을 수 있는 입력 범위는 줄지 않는다. $j+h\ge n$부터는 모든 미노가 공급 범위에 들어오므로 공통 개수를 초과하지 않는 실제 증인 순서의 나머지 조건은 자동으로 성립한다.
 - 명시적 대안에서는 앞의 두 종류를 바꾼 큐가 **같은 뒤쪽 순서로 실제로 존재**하는지 확인한다. `OI`만 입력하면 그대로 유지한다. 같은 가시 큐를 만드는 접두 투영의 중복도 한 번만 검사한다. 원본의 입력 수와 순위는 보존한다.
 - 순열 블록에서 첫 두 미노를 같은 비복원추출로 뽑으면 교환된 짝이 반드시 존재한다. 첫 선택지 수가 $m$일 때 나머지 선택지 수는 $m-1$이다. 첫 선택의 색인이 $a$, 이를 뺀 목록의 두 번째 선택 색인이 $b$이면 $a\le b$가 원래 목록에서 첫 종류가 둘째보다 앞서는 조건이다. 뒤쪽 순위가 같은 짝마다 정확히 한 원본 순위를 유지한다. 서로 다른 블록의 경계에서는 이 규칙을 적용하지 않는다.
-- `covered_backwards`는 큰 공급의 순차 검증에 사용한다. 성공한 $k$회 잠금은 앞의 $\min(k+h,n-1)$개가 같은 모든 큐에서 재현된다. 마지막 미노는 공통 개수에서 이미 결정된다. 혼합 기수 순위에서 한 자리씩 고정할 때마다 전체 블록을 해당 자리의 선택지 수로 나누면 접두 순위 블록 길이 $b$가 된다. 현재 순위 $r$에서 역순으로 건너뛸 수 있는 개수는 현재 순위를 포함해 $1+(r\bmod b)$다. 명시적 대안은 이 계산에서 블록 길이를 1로 둔다.
+- `covered_backwards`는 큰 공급의 순차 검증에 사용한다. 순서가 필요한 앞 $k$회 잠금은 앞의 $\min(k+h,n-1)$개가 같은 모든 큐에서 재현된다. 마지막 미노는 공통 개수에서 이미 결정된다. 혼합 기수 순위에서 한 자리씩 고정할 때마다 전체 블록을 해당 자리의 선택지 수로 나누면 접두 순위 블록 길이 $b$가 된다. 현재 순위 $r$에서 역순으로 건너뛸 수 있는 개수는 현재 순위를 포함해 $1+(r\bmod b)$다. 명시적 대안은 이 계산에서 블록 길이를 1로 둔다.
+
+## 순서에 독립적인 마지막 배치들
+
+완성된 경로를 끝에서부터 거슬러 올라간다. 줄을 지우지 않은 미노마다 최종 필드에서 그 미노만 제거했을 때 원래 자리까지 수직으로 낙하할 수 있는지 확인한다. 처음으로 실패하거나 줄을 지운 곳에서 멈춘다. 검사를 통과한 연속 구간의 두 미노가 한 열을 공유하면 위쪽 미노가 아래쪽 미노의 낙하를 가로막으므로 모순이다. 따라서 각 미노가 실제 잠금에 사용한 지지점은 바닥 또는 앞 구간에 남아 있다. 순서를 바꾼 모든 부분 배치는 이미 줄 삭제가 끝난 최종 필드의 부분집합이다. 새로 완성되는 줄이 없어 B2B 보존 여부도 변하지 않는다.
+
+공급 개수가 고정되어 있으므로 앞 구간을 재현한 모든 큐는 같은 종류별 잔량을 갖는다. 남은 미노는 활성 순서대로 쓰고 마지막 홀드까지 방출하면 된다. 같은 종류가 반복되어도 그 종류의 남은 위치를 하나씩 쓰면 된다. 이때 순서 증명의 입력만 앞 $k$개로 줄인다. 반환 경로는 $n$개 전체다. 초기 필드, PC 발생 여부, 남은 수와 무관하며 데미지와 스핀 판정에는 적용하지 않는다.
 
 ## P7 압축과 방향 처리
 
-일곱 종류가 한 번씩 등장하는 서로 다른 큐 5,040개를 확인한 경우 홀드 사용 시 교환에는 고정점이 없다. 따라서 2,520개 동치류가 정확하다. 고정한 타일링의 도달 가능한 부분집합에서 남은 공급이 $r\ge2$개이면 선택 쌍과 순서 있는 꼬리의 조합 수는 $\binom r2(r-2)!=r!/2$다. 두 번 잠근 뒤에는 최대 60개로 한 단어에 들어간다. 이때 $r$에는 중간에 종료하면 사용하지 않을 미노도 포함한다.
+일곱 종류가 한 번씩 등장하는 서로 다른 큐 5,040개를 확인한 경우 홀드 사용 시 교환에는 고정점이 없다. 따라서 2,520개 동치류가 정확하다. 고정한 타일링의 도달 가능한 부분집합에서 남은 공급이 $r\ge2$개이면 선택 쌍과 순서 있는 꼬리의 조합 수는 $\binom r2(r-2)!=r!/2$다. 두 번 잠근 뒤에는 최대 60개로 한 단어에 들어간다. 마지막 홀드 미노까지 잠근다.
 
-처음 세 미노를 집합으로 고르면 35가지이고 최초 선택 쌍이 3가지, 나머지 네 미노 순서가 24가지다. 특정 꼬리에서 성공 가능한 첫 미노 집합이 세 쌍과 모두 교차하려면 적어도 두 종류가 성공해야 하며 이 조건은 충분하다. 첫 미노를 잠근 뒤 나머지 두 미노는 모두 선택할 수 있으므로 어떤 쌍에서 시작했는지는 더 이상 영향을 주지 않는다. 첫 잠금에서 이미 종료하면 해당 미노의 모든 꼬리가 성공한다. 이것이 `one_bag/coverage.rs`의 세 마스크 중 두 개 이상이 켜진 비트를 취하는 이유다.
+처음 세 미노를 집합으로 고르면 35가지이고 최초 선택 쌍이 3가지, 나머지 네 미노 순서가 24가지다. 특정 꼬리에서 성공 가능한 첫 미노 집합이 세 쌍과 모두 교차하려면 적어도 두 종류가 성공해야 하며 이 조건은 충분하다. 첫 미노를 잠근 뒤 나머지 두 미노는 모두 선택할 수 있으므로 어떤 쌍에서 시작했는지는 더 이상 영향을 주지 않는다. 이것이 `one_bag/coverage.rs`의 세 마스크 중 두 개 이상이 켜진 비트를 취하는 이유다.
 
 좌우 반전은 공급의 첫 쌍 교환과 독립적이다. `Plan::new`는 초기 보드가 반전 대칭이고 전체 큐가 순서를 유지한 $J\leftrightarrow L$, $S\leftrightarrow Z$ 치환에 중복 횟수까지 닫혀 있을 때만 $A(F)=\{F,\operatorname{mirror}(F)\}$로 묶는다. 그 외에는 $A(F)=\{F\}$다. 두 방향을 묶어도 성공 큐에는 실제 허용되는 방향 중 하나의 물리 경로가 필요하다. 반전한 이동이나 킥을 검증 없이 복제하는 근거로 쓰지 않는다.
 
@@ -54,4 +60,4 @@ $$
 
 ## English summary
 
-A lock prefix is playable exactly when its piece counts after lock $j$ are bounded componentwise by the counts in the first $\min(n,j+h)$ draws. Here $h$ is one with initially empty hold and zero without hold. Subtracting the previous locks gives the exact multiset of playable pieces, including the final release from hold. This proves that swapping the first two draws with hold preserves every stopping prefix, even with repeated pieces. The verifier retains a real input ordinal for each equivalence class. It checks both physical orientations only under the product's mirror policy and unions complete witnesses across tilings and stopping depths. Supply equivalence preserves the board and every clearing event, so the same argument applies with B2B preservation.
+A lock prefix is playable exactly when its piece counts after lock $j$ are bounded componentwise by the counts in the first $\min(n,j+h)$ draws. Here $h$ is one with initially empty hold and zero without hold. Subtracting the previous locks gives the exact multiset of playable pieces, including the final release from hold. This proves that swapping the first two draws with hold preserves every playable prefix, even with repeated pieces. The verifier retains a real input ordinal for each equivalence class. It checks both physical orientations only under the product's mirror policy and unions full-length witnesses across tilings. A terminal run of independent vertical drops can use any order of the remaining inventory. The returned witness still contains all locks. Supply equivalence preserves the board and every clearing event, so the same argument applies with B2B preservation.

@@ -239,12 +239,12 @@ impl CliHelpTopic {
         if matches!(self, Self::Product(ProductHelpTopic::Build100)) {
             let constraint = match language {
                 LanguageId::Ko => {
-                    "모든 큐의 미노별 개수가 같아야 합니다. P7과 [IOSZ]!을 사용할 수 있습니다."
+                    "모든 큐의 미노별 개수가 같아야 합니다. P7과 [IOSZ]!을 사용할 수 있습니다. 각 큐의 미노를 모두 놓은 뒤의 공통 필드를 찾습니다."
                 }
                 LanguageId::Ja => {
-                    "すべてのキューで各ミノの個数を揃えてください。P7 と [IOSZ]! が使えます。"
+                    "すべてのキューで各ミノの個数を揃えてください。P7 と [IOSZ]! が使えます。各キューのミノをすべて置いた後の共通盤面を探します。"
                 }
-                _ => "Each queue must have the same piece counts. P7 and [IOSZ]! are valid.",
+                _ => "Each queue must have the same piece counts. P7 and [IOSZ]! are valid. The search compares fields after placing every piece in each queue.",
             };
             return CliOutput::success(format!("{BUILD_100_USAGE}\n{constraint}"));
         }

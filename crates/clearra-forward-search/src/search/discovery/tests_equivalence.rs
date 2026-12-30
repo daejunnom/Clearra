@@ -29,6 +29,10 @@ fn compare(q: ForwardSearchQuery, mirror: bool) -> HashSet<ForwardBoard> {
     let control = ExecutionControl::default().with_parallelism(2);
     let plan = Plan::new(&q, &control).unwrap();
     assert_eq!(plan.mirror, mirror);
+    if plan.condition.kind == Kind::Build {
+        assert!(plan.condition.all_locks);
+    }
+    let locks = q.piece_source().sequence_len();
     let mut engine = Engine::new(plan).unwrap();
     let mut walk = Walk::default();
     let expected = (0..q.piece_source().pattern_count())
@@ -41,6 +45,9 @@ fn compare(q: ForwardSearchQuery, mirror: bool) -> HashSet<ForwardBoard> {
                 match walk.step(plan, None, &mut engine, &control).unwrap() {
                     Step::Pending => {}
                     Step::Found(b) => {
+                        if plan.condition.kind == Kind::Build {
+                            assert_eq!(walk.path.len(), locks);
+                        }
                         fields.insert(plan.orientations(b)[0]);
                     }
                     Step::End => break fields,
@@ -59,6 +66,9 @@ fn compare(q: ForwardSearchQuery, mirror: bool) -> HashSet<ForwardBoard> {
     let parallel = discover_guaranteed_fields(q, &control).unwrap();
     assert!(serial.complete() && parallel.complete());
     assert_eq!(serial.outcomes(), parallel.outcomes());
+    if plan.condition.kind == Kind::Build {
+        assert!(serial.outcomes().iter().all(|o| o.path().len() == locks));
+    }
     let report = serial.guarantee().unwrap();
     assert_eq!(report.total_patterns, plan.total);
     assert_eq!(report.covered_fields, expected.len());
@@ -119,24 +129,30 @@ fn repeated_i_builds_reach_twelve_rows_even_with_an_eight_row_input() {
     let q = query("III", 0, 8, Kind::Build, false);
     assert_eq!(q.height(), 24);
     let fields = compare(q, true);
-    // Every vertical stack is possible, with one field per reflected pair.
-    for height in [4, 8, 12] {
-        for x in 0..5 {
-            assert_ne!(
-                fields.contains(&column(x, height)),
-                fields.contains(&column(9 - x, height))
-            );
-        }
+    // A full stack is unique up to reflection. The first two locks
+    // are still expanded, but their intermediate stacks are not results.
+    for x in 0..5 {
+        assert_ne!(
+            fields.contains(&column(x, 12)),
+            fields.contains(&column(9 - x, 12))
+        );
+    }
+    for x in 0..10 {
+        assert!(!fields.contains(&column(x, 4)));
+        assert!(!fields.contains(&column(x, 8)));
     }
 }
 
 #[test]
-fn hold_prefixes_include_repeated_t_and_alternative_orders() {
+fn full_hold_orders_include_repeated_t_and_alternative_inputs() {
     let base = 15 | (15 << 10);
-    for patterns in ["TIO;ITO;IOT", "ITT;TIT"] {
+    // Every queue can play a horizontal I at x=4, a T above the
+    // original wall at x=0, then O or T on the I at x=4.
+    for (patterns, second, third) in [("TIO;ITO;IOT", 0x3f, 0x37), ("ITT;TIT", 0x7f, 0x27)] {
         let fields = compare(query(patterns, base, 2, Kind::Build, false), false);
-        // Each input can put a horizontal I next to the initial wall.
-        assert!(fields.contains(&ForwardBoard::from_words([base | 240, 0, 0, 0])));
+        let complete = 0xff | (second << 10) | (third << 20) | (2 << 30);
+        assert!(fields.contains(&ForwardBoard::from_words([complete, 0, 0, 0])));
+        assert!(!fields.contains(&ForwardBoard::from_words([base | 240, 0, 0, 0])));
     }
 }
 
@@ -151,12 +167,32 @@ fn mirrored_no_t_inputs_share_final_fields_after_every_lock_is_used() {
 fn preservation_excludes_a_single_but_keeps_a_two_row_perfect_clear() {
     let hole = 0b1111001111;
     let single = query("OI;IO", hole, 2, Kind::Build, false);
-    let remnant = ForwardBoard::from_words([0b110000, 0, 0, 0]);
-    assert!(compare(single.clone(), true).contains(&remnant));
+    // O clears one row and leaves two cells. A horizontal I to their
+    // left completes the six-cell result, requiring a non-spin single.
+    let complete = ForwardBoard::from_words([0b111111, 0, 0, 0]);
+    let fields = compare(single.clone(), true);
+    assert!(fields.contains(&complete));
+    assert!(!fields.contains(&ForwardBoard::from_words([0b110000, 0, 0, 0])));
     let preserve = ForwardLineClearPolicy::PreserveBackToBack;
-    assert!(!compare(single.with_line_clear_policy(preserve), true).contains(&remnant));
+    assert!(!compare(single.with_line_clear_policy(preserve), true).contains(&complete));
     let double = query("OI;IO", hole | (hole << 10), 2, Kind::Damage, false);
     assert!(compare(double.with_line_clear_policy(preserve), true).contains(&ForwardBoard::EMPTY));
+}
+
+#[test]
+fn intermediate_pc_keeps_the_continuation_but_only_full_builds_are_reported() {
+    let base = 0x3fcu64 | (0x3fc << 10);
+    let one = query("O", base, 8, Kind::Build, false);
+    assert!(compare(one, false).contains(&ForwardBoard::EMPTY));
+    for all_locks in [false, true] {
+        // The same PC still works after O for either input. With I left,
+        // 16 + 4*2 = 24 forces a nonempty final field.
+        let q = query("[IO]!", base, 8, Kind::Build, all_locks);
+        let fields = compare(q, false);
+        assert!(!fields.contains(&ForwardBoard::EMPTY));
+        assert!(fields.contains(&column(0, 4)));
+        assert!(fields.contains(&ForwardBoard::from_words([15, 0, 0, 0])));
+    }
 }
 
 #[test]

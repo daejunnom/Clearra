@@ -62,7 +62,12 @@ A supply of `P7` fixes the inventory. `P5` and `P6` change it. A fixed
 inventory alone does not guarantee a solution. The search uses the full
 physical board. Hold and B2B preservation are independent choices.
 
-The CLI emits the existing forward result with kind `damage` and
-`summary.guarantee.kind` equal to `build`. Each covered field can be
-rendered through CTK3. Only the dedicated command creates this request.
+The search compares post-clear fields after placing every piece, including
+any piece left in hold. For example, if I clears the starting row in `IO`,
+the search places O on the empty field and reports the resulting field.
+
+The CLI returns the forward result with kind `damage`. Its guarantee has
+`summary.guarantee.kind` set to `build` and `summary.guarantee.depth` set to
+`all`. Each covered field can be rendered through CTK3. Only the dedicated
+command creates this request.
 The damage and spin commands reject the former guarantee flags.

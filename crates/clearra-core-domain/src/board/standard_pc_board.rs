@@ -4,6 +4,22 @@ pub const STANDARD_PC_EXTENDED_MIN_LINES: u8 = STANDARD_PC_COMPACT_MAX_LINES + 1
 pub const STANDARD_PC_MAX_LINES: u8 = 24;
 pub const BOARD256_WORD_COUNT: usize = 4;
 
+/// Unique number of ten-cell rows removed after locking every supplied
+/// tetromino. A PC uses end=0. Does not impose a storage height limit.
+#[inline]
+pub fn exact_supply_lines(start: usize, end: usize, pieces: usize) -> Option<usize> {
+    if pieces == 0 {
+        return None;
+    }
+    let added = (pieces as u64).checked_mul(4)?;
+    let removed = (start as u64).checked_add(added)?.checked_sub(end as u64)?;
+    let width = u64::from(STANDARD_PC_BOARD_WIDTH);
+    if !removed.is_multiple_of(width) {
+        return None;
+    }
+    usize::try_from(removed / width).ok()
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum StandardPcBoardStorageKind {
     Board64,
@@ -296,4 +312,19 @@ fn validate_cell_count(cell_count: u16) -> Result<(), Board256MaskError> {
         return Err(Board256MaskError::CellCountOutOfRange { cell_count });
     }
     Ok(())
+}
+
+#[test]
+fn exact_supply_lines_matches_conservation_for_arbitrary_lengths() {
+    for start in 0..=240 {
+        for n in 1..=32 {
+            for end in [0, 1, 4, 8, 12, 20, 127, 240] {
+                let expected = (0..=37).find(|d| start + 4 * n == end + 10 * d);
+                assert_eq!(exact_supply_lines(start, end, n), expected);
+            }
+        }
+    }
+    assert_eq!(exact_supply_lines(0, 0, 0), None);
+    assert_eq!(exact_supply_lines(0, 0, 100), Some(40));
+    assert_eq!(exact_supply_lines(4, 0, usize::MAX), None);
 }

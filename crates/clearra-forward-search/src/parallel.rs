@@ -2817,12 +2817,52 @@ mod tests {
                 .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack),
             field_query(pattern("TI"), false, 0b1110001111 | (0b1111011111 << 10)),
         ] {
+            let locks = q.piece_source().sequence_len();
             let serial = run_serial(q.clone());
             let parallel = run_parallel(q, 3);
+            assert!(serial.outcomes().iter().all(|o| o.path().len() == locks));
             assert_eq!(serial.guarantee(), parallel.guarantee());
             assert_eq!(serial.outcomes(), parallel.outcomes());
             assert_eq!(parallel.workers_used(), 3);
         }
+    }
+
+    #[test]
+    fn field_workers_continue_after_an_intermediate_perfect_clear() {
+        let control = ExecutionControl::default().with_parallelism(3);
+        let query = field_query(
+            ForwardPieceSource::fixed_queue(vec![PieceKind::O, PieceKind::I]),
+            false,
+            0x3fc | (0x3fc << 10),
+        );
+        let serial = run_serial(query.clone());
+        let native = crate::discover_guaranteed_fields(query.clone(), &control).unwrap();
+        let wire = run_parallel(query, 3);
+        for parallel in [native, wire] {
+            assert_eq!(parallel.guarantee(), serial.guarantee());
+            assert_eq!(parallel.outcomes(), serial.outcomes());
+        }
+        // O fills x=0,1 in the two bottom rows. Only I can follow,
+        // and all 17 of its empty-board placements must survive.
+        let mut remaining: std::collections::HashSet<_> = (0..7)
+            .map(|x| 15u64 << x)
+            .chain((0..10).map(|x| 0x40100401u64 << x))
+            .collect();
+        for o in serial.outcomes() {
+            let path = o.path();
+            assert_eq!(path.len(), 2);
+            assert_ne!(o.final_board(), [0; 4]);
+            if path[0].board_after() != [0; 4] {
+                continue;
+            }
+            assert_eq!(path[0].piece(), PieceKind::O);
+            assert_eq!(path[0].cleared_lines(), 2);
+            assert_eq!(path[1].piece(), PieceKind::I);
+            assert_eq!(path[1].cleared_lines(), 0);
+            assert_eq!(path[1].placement_mask(), o.final_board());
+            assert!(remaining.remove(&o.final_board()[0]));
+        }
+        assert!(remaining.is_empty());
     }
 
     #[test]
@@ -2988,16 +3028,20 @@ mod tests {
     }
 
     #[test]
-    fn split_fields_keep_prefix_and_final_witnesses() {
+    fn split_fields_keep_only_full_supply_witnesses() {
         let control = ExecutionControl::default().with_parallelism(9);
         for all_locks in [false, true] {
             let q = split_field_query(all_locks);
             let serial = run_serial(q.clone());
-            assert_eq!(
-                serial.outcomes().iter().any(|o| o.path().len() == 1),
-                !all_locks
-            );
-            assert!(serial.outcomes().iter().any(|o| o.path().len() == 5));
+            // Five O pieces fill the only available layer, leaving
+            // exactly the initial floor after the two-row clear.
+            assert_eq!(serial.outcomes().len(), 1);
+            let out = &serial.outcomes()[0];
+            assert_eq!(out.final_board(), serial.initial_board());
+            assert_eq!(out.path().len(), 5);
+            assert!(out.path().iter().all(|s| s.piece() == PieceKind::O));
+            assert!(out.path()[..4].iter().all(|s| s.cleared_lines() == 0));
+            assert_eq!(out.path()[4].cleared_lines(), 2);
             let native = crate::discover_guaranteed_fields(q.clone(), &control).unwrap();
             let wire = run_parallel(q, 3);
             for parallel in [native, wire] {

@@ -19,6 +19,7 @@ pub(super) struct OneBag {
     start_cells: usize,
     initial_gaps: usize,
     initial_full_row: bool,
+    #[cfg(test)]
     all_locks: bool,
     pub(super) preserve: Option<SpinProfileId>,
     ready: Box<[[[u64; 7]; 6]]>,
@@ -88,6 +89,7 @@ impl OneBag {
             reflected: plan.mirror,
             start_cells: cells(plan.config.board),
             ready,
+            #[cfg(test)]
             all_locks: plan.condition.all_locks,
             preserve: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
                 .then_some(plan.config.spin_profile),

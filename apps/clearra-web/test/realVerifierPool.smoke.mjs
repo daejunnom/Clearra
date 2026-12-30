@@ -441,6 +441,8 @@ async function guaranteedFieldWorkers() {
     assert.ok(participants > 0 && participants <= 3);
     assert.ok(snapshots.some(s => s.active_workers > 0 && s.exactness.active_workers && s.availability.active_workers));
     assert.ok(snapshots.every(s => s.worker_count === 3 && s.active_workers >= 0 && s.active_workers <= 3));
+    assert.equal(actual.forward_guarantee.depth, 'all');
+    assert.ok(actual.forward_outcomes.every(outcome => outcome.path.length === outcome.source_queue.length));
     assert.deepEqual(actual.forward_guarantee, baseline.search_report.forward_guarantee);
     assert.deepEqual(actual.forward_outcomes, baseline.search_report.forward_outcomes);
     if (options.startsWith(single)) counts.push(actual.forward_outcomes.length);

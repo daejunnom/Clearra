@@ -275,11 +275,14 @@ impl ForwardSearchQuery {
         }
     }
 
-    pub const fn with_guarantee(mut self, guarantee: ForwardGuarantee) -> Self {
+    pub const fn with_guarantee(mut self, mut guarantee: ForwardGuarantee) -> Self {
         // A shared build is defined by its post-clear occupancy. Never
         // inherit a damage/spin height from the surrounding search mode.
         if matches!(guarantee.kind, ForwardGuaranteeKind::Build) {
             self.height = crate::FORWARD_BOARD_HEIGHT;
+            // A PC in the middle of the queue is a playable state.
+            // Build results always consume the entire supplied queue.
+            guarantee.all_locks = true;
         }
         self.guarantee = Some(guarantee);
         self
