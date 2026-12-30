@@ -470,6 +470,61 @@ mod tests {
     }
 
     #[test]
+    fn ordered_weight_projection_matches_explicit_worker_bits_for_every_storage() {
+        for n in [24, 131, 5040] {
+            for weights in [
+                WeightedPatternSet::uniform(n).unwrap(),
+                WeightedPatternSet::uniform_with_weight(
+                    n,
+                    ProbabilityValue::new(0.6 / n as f64).unwrap(),
+                )
+                .unwrap(),
+                WeightedPatternSet::uniform_with_terminal_remainder(
+                    n,
+                    ProbabilityValue::new(1.0 / n as f64).unwrap(),
+                )
+                .unwrap(),
+            ] {
+                let explicit = WeightedPatternSet::new(
+                    (0..n)
+                        .map(|i| weights.weight(PatternId::new(i)).unwrap())
+                        .collect(),
+                )
+                .unwrap();
+                for bits in [
+                    PatternBitSet::new(n),
+                    PatternBitSet::from_contiguous_range(n, 0..6).unwrap(),
+                    PatternBitSet::from_pattern_indices(
+                        n,
+                        (0..n as u32).step_by(7).chain([n as u32 - 1]).collect(),
+                    )
+                    .unwrap(),
+                    PatternBitSet::all(n),
+                ] {
+                    let worker = PatternCoverageAggregation::from_success_coverage(
+                        authority(n),
+                        1,
+                        &bits,
+                        &explicit,
+                        PatternCoverageCompleteness::complete(),
+                    )
+                    .unwrap();
+                    let merged = PatternCoverageAggregation::from_success_coverage_with_order(
+                        authority(n),
+                        1,
+                        &bits,
+                        &weights,
+                        PatternCoverageCompleteness::complete(),
+                        super::CoverageWeightOrder::Serialized,
+                    )
+                    .unwrap();
+                    assert_eq!(worker, merged);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn uncovered_probability_matches_ordered_scalar_sum_across_word_boundaries() {
         let n = 131;
         let explicit = (0..n)
