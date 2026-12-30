@@ -185,6 +185,9 @@ impl Catalog {
             }
             return;
         }
+        if isolated(free) {
+            return;
+        }
         let top = free.ilog2() as usize;
         let mut options = self.options(free, remaining, top);
         while options != 0 {
@@ -397,11 +400,39 @@ impl Prefix {
 
         starts
     }
+    // Each cover chooses exactly one tile at the top cell. The high
+    // bit of a child distinguishes a cover with no starters from a miss.
+    #[inline(always)]
+    fn collect(
+        &mut self,
+        c: &Catalog,
+        top: usize,
+        mut choices: u32,
+        mut child: impl FnMut(&mut Self, u128, u8) -> u8,
+    ) -> u8 {
+        let mut found = 0;
+        while choices != 0 {
+            let k = choices.trailing_zeros() as usize;
+            choices &= choices - 1;
+            let bit = 1u8 << c.kind[k];
+            let m = c.masks[top][k];
+            let f = child(self, m, bit);
+            found |= f;
+            if f != 0 && m & self.support != 0 {
+                found |= bit;
+            }
+        }
+        found
+    }
+
     // Specialize on depth to remove bottom-level cache probes.
     #[inline(always)]
     fn rec<const D: usize>(&mut self, c: &Catalog, free: u128, r: u8) -> u8 {
         let top = free.ilog2() as usize;
-        let mut choices = c.options(free, r, top);
+        if D <= 6 && isolated(free) {
+            return 0;
+        }
+        let choices = c.options(free, r, top);
         if D == 1 {
             return if choices == 0 {
                 0
@@ -419,34 +450,53 @@ impl Prefix {
         if (2..=5).contains(&D) && self.keys[idx] == key {
             return self.values[idx];
         }
-        let mut found = 0;
-        while choices != 0 {
-            let k = choices.trailing_zeros() as usize;
-            choices &= choices - 1;
-            let bit = 1u8 << c.kind[k];
-            let m = c.masks[top][k];
+        let found = self.collect(c, top, choices, |cache, m, bit| {
             let b = free ^ m;
             let s = r ^ bit;
-            let f = match D {
-                7 => self.rec::<6>(c, b, s),
-                6 => self.rec::<5>(c, b, s),
-                5 => self.rec::<4>(c, b, s),
-                4 => self.rec::<3>(c, b, s),
-                3 => self.rec::<2>(c, b, s),
-                2 => self.rec::<1>(c, b, s),
+            match D {
+                7 => cache.rec::<6>(c, b, s),
+                6 => cache.rec::<5>(c, b, s),
+                5 => cache.rec::<4>(c, b, s),
+                4 => cache.rec::<3>(c, b, s),
+                3 => cache.rec::<2>(c, b, s),
+                2 => cache.rec::<1>(c, b, s),
                 _ => unreachable!(),
-            };
-            found |= f;
-            if f != 0 && m & self.support != 0 {
-                found |= bit;
             }
-        }
+        });
         if (2..=5).contains(&D) {
             self.keys[idx] = key;
             self.values[idx] = found;
         }
         found
     }
+    // Even without a forced tile, one top choice can leave the exact
+    // six-piece board already solved for this route. A newly supported
+    // last pose has no route of its own, so only the other cache exists.
+    #[inline]
+    fn paired(
+        &mut self,
+        free: u128,
+        x: &mut Route,
+        y: u128,
+        mut opposite: Option<&mut Option<u8>>,
+    ) -> u8 {
+        let c = catalog();
+        let top = free.ilog2() as usize;
+        self.collect(c, top, c.options(free, BAG, top), |cache, m, bit| {
+            let mut solve = || cache.rec::<6>(c, free ^ m, BAG ^ bit);
+            if m == y {
+                return *x.six.get_or_insert_with(solve);
+            }
+            if m == x.mask {
+                if let Some(six) = opposite.as_deref_mut() {
+                    return *six.get_or_insert_with(solve);
+                }
+            }
+            solve()
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn first(&mut self, f: u128) -> bool {
         debug_assert_eq!(f.count_ones(), 28);
         let starters = self.rec::<7>(catalog(), f, BAG);
@@ -481,6 +531,13 @@ fn adjacent(m: u128) -> u128 {
     let left = (m & !tiling::COLUMN) >> 1;
     let right = (m & !(tiling::COLUMN << 9)) << 1;
     left | right | (m >> 10) | (m << 10)
+}
+
+#[inline]
+fn isolated(free: u128) -> bool {
+    // Only use this on ordinary footprints. Restored gaps can break
+    // vertical adjacency until their row disappears.
+    free & !adjacent(free) != 0
 }
 
 #[inline]
@@ -534,7 +591,7 @@ impl PairCovers {
         let free = self.free;
         let (mx, my) = (x.mask, y.mask);
         let mut starters = match (a, b) {
-            (false, false) => return cache.rec::<7>(c, free | mx | my, BAG),
+            (false, false) => return cache.paired(free | mx | my, x, my, Some(&mut y.six)),
             (true, true) => *self
                 .five
                 .get_or_insert_with(|| cache.rec::<5>(c, free, BAG ^ p ^ q)),
@@ -946,7 +1003,8 @@ impl Suffix {
                                 });
                                 cache.enough(starts)
                             } else {
-                                cache.first(free)
+                                let starts = cache.paired(free, r, m, None);
+                                cache.enough(starts)
                             };
                         starters && from_board(free, base, mirrored)
                     };
@@ -1419,6 +1477,37 @@ mod tests {
         assert!(tiling::frame(tall, 28).is_none());
     }
 
+    // Independent of the residual cache and the isolation filter. Even a
+    // tiling with no original support must carry the existence bit.
+    fn enumerate_starters(free: u128, supply: u8, support: u128) -> u8 {
+        if free == 0 {
+            assert_eq!(supply, 0);
+            return 128;
+        }
+        let mut starts = 0;
+        at_top(free, free.ilog2() as usize, |kind, tile| {
+            let bit = 1u8 << kind;
+            if supply & bit != 0 {
+                let child = enumerate_starters(free ^ tile, supply ^ bit, support);
+                starts |= child;
+                if child != 0 && tile & support != 0 {
+                    starts |= bit;
+                }
+            }
+        });
+        starts
+    }
+
+    #[test]
+    fn isolation_distinguishes_rows_and_word_boundaries() {
+        for i in 0..BITS {
+            for j in i + 1..BITS {
+                let adjacent = (i / 10).abs_diff(j / 10) + (i % 10).abs_diff(j % 10) == 1;
+                assert_eq!(isolated((1u128 << i) | (1u128 << j)), !adjacent, "{i} {j}");
+            }
+        }
+    }
+
     #[test]
     fn forced_pairs_preserve_every_starter_and_cover_existence() {
         assert_eq!(adjacent(1 << 9) & (1 << 10), 0);
@@ -1437,7 +1526,6 @@ mod tests {
             (0, disconnected),
         ] {
             let mut cache = Suffix::for_field(base, base == 0, None).first;
-            let mut reference = Suffix::for_field(base, base == 0, None).first;
             let mut covers = PairCovers::new(before ^ base, pieces);
             for (piece, slots) in pieces.into_iter().zip([&mut left, &mut right]) {
                 let mut n = 0;
@@ -1459,8 +1547,26 @@ mod tests {
                     let branch =
                         usize::from(covers.forced(x, y)) + 2 * usize::from(covers.forced(y, x));
                     branches[branch] = true;
-                    let expected = reference.rec::<7>(catalog(), board ^ base, BAG);
+                    let expected = enumerate_starters(board ^ base, BAG, cache.support);
                     assert_eq!(covers.starters(&mut cache, x, y), expected, "{board:x}");
+                }
+                // The last piece gains its first support only after x.
+                // Exercise x's cached value across both orderings.
+                let next = before | x.mask;
+                if !tiling::has_line(next) {
+                    tiling::supported(
+                        &tiling::catalog()[piece_index(pieces[1])],
+                        next,
+                        FULL | (before << 10),
+                        |m| {
+                            if tiling::has_line(next | m) {
+                                return;
+                            }
+                            let free = (next | m) ^ base;
+                            let expected = enumerate_starters(free, BAG, cache.support);
+                            assert_eq!(cache.paired(free, x, m, None), expected, "{free:x}");
+                        },
+                    );
                 }
             }
         }

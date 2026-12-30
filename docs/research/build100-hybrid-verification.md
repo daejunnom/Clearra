@@ -132,6 +132,47 @@ B2B 보존을 끄고 다섯 번째 잠금의 개수 제한을 없앴다. 원본�
 
 각 비중의 분모는 해당 빌드의 작업별 경과 시간 합계다. 나머지는 상태 갱신과 캐시 조회 등을 포함한다. 18칸 검증 진입은 양쪽 모두 2,539,650회이고 28칸은 1,831,372회다. 18칸 검증 비용이 약 80.2% 줄면서 전체 절감분 중 가장 큰 몫을 차지했다. 무삭제 다섯 잠금 뒤 선별의 누적 비용도 약 13.7% 감소했으나 여전히 가장 비싸다. 물리 잠금 생성량은 거의 같으므로 다음 실험에서는 두 미노를 개별 쌍으로 나열하기 전의 필요조건과 이미 증명한 여섯 미노 정보의 재사용 범위를 우선 측정할 가치가 있다. 메모리 절감은 관찰되지 않았다.
 
+## 마지막 두 미노의 무삭제 타일링 재사용
+
+### 여섯 미노가 남는 분기
+
+기준 커밋은 `695c1ab`이다. 위와 같은 빈 필드 SRS+ 홀드 조건을 사용했다. 다섯 미노의 새 점유를 F, 마지막 두 미노의 서로 겹치지 않는 점유를 X, Y라고 한다. 초기 칸은 F에서 제외한다. 한 줄도 지우지 않았다면 완성 타일링은 F ∪ X ∪ Y를 정확히 덮는다.
+
+가장 높은 칸을 덮는 타일로 완성 타일링을 분류한다. 그 타일이 정확히 Y인 분기에서는 X를 놓은 뒤의 잔여 보드 F ∪ X와 Y의 종류를 제외한 공급이 항상 같다. 종류마다 모양이 고유하므로 같은 네 칸이 다른 종류를 뜻할 수 없다. 따라서 이 분기는 Y의 위치가 달라져도 X에 저장한 여섯 미노의 첫 배치 집합을 재사용할 수 있다. 타일링이 존재하나 시작할 수 있는 미노가 없는 경우를 따로 표시한다. 잔여 타일링이 존재하고 Y가 바닥이나 초기 칸에 지지될 때만 Y도 시작 집합에 더한다.
+
+X와 Y가 모두 기존 지지를 가지면 양쪽 저장값을 사용할 수 있다. Y가 X를 놓은 뒤에만 지지를 얻으면 Y의 독립 경로가 없으므로 X에 저장한 값만 사용한다. 최상단을 덮는 다른 타일은 여전히 전부 확인한다. 이로써 X나 Y가 모든 타일링에 강제되는 경우에만 이용하던 경로별 저장값을 일반 분기에도 쓸 수 있다. 저장값의 수명은 다섯 미노의 접두 필드와 마지막 두 종류가 고정되는 동안이다. 전역 캐시나 작업 간 공유 상태를 추가하지 않았다.
+
+### 고립 칸 제외
+
+남은 각 칸은 같은 테트로미노에 속하는 상하좌우 이웃을 적어도 하나 가져야 한다. 이웃이 하나도 없는 칸이 있으면 어떤 타일링도 완성되지 않는다. 열 0과 열 9의 이동을 각각 마스킹해 행 끝을 넘는 이웃을 배제한다. 아직 삭제 행을 가로질러 놓을 수 있는 복원 단계에서는 수직 이웃이 나중에 생길 수 있으므로 그 단계에는 적용하지 않는다.
+
+검증에서는 이웃 검사와 잔여 캐시 없이 타일링을 열거해 시작 가능한 종류와 타일링 존재 여부를 대조했다. 양쪽 배치가 독립적으로 지지되는 경우와 새로 지지를 얻는 경우, 초기 칸이 있는 경우, 타일링할 수 없는 경우를 포함한다. 120칸 중 서로 다른 두 칸을 고르는 7,140가지의 인접 여부를 좌표 거리와 대조했다.
+
+### 같은 입력의 실측
+
+분산 구간에서 다섯 미노를 놓은 뒤 `Suffix::prepare`에 들어간 17,831개 입력을 수집해 같은 순서로 재생했다. 모두 서로 다른 필드와 공급의 조합이었다. 최상단 타일이 마지막 두 배치 중 하나와 일치해 저장값을 조회할 수 있었던 3,164,498회 중 2,873,135회에 이미 푼 여섯 미노 결과가 있었다. 기존과 같은 크기의 경로별 저장소를 썼다.
+
+| 세부 연산 | 기존 | 변경 |
+| --- | ---: | ---: |
+| 1~6개 미노가 남은 첫 배치 집합 계산 호출 | 186,822,182 | 127,845,750 |
+| 첫 두 배치 관계 수집의 재귀 호출 | 65,633,610 | 49,936,855 |
+| 관계 수집에서 완성한 타일링 | 1,376,893 | 1,376,893 |
+
+첫 배치 집합 계산의 48,781,643회는 고립 칸에서 끝났다. 재귀 호출은 각각 31.6%, 23.9% 감소했다. 조합의 최상위 개수를 줄인 효과와 구분해야 한다. 접두 필드에서 출발하는 마지막 두 미노의 위치 조합은 그대로 두고, 각 조합의 하위 타일링 전개를 줄였다. 빈칸을 덮는 모양이 하나도 없는 경우까지 모두 캐시하거나 흑백 격자 색칠로 T의 방향을 제한하는 방식은 분리 측정에서 느려져 제외했다.
+
+위의 고정 구간과 같은 조건으로 두 버전을 각 4회씩 교차 실행했다. 기준 빌드는 이번 측정에서 다시 실행했다. 각 실행에서 모든 결과 항목과 대표 경로를 같은 순서로 직렬화해 비교했다. 단계별 타이머와 결과 직렬화는 아래 시간에서 제외했다.
+
+| 구간 | B2B 보존 | 기존 중앙값 | 변경 중앙값 | 결과 |
+| --- | --- | ---: | ---: | ---: |
+| 앞쪽 9개 × 1,600 | 끔 | 2.074초 | 1.755초 | 4,323 |
+| 분산 18개 × 1,200 | 끔 | 2.289초 | 2.016초 | 7,454 |
+| 분산 18개 × 1,200 | 켬 | 2.143초 | 2.199초 | 6,992 |
+| 분산 18개 × 4,000 | 켬 | 5.918초 | 5.709초 | 18,299 |
+
+B2B 보존을 켰을 때 짧은 구간은 2.6% 느려졌고, 같은 구간을 4,000개로 늘리면 3.5% 빨라졌다. 네 번의 개별 실행 범위가 겹치므로 일관된 속도 개선을 확인하기 어렵다. 두 구간의 결과와 대표 경로는 모두 일치했다.
+
+다섯 번째 잠금 개수 제한을 푼 첫 9개 작업은 각 1회씩 동일한 단계 계측으로 실행했다. 기존 84.983초에서 변경 후 80.024초로 5.8% 감소했다. 작업별 경과 시간의 합계는 610.110초에서 569.318초, 그중 다섯 잠금 뒤 선별은 306.874초에서 268.919초로 줄었다. 이 선별의 비중은 50.30%에서 47.24%가 됐다. 28칸 검증은 165.094초에서 166.050초, 여섯 잠금 뒤 선별은 16.816초에서 18.133초였다. 표본 최대 메모리는 두 경우 모두 약 272 MiB였다. 전체 출력 수 200,183개와 순서 해시 `3e1613cc3418bcf4`가 일치했다. 앞선 측정에서 같은 기준 코드가 77.609초였으므로 실행 환경의 변동을 고려해야 한다. 이 값으로 전체 P7의 완료 시간이나 가속률을 예측할 수 없다.
+
 ## 이전 측정 기록
 
 아래 측정은 중간 종료를 허용했던 버전에 관한 기록이다. 현재의 전량 소모 결과 수나 성능 기준으로 사용하지 않는다.
@@ -174,3 +215,5 @@ B2B 보존을 끄고 다섯 번째 잠금의 개수 제한을 없앴다. 원본�
 Discover targets from a real seed queue. Require every supplied tetromino to lock. Use conservation of cells to determine the exact deletion count, and reject impossible row embeddings before scoring a child. Restore only compatible deleted rows and keep the internal gaps of each tetromino. Coverage belongs to a completed witness and can span several tilings at the final depth. A uniquely determined empty target can use the existing compact inverse executor when the residual work warrants it. Unsupported or incomplete proofs resume exact verification. Timing covers bounded P7 intervals, one isolated target and exhaustive smaller inputs.
 
 For a complete bag with hold, a single restored line admits a necessary two-lock test. A possibly clearing first lock weakens the test to starters alone. Only geometric support coverage reuses reflected draw permutations. Physical arrivals retain directional verification. In a nine-worker empty-field experiment, the first nine native packets took 143.208 s before and 77.609 s after the change, returning the same 200,183 fields by count and ordered digest. This covers a limited interval of the full product search. The remaining largest cost is screening the last two pieces after five locks without a clear.
+
+The follow-up comparison against `695c1ab` reuses six-piece proofs whenever the selected top tile matches a complete suffix footprint, even if another cover could split it. Reject isolated residual cells only where vertical adjacency is fixed. The first nine native packets took 84.983 s and 80.024 s in the same session. The B2B-preserving samples moved in opposite directions at two sample lengths, so no consistent B2B speedup is established.
