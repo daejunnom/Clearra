@@ -309,9 +309,8 @@ mod cli_request_parser {
             ] {
                 // Bit 80 is above the default eight visible rows.
                 let text = format!(
-                    "clearra damage --board-mask 0x100000000000000000000 --patterns P7 \
-                     --hold --rule srs-plus --spin-profile t-spins-plus{flag} \
-                     --guarantee build --guarantee-depth within --initial-b2b 0"
+                    "clearra build-100 --board-mask 0x100000000000000000000 --patterns P7 \
+                     --hold --rule srs-plus --spin-profile t-spins-plus{flag}"
                 );
                 let desktop = desktop_request_builds_app_request(
                     &json!({
@@ -599,7 +598,6 @@ mod cli_request_parser {
                 "--workers",
                 "2",
                 "--use-all-cpu-threads",
-                "--cpu-warmup",
             ]
             .map(str::to_owned)
             .to_vec();
@@ -622,7 +620,7 @@ mod cli_request_parser {
             assert_eq!(policy.worker_policy(), WorkerPolicy::Fixed(2));
             assert!(!policy.candidate_digest_requested());
             assert!(policy.use_all_logical_processors());
-            assert!(policy.cpu_warmup());
+            assert!(!policy.cpu_warmup());
             assert!(!policy.allow_backend_fallback());
         }
 
@@ -5693,7 +5691,22 @@ mod tests {
             );
             let desktop = desktop_request_builds_app_request(&desktop_json)
                 .expect("desktop backend-default request");
-            let cli = CliCommandParser::parse(&format!("clearra pc --lines 2 --backend {backend}"))
+            let result = CliCommandParser::parse_web_with_worker_limit(
+                &format!("clearra pc --lines 2 --backend {backend}"),
+                1,
+            );
+            assert_eq!(
+                desktop.backend_policy().allow_backend_fallback(),
+                expected_fallback
+            );
+            if backend != "cpu" {
+                assert!(
+                    result.is_err(),
+                    "legacy backend {backend} reached the product"
+                );
+                continue;
+            }
+            let cli = result
                 .expect("CLI backend-default request")
                 .to_app_request()
                 .expect("CLI backend-default AppRequest");

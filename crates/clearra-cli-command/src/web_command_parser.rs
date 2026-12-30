@@ -250,8 +250,14 @@ impl WebCommandParser {
                 return parse_continue_command(&tokens[index + 1..]);
             }
         }
-        let (tokens, request_structural_profiles) =
-            extract_request_structural_profile_options(tokens)?;
+        let (tokens, request_structural_profiles) = if gui {
+            (
+                std::borrow::Cow::Borrowed(tokens),
+                RequestStructuralProfiles::default(),
+            )
+        } else {
+            extract_request_structural_profile_options(tokens)?
+        };
         let tokens = tokens.as_ref();
         let mut cursor = 0usize;
 
@@ -402,17 +408,8 @@ impl WebCommandParser {
                 }
                 _ => parse_setup_command(&tokens[cursor..], worker_hardware_limit.max(1), None),
             },
-            "damage" => parse_forward_command(
-                &tokens[cursor..],
-                false,
-                false,
-                worker_hardware_limit.max(1),
-            ),
-            "spin-finder" => {
-                parse_forward_command(&tokens[cursor..], true, false, worker_hardware_limit.max(1))
-            }
-            "ren" => {
-                parse_forward_command(&tokens[cursor..], false, true, worker_hardware_limit.max(1))
+            route @ ("damage" | "spin-finder" | "ren" | "build-100") => {
+                parse_forward_command(&tokens[cursor..], route, worker_hardware_limit.max(1))
             }
             "recovery" if tokens.get(cursor).map(String::as_str) == Some("build") => {
                 recovery_build::parse(&tokens[cursor + 1..])
@@ -2776,7 +2773,7 @@ fn resolve_forward_height(
         if requested.is_some() {
             return Err(WebCommandError::new(
                 WebCommandErrorCode::InvalidValue,
-                "--guarantee build searches the whole board and does not accept --height",
+                "build-100 searches the whole board and does not accept --height",
             ));
         }
         return Ok(FORWARD_BOARD_HEIGHT);
@@ -2799,8 +2796,7 @@ fn resolve_forward_height(
 
 fn parse_forward_command(
     tokens: &[String],
-    spin_finder: bool,
-    ren: bool,
+    route: &str,
     worker_hardware_limit: usize,
 ) -> Result<WebCommandRequest, WebCommandError> {
     let mut board = Board256Mask::EMPTY;
@@ -2808,8 +2804,15 @@ fn parse_forward_command(
     let mut board_option = None;
     let mut canonical_minimum_height = None;
     let mut piece_source: Option<ForwardPieceSource> = None;
-    let mut guarantee_kind = None;
-    let mut guarantee_depth = None;
+    let spin_finder = route == "spin-finder";
+    let ren = route == "ren";
+    let damage = route == "damage";
+    // Build-100 shares the damage result transport, but has no score target,
+    // no initial chain and no public guarantee kind/depth selectors.
+    let guarantee = (route == "build-100").then_some(ForwardGuarantee {
+        kind: ForwardGuaranteeKind::Build,
+        all_locks: false,
+    });
     let mut representative = false;
     let mut hold_enabled = true;
     let mut rule = RuleProfileId::SrsPlus;
@@ -2884,22 +2887,7 @@ fn parse_forward_command(
                     ForwardPieceSource::pattern(expression),
                 )?;
             }
-            option @ ("--guarantee" | "--guarantee-depth") if !ren => {
-                let slot = match option {
-                    "--guarantee" => &mut guarantee_kind,
-                    _ => &mut guarantee_depth,
-                };
-                if slot
-                    .replace(next_value(tokens, &mut cursor, option)?)
-                    .is_some()
-                {
-                    return Err(WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        format!("duplicate forward option '{option}'"),
-                    ));
-                }
-            }
-            "--representative-per-queue" => {
+            "--representative-per-queue" if guarantee.is_none() => {
                 if representative {
                     return Err(WebCommandError::new(
                         WebCommandErrorCode::InvalidValue,
@@ -2929,7 +2917,7 @@ fn parse_forward_command(
                     )
                 })?;
             }
-            "--initial-combo" if !ren => {
+            "--initial-combo" if damage => {
                 let value = next_value(tokens, &mut cursor, "--initial-combo")?;
                 let parsed = value.parse::<u16>().map_err(|_| {
                     WebCommandError::new(
@@ -2939,7 +2927,7 @@ fn parse_forward_command(
                 })?;
                 initial_combo = (parsed > 0).then_some(parsed);
             }
-            "--initial-b2b" if !ren => {
+            "--initial-b2b" if damage => {
                 let value = next_value(tokens, &mut cursor, "--initial-b2b")?;
                 let parsed = value.parse::<u16>().map_err(|_| {
                     WebCommandError::new(
@@ -2953,7 +2941,7 @@ fn parse_forward_command(
                 line_clear_policy = ForwardLineClearPolicy::PreserveBackToBack;
                 cursor += 1;
             }
-            "--minimum-damage" if !spin_finder && !ren => {
+            "--minimum-damage" if damage => {
                 let value = next_value(tokens, &mut cursor, "--minimum-damage")?;
                 minimum_damage = Some(value.parse::<u32>().map_err(|_| {
                     WebCommandError::new(
@@ -2999,8 +2987,8 @@ fn parse_forward_command(
                 let value = next_value(tokens, &mut cursor, "--spin-category")?;
                 target_category = match value.to_ascii_lowercase().as_str() {
                     "any" => ForwardSpinCategory::Any,
-                    "t" | "t-piece" => ForwardSpinCategory::T,
-                    "other" | "non-t" => ForwardSpinCategory::Other,
+                    "t" => ForwardSpinCategory::T,
+                    "other" => ForwardSpinCategory::Other,
                     _ => {
                         return Err(WebCommandError::new(
                             WebCommandErrorCode::InvalidValue,
@@ -3039,10 +3027,10 @@ fn parse_forward_command(
             }
         }
     }
-    if spin_finder && spin_profile == SpinProfileId::Disabled {
+    if !ren && spin_profile == SpinProfileId::Disabled {
         return Err(WebCommandError::new(
             WebCommandErrorCode::InvalidValue,
-            "spin-finder requires an enabled --spin-profile",
+            "forward search requires an enabled --spin-profile",
         ));
     }
     if spin_finder
@@ -3067,22 +3055,13 @@ fn parse_forward_command(
         ForwardSearchMode::MaximumDamage
     };
     let invalid = |reason| WebCommandError::new(WebCommandErrorCode::InvalidValue, reason);
-    let guarantee =
-        ForwardGuarantee::parse_options(mode, guarantee_kind, guarantee_depth).map_err(invalid)?;
     let height = resolve_forward_height(guarantee, requested_height, canonical_minimum_height)?;
-    let piece_source = match piece_source {
-        Some(source) => source,
-        None if guarantee.is_some() => ForwardPieceSource::pattern(
-            QueuePatternExpression::parse("P7", u32::MAX as usize)
-                .expect("the standard bag is valid"),
-        ),
-        None => {
-            return Err(WebCommandError::new(
-                WebCommandErrorCode::MissingValue,
-                "forward search requires --queue or --patterns",
-            ))
-        }
-    };
+    let piece_source = piece_source.ok_or_else(|| {
+        WebCommandError::new(
+            WebCommandErrorCode::MissingValue,
+            "forward search requires --queue or --patterns",
+        )
+    })?;
     let query = ForwardSearchQuery::new_with_source(
         board,
         height,
@@ -3096,7 +3075,13 @@ fn parse_forward_command(
     )
     .with_line_clear_policy(line_clear_policy)
     .with_forward_options(guarantee, representative)
-    .map_err(invalid)?;
+    .map_err(|_| {
+        invalid(if guarantee.is_some() {
+            "build-100 requires the same count of each piece in every queue"
+        } else {
+            "--representative-per-queue requires --patterns"
+        })
+    })?;
     validate_worker_options(
         workers,
         automatic_worker_limit,

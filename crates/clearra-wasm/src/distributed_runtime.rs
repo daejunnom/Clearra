@@ -5367,7 +5367,8 @@ pub(crate) mod scoped_compact_pc2 {
                 self.scope.source_worker_hardware_limit,
             )
             .and_then(|parsed| {
-                parsed
+                self.runtime
+                    .apply_fixture_policy(parsed)
                     .without_candidate_digest()
                     .with_workers(1)
                     .with_worker_hardware_limit(1)
@@ -5834,11 +5835,10 @@ mod build_probability_partial_ingress_tests {
 
     const FINITE_DISTRIBUTED_BUILD: &str = "clearra build-probability \
         --base-mask 0x0 --target-mask 0xfc3f3fcff --height 4 \
-        --queue OOOOOOO --no-hold --workers 2 \
-        --max-memory-mib 256";
+        --queue OOOOOOO --no-hold --workers 2";
     const FINITE_SERIAL_BUILD: &str = "clearra build-probability \
         --base-mask 0x0 --target-mask 0xf --height 4 --queue I \
-        --no-hold --workers 1 --max-memory-mib 64";
+        --no-hold --workers 1";
 
     #[test]
     fn public_raw_distributed_finite_entries_fail_before_parser_authority() {
@@ -5887,6 +5887,9 @@ mod build_probability_partial_ingress_tests {
         runtime: &WasmCommandRuntime,
         command: &str,
     ) -> WasmDistributedCoordinator {
+        let runtime = &runtime
+            .clone()
+            .with_fixture_policy(|request| request.with_max_memory_mib(256));
         let preparation =
             WasmDistributedCoordinator::prepare_finite_transport_fixture_for_test(runtime, command)
                 .expect("test-only distributed Build transport fixture");
@@ -5944,7 +5947,8 @@ mod build_probability_partial_ingress_tests {
     }
 
     fn serial_governed_result() -> GovernedWasmExecutionResult {
-        let runtime = WasmCommandRuntime::default();
+        let runtime = WasmCommandRuntime::default()
+            .with_fixture_policy(|request| request.with_max_memory_mib(64));
         // Test-only precondition: compatibility parsing is intentionally
         // outside the claimed authority. Only the already-prepared bridge is
         // under test here; this fixture is not public raw-text evidence.
@@ -6652,7 +6656,7 @@ mod build_probability_partial_ingress_tests {
         let command = format!(
             "clearra pc failed-queue --lines {} --height {} --board-mask 0x{} \
             --pieces {} --queue {} --no-hold --rule srs-plus \
-            --workers {workers} --failed-count 1",
+            --workers {workers} --count all",
             input[1], input[1], input[2], input[3], input[4]
         );
         let request = runtime
@@ -6671,7 +6675,7 @@ mod build_probability_partial_ingress_tests {
         for lines in [4, 8] {
             let opening = format!(
                 "clearra pc failed-queue --lines {lines} --queue {} \
-                --rule srs-plus --workers {workers} --failed-count 1",
+                --rule srs-plus --workers {workers} --count all",
                 "I".repeat(lines * 5 / 2)
             );
             let request = runtime
@@ -6712,7 +6716,7 @@ mod build_probability_partial_ingress_tests {
             // no rule or BuildUp dependency options.
             let execution_options = match product {
                 "tiling" => "",
-                "failed-queue" => "--rule srs-plus --failed-count 1",
+                "failed-queue" => "--rule srs-plus --count all",
                 _ => "--rule srs-plus",
             };
             let command = format!(

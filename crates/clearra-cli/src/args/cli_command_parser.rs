@@ -20,15 +20,23 @@ pub(crate) fn parse_command(
     // service provisions them at startup, outside user command dispatch.
     match command {
         "--help" if args.is_empty() => Ok(ParsedCliCommand::Help(CliHelpTopic::TopLevel)),
+        "build-100" if args == ["--help"] => Ok(ParsedCliCommand::Help(CliHelpTopic::Product(
+            super::ProductHelpTopic::Build100,
+        ))),
         "legal-board" => Ok(ParsedCliCommand::LegalBoard(args.to_vec())),
         "reachability-pack" => Ok(ParsedCliCommand::ReachabilityPack(args.to_vec())),
         _ => {
-            clearra_cli_command::web_command_parser::validate_gui_scope(command, args).map_err(
-                |_| CliParseError::UnknownCommand {
-                    command: command.to_owned(),
-                },
-            )?;
-            Ok(ParsedCliCommand::Product(product_tokens(command, args)))
+            // File-backed document arguments must be lowered before validating
+            // GUI argv. The assembler checks the normalized request in all cases.
+            let tokens = product_tokens(command, args);
+            if crate::typed_document_utility_cli::typed_document_subcommand(&tokens[1..]).is_none()
+            {
+                clearra_cli_command::web_command_parser::validate_gui_scope(command, args)
+                    .map_err(|_| CliParseError::UnknownCommand {
+                        command: command.to_owned(),
+                    })?;
+            }
+            Ok(ParsedCliCommand::Product(tokens))
         }
     }
 }
@@ -74,6 +82,7 @@ pub(crate) fn parse_command(
         ("build-probability", _) => Some(CliHelpTopic::Product(BuildProbability)),
         #[cfg(feature = "native-tools")]
         ("finesse", _) => Some(CliHelpTopic::Product(Finesse)),
+        ("build-100", _) => Some(CliHelpTopic::Product(Build100)),
         ("damage", _) => Some(CliHelpTopic::Product(Damage)),
         ("spin-finder", _) => Some(CliHelpTopic::Product(SpinFinder)),
         ("ren", _) => Some(CliHelpTopic::Product(Ren)),
@@ -224,6 +233,28 @@ mod gui_product_tests {
     }
 
     #[test]
+    fn build_100_help_and_retired_product_controls() {
+        for lang in ["en", "ko", "ja"] {
+            let help = crate::run_with_args(["clearra", "--lang", lang, "build-100", "--help"]);
+            assert!(help.stdout().contains("[IOSZ]!"));
+            assert!(!help.stdout().contains("--height"));
+            assert!(!help.stdout().contains("--guarantee"));
+        }
+        for flag in [
+            "--ties",
+            "--tie-snapshot",
+            "--tie-cursor",
+            "--verbose-paths",
+            "--diagnostics",
+            "--verbose",
+        ] {
+            assert!(
+                crate::args::CliParser::parse(["clearra", "pc", "--queue", "I", flag]).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn gui_help_and_command_scope_match() {
         let help = crate::run_with_args(["clearra", "--help"]);
         for root in [
@@ -231,13 +262,22 @@ mod gui_product_tests {
             "build",
             "build-probability",
             "damage",
+            "build-100",
             "ren",
             "spin-finder",
             "utility",
         ] {
             assert!(help.stdout().split_whitespace().any(|name| name == root));
             assert!(matches!(
-                parse_command(root, &[]).unwrap(),
+                parse_command(
+                    root,
+                    &match root {
+                        "build" => vec!["cover".into()],
+                        "utility" => vec!["parity".into()],
+                        _ => vec![],
+                    }
+                )
+                .unwrap(),
                 ParsedCliCommand::Product(_)
             ));
         }

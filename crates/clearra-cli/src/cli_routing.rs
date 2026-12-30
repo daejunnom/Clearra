@@ -324,6 +324,7 @@ pub(crate) fn product_app_context() -> AppContext {
 
 #[cfg(all(test, feature = "wasm-cpu-runtime"))]
 mod tests {
+    #[cfg(not(feature = "gui-only"))]
     use std::{
         fs,
         time::{SystemTime, UNIX_EPOCH},
@@ -332,6 +333,7 @@ mod tests {
     use super::route_invocation;
     use crate::args::CliParser;
     use crate::exit::ExitCode;
+    #[cfg(not(feature = "gui-only"))]
     use clearra_app::decode_ctk3_exact;
 
     #[cfg(not(target_family = "wasm"))]
@@ -552,6 +554,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "gui-only"))]
     fn explicit_cli_result_surfaces_are_opt_in_on_actual_pc_routes() {
         let _resource_guard =
             crate::execution_resource_test_support::execution_resource_test_guard();

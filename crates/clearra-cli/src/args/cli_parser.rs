@@ -225,15 +225,30 @@ pub enum ProductHelpTopic {
     #[cfg(feature = "native-tools")]
     Finesse,
     Damage,
+    Build100,
     SpinFinder,
     Ren,
     Utility,
 }
 
+const BUILD_100_USAGE: &str = "clearra build-100 --board-mask HEX (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b]";
+
 impl CliHelpTopic {
     #[cfg(feature = "gui-only")]
-    pub fn into_output(self, _language: LanguageId) -> CliOutput {
-        CliOutput::success("clearra pc | build | build-probability | setup | setup-finder | recovery build | damage | ren | spin-finder | spin-structure | utility")
+    pub fn into_output(self, language: LanguageId) -> CliOutput {
+        if matches!(self, Self::Product(ProductHelpTopic::Build100)) {
+            let constraint = match language {
+                LanguageId::Ko => {
+                    "모든 큐의 미노별 개수가 같아야 합니다. P7과 [IOSZ]!을 사용할 수 있습니다."
+                }
+                LanguageId::Ja => {
+                    "すべてのキューで各ミノの個数を揃えてください。P7 と [IOSZ]! が使えます。"
+                }
+                _ => "Each queue must have the same piece counts. P7 and [IOSZ]! are valid.",
+            };
+            return CliOutput::success(format!("{BUILD_100_USAGE}\n{constraint}"));
+        }
+        CliOutput::success("clearra pc | build | build-probability | setup | setup-finder | recovery build | damage | spin-finder | build-100 | ren | spin-structure | utility")
     }
 
     #[cfg(not(feature = "gui-only"))]
@@ -393,11 +408,12 @@ The queue is a continuous 2..65535-piece source. --max-early-placements N allows
             Self::Finesse => {
                 "usage: clearra finesse search --base-mask HEX --target-mask HEX --height N (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE] [--workers N|--auto-workers N]\n   or: clearra finesse score --initial-mask HEX --height N --placements PIECE:rotation:x:y,... (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]\nFixed-placement scoring defaults to one worker. Explicit parallel scoring is unavailable on the native host."
             }
+            Self::Build100 => BUILD_100_USAGE,
             Self::Damage => {
-                "usage: clearra damage --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|damage] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]\nThe default spin profile is all-mini-plus. --minimum-damage selects at-least mode. Otherwise the maximum damage is returned.\n--guarantee build finds all common fields across the entire board. Omit --height for this option. --guarantee damage also requires a positive --minimum-damage on every queue. With --guarantee the default input is P7. Depth within allows early finishes. Depth all uses every lock.\nFor ordinary --patterns searches, --representative-per-queue keeps one witness per successful queue."
+                "usage: clearra damage --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]\nThe default spin profile is all-mini-plus. --minimum-damage selects at-least mode. Otherwise the maximum damage is returned.\nFor ordinary --patterns searches, --representative-per-queue keeps one witness per successful queue."
             }
             Self::SpinFinder => {
-                "usage: clearra spin-finder --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--guarantee build|spin] [--guarantee-depth within|all] [--representative-per-queue] [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]\nThe default spin profile is t-spins. --spin-category other requires an all-spin or all-mini profile.\n--guarantee build finds all common fields across the entire board. Omit --height for this option. --guarantee spin also requires the selected spin on every queue. With --guarantee the default input is P7. Depth within allows early finishes. Depth all uses every lock.\nFor ordinary --patterns searches, --representative-per-queue keeps one witness per successful queue."
+                "usage: clearra spin-finder --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--representative-per-queue] [--hold|--no-hold] [--spin-profile t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|0..4|1+..4+] [--spin-category any|t|other] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]\nThe default spin profile is t-spins. --spin-category other requires an all-spin or all-mini profile.\nFor ordinary --patterns searches, --representative-per-queue keeps one witness per successful queue."
             }
             Self::Ren => {
                 "usage: clearra ren --board-mask HEX --height 1..24 (--queue QUEUE | --patterns PATTERN) [--representative-per-queue] [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]\nFinds every canonical witness for the maximum REN of each queue. Initial complete rows do not count. Each lock must clear a line. If no first lock clears a line there is no solution. Hold starts empty and is enabled by default.\nFor ordinary --patterns searches, --representative-per-queue keeps one witness per successful queue."
@@ -526,12 +542,15 @@ type ExtractedGlobalOptions = (
 fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, CliParseError> {
     let mut format = None;
     let mut selected_language = None;
+    #[cfg_attr(feature = "gui-only", allow(unused_mut))]
     let mut output_verbosity = OutputVerbosity::Default;
+    #[cfg_attr(feature = "gui-only", allow(unused_mut))]
     let mut verbose_paths = false;
     let mut include_solution_data = false;
     let mut solution_stdout_format = None;
     let mut solution_output = None;
     let mut solution_artifact_format = None;
+    #[cfg_attr(feature = "gui-only", allow(unused_mut))]
     let mut explicit_ties = ExplicitTieOptions::default();
     let mut routed_args = Vec::with_capacity(args.len());
     let mut index = 0;
@@ -567,6 +586,15 @@ fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, C
                 }
                 index += 2;
             }
+            #[cfg(feature = "gui-only")]
+            "--ties" | "--tie-snapshot" | "--tie-cursor" | "--verbose-paths" | "--diagnostics"
+            | "--verbose" => {
+                return Err(CliParseError::UnknownOption {
+                    command: "clearra",
+                    option: args[index].clone(),
+                });
+            }
+            #[cfg(not(feature = "gui-only"))]
             "--verbose-paths" => {
                 verbose_paths = true;
                 index += 1;
@@ -575,6 +603,7 @@ fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, C
                 include_solution_data = true;
                 index += 1;
             }
+            #[cfg(not(feature = "gui-only"))]
             "--ties" => {
                 if explicit_ties.requested {
                     return Err(CliParseError::InvalidValue {
@@ -585,6 +614,7 @@ fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, C
                 explicit_ties.requested = true;
                 index += 1;
             }
+            #[cfg(not(feature = "gui-only"))]
             "--tie-snapshot" => {
                 if explicit_ties.snapshot_path.is_some() {
                     return Err(CliParseError::InvalidValue {
@@ -602,6 +632,7 @@ fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, C
                 explicit_ties.snapshot_path = Some(value.to_owned());
                 index += 2;
             }
+            #[cfg(not(feature = "gui-only"))]
             "--tie-cursor" => {
                 if explicit_ties.cursor.is_some() {
                     return Err(CliParseError::InvalidValue {
@@ -653,10 +684,12 @@ fn extract_global_options(args: Vec<String>) -> Result<ExtractedGlobalOptions, C
                     })?);
                 index += 2;
             }
+            #[cfg(not(feature = "gui-only"))]
             "--verbose" => {
                 output_verbosity = OutputVerbosity::Verbose;
                 index += 1;
             }
+            #[cfg(not(feature = "gui-only"))]
             "--diagnostics" => {
                 output_verbosity = OutputVerbosity::Diagnostics;
                 index += 1;

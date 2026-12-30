@@ -1117,7 +1117,7 @@ fn canonical_pc_failed_queue_cli_json_uses_v2_while_legacy_stays_percent() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     for (source, expected_kind) in [
         (
-            "clearra pc failed-queue --lines 2 --patterns P5 --backend cpu --failed-count 4",
+            "clearra pc failed-queue --lines 2 --patterns P5 --backend cpu --count all",
             "pc-failed-queue.v2",
         ),
         #[cfg(feature = "native-tools")]

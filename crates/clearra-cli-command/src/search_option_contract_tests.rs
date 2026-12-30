@@ -60,8 +60,9 @@ fn shared_contract_covers_each_semantic_family_without_duplicate_options() {
         families,
         BTreeSet::from([
             "build",
-            "finesse-score",
+            "forward-build-100",
             "forward-damage",
+            "forward-ren",
             "forward-spin",
             "pc",
             "sequence",
@@ -177,7 +178,7 @@ fn shared_contract_preserves_surface_defaults_and_discord_boundaries() {
 
     let pc_lines = find("pc", "lines");
     assert_eq!(pc_lines.discord_default, "auto");
-    assert_eq!(pc_lines.native_default, "2");
+    assert_eq!(pc_lines.native_default, "4");
     assert_eq!(
         find("pc", "score-mode").discord_default,
         "score-only-summary"
@@ -189,9 +190,9 @@ fn shared_contract_preserves_surface_defaults_and_discord_boundaries() {
 
     let aggregation = find("build", "aggregation");
     assert_eq!(aggregation.disposition, "named");
-    assert_eq!(aggregation.discord_path, "/build cover");
+    assert_eq!(aggregation.discord_path, "/build probability");
     assert_eq!(aggregation.exposure, "aggregation");
-    assert_eq!(aggregation.lowering, "--aggregate|--tiling-only");
+    assert_eq!(aggregation.lowering, "--aggregate");
     for option in ["backend", "fallback", "workers"] {
         let row = find("pc", option);
         assert_eq!(row.disposition, "excluded");
@@ -232,6 +233,14 @@ fn canonical_family_inputs_compile_to_normalized_app_requests() {
         (
             "damage",
             "clearra damage --board-mask 0 --height 8 --queue T --no-hold --spin-profile t-spins",
+        ),
+        (
+            "damage",
+            "clearra build-100 --board-mask 0 --patterns [IOSZ]! --hold --rule srs-plus --spin-profile all-mini-plus",
+        ),
+        (
+            "ren",
+            "clearra ren --board-mask 0 --height 8 --queue T --no-hold --rule srs-plus",
         ),
         (
             "spin-finder",

@@ -3797,7 +3797,7 @@ mod tests {
     }
 
     #[test]
-    fn accelerator_request_policy_uses_the_typed_default_and_opt_outs() {
+    fn accelerator_request_policy_uses_the_typed_default_and_rejects_retired_opt_outs() {
         reset_abi_state_for_test();
         let policy = |command: &str| {
             ABI_STATE.with(|state| state.borrow_mut().input = command.as_bytes().to_vec());
@@ -3813,12 +3813,12 @@ mod tests {
         assert_eq!(default["legal_board"], true);
         assert_eq!(default["conditioned_reachability"], true);
 
-        let disabled = policy(&format!(
-            "{TYPED_PC_MINIMALS_COMMAND} --no-legal-board --no-conditioned-reachability"
-        ));
-        assert_eq!(disabled["profile"], 1);
-        assert_eq!(disabled["legal_board"], false);
-        assert_eq!(disabled["conditioned_reachability"], false);
+        for opt_out in ["--no-legal-board", "--no-conditioned-reachability"] {
+            let command = format!("{TYPED_PC_MINIMALS_COMMAND} {opt_out}");
+            ABI_STATE.with(|state| state.borrow_mut().input = command.into_bytes());
+            assert_eq!(clearra_wasm_accelerator_request_policy(), ABI_ERROR);
+            assert_eq!(clearra_wasm_output_release(), ABI_OK);
+        }
 
         let utility = policy(TYPED_PARITY_COMMAND);
         assert_eq!(utility["legal_board"], false);

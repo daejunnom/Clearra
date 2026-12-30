@@ -1,37 +1,39 @@
 # Clearra search option contract v2.
 # family<TAB>option<TAB>kind<TAB>valid representatives<TAB>invalid representatives<TAB>Discord default<TAB>native default<TAB>disposition<TAB>Discord path<TAB>exposure<TAB>lowering<TAB>reason<TAB>dependencies
-pc	lines	integer	1|4|6	0|7	auto	2	named	/pc path	lines	--lines	direct-typed-slash-option	omitted=serial-feasible-targets
-pc	source	enum	fixed|pattern|empty	both	standard-bag	standard-bag	named	/pc path	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
-pc	hold	enum	disabled|empty|I	invalid	empty	empty	named	/pc path	hold	--hold|--no-hold	direct-initial-hold-state	none
-pc	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/pc path	kicktable	--rule	direct-built-in-profile	unavailable-with-objective=tiling
-pc	queue-knowledge	enum	oracle|visible-7	full-queue	oracle	oracle	named	/pc path	queue-knowledge	--queue-knowledge	direct-observation-policy	visible-7-incompatible-with-objective=minimum-cover-or-tiling
-pc	objective	enum	all|unique|minimum-cover|tiling	invalid	all	all	preset	/pc path|/pc chance|/pc minimals|/pc tiling	subcommand	--objective|--tiling-only	canonical-subcommand-preset	each-canonical-subcommand-pins-one-objective;generic-objective-flags-remain-untyped;native-default-equals-pc-path=all
+pc	lines	integer	1|4|6|7|24	0|25	auto	4	named	/pc solutions	lines	--lines	direct-typed-slash-option	omitted=largest-feasible-target
+pc	source	enum	fixed|pattern|empty	both	standard-bag	standard-bag	named	/pc solutions	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
+pc	hold	enum	disabled|empty|I	invalid	empty	empty	named	/pc solutions	hold	--hold|--no-hold	direct-initial-hold-state	none
+pc	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/pc solutions	kicktable	--rule	direct-built-in-profile	unavailable-with-objective=tiling
+pc	queue-knowledge	enum	oracle|visible-7	full-queue	oracle	oracle	named	/pc solutions	queue-knowledge	--queue-knowledge	direct-observation-policy	visible-7-only-for-solutions
+pc	objective	enum	unique|path|minimum-cover|tiling	invalid	unique	unique	preset	/pc solutions|/pc path|/pc minimals|/pc tiling	subcommand	--count|path|minimals|tiling	canonical-subcommand-preset	canonical-subcommand-selects-result
 pc	failed-queue	boolean	off|on	invalid	off	off	preset	/pc failed-queue	subcommand	failed-queue	typed-native-subcommand	objective-score-probability-and-tiling-options-unavailable
-pc	failed-count	integer	1|17|4294967295	0	all	all	named	/pc failed-queue	failed-count	--failed-count	direct-result-bound	failed-queue-only
 pc	score-mode	enum	score-only-summary|score-only-minimum-cover	invalid	score-only-summary	score-only-summary	preset	/pc score|/pc score-minimals	subcommand	score|score-minimals	subcommand-selects-a-closed-typed-score-product	attack-is-informational-only-and-score-minimals-fixes-minimum-cover-internally
-pc	score-profile	enum	tetrio|guideline|jstris-ultra	invalid	tetrio	tetrio	named	/pc score	score-profile	--score-profile	direct-scoring-profile	legacy-/score-is-pinned-to-jstris-ultra
-pc	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/pc path	spin-profile	--spin-profile	direct-spin-recognition-profile	requires-score-or-preserve-b2b;unavailable-with-tiling
-pc	preserve-b2b	boolean	off|on	invalid	off	off	named	/pc path	preserve-b2b	--preserve-b2b	direct-typed-witness-objective	unavailable-with-tiling
+pc	score-profile	enum	tetrio|guideline|jstris-ultra	invalid	tetrio	tetrio	named	/pc score	score-profile	--score-profile	direct-scoring-profile	score-and-score-minimals-only
+pc	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/pc solutions	spin-profile	--spin-profile	direct-spin-recognition-profile	requires-score-or-preserve-b2b;unavailable-with-tiling
+pc	preserve-b2b	boolean	off|on	invalid	off	off	named	/pc solutions|/pc minimals|/pc failed-queue	preserve-b2b	--preserve-b2b	direct-typed-witness-objective	failed-queue-requires-7-or-more-lines
 pc	initial-b2b	integer	0|1|65535	65536	0	0	named	/pc score	initial-b2b	--initial-b2b	direct-scoring-state	score-only
-pc	solution-probabilities	boolean	off|on	invalid	off	off	named	/pc path	solution-probabilities	--solution-probabilities	direct-per-solution-projection	unavailable-with-tiling-or-failed-queue
-pc	best-save-projection	enum	best-witness	aggregate	-	-	excluded	-	-	none	translator-currently-reuses-saves-and-cannot-prove-best-witness	requires-distinct-result-projection
+pc	solution-probabilities	boolean	off|on	invalid	off	off	named	/pc solutions|/pc minimals	solution-probabilities	--solution-probabilities	direct-per-solution-projection	unavailable-with-tiling-or-failed-queue
 pc	backend	enum	auto|cpu|gpu|hybrid	invalid	cpu	cpu	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
 pc	fallback	enum	default|allow|deny	allow+deny	default	default	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
 pc	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 pc	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 pc	dependency-dag	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 pc	gpu-device	enum	auto|0|15	-1	auto	auto	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
-build	height	integer	1|8|24	0|25	8	required	named	/build cover	height	--height	direct-typed-slash-option	must-include-base-and-target
-build	source	enum	fixed|pattern|empty	both	standard-bag	standard-bag	named	/build cover	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
-build	hold	enum	disabled|empty|I	invalid	empty	empty	named	/build cover	hold	--hold|--no-hold	direct-initial-hold-state	none
-build	source-pieces	integer	1|17|4294967295	0|4294967296	auto	auto	named	/build cover	source-pieces	--source-pieces	direct-supply-window	omitted=target-piece-count+hold-enabled-occupied-initial-hold
-build	aggregation	enum	buildability|spin|tiling	invalid	buildability	buildability	named	/build cover	aggregation	--aggregate|--tiling-only	direct-result-projection	tiling-excludes-rule-spin-preserve-finesse
-build	solution-probabilities	boolean	off|on	invalid	off	off	named	/build cover	solution-probabilities	--solution-probabilities	direct-per-solution-projection	unavailable-with-tiling
-build	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/build cover	kicktable	--rule	direct-built-in-profile	unavailable-with-tiling
-build	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/build cover	spin-profile	--spin-profile	direct-spin-recognition-profile	requires-aggregation=spin-or-preserve-b2b=on
-build	preserve-b2b	boolean	off|on	invalid	off	off	named	/build cover	preserve-b2b	--preserve-b2b	direct-objective-filter	unavailable-with-tiling
-build	finesse	enum	off|inputs	invalid	off	off	named	/build cover	finesse	--finesse	direct-finesse-projection	unavailable-with-tiling
-build	pattern-knowledge	enum	both|oracle|visible-7	full-queue	both	both	named	/build cover	finesse-knowledge	--pattern-knowledge	direct-finesse-knowledge	requires-finesse=inputs
+build	height	integer	1|8|24	0|25	8	required	named	/build probability	height	--height	direct-typed-slash-option	must-include-base-and-target
+build	source	enum	fixed|pattern|empty	both	standard-bag	standard-bag	named	/build probability	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
+build	hold	enum	disabled|empty|I	invalid	empty	empty	named	/build probability	hold	--hold|--no-hold	direct-initial-hold-state	none
+build	source-pieces	integer	1|17|4294967295	0|4294967296	auto	auto	named	/build probability	source-pieces	--source-pieces	direct-supply-window	omitted=target-piece-count+hold-enabled-occupied-initial-hold
+build	aggregation	enum	buildability|spin|tiling	invalid	buildability	buildability	named	/build probability	aggregation	--aggregate	direct-result-projection	tiling-disables-reachability
+build	solution-probabilities	boolean	off|on	invalid	off	off	named	/build probability	solution-probabilities	--solution-probabilities	direct-per-solution-projection	unavailable-with-tiling
+build	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/build probability	kicktable	--rule	direct-built-in-profile	unavailable-with-tiling
+build	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/build probability	spin-profile	--spin-profile	direct-spin-recognition-profile	requires-aggregation=spin-or-preserve-b2b=on
+build	preserve-b2b	boolean	off|on	invalid	off	off	named	/build probability	preserve-b2b	--preserve-b2b	direct-objective-filter	unavailable-with-tiling
+build	finesse	enum	off|inputs	invalid	off	off	named	/build probability	finesse	--finesse	direct-finesse-projection	unavailable-with-tiling
+build	pattern-knowledge	enum	both|oracle|visible-7	full-queue	both	both	named	/build probability	finesse-knowledge	--pattern-knowledge	direct-finesse-knowledge	requires-finesse=inputs
+build	result-mode	enum	all-solutions|complete-replay-paths|minimum-solutions|field-average-score|fixed-queue-maximum-score|highest-score-minimum-set|failed-queues	invalid	all-solutions	all-solutions	named	/build probability	result-mode	--result-mode|cover	typed-result-mode	minimum-solutions-uses-build-cover
+build	score-profile	enum	tetrio|guideline|jstris-ultra	invalid	tetrio	tetrio	named	/build probability	score-profile	--score-profile	direct-scoring-profile	score-only
+build	initial-b2b	integer	0|1|65535	65536	0	0	named	/build probability	initial-b2b	--initial-b2b	direct-scoring-state	score-only
+build	failed-count	integer	1|100|1000	0|1001	100	100	named	/build probability	failed-count	--failed-count	direct-result-bound	failed-queues-only
 build	mirror	derived	auto	include|exclude	auto	auto	excluded	-	-	none	automatic-when-base-queue-and-hold-are-symmetric	none
 build	backend	enum	auto|cpu|gpu|hybrid	invalid	cpu	cpu	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
 build	fallback	enum	default|allow|deny	allow+deny	deny	default	excluded	-	host-policy	none	host-owned-execution-policy	does-not-change-search-result
@@ -44,20 +46,18 @@ setup	qb	inventory	I|OS|IOTS	invalid	-	-	named	/setup joint	qb	--qb	direct-obser
 setup	queue-knowledge	enum	full-queue|visible-7	invalid	full-queue	oracle	named	/setup joint	queue-knowledge	--queue-knowledge	full-queue-normalizes-to-oracle	none
 setup	next-cycle-remaining	inventory	I|IOTS|IOTSZJL	invalid	-	-	named	/setup joint	next-cycle-remaining	--next-cycle-remaining	direct-next-cycle-residue	count-derived-from-remaining
 setup	post-cycle-borrow	boolean	off|on	invalid	off	off	named	/setup joint	post-cycle-borrow	--allow-post-cycle-borrow	direct-borrow-policy	remaining-count=3-only
-setup	priority	enum	all|build|pc	invalid	route	all	preset	/setup joint|/setup build|/setup pc	subcommand	--priority	subcommand-selects-ranking-policy	none
+setup	priority	enum	all|build|pc	invalid	route	all	preset	/setup joint|/setup build|/setup pc	subcommand	joint|build|pc	subcommand-selects-ranking-policy	none
 setup	length	enum	auto|longer|shorter	invalid	auto	auto	named	/setup joint	setup-length	--setup-length	direct-setup-length-policy	none
 setup	max-setup-pieces	integer	1|9|10	0|11	9	9	named	/setup joint	max-setup-pieces	--max-setup-pieces	direct-typed-slash-option	none
 setup	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/setup joint	kicktable	--rule	direct-built-in-profile	none
 setup	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 setup	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--height	direct-typed-slash-option	must-include-field-forbidden-with-guarantee-build
-forward-damage	source	enum	fixed|pattern	both|empty	-	-	named	/forward damage	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
-forward-damage	guarantee	enum	build|damage	spin	-	-	named	/forward damage	guarantee	--guarantee	common-post-clear-field	damage-requires-positive-minimum
-forward-damage	guarantee-depth	enum	within|all	invalid	within	within	named	/forward damage	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
+forward-damage	height	integer	1|8|24	0|25	8	8	named	/forward damage	height	--height	direct-typed-slash-option	must-include-field
+forward-damage	source	enum	fixed|pattern	both|empty	-	-	named	/forward damage	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
 forward-damage	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward damage	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-damage	hold	boolean	off|on	invalid	on	on	named	/forward damage	hold	--hold|--no-hold	direct-hold-policy	none
-forward-damage	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward damage	kicktable	--rule	direct-built-in-profile	none
-forward-damage	spin-profile	enum	disabled|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	invalid	all-mini-plus	all-mini-plus	named	/forward damage	spin-profile	--spin-profile	gui-native-and-discord-default-aligned	none
+forward-damage	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/forward damage	kicktable	--rule	direct-built-in-profile	none
+forward-damage	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	invalid|disabled	all-mini-plus	all-mini-plus	named	/forward damage	spin-profile	--spin-profile	gui-native-and-discord-default-aligned	none
 forward-damage	damage-mode	enum	maximum|at-least	invalid	maximum	maximum	named	/forward damage	damage-mode	--minimum-damage	typed-result-mode	at-least-requires-minimum-damage
 forward-damage	minimum-damage	integer	0|1|4294967295	4294967296	-	-	named	/forward damage	minimum-damage	--minimum-damage	direct-threshold	damage-mode=at-least-only
 forward-damage	initial-combo	integer	0|1|65535	65536	0	0	named	/forward damage	initial-combo	--initial-combo	direct-scoring-state	zero-omitted
@@ -65,43 +65,43 @@ forward-damage	initial-b2b	integer	0|1|65535	65536	0	0	named	/forward damage	ini
 forward-damage	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward damage	preserve-b2b	--preserve-b2b	direct-objective-filter	none
 forward-damage	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-damage	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	direct-typed-slash-option	must-include-field-forbidden-with-guarantee-build
-forward-spin	source	enum	fixed|pattern	both|empty	-	-	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source-or-default-P7-with-guarantee
-forward-spin	guarantee	enum	build|spin	damage	-	-	named	/forward spin	guarantee	--guarantee	common-post-clear-field	spin-requires-terminal-event
-forward-spin	guarantee-depth	enum	within|all	invalid	within	within	named	/forward spin	guarantee-depth	--guarantee-depth	common-field-depth	requires-guarantee
+forward-spin	height	integer	1|8|24	0|25	8	8	named	/forward spin	height	--height	direct-typed-slash-option	must-include-field
+forward-spin	source	enum	fixed|pattern	both|empty	-	-	named	/forward spin	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
 forward-spin	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward spin	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
 forward-spin	hold	boolean	off|on	invalid	on	on	named	/forward spin	hold	--hold|--no-hold	direct-hold-policy	none
-forward-spin	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/forward spin	kicktable	--rule	direct-built-in-profile	none
+forward-spin	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/forward spin	kicktable	--rule	direct-built-in-profile	none
 forward-spin	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/forward spin	spin-profile	--spin-profile	direct-spin-recognition-profile	none
 forward-spin	lines	enum	any|0|1|2|3|4|1+|2+|3+|4+	5|0+	any	any	named	/forward spin	lines	--lines	direct-terminal-line-filter	none
 forward-spin	category	enum	any|t|other	invalid	any	any	named	/forward spin	spin-category	--spin-category	direct-terminal-piece-filter	other-requires-all-spin(+)-or-all-mini(+)
-forward-spin	initial-combo	integer	0|1|65535	65536	0	0	named	/forward spin	initial-combo	--initial-combo	direct-scoring-state	zero-omitted
-forward-spin	initial-b2b	integer	0|1|65535	65536	0	0	named	/forward spin	initial-b2b	--initial-b2b	direct-scoring-state	none
 forward-spin	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward spin	preserve-b2b	--preserve-b2b	direct-objective-filter	none
 forward-spin	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-spin	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-spin-structure	inventory	inventory	I|IOT|IOTSZJL	invalid	-	-	named	/spin-structure	pieces	--pieces	direct-unordered-inventory	multiplicity-preserved
-spin-structure	height	integer	1|8|24	0|25	8	8	named	/spin-structure	height	--height	direct-typed-slash-option	must-include-field
-spin-structure	lines	enum	any|0|1|2|3|4|1+|2+|3+|4+	5|0+	1+	1+	named	/spin-structure	lines	--lines	direct-terminal-line-filter	none
-spin-structure	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/spin-structure	spin-profile	--spin-profile	direct-spin-recognition-profile	regular-and-mini-results-remain-separate
-spin-structure	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/spin-structure	kicktable	--rule	direct-built-in-profile	none
-spin-structure	fill-bottom	integer	0|1|23	24	0	0	named	/spin-structure	fill-bottom	--fill-bottom	direct-region-bound	fill-bottom<fill-top
-spin-structure	fill-top	integer	1|5|24	0|25	5	5	named	/spin-structure	fill-top	--fill-top	direct-region-bound	fill-bottom<fill-top
-spin-structure	max-placements	integer	1|4|7	0|8	-	-	named	/spin-structure	max-placements	--max-placements	direct-search-bound	max-placements<=inventory-count
-spin-structure	minimality	enum	subset-minimal|minimum-piece-count	invalid	subset-minimal	subset-minimal	named	/spin-structure	minimality	--minimality	direct-result-minimization-policy	none
+forward-build-100	source	enum	fixed|pattern	both|empty|varying-inventory	-	-	named	/forward build-100	next	--queue|--patterns	one-discriminated-source-field	same-piece-multiset-across-queues
+forward-build-100	hold	boolean	off|on	invalid	on	on	named	/forward build-100	hold	--hold|--no-hold	direct-hold-policy	none
+forward-build-100	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/forward build-100	kicktable	--rule	direct-built-in-profile	none
+forward-build-100	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	invalid|disabled	all-mini-plus	all-mini-plus	named	/forward build-100	spin-profile	--spin-profile	gui-native-and-discord-default-aligned	none
+forward-build-100	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward build-100	preserve-b2b	--preserve-b2b	direct-objective-filter	none
+forward-build-100	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
+forward-build-100	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
+forward-ren	height	integer	1|8|24	0|25	8	8	named	/forward ren	height	--height	direct-typed-slash-option	must-include-field
+forward-ren	source	enum	fixed|pattern	both|empty	-	-	named	/forward ren	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
+forward-ren	representative-per-queue	boolean	off|on	invalid	on-if-multiple-queues	off	named	/forward ren	representative-per-queue	--representative-per-queue	one-witness-per-successful-queue	ordinary-patterns-only
+forward-ren	hold	boolean	off|on	invalid	on	on	named	/forward ren	hold	--hold|--no-hold	direct-hold-policy	none
+forward-ren	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/forward ren	kicktable	--rule	direct-built-in-profile	none
+forward-ren	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
+forward-ren	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
+spin-structure	inventory	inventory	I|IOT|IOTSZJL	invalid	-	-	named	/spin-structure search	pieces	--pieces	direct-unordered-inventory	multiplicity-preserved
+spin-structure	height	integer	4|8|24	0|25	8	8	named	/spin-structure search	height	--height	direct-typed-slash-option	must-include-field
+spin-structure	lines	enum	any|0|1|2|3|4|1+|2+|3+|4+	5|0+	1+	1+	named	/spin-structure search	lines	--lines	direct-terminal-line-filter	none
+spin-structure	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	disabled	t-spins	t-spins	named	/spin-structure search	spin-profile	--spin-profile	direct-spin-recognition-profile	regular-and-mini-results-remain-separate
+spin-structure	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/spin-structure search	kicktable	--rule	direct-built-in-profile	none
+spin-structure	fill-bottom	integer	0|1|23	24	0	0	named	/spin-structure search	fill-bottom	--fill-bottom	direct-region-bound	fill-bottom<fill-top
+spin-structure	fill-top	integer	1|5|24	0|25	5	5	named	/spin-structure search	fill-top	--fill-top	direct-region-bound	fill-bottom<fill-top
+spin-structure	max-placements	integer	1|4|7	0|8	-	-	named	/spin-structure search	max-placements	--max-placements	direct-search-bound	max-placements<=inventory-count
+spin-structure	minimality	enum	subset-minimal|minimum-piece-count	invalid	subset-minimal	subset-minimal	named	/spin-structure search	minimality	--minimality	direct-result-minimization-policy	none
 spin-structure	hold	boolean	off	on	off	off	excluded	-	semantic-exclusion	none	unordered-structure-contract-never-uses-hold	would-change-problem-family
 spin-structure	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 spin-structure	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-finesse-score	document	document	ctk3|fumen	grid	-	-	named	/build finesse-score	document	--initial-mask|--placements	typed-placement-document	every-page-requires-one-operation
-finesse-score	source	enum	fixed|pattern|empty	both	standard-bag	standard-bag	named	/build finesse-score	next	--queue|--patterns	one-discriminated-source-field	exactly-one-source
-finesse-score	hold	enum	disabled|empty|I	invalid	empty	empty	named	/build finesse-score	hold	--hold|--no-hold	direct-initial-hold-state	none
-finesse-score	knowledge	enum	both|oracle|visible-7	full-queue	both	both	named	/build finesse-score	knowledge	--pattern-knowledge	direct-finesse-knowledge	none
-finesse-score	source-pieces	integer	1|7|128	0|129	-	-	named	/build finesse-score	source-pieces	--source-pieces	direct-materialization-bound	none
-finesse-score	rule	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/build finesse-score	kicktable	--rule	direct-built-in-profile	none
-finesse-score	height	integer	1|8|24	0|25	document	document	preset	/build finesse-score	document	--height	derived-from-initial-document	not-user-settable
-finesse-score	placements	sequence	T:spawn:3:0	missing	document	document	preset	/build finesse-score	document	--placements	derived-from-document-operations	one-operation-per-page
-finesse-score	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
-finesse-score	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 sequence-dependencies	document	document	ctk3|fumen	grid	-	-	named	/utility sequence-dependencies	document|attachment	--document	typed-operation-document	every-page-requires-one-concrete-operation
 sequence-dependencies	rule-profile	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/utility sequence-dependencies	rule-profile	--rule-profile	direct-built-in-profile	none
 sequence-dependencies	kick-profile	enum	srs-plus|srs|srs-x|jstris-180|no-kick	custom	srs-plus	srs-plus	named	/utility sequence-dependencies	kick-profile	--kick-profile	direct-built-in-profile	none

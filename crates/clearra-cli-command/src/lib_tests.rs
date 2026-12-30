@@ -3609,11 +3609,19 @@ fn automatic_reflection_requires_field_queue_and_initial_hold_symmetry() {
             "clearra build-probability --base-mask {base} --target-mask 0xf --height 4 {source}"
         );
         let tokens: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
-        for parsed in [
-            CliCommandParser::parse(&text),
+        let product = [
             CliCommandParser::parse_gui_tokens(&tokens),
             CliCommandParser::parse_web_with_worker_limit(&text, 2),
-        ] {
+        ];
+        // Occupied hold is only a native research input for Build probability.
+        // Keep the engine's mirror regression and check the product gate separately.
+        let occupied_hold = source.ends_with("--hold S") || source.ends_with("--hold T");
+        for parsed in &product {
+            assert_eq!(parsed.is_err(), occupied_hold, "{text}");
+        }
+        for parsed in std::iter::once(CliCommandParser::parse(&text))
+            .chain(product.into_iter().filter(|_| !occupied_hold))
+        {
             let request = parsed
                 .expect("Build source")
                 .to_app_request()
@@ -3633,8 +3641,8 @@ fn automatic_reflection_requires_field_queue_and_initial_hold_symmetry() {
     }
     for command in [
         "build-probability --base-mask 0 --target-mask 0xf --height 4 --queue I",
-        "damage --guarantee build",
-        "spin-finder --guarantee spin",
+        "build-100 --patterns P7",
+        "spin-finder --queue T",
     ] {
         for option in [
             "--include-mirror",
@@ -3697,34 +3705,36 @@ fn forward_host_requests(source: &str) -> [Result<CliCommandRequest, CliCommandE
 }
 
 #[test]
-fn build_guarantees_use_the_whole_board_across_cli_web_and_desktop() {
-    for family in ["damage", "spin-finder"] {
-        let command = format!("clearra {family} --queue I --guarantee build");
+fn build_100_uses_fixed_inventory_on_the_whole_board_across_hosts() {
+    for (supply, queues) in [
+        ("--queue IIOT", 1),
+        ("--patterns [IOSZ]!", 24),
+        ("--patterns P7", 5040),
+    ] {
+        let command = format!(
+            "clearra build-100 --board-mask 0 {supply} --no-hold --rule srs-plus --spin-profile all-mini-plus --preserve-b2b"
+        );
         for request in forward_host_requests(&command) {
-            let request = request.expect("unbounded build guarantee");
-            let query = request.forward_search_query().unwrap();
+            let request = request
+                .expect("build-100")
+                .to_app_request()
+                .expect("app request");
+            let AppCommand::Damage(cmd) = request.command() else {
+                panic!("expected the shared forward result transport");
+            };
+            let query = cmd.query();
+            let goal = query.guarantee().expect("typed build goal");
+            assert_eq!(goal.kind, ForwardGuaranteeKind::Build);
+            assert!(!goal.all_locks);
             assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
-        }
-        for source in [
-            format!("{command} --height 8"),
-            format!("clearra {family} --height 24 --queue I --guarantee build"),
-        ] {
-            for request in forward_host_requests(&source) {
-                let error = request.expect_err("build cannot take a target height");
-                assert_eq!(error.code(), CliCommandErrorCode::InvalidValue);
-                assert!(error.message().contains("--height"));
-            }
-        }
-    }
-}
-
-#[test]
-fn common_field_requests_reject_removed_ordered_spin_option_on_every_host() {
-    for family in ["damage", "spin-finder"] {
-        let source =
-            format!("clearra {family} --patterns P7 --guarantee build --spin-sequence full:2:t");
-        for parsed in forward_host_requests(&source) {
-            assert!(parsed.is_err(), "{source}");
+            assert_eq!(query.piece_source().pattern_count(), queues);
+            assert!(!query.hold_enabled());
+            assert!(query.initial_back_to_back().is_none());
+            assert!(query.initial_combo().is_none());
+            assert_eq!(
+                query.line_clear_policy(),
+                clearra_forward_search::ForwardLineClearPolicy::PreserveBackToBack
+            );
         }
     }
 }
@@ -3740,73 +3750,32 @@ fn ordinary_forward_height_can_be_below_the_default_when_the_mask_fits() {
 }
 
 #[test]
-fn forward_guarantee_goals_reach_typed_app_requests() {
-    for (source, expected) in [
-        ("damage --guarantee build", ForwardGuaranteeKind::Build),
-        ("spin-finder --guarantee build", ForwardGuaranteeKind::Build),
-        (
-            "damage --minimum-damage 2 --guarantee damage",
-            ForwardGuaranteeKind::Damage,
-        ),
-        (
-            "spin-finder --lines 2 --spin-category t --guarantee spin",
-            ForwardGuaranteeKind::Spin,
-        ),
-    ] {
-        let request = CliCommandParser::parse(&format!("clearra {source} --guarantee-depth all"))
-            .expect("guarantee")
-            .to_app_request()
-            .expect("forward app request");
-        let query = match request.command() {
-            AppCommand::Damage(cmd) => cmd.query(),
-            AppCommand::SpinFinder(cmd) => cmd.query(),
-            _ => panic!("unexpected forward command"),
-        };
-        let goal = query.guarantee().expect("typed guarantee");
-        assert_eq!(goal.kind, expected);
-        let height = match expected {
-            ForwardGuaranteeKind::Build => FORWARD_BOARD_HEIGHT,
-            ForwardGuaranteeKind::Damage | ForwardGuaranteeKind::Spin => 8,
-        };
-        assert_eq!(query.height(), height);
-        assert!(goal.all_locks);
-        assert_eq!(query.piece_source().pattern_count(), 5040);
-    }
-    for family in ["damage", "spin-finder"] {
-        for kind in forward_contract_values(family, "guarantee") {
-            for depth in forward_contract_values(family, "guarantee-depth") {
-                let threshold = if kind == "damage" {
-                    "--minimum-damage 1"
-                } else {
-                    ""
-                };
-                let command = format!(
-                    "{family} --queue I --guarantee {kind} --guarantee-depth {depth} {threshold}"
-                );
-                let parsed =
-                    CliCommandParser::parse(&command).expect("typed fixed-source guarantee");
-                let query = parsed.forward_search_query().unwrap();
-                assert_eq!(query.guarantee().unwrap().all_locks, depth == "all");
-                assert!(!query.piece_source().is_pattern());
-            }
-        }
-    }
+fn only_the_canonical_build_100_route_accepts_universal_builds() {
     for invalid in [
-        "damage --guarantee damage",
-        "damage --minimum-damage 0 --guarantee damage",
-        "damage --guarantee spin",
-        "spin-finder --guarantee damage",
-        "damage --guarantee build --guarantee damage",
-        "damage --guarantee build --guarantee-depth wrong",
+        "build-100",
+        "build-100 --patterns P6",
+        "build-100 --patterns P5",
+        "build-100 --patterns P7 --height 24",
+        "build-100 --queue T --initial-combo 1",
+        "build-100 --queue T --initial-b2b 0",
+        "build-100 --queue T --minimum-damage 2",
+        "build-100 --queue T --lines 2",
+        "build-100 --patterns P7 --representative-per-queue",
+        "build-100 --patterns P7 --spin-sequence full:2:t",
+        "build-100 --patterns P7 --guarantee-depth within",
+        "damage --patterns P7 --guarantee build",
+        "damage --queue I --minimum-damage 2 --guarantee damage",
         "damage --queue I --guarantee-depth all",
         "damage --queue I --representative-per-queue",
-        "damage --patterns P1 --guarantee build --representative-per-queue",
-        "ren --guarantee build",
+        "spin-finder --queue T --guarantee spin",
+        "spin-finder --queue T --guarantee build",
+        "spin-finder --queue T --initial-b2b 1",
+        "spin-finder --queue T --initial-combo 1",
+        "ren --queue I --guarantee build",
     ] {
-        assert!(
-            CliCommandParser::parse(&format!("clearra {invalid}")).is_err(),
-            "{invalid}"
-        );
+        for request in forward_host_requests(invalid) {
+            assert!(request.is_err(), "{invalid}");
+        }
     }
 }
 
@@ -4254,8 +4223,6 @@ fn spin_finder_fixture_exposed_options_reach_every_single_and_ordered_pair_carte
         "spin-profile",
         "lines",
         "category",
-        "initial-combo",
-        "initial-b2b",
         "preserve-b2b",
         "workers",
     ];
@@ -4378,8 +4345,6 @@ fn forward_fixture_invalid_representatives_fail_at_the_authoritative_parser_boun
         ("spin-finder", "spin-profile"),
         ("spin-finder", "lines"),
         ("spin-finder", "category"),
-        ("spin-finder", "initial-combo"),
-        ("spin-finder", "initial-b2b"),
         ("spin-finder", "workers"),
     ];
     let expected_damage_cases = relevant

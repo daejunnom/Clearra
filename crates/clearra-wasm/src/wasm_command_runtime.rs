@@ -3734,6 +3734,8 @@ pub struct WasmCommandRuntime {
     host_capabilities: WasmHostCapabilities,
     #[cfg(test)]
     preserve_build_height_for_test: bool,
+    #[cfg(test)]
+    fixture_policy: Option<fn(CliCommandRequest) -> CliCommandRequest>,
 }
 
 #[derive(Clone, Debug)]
@@ -3766,6 +3768,27 @@ impl WasmCommandRuntime {
             host_capabilities: WasmHostCapabilities::default(),
             #[cfg(test)]
             preserve_build_height_for_test: false,
+            #[cfg(test)]
+            fixture_policy: None,
+        }
+    }
+
+    /// Exercise engine policies removed from the product's CLI. Every command
+    /// still has to pass the same browser parser before its typed test policy.
+    #[cfg(test)]
+    pub(crate) fn with_fixture_policy(
+        mut self,
+        apply: fn(CliCommandRequest) -> CliCommandRequest,
+    ) -> Self {
+        self.fixture_policy = Some(apply);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_fixture_policy(&self, request: CliCommandRequest) -> CliCommandRequest {
+        match self.fixture_policy {
+            Some(apply) => apply(request),
+            None => request,
         }
     }
 
@@ -3945,6 +3968,8 @@ impl WasmCommandRuntime {
         )
         .map_err(WasmCommandRuntimeError::from_cli_command)?
         .without_candidate_digest();
+        #[cfg(test)]
+        let request = self.apply_fixture_policy(request);
         #[cfg(test)]
         let request = if self.preserve_build_height_for_test {
             match request.build_probability_input().cloned() {

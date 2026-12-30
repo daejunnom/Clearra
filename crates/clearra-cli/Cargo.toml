@@ -10,7 +10,9 @@ autotests = false
 workspace = true
 
 [features]
-default = ["wasm-cpu-runtime", "native-tools"]
+# Both release CLIs, the Discord runner and Tauri use this same parser.
+# Developer commands require an explicit build without default features.
+default = ["gui-only"]
 native-tools = ["clearra-cli-command/native-tools", "clearra-pc4-qualifier/legal-board-assets"]
 gui-only = ["wasm-cpu-runtime"]
 wasm-cpu-runtime = ["clearra-app/parallel"]

@@ -686,8 +686,8 @@ fn search_help_exposes_only_runnable_rule_and_profile_choices() {
     assert!(spin
         .stdout()
         .contains("--spin-category other requires an all-spin or all-mini profile"));
-    assert!(damage.stdout().contains("--guarantee build|damage"));
-    assert!(spin.stdout().contains("--guarantee build|spin"));
+    assert!(!damage.stdout().contains("--guarantee"));
+    assert!(!spin.stdout().contains("--guarantee"));
     for language in [LanguageId::En, LanguageId::Ja] {
         for topic in [
             ProductHelpTopic::Damage,

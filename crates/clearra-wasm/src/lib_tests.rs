@@ -5,6 +5,7 @@ use clearra_app::{
     AppRenderModel, AppResponse, AppServices, Ctk3Color, Ctk3Document, Ctk3Operation, Ctk3Page,
     Ctk3PageFlags, Ctk3Piece, Ctk3Rotation, DistributedSearchPreparation, FinesseReport,
 };
+use clearra_cli_command::CliCommandRequest;
 use clearra_core_domain::resource::{
     ExecutionAvailabilityReason, ExecutionAvailabilityState as CoreExecutionAvailabilityState,
 };
@@ -16,6 +17,7 @@ use clearra_host_contract::{AppStatus, ProductResultPayloadContent};
 use clearra_host_contract::{
     ExecutionAvailabilityState as HostExecutionAvailabilityState, ExecutionCompletenessState,
 };
+use clearra_pc_graph::request::RequestedSearchBackend;
 use clearra_problem::ProblemCompiler;
 use serde_json::Value;
 use std::sync::{Mutex, MutexGuard};
@@ -23,6 +25,32 @@ use std::sync::{Mutex, MutexGuard};
 use crate::wasm_command_runtime::solution_page_store_is_public;
 
 use super::*;
+
+// Retired backend and count settings are useful internal engine references.
+// Supply these after the public, GUI-aligned request has passed validation.
+fn count_all_fixture(request: CliCommandRequest) -> CliCommandRequest {
+    request
+        .with_count_policy(clearra_pc_graph::request::PcCountPolicy::CountAll)
+        .with_objective(Default::default()) // ObjectivePolicy::all()
+}
+
+fn gpu_fallback_fixture(request: CliCommandRequest) -> CliCommandRequest {
+    request
+        .with_backend(RequestedSearchBackend::Gpu)
+        .with_allow_backend_fallback(true)
+}
+
+fn gpu_fixture(request: CliCommandRequest) -> CliCommandRequest {
+    request
+        .with_backend(RequestedSearchBackend::Gpu)
+        .with_allow_backend_fallback(false)
+}
+
+fn hybrid_fixture(request: CliCommandRequest) -> CliCommandRequest {
+    request
+        .with_backend(RequestedSearchBackend::Hybrid)
+        .with_allow_backend_fallback(false)
+}
 
 const ONE_I_TILING: &str = "clearra pc tiling --lines 1 --board-mask 0x3f0 --height 1 \
     --pieces 1 --queue I --no-hold --backend cpu --workers 1";
@@ -220,7 +248,7 @@ fn wasm_command_compiles_to_app_request() {
     }
 
     let result = WasmCommandRuntime::default()
-        .run_command_text("clearra pc --lines 2 --backend auto --queue IIOOO")
+        .run_command_text("clearra pc --lines 2 --backend cpu --queue IIOOO")
         .expect("general WASM CPU search backend");
     assert_eq!(
         result.app_response().status(),
@@ -270,7 +298,7 @@ fn wasm_command_compiles_to_app_request() {
     // AppContext alone has no browser worker pool. Check the direct
     // executor explicitly with one worker after the automatic host path.
     let request = WasmCommandRuntime::default()
-        .compile_command_text("clearra pc --lines 2 --backend auto --queue IIOOO --workers 1")
+        .compile_command_text("clearra pc --lines 2 --backend cpu --queue IIOOO --workers 1")
         .expect("AppRequest");
     let app_response = AppContext::new(
         AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
@@ -299,9 +327,6 @@ fn wasm_command_profiles_are_request_local_and_fail_closed() {
     let request = runtime
         .compile_command_text(
             "clearra pc score --lines 2 --workers 1 \
-             --board-profile standard-10 \
-             --piece-profile standard-tetrominoes \
-             --bag-profile standard-7-bag \
              --rule srs-x --score-profile guideline --spin-profile all-mini-plus",
         )
         .expect("verified WASM request-local profiles");
@@ -314,6 +339,13 @@ fn wasm_command_profiles_are_request_local_and_fail_closed() {
     assert_eq!(profiles.score().as_str(), "guideline");
 
     for command in [
+        "clearra pc --lines 2 --board-profile standard-10",
+        "clearra pc --lines 2 --piece-profile standard-tetrominoes",
+        "clearra pc --lines 2 --bag-profile standard-7-bag",
+        "clearra pc --lines 2 --backend gpu --allow-backend-fallback",
+        "clearra pc --lines 2 --backend auto",
+        "clearra pc --lines 2 --backend hybrid",
+        "clearra pc --lines 2 --count all",
         "clearra pc --lines 2 --board-profile wide-10",
         "clearra pc --lines 2 --piece-profile pentominoes",
         "clearra pc --lines 2 --bag-profile history-6-rolls",
@@ -334,10 +366,9 @@ fn unavailable_gpu_and_hybrid_keep_distinct_cpu_selection_semantics() {
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
 
     let gpu = runtime
-        .run_command_text(
-            "clearra pc --lines 2 --backend gpu --allow-backend-fallback \
-             --workers 1 --queue IIOOO",
-        )
+        .clone()
+        .with_fixture_policy(gpu_fallback_fixture)
+        .run_command_text("clearra pc --lines 2 --backend cpu --workers 1 --queue IIOOO")
         .expect("explicit GPU fallback result");
     assert_eq!(gpu.app_response().status(), AppStatus::Success);
     assert!(gpu.app_response().backend_report().fallback_used());
@@ -358,10 +389,8 @@ fn unavailable_gpu_and_hybrid_keep_distinct_cpu_selection_semantics() {
     );
 
     let hybrid = runtime
-        .run_command_text(
-            "clearra pc --lines 2 --backend hybrid --no-backend-fallback \
-             --workers 1 --queue IIOOO",
-        )
+        .with_fixture_policy(hybrid_fixture)
+        .run_command_text("clearra pc --lines 2 --backend cpu --workers 1 --queue IIOOO")
         .expect("hybrid CPU selection result");
     assert_eq!(hybrid.app_response().status(), AppStatus::Success);
     assert_eq!(
@@ -666,8 +695,10 @@ fn canonical_minimals_preserves_the_legacy_count_all_coverage_identity_set() {
     // Compare both the unreduced CountAll source and the selected portfolio.
     let source = runtime.app_context().run(
         runtime
+            .clone()
+            .with_fixture_policy(count_all_fixture)
             .compile_command_text(
-                "clearra pc --lines 2 --queue IIOOO --count all \
+                "clearra pc --lines 2 --queue IIOOO \
                  --solution-probabilities --backend cpu --workers 1",
             )
             .expect("unreduced CountAll source request"),
@@ -1853,12 +1884,12 @@ fn build_probability_tiling_only_returns_geometry_without_buildup_or_coverage() 
 #[test]
 fn build_probability_explicit_gpu_fallback_is_reported_as_an_unsupported_kernel() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(gpu_fallback_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --aggregate tiling --backend gpu \
-             --allow-backend-fallback --workers 1",
+             --queue I --hold empty --aggregate tiling --backend cpu --workers 1",
         )
         .expect("build-probability CPU fallback result");
 
@@ -1889,12 +1920,12 @@ fn build_probability_explicit_gpu_fallback_is_reported_as_an_unsupported_kernel(
 #[test]
 fn build_probability_explicit_gpu_without_fallback_is_unsupported() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(gpu_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --aggregate tiling --backend gpu \
-             --no-backend-fallback --workers 1",
+             --queue I --hold empty --aggregate tiling --backend cpu --workers 1",
         )
         .expect("unsupported build-probability response");
 
@@ -1985,12 +2016,12 @@ fn build_product_retention_budget_does_not_rewrite_search_memory_authority() {
 #[test]
 fn build_probability_hybrid_unavailable_selects_cpu_without_fallback() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(hybrid_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let result = runtime
         .run_command_text(
             "clearra build-probability --base-mask 0x0 --target-mask 0xf --height 4 \
-             --queue I --hold empty --aggregate tiling --backend hybrid \
-             --no-backend-fallback --workers 1",
+             --queue I --hold empty --aggregate tiling --backend cpu --workers 1",
         )
         .expect("hybrid build-probability CPU result");
 
@@ -2083,7 +2114,7 @@ fn all_piece_spin_profiles_do_not_promote_an_upward_mobile_o_clear() {
 fn all_mini_plus_b2b_build_probability_matches_the_93_percent_reference() {
     let result = WasmCommandRuntime::default()
         .run_command_text(
-            "clearra build-probability --base-mask 0x0 --target-mask 0xe81a06fffbf --height 8 --patterns P7 --hold empty --aggregate build --rule srs-plus --spin-profile all-mini-plus --preserve-b2b --workers 1",
+            "clearra build-probability --base-mask 0x0 --target-mask 0xe81a06fffbf --height 8 --patterns P7 --hold empty --aggregate buildability --rule srs-plus --spin-profile all-mini-plus --preserve-b2b --workers 1",
         )
         .expect("All-Mini+ B2B build probability");
     let report = result
@@ -2154,8 +2185,7 @@ fn wasm_worker_replays_an_extended_visible_seven_token_without_distribution() {
         .run_command_text(concat!(
             "clearra pc --lines 7 --height 7 --board-mask 0x3fdff7fdff3feffbfe ",
             "--pieces 2 --queue II --no-hold --rule srs-plus --backend cpu ",
-            "--no-legal-board --no-conditioned-reachability ",
-            "--objective all --count all --queue-knowledge visible-7 --workers 1",
+            "--count unique --queue-knowledge visible-7 --workers 1",
         ))
         .expect("generate a 7L replay token");
     let token = seed
@@ -2339,7 +2369,9 @@ fn six_line_budget_admission_remains_typed_below_inactive_raw_wasm_boundaries() 
     // Test-only lower-layer admission oracle. Raw distributed and Worker
     // entry points are asserted separately below and must not use this parse.
     let request = command_runtime
-        .compile_command_text(command)
+        .clone()
+        .with_fixture_policy(|r| r.with_max_memory_mib(64))
+        .compile_command_text(command.strip_suffix(" --max-memory-mib 64").unwrap())
         .expect("compile six-line command");
     let AppCommand::Pc(pc) = request.command() else {
         panic!("six-line command must compile as PC");
@@ -2418,7 +2450,9 @@ fn distributed_build_admission_remains_typed_below_inactive_raw_wasm_boundaries(
     // Test-only lower-layer admission oracle; this preparation is not public
     // finite-ingress evidence.
     let prepared_command = runtime
-        .prepare_command_text(command)
+        .clone()
+        .with_fixture_policy(|r| r.with_max_memory_mib(1))
+        .prepare_command_text(command.strip_suffix(" --max-memory-mib 1").unwrap())
         .expect("compile finite Build admission fixture");
     let (request, _) = prepared_command.into_parts();
     let prepared = match runtime.app_context().prepare_distributed_search(request) {
@@ -2496,7 +2530,9 @@ fn distributed_build_aggregate_admission_remains_typed_below_the_raw_boundary() 
     // Test-only lower-layer admission oracle; the production raw boundary is
     // checked after the producer-plus-verifier accounting assertions.
     let prepared_command = runtime
-        .prepare_command_text(command)
+        .clone()
+        .with_fixture_policy(|r| r.with_max_memory_mib(20))
+        .prepare_command_text(command.strip_suffix(" --max-memory-mib 20").unwrap())
         .expect("compile aggregate-admission command");
     let (request, _) = prepared_command.into_parts();
     let prepared = match runtime.app_context().prepare_distributed_search(request) {
@@ -2727,7 +2763,7 @@ fn distributed_extended_build_probability_keeps_high_rows_and_exact_worker_resul
         let command = format!(
             "clearra build-probability --base-mask 0x{base_mask:x} \
              --target-mask 0x{target_mask:x} --height {height} --queue I \
-             --source-pieces 1 --no-hold --queue-knowledge oracle \
+             --source-pieces 1 --no-hold \
              --aggregate buildability --result-mode all-solutions --rule srs-plus \
              --backend cpu --no-backend-fallback"
         );
@@ -2803,7 +2839,7 @@ fn distributed_extended_build_tiling_keeps_high_rows_without_claiming_coverage()
         let command = format!(
             "clearra build-probability --base-mask 0x{base_mask:x} \
              --target-mask 0x{target_mask:x} --height {height} --queue I \
-             --source-pieces 1 --no-hold --queue-knowledge oracle \
+             --source-pieces 1 --no-hold \
              --aggregate tiling --result-mode all-solutions \
              --backend cpu --no-backend-fallback"
         );
@@ -2859,10 +2895,9 @@ fn original_p7p7_extended_build_prepares_distributed_without_running_search() {
     // or worker search is advanced over the 25,401,600 original queues.
     let command = "clearra build-probability --base-mask 0xc0383f3fc7 \
         --target-mask 0xc120fc1fcfe3fff3fc7c0c038 --height 10 --patterns P7P7 \
-        --source-pieces 14 --hold empty --queue-knowledge oracle \
+        --source-pieces 14 --hold empty \
         --aggregate buildability --result-mode all-solutions --rule srs-plus \
-        --backend cpu --workers 2 --no-backend-fallback \
-        --no-legal-board --no-conditioned-reachability";
+        --backend cpu --workers 2 --no-backend-fallback";
     let request = runtime
         .compile_command_text(command)
         .expect("original P7P7 Build request");
@@ -2964,7 +2999,7 @@ fn extended_build_b2b_option_combinations_match_bounded_compact_reference() {
             ] {
                 let command = format!(
                     "clearra build-probability --base-mask 0x{base:x} --target-mask 0x{target:x} \
-                     --queue {queue} --source-pieces 1 {hold} {extra} --queue-knowledge oracle \
+                     --queue {queue} --source-pieces 1 {hold} {extra} \
                      --aggregate buildability --result-mode all-solutions --rule srs-plus \
                      --preserve-b2b --spin-profile {spin} --backend cpu --no-backend-fallback"
                 );
@@ -4136,8 +4171,7 @@ fn typed_pc_tiling_one_root_keeps_the_product_neutral_coordinator() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
     let command = "clearra pc tiling --lines 2 --queue IIOOO \
-                   --backend auto --allow-backend-fallback --workers 11 \
-                   --cpu-warmup --gpu-warmup";
+                   --backend cpu --no-backend-fallback --workers 11";
 
     #[cfg(target_family = "wasm")]
     let hardware_limit = 12;
@@ -4202,8 +4236,7 @@ fn typed_pc_tiling_one_root_finishes_a_valid_empty_solution_family() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
     let command = "clearra pc tiling --lines 2 --queue IIIII --no-hold \
-                   --backend auto --allow-backend-fallback --workers 11 \
-                   --cpu-warmup --gpu-warmup";
+                   --backend cpu --no-backend-fallback --workers 11";
 
     #[cfg(target_family = "wasm")]
     let hardware_limit = 12;
@@ -4262,9 +4295,10 @@ fn three_piece_fixed_count_all_reaches_the_shared_distributed_coordinator() {
     use clearra_pc_graph::request::{PcCountPolicy, WorkerPolicy};
 
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(count_all_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
     let command = "clearra pc --lines 2 --board-mask 0xf03c0 --height 2 --pieces 3 \
-                   --queue OOO --no-hold --count all --backend cpu --workers 11";
+                   --queue OOO --no-hold --backend cpu --workers 11";
     let request = runtime.compile_command_text(command).unwrap();
     let AppCommand::Scenario(scenario) = request.command() else {
         panic!("the CountAll fixture must retain its scenario command");
@@ -4360,9 +4394,9 @@ fn fixed_no_hold_opening_cpu_multi_preserves_family_without_pc2() {
 
     let _resource_guard = typed_pc_distributed_test_guard();
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(count_all_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    const BASE: &str =
-        "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --count all --backend cpu";
+    const BASE: &str = "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --backend cpu";
     let prepared = runtime
         .prepare_command_text(&format!("{BASE} --workers 1"))
         .expect("fixed opening command");
@@ -4481,9 +4515,10 @@ fn fixed_no_hold_opening_worker_observes_only_applied_candidate_packets() {
 
     let _resource_guard = typed_pc_distributed_test_guard();
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(count_all_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     const COMMAND: &str =
-        "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --count all --backend cpu --workers 2";
+        "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --backend cpu --workers 2";
     let WasmDistributedPreparation::Coordinator(mut coordinator) =
         WasmDistributedCoordinator::prepare(&runtime, COMMAND).expect("compact CPU coordinator")
     else {
@@ -4574,7 +4609,7 @@ fn fixed_no_hold_opening_scoped_worker_finals_require_the_issued_and_merged_fami
 
     const JOB_ID: u32 = 67;
     const COMMAND: &str =
-        "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --count all --backend cpu --workers 3";
+        "clearra pc --lines 2 --queue IIOOOIIOOO --no-hold --backend cpu --workers 3";
 
     fn expected_issued(work: &[WorkTicket]) -> (u64, [u8; 32]) {
         let mut mask = 0_u64;
@@ -4626,6 +4661,7 @@ fn fixed_no_hold_opening_scoped_worker_finals_require_the_issued_and_merged_fami
 
     let _resource_guard = typed_pc_distributed_test_guard();
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(count_all_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     // The parent policy still fails ordinary public parsing on a one-slot
     // host. The scoped worker validates the original request first and only
@@ -5117,9 +5153,10 @@ fn tiling_only_finesse_search_is_rejected_before_distribution() {
 #[test]
 fn unavailable_gpu_distributed_preparation_is_an_explicit_cpu_fallback() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(gpu_fallback_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let command = "clearra pc --lines 4 --count unique --backend gpu \
-                   --allow-backend-fallback --workers 2 --queue IOTSZJLIOTS";
+    let command =
+        "clearra pc --lines 4 --count unique --backend cpu --workers 2 --queue IOTSZJLIOTS";
     let preparation =
         WasmDistributedCoordinator::prepare(&runtime, command).expect("GPU CPU fallback");
 
@@ -5157,9 +5194,10 @@ fn unavailable_gpu_distributed_preparation_is_an_explicit_cpu_fallback() {
 #[test]
 fn unavailable_hybrid_distributed_preparation_selects_cpu_without_fallback() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(hybrid_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    let command = "clearra pc --lines 4 --count unique --backend hybrid \
-                   --no-backend-fallback --workers 2 --queue IOTSZJLIOTS";
+    let command =
+        "clearra pc --lines 4 --count unique --backend cpu --workers 2 --queue IOTSZJLIOTS";
     let preparation =
         WasmDistributedCoordinator::prepare(&runtime, command).expect("hybrid CPU selection");
 
@@ -5195,11 +5233,11 @@ fn unavailable_hybrid_distributed_preparation_selects_cpu_without_fallback() {
 #[test]
 fn build_probability_gpu_distributed_preparation_uses_kernel_fallback() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(gpu_fallback_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --aggregate tiling --backend gpu \
-                   --allow-backend-fallback --workers 2";
+                   --no-hold --aggregate tiling --backend cpu --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("build-probability GPU fallback preparation");
 
@@ -5222,11 +5260,11 @@ fn build_probability_gpu_distributed_preparation_uses_kernel_fallback() {
 #[test]
 fn build_probability_gpu_distributed_preparation_defers_denied_fallback_to_serial_contract() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(gpu_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --aggregate tiling --backend gpu \
-                   --no-backend-fallback --workers 2";
+                   --no-hold --aggregate tiling --backend cpu --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("serial unsupported contract preparation");
 
@@ -5236,11 +5274,11 @@ fn build_probability_gpu_distributed_preparation_defers_denied_fallback_to_seria
 #[test]
 fn build_probability_hybrid_distributed_preparation_selects_cpu_without_fallback() {
     let runtime = WasmCommandRuntime::default()
+        .with_fixture_policy(hybrid_fixture)
         .with_host_capabilities(WasmHostCapabilities::new(4, true, false));
     let command = "clearra build-probability --base-mask 0x0 \
                    --target-mask 0xffffffffff --height 4 --queue OTSZJLIOTI \
-                   --no-hold --aggregate tiling --backend hybrid \
-                   --no-backend-fallback --workers 2";
+                   --no-hold --aggregate tiling --backend cpu --workers 2";
     let preparation = WasmDistributedCoordinator::prepare(&runtime, command)
         .expect("hybrid build-probability preparation");
 

@@ -2,7 +2,7 @@ mod accelerator_asset_store;
 mod accelerator_download_transport;
 mod accelerator_gui_bridge;
 pub mod args;
-// The service only lowers shared command requests. Keep the developer
+// All product hosts lower shared command requests. Keep the developer
 // assemblers, fixture readers and their adapters out of that build.
 #[cfg(not(feature = "gui-only"))]
 pub mod assemble;

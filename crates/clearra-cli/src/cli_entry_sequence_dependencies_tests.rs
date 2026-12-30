@@ -41,7 +41,13 @@ fn sequence_report(command: &str, document: &str) -> CliOutput {
     if command == "sequence-dependencies" {
         assert!(brief.stdout().contains("exact_order_count: 1"));
     }
-    let output = run_with_args(args.into_iter().chain(["--verbose"]));
+    // Exercise the verbose renderer directly. This is a diagnostic
+    // presentation, not a product search switch.
+    let output = route_invocation(
+        CliParser::parse(args)
+            .unwrap()
+            .with_output_verbosity(crate::output::OutputVerbosity::Verbose),
+    );
     assert_eq!(output.exit_code(), ExitCode::Success, "{}", output.stderr());
     output
 }
