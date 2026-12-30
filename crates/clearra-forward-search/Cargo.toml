@@ -16,6 +16,7 @@ clearra-scoring = { path = "../clearra-scoring" }
 clearra-supply = { path = "../clearra-supply" }
 
 [lib]
+crate-type = ["rlib"]
 doctest = false
 
 [dev-dependencies]

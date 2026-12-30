@@ -108,6 +108,7 @@ dependencies = [
  "clearra-geometry",
  "clearra-host-contract",
  "clearra-i18n",
+ "clearra-inverse-search",
  "clearra-objectives",
  "clearra-output",
  "clearra-pc-graph",
@@ -333,6 +334,16 @@ dependencies = [
 [[package]]
 name = "clearra-i18n"
 version = "0.9.3"
+
+[[package]]
+name = "clearra-inverse-search"
+version = "0.9.3"
+dependencies = [
+ "clearra-core-domain",
+ "clearra-core-executor",
+ "clearra-coverage",
+ "clearra-problem",
+]
 
 [[package]]
 name = "clearra-invariant-tests"

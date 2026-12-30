@@ -1,0 +1,19 @@
+[package]
+name = "clearra-inverse-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+doctest = false
+
+[dependencies]
+clearra-core-domain = { path = "../clearra-core-domain" }
+clearra-core-executor = { path = "../clearra-core-executor" }
+clearra-coverage = { path = "../clearra-coverage" }
+clearra-problem = { path = "../clearra-problem" }
+
+[lints]
+workspace = true

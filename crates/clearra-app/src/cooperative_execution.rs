@@ -13,18 +13,17 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_executor::backend::wasm_cpu_search_backend::{
     NativePcCooperativeAdvance, NativePcCooperativeResult, NativePcCooperativeSession,
 };
-use clearra_core_executor::backend::{InverseSearchAdvance, InverseSearchSession};
 use clearra_core_executor::service::pc_continuation_fields::PreparedFixedOpeningContinuation;
 use clearra_core_executor::{
     CoreExecutionError, PcFailedQueueEvidence, WasmBuildProbabilityAdvance,
-    WasmBuildProbabilitySession, WasmCompactPcFailedQueueSession, WasmCpuSearchError,
-    WasmCpuSearchSession, WasmPcFailedQueueAdvance, WasmPcFailedQueueSession,
-    WasmSetupSearchSession,
+    WasmCompactPcFailedQueueSession, WasmCpuSearchError, WasmPcFailedQueueAdvance,
+    WasmPcFailedQueueSession,
 };
 use clearra_forward_search::{
     ForwardSearchAdvance, ForwardSearchError, ForwardSearchReport, ForwardSearchSession,
 };
 use clearra_host_contract::{AppCommandKind, BackendReport, ResourceBudget};
+use clearra_inverse_search::{InverseSearchAdvance, InverseSearchSession};
 use clearra_pc_graph::request::OpeningPcSearchQuery;
 use clearra_problem::{
     BuildProbabilityAggregation, BuildProbabilityField, BuildProbabilityFinesseRequest,
@@ -427,9 +426,7 @@ fn start_ordinary_cooperative_pc(
         gpu_device_requested,
         has_typed_authority,
     );
-    WasmCpuSearchSession::new(problem)
-        .map(InverseSearchSession::FillFrame)
-        .map(CooperativeSearchSession::Inverse)
+    InverseSearchSession::fill_frame(problem).map(CooperativeSearchSession::Inverse)
 }
 
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
@@ -1391,7 +1388,7 @@ impl AppContext {
         }
         let returned_carrier_bytes =
             checked_finite_build_returned_carrier_bytes(caller_memory.returned_carrier_bytes());
-        let session = match WasmBuildProbabilitySession::new_finite(
+        let session = match InverseSearchSession::add_cells_finite(
             &problem,
             field,
             aggregation,
@@ -1415,7 +1412,7 @@ impl AppContext {
         Ok(CooperativeAppExecution {
             context: Some(self.clone()),
             state: CooperativeExecutionState::Search(CooperativeSearchExecution {
-                session: CooperativeSearchSession::Inverse(InverseSearchSession::AddCells(session)),
+                session: CooperativeSearchSession::Inverse(session),
                 response_kind,
                 command_kind,
                 output_policy,
@@ -1622,15 +1619,13 @@ impl AppContext {
             }
             AppCommand::Setup(command) => {
                 let query = command.query().clone();
-                let session = WasmSetupSearchSession::new(&query);
+                let session = InverseSearchSession::setup(&query);
                 let response_kind = CooperativeSearchResponseKind::Setup(query);
                 return match session {
                     Ok(session) => CooperativeAppExecution {
                         context: Some(self.clone()),
                         state: CooperativeExecutionState::Search(CooperativeSearchExecution {
-                            session: CooperativeSearchSession::Inverse(
-                                InverseSearchSession::Setup(session),
-                            ),
+                            session: CooperativeSearchSession::Inverse(session),
                             response_kind,
                             command_kind,
                             output_policy,
@@ -1821,7 +1816,7 @@ impl AppContext {
                     product_capability_contract.as_ref(),
                 );
                 match external {
-                    Some(external) => WasmBuildProbabilitySession::new_finite(
+                    Some(external) => InverseSearchSession::add_cells_finite(
                         expected_problem,
                         request.query().field(),
                         request.query().aggregation(),
@@ -1829,7 +1824,6 @@ impl AppContext {
                         external,
                         core::mem::size_of::<CooperativeAppAdvance>() as u128,
                     )
-                    .map(InverseSearchSession::AddCells)
                     .map(CooperativeSearchSession::Inverse),
                     None => Err(WasmCpuSearchError::Unsupported {
                         reason: "build_minimum_source_owner_projection_unavailable",
@@ -1841,23 +1835,21 @@ impl AppContext {
                 aggregation,
                 finesse,
                 ..
-            } => WasmBuildProbabilitySession::new(&problem, *field, *aggregation, finesse.clone())
-                .map(InverseSearchSession::AddCells)
+            } => InverseSearchSession::add_cells(&problem, *field, *aggregation, finesse.clone())
                 .map(CooperativeSearchSession::Inverse),
             CooperativeSearchResponseKind::PcScore { authority, .. }
             | CooperativeSearchResponseKind::ScenarioScore { authority, .. } => {
-                WasmCpuSearchSession::new_shared_under_authority(
+                InverseSearchSession::fill_frame_with_authority(
                     Arc::clone(&problem),
                     pc_score_external_retained_upper_bound_bytes
                         .expect("score response kind has a checked external reservation"),
                     authority.terminal_resource_authority(),
                 )
-                .map(InverseSearchSession::FillFrame)
                 .map(CooperativeSearchSession::Inverse)
             }
             CooperativeSearchResponseKind::PcTiling { authority, .. }
             | CooperativeSearchResponseKind::ScenarioTiling { authority, .. } => {
-                WasmCpuSearchSession::new_shared_under_authority(
+                InverseSearchSession::fill_frame_with_authority(
                     Arc::clone(&problem),
                     pc_tiling_external_retained_upper_bound_bytes
                         .expect("tiling response kind has a checked external reservation"),
@@ -1865,7 +1857,6 @@ impl AppContext {
                         .terminal_resource_authority()
                         .expect("cooperative tiling authority owns the terminal lease"),
                 )
-                .map(InverseSearchSession::FillFrame)
                 .map(CooperativeSearchSession::Inverse)
             }
             _ => start_ordinary_cooperative_pc(

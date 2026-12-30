@@ -12,7 +12,7 @@ pub mod cpu_geometry_exact_cover_backend;
 pub mod cpu_parallel_geometry_exact_cover_backend;
 pub mod gpu_execution_failure;
 mod inverse_search_engine;
-pub use inverse_search_engine::{InverseSearchAdvance, InverseSearchSession};
+pub use inverse_search_engine::InverseSearchAdvance;
 mod native_packing_executor_registry;
 #[cfg(test)]
 mod native_packing_executors;

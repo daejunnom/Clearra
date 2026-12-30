@@ -27,6 +27,7 @@ members = [
     "crates/clearra-setup-search",
     "crates/clearra-spin",
     "crates/clearra-scoring",
+    "crates/clearra-inverse-search",
     "crates/clearra-forward-search",
     "crates/clearra-finesse",
     "crates/clearra-spin-structure-search",
