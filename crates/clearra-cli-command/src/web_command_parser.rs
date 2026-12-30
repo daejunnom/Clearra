@@ -17,7 +17,6 @@ use clearra_forward_search::{
     ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory, ForwardSpinLineRequirement,
     ForwardSpinTarget, FORWARD_BOARD_HEIGHT,
 };
-use clearra_fumen::SourceFumenColoredFieldSet;
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
 use clearra_objectives::policy::score_objective_policy::{
     ScoreProfileSelection, SpinProfileSelection,
@@ -562,8 +561,6 @@ fn parse_pc_save_command(
                 | "--queue-knowledge"
                 | "--max-memory-mib"
                 | "--visible-seven"
-                | "--tablebase"
-                | "--tb"
                 | "--precompute-build-dependencies"
                 | "--build-dependency-dag"
         ) {
@@ -619,7 +616,6 @@ fn validate_pc_tiling_options(tokens: &[String]) -> Result<(), WebCommandError> 
             "--no-legal-board" => ("legal-board", false),
             "--no-conditioned-reachability" => ("conditioned-reachability", false),
             "--no-build-dependency-dag" => ("build-dependency-dag", false),
-            "--no-tablebase" | "--no-tb" => ("tablebase", false),
             "--max-patterns" => ("max-patterns", true),
             "--max-nodes" => ("max-nodes", true),
             "--max-frontier-states" => ("max-frontier-states", true),
@@ -861,12 +857,6 @@ fn validate_pc_score_finder_options(tokens: &[String]) -> Result<(), WebCommandE
                 return Err(WebCommandError::new(
                     WebCommandErrorCode::InvalidValue,
                     "pc score-finder owns its fixed jstris-ultra and t-spins profiles",
-                ));
-            }
-            "--tablebase" | "--tb" | "--no-tablebase" | "--no-tb" => {
-                return Err(WebCommandError::new(
-                    WebCommandErrorCode::InvalidValue,
-                    "pc score-finder does not accept tablebase semantics",
                 ));
             }
             "--queue" => {
@@ -2102,7 +2092,6 @@ fn parse_setup_command(
     let mut workers = None;
     let mut automatic_worker_limit = None;
     let mut use_all_logical_processors = false;
-    let mut tablebase_requested = false;
     let mut exact_legal_board_enabled = true;
     let mut conditioned_reachability_enabled = true;
     let mut exact_accelerator_selections = ExactAcceleratorSelections::default();
@@ -2219,14 +2208,6 @@ fn parse_setup_command(
             }
             "--use-all-cpu-threads" => {
                 use_all_logical_processors = true;
-                cursor += 1;
-            }
-            "--tablebase" | "--tb" => {
-                tablebase_requested = true;
-                cursor += 1;
-            }
-            "--no-tablebase" | "--no-tb" => {
-                tablebase_requested = false;
                 cursor += 1;
             }
             "--legal-board" => {
@@ -2373,7 +2354,6 @@ fn parse_setup_command(
         .with_queue_observation_policy(queue_observation_policy)
         .with_worker_hardware_limit(worker_hardware_limit)
         .with_use_all_logical_processors(use_all_logical_processors)
-        .with_tablebase_requested(tablebase_requested)
         .with_exact_legal_board_enabled(exact_legal_board_enabled)
         .with_conditioned_reachability_enabled(conditioned_reachability_enabled);
     if let Some((source, _)) = queue_based_source {
@@ -3180,12 +3160,6 @@ fn parse_build_v2_command(
     let (capability, options) = match subcommand.as_str() {
         "cover" => (WebBuildV2Capability::Cover, &tokens[1..]),
         "pinned-minimals" => (WebBuildV2Capability::PinnedMinimals, &tokens[1..]),
-        "setup" => (WebBuildV2Capability::Setup, &tokens[1..]),
-        "congruent" => (WebBuildV2Capability::Congruent, &tokens[1..]),
-        "congruent-cover" => (WebBuildV2Capability::CongruentCover, &tokens[1..]),
-        "setup-cover" => (WebBuildV2Capability::SetupCover, &tokens[1..]),
-        "setup-cover-percent" => (WebBuildV2Capability::SetupCoverPercent, &tokens[1..]),
-        "setup-cover-score" => (WebBuildV2Capability::SetupCoverScore, &tokens[1..]),
         "evaluate" => {
             let evaluation = tokens.get(1).ok_or_else(|| {
                 WebCommandError::new(
@@ -3219,8 +3193,6 @@ fn parse_build_v2_command(
     let mut base_words = None;
     let mut target_words = None;
     let mut visible_height = None;
-    let mut target_format = None;
-    let mut target_document = None;
     let mut solution_format = None;
     let mut solution_document = None;
     let mut pin_solution_format = None;
@@ -3278,20 +3250,6 @@ fn parse_build_v2_command(
                 let value =
                     parse_positive(next_value(options, &mut cursor, "--height")?, "--height")?;
                 set_build_v2_option(&mut visible_height, value, "--height")?;
-            }
-            "--target-format" => {
-                let value = next_value(options, &mut cursor, "--target-format")?;
-                let format = FieldDocumentFormat::parse(value).map_err(|_| {
-                    WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        format!("invalid --target-format value '{value}'; expected ctk3 or fumen"),
-                    )
-                })?;
-                set_build_v2_option(&mut target_format, format, "--target-format")?;
-            }
-            "--target-document" => {
-                let value = next_value(options, &mut cursor, "--target-document")?.to_owned();
-                set_build_v2_option(&mut target_document, value, "--target-document")?;
             }
             "--solution-format" => {
                 let value = next_value(options, &mut cursor, "--solution-format")?;
@@ -3606,14 +3564,10 @@ fn parse_build_v2_command(
         capability,
         WebBuildV2Capability::Cover | WebBuildV2Capability::PinnedMinimals
     ) {
-        if target_format.is_some()
-            || target_document.is_some()
-            || solution_format.is_some()
-            || solution_document.is_some()
-        {
+        if solution_format.is_some() || solution_document.is_some() {
             return Err(WebCommandError::new(
                 WebCommandErrorCode::InvalidValue,
-                "build.cover accepts base/target masks, not a target or solution document",
+                "build.cover requires base and target masks",
             ));
         }
         let base = base_words.ok_or_else(|| missing_build_v2_option(capability, "--base-mask"))?;
@@ -3630,37 +3584,11 @@ fn parse_build_v2_command(
             Some(count) => input.with_source_piece_count(count)?,
             None => input,
         }
-    } else if capability.uses_target_document() {
-        if base_words.is_some()
-            || target_words.is_some()
-            || visible_height.is_some()
-            || source_piece_count.is_some()
-            || solution_format.is_some()
-            || solution_document.is_some()
-        {
-            return Err(WebCommandError::new(
-                WebCommandErrorCode::InvalidValue,
-                format!(
-                    "{} accepts only a nominal target document",
-                    capability.capability_id()
-                ),
-            ));
-        }
-        WebBuildV2Input::target_document(
-            capability,
-            target_format.ok_or_else(|| missing_build_v2_option(capability, "--target-format"))?,
-            target_document
-                .as_deref()
-                .ok_or_else(|| missing_build_v2_option(capability, "--target-document"))?,
-            objective,
-        )?
     } else {
         if base_words.is_some()
             || target_words.is_some()
             || visible_height.is_some()
             || source_piece_count.is_some()
-            || target_format.is_some()
-            || target_document.is_some()
         {
             return Err(WebCommandError::new(
                 WebCommandErrorCode::InvalidValue,
@@ -4837,10 +4765,6 @@ fn parse_pc_allspin_command(
                 record_pc_allspin_option(&mut seen, canonical, option)?;
                 cursor += 1;
             }
-            "--tablebase" | "--tb" | "--no-tablebase" | "--no-tb" => {
-                record_pc_allspin_option(&mut seen, "tablebase-policy", option)?;
-                cursor += 1;
-            }
             "--build-dependency-dag" | "--no-build-dependency-dag" => {
                 record_pc_allspin_option(&mut seen, "dependency-dag-policy", option)?;
                 cursor += 1;
@@ -4861,7 +4785,6 @@ fn parse_pc_allspin_command(
             | "--solution-probabilities"
             | "--queue-knowledge"
             | "--preserve-b2b"
-            | "--solution-fumen"
             | "--input"
             | "--file"
             | "--fixture"
@@ -5046,7 +4969,6 @@ fn parse_pc_command(
     let mut use_all_logical_processors = false;
     let mut cpu_warmup = false;
     let mut gpu_warmup = false;
-    let mut tablebase_requested = false;
     let mut precompute_build_dependencies = false;
     let mut exact_legal_board_enabled = true;
     let mut conditioned_reachability_enabled = true;
@@ -5054,7 +4976,6 @@ fn parse_pc_command(
     let mut solution_probabilities = false;
     let mut queue_observation_policy = QueueObservationPolicy::default();
     let mut virtual_files = Vec::new();
-    let mut allowed_colored_solution_identities = None;
     let mut failed_pattern_limit = usize::MAX;
     let mut cursor = 0usize;
 
@@ -5222,14 +5143,6 @@ fn parse_pc_command(
                 gpu_warmup = true;
                 cursor += 1;
             }
-            "--tablebase" | "--tb" => {
-                tablebase_requested = true;
-                cursor += 1;
-            }
-            "--no-tablebase" | "--no-tb" => {
-                tablebase_requested = false;
-                cursor += 1;
-            }
             "--legal-board" => {
                 exact_legal_board_enabled = exact_accelerator_selections.legal_board(true)?;
                 cursor += 1;
@@ -5290,22 +5203,6 @@ fn parse_pc_command(
             "--output" => {
                 let value = next_value(tokens, &mut cursor, "--output")?;
                 reject_native_path_semantics(value)?;
-            }
-            "--solution-fumen" => {
-                if allowed_colored_solution_identities.is_some() {
-                    return Err(WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        "solution identity input may be specified only once",
-                    ));
-                }
-                let value = next_value(tokens, &mut cursor, "--solution-fumen")?;
-                let solutions = SourceFumenColoredFieldSet::decode(value).map_err(|error| {
-                    WebCommandError::new(
-                        WebCommandErrorCode::InvalidValue,
-                        format!("invalid supplied solution Fumen: {error:?}"),
-                    )
-                })?;
-                allowed_colored_solution_identities = Some(solutions.identities().to_vec());
             }
             "--failed-count" | "--limit" if failed_queue_requested => {
                 let option = tokens[cursor].clone();
@@ -5470,7 +5367,6 @@ fn parse_pc_command(
         .with_use_all_logical_processors(use_all_logical_processors)
         .with_cpu_warmup(cpu_warmup)
         .with_gpu_warmup(gpu_warmup)
-        .with_tablebase_requested(tablebase_requested)
         .with_precompute_build_dependencies(precompute_build_dependencies)
         .with_exact_legal_board_enabled(exact_legal_board_enabled)
         .with_conditioned_reachability_enabled(conditioned_reachability_enabled)
@@ -5503,14 +5399,11 @@ fn parse_pc_command(
                     format!("invalid PC initial field: {error:?}"),
                 )
             })?;
-        let mut scenario = WebPcScenarioInput::from_board(initial_board, piece_window)
+        let scenario = WebPcScenarioInput::from_board(initial_board, piece_window)
             .with_hold_piece(hold_piece.unwrap_or(None))
             .with_allow_hold(hold_enabled)
             .with_count_policy(count_policy)
             .with_retained_trace_limit(retained_trace_limit);
-        if let Some(identities) = allowed_colored_solution_identities {
-            scenario = scenario.with_allowed_colored_solution_identities(identities);
-        }
         let scenario = if let Some(source_piece_count) = source_piece_count {
             scenario.with_source_piece_count(source_piece_count)
         } else {

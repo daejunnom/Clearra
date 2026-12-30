@@ -3,7 +3,6 @@
 //! SRP rationale: this module owns the App boundary contract for Build's
 //! optional per-solution probability projection.
 
-pub(crate) mod build_v2_colored_result;
 pub(crate) mod build_v2_contract;
 pub(crate) mod build_v2_facade;
 pub(crate) mod build_v2_options;
@@ -56,7 +55,7 @@ const SCORE_SUMMARY_FIELDS: [&str; 9] = [
 // These single-piece fixtures call the executor directly without a host.
 // The native coordinator tests cover explicit and automatic parallel workers.
 #[cfg(test)]
-fn direct_build_fixture_policy() -> clearra_pc_graph::request::PcExecutionPolicy {
+pub(crate) fn direct_build_fixture_policy() -> clearra_pc_graph::request::PcExecutionPolicy {
     clearra_pc_graph::request::PcExecutionPolicy::mvp_default().with_workers(1)
 }
 

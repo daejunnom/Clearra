@@ -142,26 +142,6 @@ export type ClearraBuildCoveragePortfolioV2Payload = {
   additional_candidate_keys?: string[];
 };
 
-export type ClearraBuildSetupFamilyV1Payload = {
-  contract: 'build-target-family.v2';
-  input_identity_sha256: string;
-  evaluation_identity_sha256: string;
-  objective: 'all' | 'unique';
-  source_candidate_count: string;
-  reachable_candidate_count: string;
-  pattern_count: string;
-  covered_pattern_count: string;
-  union_probability: string;
-  completeness: {
-    input_identity_bound: boolean;
-    producer_filter_bound: boolean;
-    buildability_replay_complete: boolean;
-    coverage_rows_complete: boolean;
-    probability_weights_complete: boolean;
-  };
-  candidates: ClearraBuildV2CandidateCoveragePayload[];
-};
-
 export type ClearraSetupRankedCandidatePayload = {
   candidate_id: string;
   condition_id: string;
@@ -533,14 +513,6 @@ export type ClearraProductResultPayload =
       content: {
         payload_kind: 'build-coverage-portfolio-v2';
         payload: ClearraBuildCoveragePortfolioV2Payload;
-      };
-    }
-  | {
-      contract: 'build.setup';
-      result_kind: 'build-target-family.v2';
-      content: {
-        payload_kind: 'build-setup-family-v1';
-        payload: ClearraBuildSetupFamilyV1Payload;
       };
     }
   | {
@@ -1122,24 +1094,6 @@ type ClearraWasmWorkerEventBase = {
   job_id: number;
   /** Linear-memory capacity retained by this worker after the event. */
   runtime_memory_bytes?: number;
-  /** Host I/O observations only; never completeness or scheduling authority. */
-  pc4_online?: {
-    provider: 'hf-graph' | 'local-graph';
-    local_bytes?: number;
-    local_file_reads?: number;
-    local_file_access?: string;
-    profile: string;
-    revision: string;
-    requests: number;
-    transferred_bytes: number;
-    logical_reads?: number;
-    /** Reader calls after host span grouping; cache hits are not HTTP requests. */
-    transport_reads?: number;
-    cache_hits?: number;
-    joined_requests?: number;
-    cache_bytes?: number;
-    elapsed_ms: number;
-  };
 };
 
 export type ClearraSearchProgressTelemetry = {
@@ -1298,7 +1252,6 @@ export function postRunCommand(
   worker: Worker,
   request: ClearraWasmCommandRequest,
   prewarmWorkerCount = 1,
-  tablebaseRequested = false,
   lifecycleOwnerId?: string,
   runtimeAuthority?: ClearraWasmRuntimeAuthority
 ) {
@@ -1306,7 +1259,6 @@ export function postRunCommand(
     type: 'run_command_text',
     commandText: request.commandText,
     prewarmWorkerCount,
-    tablebaseRequested,
     lifecycleOwnerId,
     ...runtimeAuthority,
     virtualFiles: request.virtualFiles ?? []
@@ -1316,14 +1268,12 @@ export function postRunCommand(
 export function postPrewarmRuntime(
   worker: Worker,
   workerCount: number,
-  tablebaseRequested = false,
   lifecycleOwnerId?: string,
   runtimeAuthority?: ClearraWasmRuntimeAuthority
 ) {
   worker.postMessage({
     type: 'prewarm_runtime',
     workerCount,
-    tablebaseRequested,
     lifecycleOwnerId,
     ...runtimeAuthority
   });

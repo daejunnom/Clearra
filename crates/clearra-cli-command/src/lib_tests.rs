@@ -8,7 +8,6 @@ use clearra_app::{
 use clearra_core_domain::{
     objective::{objective_kind::ObjectiveKind, tie_policy::TiePolicy, trace_policy::TracePolicy},
     piece::{piece_kind::PieceKind, rotation::RotationState},
-    solution::StandardBoard64ColoredTilingIdentity,
 };
 use clearra_forward_search::{
     ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory, FORWARD_BOARD_HEIGHT,
@@ -809,7 +808,6 @@ fn tiling_only_rejects_buildup_and_probability_options() {
         "--preserve-b2b",
         "--solution-probabilities",
         "--queue-knowledge visible-7",
-        "--tablebase",
         "--build-dependency-dag",
         "--legal-board",
         "--conditioned-reachability",
@@ -882,82 +880,28 @@ fn shared_parser_preserves_all_accelerator_combinations_in_pc_setup_and_build_re
 }
 
 #[test]
-fn shared_cli_tablebase_is_opt_in_for_pc_and_setup() {
-    let default_pc = CliCommandParser::parse("clearra pc --lines 4 --backend cpu")
-        .expect("default PC command")
-        .to_app_request()
-        .expect("default PC request");
-    let AppCommand::Pc(command) = default_pc.command() else {
-        panic!("expected AppCommand::Pc");
-    };
-    assert!(!command.query().execution_policy().tablebase_requested());
-
-    let enabled_pc = CliCommandParser::parse("clearra pc --lines 4 --backend cpu --tb")
-        .expect("TB PC command")
-        .to_app_request()
-        .expect("TB PC request");
-    let AppCommand::Pc(command) = enabled_pc.command() else {
-        panic!("expected AppCommand::Pc");
-    };
-    assert!(command.query().execution_policy().tablebase_requested());
-
-    let enabled_setup = CliCommandParser::parse("clearra setup --remaining IOTSZJL --tablebase")
-        .expect("TB setup command")
-        .to_app_request()
-        .expect("TB setup request");
-    let AppCommand::Setup(command) = enabled_setup.command() else {
-        panic!("expected AppCommand::Setup");
-    };
-    assert!(command.query().tablebase_requested());
-
-    let disabled_setup =
-        CliCommandParser::parse("clearra setup --remaining IOTSZJL --no-tablebase")
-            .expect("disabled TB setup command")
-            .to_app_request()
-            .expect("disabled TB setup request");
-    let AppCommand::Setup(command) = disabled_setup.command() else {
-        panic!("expected AppCommand::Setup");
-    };
-    assert!(!command.query().tablebase_requested());
-}
-
-#[test]
-fn typed_pc_candidate_products_preserve_explicit_tablebase_policy() {
-    for (product, input) in [
-        (
-            "minimals",
-            "--lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty",
-        ),
-        (
-            "path",
-            "--lines 1 --board-mask 0x3f0 --height 1 --pieces 1 --queue I --hold empty",
-        ),
-        ("score", "--lines 2 --patterns [TIOSZ]!"),
-        ("score-minimals", "--lines 2 --patterns [TIOSZ]!"),
+fn retired_options_are_rejected_on_all_shared_routes() {
+    for source in [
+        "clearra pc --lines 4 --backend cpu",
+        "clearra setup --remaining IOTSZJL",
+        "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty",
+        "clearra pc path --lines 1 --board-mask 0x3f0 --height 1 --pieces 1 --queue I --hold empty",
+        "clearra pc score --lines 2 --patterns [TIOSZ]!",
+        "clearra pc score-minimals --lines 2 --patterns [TIOSZ]!",
+        "clearra pc tiling --lines 2 --queue IIOOO",
+        "clearra pc saves --lines 2 --patterns P7 --no-hold",
+        "clearra pc allspin-sol --queue IOTS --spin-profile all-spin-plus",
+        "clearra pc chance --lines 2 --patterns [TIOSZ]!",
+        "clearra pc score-finder --lines 2 --board-mask 0 --height 2 --pieces 5 --queue TIOSZJL --no-hold",
     ] {
-        for (option, expected) in [("--tablebase", true), ("--no-tablebase", false)] {
-            let source = format!("clearra pc {product} {input} {option}");
-            let request = CliCommandParser::parse(&source)
-                .expect(&source)
-                .to_app_request()
-                .expect("typed tablebase AppRequest");
-            let policy = match request.command() {
-                AppCommand::Pc(command) => command.query().execution_policy(),
-                AppCommand::Scenario(command) => command.query().execution_policy(),
-                command => panic!("expected typed PC command, got {command:?}"),
-            };
-            assert_eq!(policy.tablebase_requested(), expected, "{source}");
+        CliCommandParser::parse(source).expect(source);
+        for option in ["--tablebase", "--no-tablebase", "--tb", "--no-tb", "--solution-fumen v115@vhAAgH"] {
+            let invalid = format!("{source} {option}");
+            assert!(CliCommandParser::parse(&invalid).is_err(), "{invalid}");
+            let args = invalid.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert!(CliCommandParser::parse_gui_tokens(&args).is_err(), "{invalid}");
+            assert!(CliCommandParser::parse_web_with_worker_limit(&invalid, 2).is_err(), "{invalid}");
         }
-    }
-
-    for option in ["--tablebase", "--no-tablebase"] {
-        let source = format!(
-            "clearra pc score-finder --lines 2 --board-mask 0 --height 2 --pieces 5 \
-             --queue TIOSZJL --no-hold {option}"
-        );
-        let error = CliCommandParser::parse(&source).expect_err(&source);
-        assert_eq!(error.code(), CliCommandErrorCode::InvalidValue, "{source}");
-        assert!(error.message().contains("score-finder"), "{source}");
     }
 }
 
@@ -2819,7 +2763,6 @@ fn pc_save_ingress_fails_closed_without_fixed_bag_boundary_authority() {
         "--solution-probabilities",
         "--max-memory-mib 64",
         "--visible-seven",
-        "--tablebase",
         "--build-dependency-dag",
     ] {
         let source = format!("clearra pc saves --lines 2 --patterns P7 {forbidden}");
@@ -3340,9 +3283,7 @@ fn pc_score_accepts_six_line_factorized_source_with_product_cpu_policy() {
 }
 
 #[test]
-fn pc_chance_cli_boundary_rejects_supplied_solution_count_memory_and_observation_overrides() {
-    let selected_identity = StandardBoard64ColoredTilingIdentity::from_piece_masks(0, [0; 7])
-        .expect("empty colored identity");
+fn pc_chance_cli_boundary_rejects_count_memory_and_observation_overrides() {
     let base = || {
         CliCommandRequest::pc(1, RequestedSearchBackend::Cpu)
             .with_patterns("[I]!")
@@ -3350,17 +3291,6 @@ fn pc_chance_cli_boundary_rejects_supplied_solution_count_memory_and_observation
             .with_hold_enabled(false)
             .with_pc_chance_product_capability(PcChanceIngressOrigin::CanonicalPcChance)
     };
-
-    let colored = base()
-        .with_scenario(
-            WebPcScenarioInput::new(0x3f0, 1, 1)
-                .with_allow_hold(false)
-                .with_allowed_colored_solution_identities([selected_identity]),
-        )
-        .to_app_request()
-        .expect_err("pc chance must reject supplied colored solutions at CLI ingress");
-    assert_eq!(colored.code(), CliCommandErrorCode::InvalidValue);
-    assert!(colored.message().contains("supplied colored solution"));
 
     let count = base()
         .with_scenario(
@@ -4691,8 +4621,6 @@ fn pc_contract_command(selections: &[SearchContractSelection<'_>]) -> String {
             ("fallback", "allow") => tokens.push("--allow-backend-fallback".to_owned()),
             ("fallback", "deny") => tokens.push("--no-backend-fallback".to_owned()),
             ("workers", value) => tokens.extend(["--workers".to_owned(), value.to_owned()]),
-            ("tablebase", "on") => tokens.push("--tablebase".to_owned()),
-            ("tablebase", "off") => tokens.push("--no-tablebase".to_owned()),
             ("dependency-dag", "on") => tokens.push("--build-dependency-dag".to_owned()),
             ("dependency-dag", "off") => tokens.push("--no-build-dependency-dag".to_owned()),
             ("gpu-device", value) => {
@@ -4889,8 +4817,6 @@ fn setup_contract_command(selections: &[SearchContractSelection<'_>]) -> String 
                 tokens.extend(["--max-setup-pieces".to_owned(), value.to_owned()]);
             }
             ("rule", value) => tokens.extend(["--rule".to_owned(), value.to_owned()]),
-            ("tablebase", "on") => tokens.push("--tablebase".to_owned()),
-            ("tablebase", "off") => tokens.push("--no-tablebase".to_owned()),
             ("workers", value) => {
                 tokens.extend(["--workers".to_owned(), value.to_owned()]);
             }
@@ -5063,7 +4989,6 @@ fn pc_contract_case_is_valid(selections: &[SearchContractSelection<'_>]) -> bool
             && !preserves_b2b
             && !has_initial_b2b
             && !selection_enabled(selections, "solution-probabilities")
-            && !selection_enabled(selections, "tablebase")
             && !selection_enabled(selections, "dependency-dag")
             && selection_value(selections, "queue-knowledge") != Some("visible-7");
     }
@@ -5153,7 +5078,6 @@ fn pc_fixture_reaches_the_actual_parser_for_every_single_and_ordered_option_pair
         "backend",
         "fallback",
         "workers",
-        "tablebase",
         "dependency-dag",
         "gpu-device",
     ];
@@ -5212,7 +5136,6 @@ fn setup_fixture_reaches_the_actual_parser_for_every_single_and_ordered_option_p
         "length",
         "max-setup-pieces",
         "rule",
-        "tablebase",
         "workers",
     ];
     let expected = fixture_contract_matrix_case_count("setup", &options);
@@ -5836,7 +5759,6 @@ fn pc_allspin_forms_reject_target_file_score_multiplicity_and_observation_overri
         "--queue-knowledge visible-7",
         "--queue-knowledge oracle",
         "--preserve-b2b",
-        "--solution-fumen v115@test",
         "--input local.json",
         "--file local.json",
         "--fixture local.json",
@@ -5911,8 +5833,6 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
         .expect_err("public projection-only builder cannot bypass typed identity");
     assert_eq!(missing_contract.code(), CliCommandErrorCode::InvalidValue);
 
-    let selected_identity = StandardBoard64ColoredTilingIdentity::from_piece_masks(0, [0; 7])
-        .expect("empty colored identity");
     let virtual_file = WebVirtualFileHandle::new("input", "input.json", "application/json", 1)
         .expect("browser virtual file");
     let invalid = vec![
@@ -6092,13 +6012,6 @@ fn direct_typed_pc_allspin_requests_fail_closed_before_or_after_lowering() {
             "scenario-count-policy",
             exact_request().with_scenario(
                 WebPcScenarioInput::new(0xf, 2, 4).with_count_policy(PcCountPolicy::CountAll),
-            ),
-        ),
-        (
-            "scenario-target-identities",
-            exact_request().with_scenario(
-                WebPcScenarioInput::new(0xf, 2, 4)
-                    .with_allowed_colored_solution_identities([selected_identity]),
             ),
         ),
         (

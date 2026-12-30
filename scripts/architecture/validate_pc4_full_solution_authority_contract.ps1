@@ -9,7 +9,7 @@ function Assert-Pc4ProductDependencyClosure(
         return
     }
 
-    $forbidden = 'clearra-pc-next-probability'
+    $forbidden = @('clearra-pc-next-probability', 'clearra-pc4-tablebase')
     $visited = [System.Collections.Generic.HashSet[string]]::new(
         [System.StringComparer]::Ordinal
     )
@@ -24,8 +24,8 @@ function Assert-Pc4ProductDependencyClosure(
         if (-not $visited.Add($current.Crate)) { continue }
         foreach ($dependency in $WorkspaceDependencyGraph[$current.Crate].Dependencies) {
             $path = @($current.Path) + @($dependency)
-            if ($dependency -eq $forbidden) {
-                Add-ArchitectureError "PC4 product dependency closure reaches dormant n-PC probability code: $($path -join ' -> ')"
+            if ($dependency -in $forbidden) {
+                Add-ArchitectureError "PC4 product dependency closure reaches a retired dependency: $($path -join ' -> ')"
                 continue
             }
             if ($WorkspaceDependencyGraph.ContainsKey($dependency)) {
@@ -48,7 +48,6 @@ function Test-Pc4ProductSourceExcluded([System.IO.FileInfo]$File) {
 
 function Get-Pc4ProductAuthoritySourceFiles() {
     $roots = @(
-        'crates/clearra-pc4-tablebase',
         'crates/clearra-core-executor',
         'crates/clearra-app',
         'crates/clearra-host-contract',
@@ -173,36 +172,16 @@ function Assert-Pc4ProductDecisionSourceAbsence() {
         foreach ($pattern in $patterns) {
             if ($decisionSourceContents -match $pattern) {
                 $relative = Get-Pc4ProductAuthorityRelativePath $file
-                Add-ArchitectureError "$relative contains forbidden PC4 decision-source semantics '$($Matches[0])'; v0.9 product authority is qualified graph/index data plus complete Clearra materialization"
+                Add-ArchitectureError "$relative contains forbidden PC4 decision-source semantics '$($Matches[0])'"
             }
         }
     }
 }
 
-function Test-Pc4V090MigrationMode() {
-    $markerRelativePath = 'scripts/architecture/pc4-v090-online-authority.mode'
-    $markerPath = Join-Path $Root $markerRelativePath
-    if (-not (Test-Path -LiteralPath $markerPath)) {
-        return $false
-    }
-
-    $expected = 'pc4-product-authority=v0.9-online-graph-v1'
-    $actual = (Get-Content -LiteralPath $markerPath -Raw).Trim()
-    if ($actual -ne $expected) {
-        Add-ArchitectureError "$markerRelativePath must contain exactly '$expected' before v0.9 migration checks can run"
-        return $false
-    }
-    return $true
-}
-
-function Assert-Pc4V090LegacyStaticBetaMigration() {
-    if (-not (Test-Pc4V090MigrationMode)) {
-        return
-    }
-
+function Assert-RetiredTablebaseAbsence() {
     $legacyAsset = 'apps/clearra-web/static/tablebase/pc4-compact-exact-v12.bin'
     if (Test-Path -LiteralPath (Join-Path $Root $legacyAsset)) {
-        Add-ArchitectureError "v0.9 PC4 migration mode forbids legacy static-beta asset '$legacyAsset'"
+        Add-ArchitectureError "Retired tablebase asset '$legacyAsset' is present"
     }
 
     $legacyPatterns = @(
@@ -213,38 +192,25 @@ function Assert-Pc4V090LegacyStaticBetaMigration() {
         '(?i)\bPc4CompactTablebase(?:Artifact)?\b',
         '(?i)\bAppTablebaseSession\b',
         '(?i)apps/clearra-web/static/tablebase/',
-        '(?i)\bclearra_wasm_tablebase_(?:install|release)\b'
+        '(?i)\bclearra_wasm_tablebase_(?:install|release)\b',
+        '(?i)\bclearra_wasm_online_pc4_\w+',
+        '(?i)\b(?:online-pc4-tablebase|clearra-pc4-tablebase)\b',
+        '(?i)\b(?:tablebaseRequested|tablebaseEnabled|tablebase_warmup)\b',
+        '(?i)--(?:no-)?(?:tablebase|tb)\b'
     )
     foreach ($file in Get-Pc4ProductAuthoritySourceFiles) {
         $contents = Get-Pc4ProductAuthorityProductionText $file
         foreach ($pattern in $legacyPatterns) {
             if ($contents -match $pattern) {
                 $relative = Get-Pc4ProductAuthorityRelativePath $file
-                Add-ArchitectureError "v0.9 PC4 migration mode still reaches the CLR4TB12 static-beta product path in '$relative' via '$($Matches[0])'"
+                Add-ArchitectureError "$relative still references the retired tablebase via '$($Matches[0])'"
             }
-        }
-    }
-}
-
-function Assert-Pc4GraphCandidateAdapterCompleteness([string]$ProductionText) {
-    foreach ($required in @(
-        'P: QualifiedCompleteAdjacencyProvider',
-        'M: Pc4PlacementMaterializer',
-        'prepare_fixed_queue_concrete_family(',
-        'while observations.len() < limit.get()',
-        'if !self.is_exhausted() {',
-        'Pc4GraphCandidatePrepareError::IncompleteCannotFinalize',
-        'PcCandidateCompletenessEvidence::from_verified_complete_source('
-    )) {
-        if (-not $ProductionText.Contains($required)) {
-            Add-ArchitectureError "App PC4 candidate adapter must exhaust graph paths and all concrete materializations before reducer authority; missing '$required'"
         }
     }
 }
 
 function Invoke-Pc4FullSolutionAuthorityContractValidation($WorkspaceDependencyGraph) {
     $productRoots = @(
-        'clearra-pc4-tablebase',
         'clearra-core-executor',
         'clearra-app',
         'clearra-host-contract',
@@ -309,324 +275,7 @@ function Invoke-Pc4FullSolutionAuthorityContractValidation($WorkspaceDependencyG
     ) 'dormant n-PC probability seam performs no I/O and owns no asset'
 
     Assert-Pc4ProductDecisionSourceAbsence
-    Assert-Pc4V090LegacyStaticBetaMigration
-
-    $lookup = Get-RustProductionContents (
-        Read-PhysicalText 'crates/clearra-pc4-tablebase/src/lookup.rs'
-    )
-    foreach ($required in @(
-        'self.request(',
-        'Pc4ArtifactRole::FieldHashIndex',
-        'Pc4ArtifactRole::GraphOffsets',
-        'Pc4ArtifactRole::Graph',
-        'self.profile.artifact(artifact).clone()'
-    )) {
-        if (-not $lookup.Contains($required)) {
-            Add-ArchitectureError "PC4 lookup must source qualified graph/index artifacts; missing '$required'"
-        }
-    }
-
-    $coreMaterializer = Get-RustProductionContents (
-        Read-PhysicalText 'crates/clearra-core-executor/src/backend/wasm_cpu/pc4_graph_materializer.rs'
-    )
-    foreach ($required in @(
-        'pub fn materialize_pc4_ilc_transition(',
-        'for realization in catalog.instantiations(',
-        'placements.push(Pc4IlcPlacement {',
-        'placements.sort_unstable();',
-        'placements.dedup();'
-    )) {
-        if (-not $coreMaterializer.Contains($required)) {
-            Add-ArchitectureError "Clearra core PC4 edge materializer must retain every exact reachable realization; missing '$required'"
-        }
-    }
-    foreach ($pattern in @(
-        '(?is)placements\s*\.\s*(?:first|last|pop|truncate)\s*\(',
-        '(?is)catalog\s*\.\s*instantiations\s*\([^)]*\)\s*\.\s*(?:next|take)\s*\(\s*1?\s*\)'
-    )) {
-        if ($coreMaterializer -match $pattern) {
-            Add-ArchitectureError 'Clearra core PC4 edge materializer must not select one preferred realization'
-        }
-    }
-
-    $candidateAdapter = Get-RustProductionContents (
-        Read-PhysicalText 'crates/clearra-app/src/pc4_graph_candidate_adapter.rs'
-    )
-    Assert-Pc4GraphCandidateAdapterCompleteness $candidateAdapter
-
-    $traversalFile = Read-PhysicalText 'crates/clearra-pc4-tablebase/src/fixed_queue_traversal.rs'
-    $traversal = Get-RustProductionContents $traversalFile
-    foreach ($required in @(
-        'fn complete_outgoing_edges(',
-        '.dedup_by_key(|edge| edge.target_field_id());',
-        'for edge in adjacency.edges'
-    )) {
-        if (-not $traversal.Contains($required)) {
-            Add-ArchitectureError "PC4 complete-graph traversal contract is missing '$required'"
-        }
-    }
-    foreach ($requiredTest in @(
-        'kat_traverses_every_outgoing_edge_in_canonical_order',
-        'converging_paths_are_not_collapsed_by_visited_state',
-        'repeated_raw_targets_are_one_transition_before_exact_materialization'
-    )) {
-        if (-not $traversalFile.Contains($requiredTest)) {
-            Add-ArchitectureError "PC4 complete-graph traversal test contract is missing '$requiredTest'"
-        }
-    }
-    foreach ($pattern in @(
-        '(?is)adjacency\s*\.\s*edges\s*\.\s*(?:first|last|pop|truncate)\s*\(',
-        '(?is)adjacency\s*\.\s*edges\s*\.\s*(?:iter|into_iter)\s*\(\s*\)\s*\.\s*(?:next|take)\s*\(\s*1?\s*\)'
-    )) {
-        if ($traversal -match $pattern) {
-            Add-ArchitectureError 'PC4 traversal must not select a first/best subset from qualified complete adjacency'
-        }
-    }
-
-    $graphRecordDecoderFile = Read-PhysicalText 'crates/clearra-pc4-tablebase/src/graph.rs'
-    $graphRecordDecoder = Get-RustProductionContents $graphRecordDecoderFile
-    foreach ($required in @(
-        'pub fn decode_hydra_graph_record_v1(',
-        'const HYDRA_GRAPH_PIECES:',
-        'for piece in HYDRA_GRAPH_PIECES',
-        'SourceFieldHashMismatch',
-        'TargetOutsideFieldDomain',
-        'TrailingBytes'
-    )) {
-        if (-not $graphRecordDecoder.Contains($required)) {
-            Add-ArchitectureError "PC4 Hydra graph-record decoder is missing all-edge or fail-closed marker '$required'"
-        }
-    }
-    if (-not $graphRecordDecoderFile.Contains('hydra_record_decodes_every_piece_group_without_selecting_an_edge')) {
-        Add-ArchitectureError "PC4 Hydra graph-record decoder test contract is missing 'hydra_record_decodes_every_piece_group_without_selecting_an_edge'"
-    }
-    foreach ($pattern in @(
-        '(?is)targets\s*\.\s*(?:first|last|pop|truncate)\s*\(',
-        '(?is)targets\s*\.\s*(?:iter|into_iter)\s*\(\s*\)\s*\.\s*(?:next|take)\s*\(\s*1?\s*\)'
-    )) {
-        if ($graphRecordDecoder -match $pattern) {
-            Add-ArchitectureError 'PC4 graph-record decoding must retain all outgoing targets rather than selecting one edge'
-        }
-    }
-
-    $materializerFile = Read-PhysicalText 'crates/clearra-pc4-tablebase/src/materializer.rs'
-    $materializer = Get-RustProductionContents $materializerFile
-    foreach ($required in @(
-        'let mut placements = output.placements;',
-        'placements.sort_unstable();',
-        'placements.dedup();'
-    )) {
-        if (-not $materializer.Contains($required)) {
-            Add-ArchitectureError "PC4 all-realization materializer contract is missing '$required'"
-        }
-    }
-    if (-not $materializerFile.Contains('multiple_realizations_are_sorted_and_deduped_only_by_stable_identity')) {
-        Add-ArchitectureError "PC4 all-realization materializer test contract is missing 'multiple_realizations_are_sorted_and_deduped_only_by_stable_identity'"
-    }
-    foreach ($pattern in @(
-        '(?is)placements\s*\.\s*(?:first|last|pop|truncate)\s*\(',
-        '(?is)placements\s*\.\s*(?:iter|into_iter)\s*\(\s*\)\s*\.\s*(?:next|take)\s*\(\s*1?\s*\)'
-    )) {
-        if ($materializer -match $pattern) {
-            Add-ArchitectureError 'PC4 materializer must preserve every distinct exact placement realization'
-        }
-    }
-
-    $candidateBoundary = Read-PhysicalText 'crates/clearra-app/src/pc_candidate_page_boundary.rs'
-    foreach ($required in @(
-        '#[cfg(test)]',
-        'fn from_verified_complete_source(',
-        'PcCandidateCollectionCompleteness::CompleteRequestUniverse',
-        'PcCandidateBoundaryError::IncompleteCannotReduce'
-    )) {
-        if (-not $candidateBoundary.Contains($required)) {
-            Add-ArchitectureError "PC4 complete candidate-universe reducer boundary is missing '$required'"
-        }
-    }
-    if ($candidateBoundary -match '(?m)^\s*pub(?:\([^)]*\))?\s+fn\s+from_verified_complete_source\s*\(') {
-        Add-ArchitectureError 'PC4 completeness evidence constructor must remain unavailable to product/provider adapters until target-specific completeness is qualified'
-    }
-
-    $rangeAdmission = Read-Text 'crates/clearra-pc4-tablebase/src/range_admission/mod.rs'
-    foreach ($required in @(
-        '206 => self.admit_partial(request, http)',
-        '200 => Err(RangeAdmissionError::WholeContentRejected)',
-        'ensure_guard(guard, &self.snapshot)?;',
-        'self.usage = RangeAdmissionUsage {'
-    )) {
-        if (-not $rangeAdmission.Contains($required)) {
-            Add-ArchitectureError "PC4 bounded Range admission contract is missing '$required'"
-        }
-    }
-
-    $onlineLookupSession = Read-Text 'crates/clearra-app/src/online_pc4_lookup_session.rs'
-    foreach ($required in @(
-        'range_admission: RangeAdmissionSession,',
-        'pub fn admit_range<G>(',
-        '.range_admission',
-        '.admit(&request, attempt, input, guard)?'
-    )) {
-        if (-not $onlineLookupSession.Contains($required)) {
-            Add-ArchitectureError "App PC4 lookup must pass host responses through bounded Range admission '$required'"
-        }
-    }
-    if ($onlineLookupSession -match '(?m)^\s*pub\s+fn\s+(?:supply|reject_range)\s*\(') {
-        Add-ArchitectureError 'App PC4 lookup must not expose a raw response or transport-failure supply bypass'
-    }
-
-    $inputDisclosure = Read-Text 'crates/clearra-app/src/pc4_input_disclosure_policy.rs'
-    foreach ($required in @(
-        'Pc4QueueDisclosure::FixedExplicit(queue)',
-        'Pc4InputSurface::NonInteractiveCli',
-        'Pc4InputDisclosureDecision::RequestBagRemainder',
-        'Pc4InputDisclosureRejection::NonInteractiveBagDisclosureRequired',
-        'target: QualifiedPc4TargetIdentity',
-        'Pc4InputDisclosureStopReason::UserRefused'
-    )) {
-        if (-not $inputDisclosure.Contains($required)) {
-            Add-ArchitectureError "App PC4 input-disclosure boundary is missing '$required'"
-        }
-    }
-    foreach ($forbidden in @(
-        'LookupMachine',
-        'RangeRequest',
-        'AppOnlinePc4LookupSession',
-        'Pc4OfflineFallbackAuthorization'
-    )) {
-        if ($inputDisclosure.Contains($forbidden)) {
-            Add-ArchitectureError "App PC4 input-disclosure boundary must not perform lookup or authorize fallback '$forbidden'"
-        }
-    }
-
-    $setupAcceleration = Read-Text 'crates/clearra-app/src/setup_pc_candidate_acceleration.rs'
-    foreach ($required in @(
-        'target: Pc4TargetLines,',
-        'target: QualifiedPc4TargetIdentity,',
-        'Pc4TerminalUseCase::SetupSearch',
-        'qualification.target.snapshot()'
-    )) {
-        if (-not $setupAcceleration.Contains($required)) {
-            Add-ArchitectureError "Setup PC acceleration must consume shared target authority '$required'"
-        }
-    }
-    if ($setupAcceleration.Contains('SetupPcAccelerationTarget') -or
-        $setupAcceleration -match '(?m)^\s+snapshot:\s*QualifiedSnapshotIdentity,') {
-        Add-ArchitectureError 'Setup PC acceleration must not duplicate target or snapshot qualification authority'
-    }
-
-    $manifest = Read-Text 'crates/clearra-pc4-tablebase/src/manifest.rs'
-    foreach ($required in @(
-        'pub struct Pc4TargetLines',
-        'pub enum Pc4TerminalUseCase',
-        'pub enum Pc4ArtifactRole',
-        'FieldHashIndex',
-        'GraphOffsets',
-        'Graph',
-        'pub struct ProfileTargetCompletenessQualification',
-        'outgoing_edge_completeness_identity',
-        'offline_exact_parity_identity',
-        'pub struct QualifiedPc4TargetIdentity',
-        'pub fn qualified_target('
-    )) {
-        if (-not $manifest.Contains($required)) {
-            Add-ArchitectureError "PC4 profile-target completeness qualification is missing '$required'"
-        }
-    }
-    if ($manifest -match '(?s)pub enum Pc4ArtifactRole\s*\{(?<Body>[^}]*)\}') {
-        $artifactRoleBody = $Matches['Body']
-        $artifactRoles = @(
-            [regex]::Matches($artifactRoleBody, '(?m)^\s*([A-Za-z][A-Za-z0-9_]*)\s*,?\s*$') |
-                ForEach-Object { $_.Groups[1].Value }
-        )
-        $expectedArtifactRoles = @('FieldHashIndex', 'GraphOffsets', 'Graph')
-        if (($artifactRoles -join ',') -ne ($expectedArtifactRoles -join ',')) {
-            Add-ArchitectureError "PC4 product artifact roles must remain graph/index-only; found '$($artifactRoles -join ',')'"
-        }
-    } else {
-        Add-ArchitectureError 'PC4 product artifact-role enum could not be audited'
-    }
-
-    foreach ($required in @(
-        'profiles: [ProfileAvailability; PC4_RULE_PROFILE_COUNT]',
-        'ActivationError::NoQualifiedProfiles',
-        '.any(|profile| matches!(profile, ProfileAvailability::Qualified(_)))',
-        'pub fn profile_availability(',
-        'ActivatedProfileError::NotQualified'
-    )) {
-        if (-not $manifest.Contains($required)) {
-            Add-ArchitectureError "PC4 snapshot activation must preserve five independent qualified/not-qualified profile slots; missing '$required'"
-        }
-    }
-
-    $profileCapability = Read-Text 'crates/clearra-app/src/pc4_profile_capability_projection.rs'
-    foreach ($required in @(
-        'profiles: [Pc4ProfileCapabilitySlot; 5]',
-        'ProfileNotQualified { reason: UnsupportedProfileReason }',
-        'pc_search_targets: [Pc4TargetCapabilitySlot; 4]',
-        'setup_search_targets: [Pc4TargetCapabilitySlot; 4]',
-        'Pc4RuleProfile::ALL.map(|profile| project_profile(snapshot, profile))'
-    )) {
-        if (-not $profileCapability.Contains($required)) {
-            Add-ArchitectureError "App PC4 capability projection must expose every profile and PC/Setup target independently; missing '$required'"
-        }
-    }
-
-    $fixedQueueRuntime = Get-RustProductionContents (
-        Read-PhysicalText 'crates/clearra-app/src/pc4_fixed_queue_candidate_runtime.rs'
-    )
-    foreach ($required in @(
-        'prepare_pc4_graph_candidate_stream(',
-        'AppQualifiedPc4LookupHit',
-        'NeedLookup(u32)',
-        'pub const fn completed_reducer_input(',
-        'Pc4FixedQueueCandidateRuntimeState::Complete'
-    )) {
-        if (-not $fixedQueueRuntime.Contains($required)) {
-            Add-ArchitectureError "App PC4 fixed-queue runtime must resume qualified lookups and expose reducer input only after complete traversal; missing '$required'"
-        }
-    }
-    if ($fixedQueueRuntime -match '(?m)^\s*pub(?:\([^)]*\))?\s+fn\s+(?:fetch|http|fallback)') {
-        Add-ArchitectureError 'App PC4 fixed-queue runtime must not own HTTP or execute an offline fallback'
-    }
-
-    $onlineCandidateSession = Get-RustProductionContents (
-        Read-PhysicalText 'crates/clearra-app/src/online_pc4_fixed_queue_candidate_session.rs'
-    )
-    foreach ($required in @(
-        'AppOnlinePc4FixedQueueCandidateSession',
-        'AppOnlinePc4LookupSession',
-        'Pc4FixedQueueCandidateRuntime',
-        'NeedRange(RangeRequest)',
-        'pub fn completed_reducer_input(',
-        'TerminalState::Complete'
-    )) {
-        if (-not $onlineCandidateSession.Contains($required)) {
-            Add-ArchitectureError "App PC4 online candidate session must bind Range lookup to complete fixed-queue reduction; missing '$required'"
-        }
-    }
-    foreach ($forbidden in @(
-        'Pc4OfflineFallbackAuthorization::ExplicitlyAuthorized',
-        'reqwest',
-        'fetch(',
-        'Command::new'
-    )) {
-        if ($onlineCandidateSession.Contains($forbidden)) {
-            Add-ArchitectureError "App PC4 online candidate session must remain no-I/O and cannot authorize or execute fallback '$forbidden'"
-        }
-    }
-
-    foreach ($required in @(
-        "target: &'a QualifiedPc4TargetIdentity",
-        'let snapshot = request.target.snapshot();',
-        'let profile = request.target.profile();'
-    )) {
-        if (-not $traversal.Contains($required)) {
-            Add-ArchitectureError "PC4 traversal must require qualified profile/use-case/target authority '$required'"
-        }
-    }
-    if ($traversal -match "(?s)pub const fn new\(\s*snapshot:\s*&'a QualifiedSnapshotIdentity") {
-        Add-ArchitectureError 'PC4 public traversal request must not accept a raw snapshot in place of target completeness authority'
-    }
+    Assert-RetiredTablebaseAbsence
 
     $partialGenerationManifest = Read-Text 'scripts/release/pc4/partial-generation-manifest.mjs'
     foreach ($required in @(

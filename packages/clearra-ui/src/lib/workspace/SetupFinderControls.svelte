@@ -37,9 +37,7 @@
     const next = { ...request, ...change };
     // A stale, hidden cycle-7 selection must not block another cycle.
     if (setupCycle(next.remaining) !== 7) next.allowPostCycleBorrow = false;
-    dispatch('change', next.rule === request.rule
-      ? next
-      : { ...next, tablebaseEnabled: false });
+    dispatch('change', next);
   }
 
 </script>

@@ -1362,52 +1362,6 @@ fn write_product_result_payload(object: &mut JsonObject<'_>, payload: &ProductRe
                 );
             });
         }
-        ProductResultPayloadContent::BuildSetupFamilyV1(family) => {
-            nested.string("payload_kind", "build-setup-family-v1");
-            nested.object("payload", |value| {
-                value.string("contract", family.contract());
-                value.string("input_identity_sha256", family.input_identity_sha256());
-                value.string(
-                    "evaluation_identity_sha256",
-                    family.evaluation_identity_sha256(),
-                );
-                value.string("objective", family.objective());
-                value.string("source_candidate_count", family.source_candidate_count());
-                value.string(
-                    "reachable_candidate_count",
-                    family.reachable_candidate_count(),
-                );
-                value.string("pattern_count", family.pattern_count());
-                value.string("covered_pattern_count", family.covered_pattern_count());
-                value.string("union_probability", family.union_probability());
-                let completeness = family.completeness();
-                value.object("completeness", |evidence| {
-                    evidence.boolean("input_identity_bound", completeness.input_identity_bound());
-                    evidence.boolean(
-                        "producer_filter_bound",
-                        completeness.producer_filter_bound(),
-                    );
-                    evidence.boolean(
-                        "buildability_replay_complete",
-                        completeness.buildability_replay_complete(),
-                    );
-                    evidence.boolean(
-                        "coverage_rows_complete",
-                        completeness.coverage_rows_complete(),
-                    );
-                    evidence.boolean(
-                        "probability_weights_complete",
-                        completeness.probability_weights_complete(),
-                    );
-                });
-                value.array("candidates", |output| {
-                    write_object_array(output, family.candidates(), |row, candidate| {
-                        row.string("candidate_key", candidate.candidate_key());
-                        row.string("covered_pattern_count", candidate.covered_pattern_count());
-                    })
-                });
-            });
-        }
         ProductResultPayloadContent::BuildV2(build) => {
             nested.string("payload_kind", "build-v2");
             nested.object("payload", |value| write_build_v2_payload(value, build));
@@ -3411,17 +3365,17 @@ mod exact_json_tests {
         let score = BuildV2CompletenessPayload::new(true, true, true, true, true, true, true);
         let payloads = vec![
             BuildV2ProductPayload::try_candidate_family(
-                "build.congruent",
-                "build-congruence-family.v1",
+                "build.evaluate.cover",
+                "build-supplied-coverage.v1",
                 "a".repeat(64),
                 "b".repeat(64),
-                "unique",
+                "all",
                 "2",
                 "1",
                 "1",
                 "1",
                 "1",
-                None,
+                Some(false),
                 vec![
                     BuildV2CandidateCoveragePayload::try_new("candidate-a", "1").unwrap(),
                     BuildV2CandidateCoveragePayload::try_new("candidate-b", "0").unwrap(),
@@ -3563,70 +3517,6 @@ mod exact_json_tests {
             .expect("lossless typed solution-set sidecar"),
             artifact,
         );
-    }
-
-    #[test]
-    fn build_setup_family_payload_is_lossless_typed_json_without_portfolio_metadata() {
-        let candidates = vec![
-            clearra_host_contract::BuildSetupCandidateCoverageV1Payload::try_new(
-                "candidate-a",
-                "1",
-            )
-            .expect("valid reachable candidate"),
-            clearra_host_contract::BuildSetupCandidateCoverageV1Payload::try_new(
-                "candidate-b",
-                "0",
-            )
-            .expect("valid unreachable candidate"),
-        ];
-        let family = clearra_host_contract::BuildSetupFamilyV1Payload::try_new(
-            "build-target-family.v2",
-            "a".repeat(64),
-            "b".repeat(64),
-            "unique",
-            "2",
-            "1",
-            "3",
-            "1",
-            "0.5",
-            clearra_host_contract::BuildSetupCompletenessPayload::new(true, true, true, true, true),
-            candidates,
-        )
-        .expect("valid Build setup family");
-        let payload = ProductResultPayload::new(
-            "build.setup",
-            "build-target-family.v2",
-            ProductResultPayloadContent::BuildSetupFamilyV1(family.clone()),
-        );
-
-        let json = serialize_json(|output| {
-            let mut object = JsonObject::begin(output);
-            write_product_result_payload(&mut object, &payload);
-            object.finish();
-        })
-        .expect("Build setup payload JSON");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-
-        assert_eq!(value["content"]["payload_kind"], "build-setup-family-v1");
-        assert_eq!(
-            serde_json::from_value::<clearra_host_contract::BuildSetupFamilyV1Payload>(
-                value["content"]["payload"].clone(),
-            )
-            .expect("lossless typed payload"),
-            family,
-        );
-        let content = value["content"].as_object().expect("content object");
-        assert!(!content.contains_key("page_source_owner"));
-        let projected = content["payload"].as_object().expect("payload object");
-        for forbidden in [
-            "tie",
-            "ties",
-            "alternatives",
-            "page",
-            "page_source_identity_sha256",
-        ] {
-            assert!(!projected.contains_key(forbidden));
-        }
     }
 
     fn governed_events_fixture(job_id: WasmWorkerJobId) -> GovernedWasmWorkerEvents {

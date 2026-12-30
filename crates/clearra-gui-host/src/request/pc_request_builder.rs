@@ -71,8 +71,7 @@ impl PcRequestBuilder {
                 || form
                     .queue_observation_policy()
                     .requires_observation_policy()
-                || backend.precompute_build_dependencies()
-                || backend.tablebase_requested())
+                || backend.precompute_build_dependencies())
         {
             return Err(RequestBuildError::new(
                 RequestBuildErrorCode::ValidationFailed,
@@ -138,12 +137,11 @@ impl PcRequestBuilder {
                     .queue_observation_policy()
                     .requires_observation_policy()
                 || backend.memory_budget_mb() != 0
-                || backend.precompute_build_dependencies()
-                || backend.tablebase_requested())
+                || backend.precompute_build_dependencies())
         {
             return Err(RequestBuildError::new(
                 RequestBuildErrorCode::ValidationFailed,
-                "canonical GUI pc save request requires bag provenance, the full-queue oracle, and no probability, constraint, memory, tablebase, or dependency-analysis override",
+                "canonical GUI pc save request requires bag provenance, the full-queue oracle, and no probability, constraint, memory, or dependency-analysis override",
             ));
         }
         let policy = if canonical_pc_score || canonical_pc_score_minimals {

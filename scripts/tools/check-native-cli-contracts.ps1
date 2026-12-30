@@ -26,9 +26,6 @@ try {
             --test process_e2e --test rust_product_process_contract --test terminal_supply_public_contract `
             -j 2 -- --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw "Rust CLI process contracts failed: $LASTEXITCODE" }
-        & cargo test --locked --offline -p clearra-cli --features wasm-cpu-runtime `
-            --lib tablebase_download -j 2 -- --test-threads=2
-        if ($LASTEXITCODE -ne 0) { throw "Rust CLI TB download contracts failed: $LASTEXITCODE" }
     } finally { Pop-Location }
 } finally {
     $env:CARGO_PROFILE_TEST_DEBUG = $previousDebug

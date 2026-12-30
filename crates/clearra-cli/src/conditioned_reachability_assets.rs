@@ -8,10 +8,11 @@ use crate::{
 };
 use clearra_accelerator_product_host::ProductCatalogKind;
 use clearra_i18n::LanguageId;
+use clearra_pc4_qualifier::validate_conditioned_local_candidate_catalog;
+#[cfg(feature = "native-tools")]
 use clearra_pc4_qualifier::{
     generate_conditioned_local_relation, generate_conditioned_reachability,
-    validate_conditioned_local_candidate_catalog, ConditionedLocalRelationGenerationOptions,
-    ConditionedReachabilityGenerationOptions,
+    ConditionedLocalRelationGenerationOptions, ConditionedReachabilityGenerationOptions,
 };
 use clearra_rules::kicks::KickTableProfileId;
 use serde_json::{json, Value};
@@ -63,6 +64,12 @@ pub(crate) fn run(args: &[String], language: LanguageId, json_output: bool) -> C
     }
 }
 
+#[cfg(not(feature = "native-tools"))]
+fn help(_language: LanguageId) -> String {
+    "clearra reachability-pack <check|download|status|remove> --profile srs|srs-plus|srs-x|jstris-180|no-kick [--directory DIRECTORY]".to_owned()
+}
+
+#[cfg(feature = "native-tools")]
 fn help(language: LanguageId) -> String {
     let body = match language {
         LanguageId::Ko => "profile별 조건부 도달성 pack을 확인·다운로드·생성·삭제합니다. check는 네트워크를 사용하지 않습니다. generate는 구형 sparse 후보를 만듭니다. generate-local-candidate는 명시 query, 조건부 cover 또는 solver 문맥 cover에서 미자격 entry/exit 후보를 만들며 제품에 설치하지 않습니다.",
@@ -74,11 +81,16 @@ fn help(language: LanguageId) -> String {
     )
 }
 
-fn execute(args: &[String]) -> Result<Value, &'static str> {
+pub(crate) fn execute(args: &[String]) -> Result<Value, &'static str> {
     let action = args
         .first()
         .map(String::as_str)
         .ok_or("reachability-pack: an action is required")?;
+    #[cfg(not(feature = "native-tools"))]
+    if !matches!(action, "check" | "download" | "status" | "remove") {
+        return Err("reachability-pack: use check, download, status, or remove");
+    }
+    #[cfg(feature = "native-tools")]
     if !matches!(
         action,
         "check" | "download" | "status" | "remove" | "generate" | "generate-local-candidate"
@@ -87,7 +99,9 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
     }
     let mut profile = None;
     let mut directory = None;
+    #[cfg(feature = "native-tools")]
     let mut queries = None;
+    #[cfg(feature = "native-tools")]
     let mut workers = None;
     let mut index = 1;
     while index < args.len() {
@@ -97,7 +111,9 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
         match args[index].as_str() {
             "--profile" if profile.is_none() => profile = Some(value.as_str()),
             "--directory" if directory.is_none() => directory = Some(PathBuf::from(value)),
+            #[cfg(feature = "native-tools")]
             "--queries" if queries.is_none() => queries = Some(PathBuf::from(value)),
+            #[cfg(feature = "native-tools")]
             "--workers" if workers.is_none() => {
                 workers = Some(
                     value
@@ -113,6 +129,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
     if !PROFILES.contains(&profile) {
         return Err("reachability-pack: unknown profile");
     }
+    #[cfg(feature = "native-tools")]
     if !matches!(action, "generate" | "generate-local-candidate")
         && (queries.is_some() || workers.is_some())
     {
@@ -120,6 +137,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
             "reachability-pack: query and worker options belong only to candidate generation",
         );
     }
+    #[cfg(feature = "native-tools")]
     if action == "generate-local-candidate" && workers.is_some() {
         return Err("reachability-pack: --workers belongs only to legacy generate");
     }
@@ -148,12 +166,14 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
         ),
         "status" => status(profile, &root),
         "remove" => remove(profile, &root),
+        #[cfg(feature = "native-tools")]
         "generate" => generate(
             profile,
             &root,
             queries.ok_or("reachability-pack: --queries is required for generate")?,
             workers.unwrap_or_else(default_workers),
         ),
+        #[cfg(feature = "native-tools")]
         "generate-local-candidate" => generate_local_candidate(
             profile,
             &root,
@@ -299,6 +319,7 @@ fn remove(profile: &str, root: &std::path::Path) -> Result<Value, &'static str> 
     }))
 }
 
+#[cfg(feature = "native-tools")]
 fn generate(
     profile: &str,
     root: &std::path::Path,
@@ -324,6 +345,7 @@ fn generate(
     status(profile, root)
 }
 
+#[cfg(feature = "native-tools")]
 fn generate_local_candidate(
     profile: &str,
     root: &std::path::Path,
@@ -399,6 +421,7 @@ fn read_candidate_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+#[cfg(feature = "native-tools")]
 fn default_workers() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -472,6 +495,15 @@ fn render_text(value: &Value, language: LanguageId) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "native-tools"))]
+    #[test]
+    fn product_assets_reject_generation_before_io() {
+        for action in ["generate", "generate-local-candidate"] {
+            assert!(execute(&[action.into(), "--profile".into(), "srs".into()]).is_err());
+        }
+        assert!(!help(LanguageId::En).contains("generate"));
+    }
+
     #[test]
     fn five_signed_profiles_are_explicit_and_check_never_starts_a_download() {
         for profile in PROFILES {
@@ -506,6 +538,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native-tools")]
     #[test]
     fn local_entry_exit_candidate_is_explicit_and_never_accepts_legacy_workers() {
         assert!(help(LanguageId::En).contains("generate-local-candidate"));

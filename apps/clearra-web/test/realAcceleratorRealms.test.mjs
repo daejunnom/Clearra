@@ -180,7 +180,7 @@ class PeerClient {
 function command(profile, active) {
   return `clearra pc --lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 ` +
     `--patterns P7 --hold empty --objective unique --count unique --solution-probabilities ` +
-    `--backend cpu --workers 1 --rule ${profile} --no-tablebase --no-legal-board ` +
+    `--backend cpu --workers 1 --rule ${profile} --no-legal-board ` +
     (active ? '--conditioned-reachability' : '--no-conditioned-reachability');
 }
 
@@ -293,7 +293,7 @@ if (!isMainThread) {
       ['outside-initial-4L', '--lines 4 --height 4 --board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty']
     ];
     const pc = (name, input, enabled) => `clearra pc ${input} --objective unique --count unique ` +
-      `--solution-probabilities --backend cpu --workers 1 --rule ${name} --no-tablebase ` +
+      `--solution-probabilities --backend cpu --workers 1 --rule ${name} ` +
       `--no-conditioned-reachability ${enabled ? '--legal-board' : '--no-legal-board'}`;
     try {
       for (const name of profiles) {

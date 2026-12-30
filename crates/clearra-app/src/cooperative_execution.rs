@@ -13,12 +13,13 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_executor::backend::wasm_cpu_search_backend::{
     NativePcCooperativeAdvance, NativePcCooperativeResult, NativePcCooperativeSession,
 };
+use clearra_core_executor::backend::{InverseSearchAdvance, InverseSearchSession};
 use clearra_core_executor::service::pc_continuation_fields::PreparedFixedOpeningContinuation;
 use clearra_core_executor::{
     CoreExecutionError, PcFailedQueueEvidence, WasmBuildProbabilityAdvance,
-    WasmBuildProbabilitySession, WasmCompactPcFailedQueueSession, WasmCpuSearchAdvance,
-    WasmCpuSearchError, WasmCpuSearchSession, WasmPcFailedQueueAdvance, WasmPcFailedQueueSession,
-    WasmSetupSearchAdvance, WasmSetupSearchSession,
+    WasmBuildProbabilitySession, WasmCompactPcFailedQueueSession, WasmCpuSearchError,
+    WasmCpuSearchSession, WasmPcFailedQueueAdvance, WasmPcFailedQueueSession,
+    WasmSetupSearchSession,
 };
 use clearra_forward_search::{
     ForwardSearchAdvance, ForwardSearchError, ForwardSearchReport, ForwardSearchSession,
@@ -246,8 +247,7 @@ struct CooperativeSearchExecution {
 
 struct CooperativePostprocessExecution {
     result: Option<clearra_core_executor::CoreExecutionResult>,
-    pc_score_session: Option<WasmCpuSearchSession>,
-    build_probability_session: Option<WasmBuildProbabilitySession>,
+    inverse_session: Option<InverseSearchSession>,
     response_kind: CooperativeSearchResponseKind,
     command_kind: AppCommandKind,
     output_policy: AppOutputPolicy,
@@ -269,8 +269,7 @@ struct CooperativeNativePcPostprocessExecution {
 impl CooperativePostprocessExecution {
     fn has_plain_pc_response(&self) -> bool {
         self.product_capability_contract.is_none()
-            && self.pc_score_session.is_none()
-            && self.build_probability_session.is_none()
+            && self.inverse_session.is_none()
             && match &self.response_kind {
                 CooperativeSearchResponseKind::Pc(projection)
                 | CooperativeSearchResponseKind::Scenario {
@@ -385,13 +384,11 @@ impl FiniteBuildCompileRemainder {
 // selected backend inline avoids another allocation in every browser session.
 #[allow(clippy::large_enum_variant)]
 enum CooperativeSearchSession {
-    Pc(WasmCpuSearchSession),
+    Inverse(InverseSearchSession),
     #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
     NativePc(NativePcCooperativeSession),
     PcFailedQueue(WasmPcFailedQueueSession),
     CompactPcFailedQueue(WasmCompactPcFailedQueueSession),
-    Setup(WasmSetupSearchSession),
-    BuildProbability(WasmBuildProbabilitySession),
     Forward(ForwardSearchSession),
 }
 
@@ -430,7 +427,9 @@ fn start_ordinary_cooperative_pc(
         gpu_device_requested,
         has_typed_authority,
     );
-    WasmCpuSearchSession::new(problem).map(CooperativeSearchSession::Pc)
+    WasmCpuSearchSession::new(problem)
+        .map(InverseSearchSession::FillFrame)
+        .map(CooperativeSearchSession::Inverse)
 }
 
 #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
@@ -709,7 +708,9 @@ fn validate_finite_build_advance_memory(
                 request_memory_limit_bytes,
                 "finite_cooperative_search_return_memory_budget_exceeded",
             )?;
-            let CooperativeSearchSession::BuildProbability(session) = &search.session else {
+            let CooperativeSearchSession::Inverse(InverseSearchSession::AddCells(session)) =
+                &search.session
+            else {
                 return Err(CoreExecutionError::RuntimeUnavailable {
                     component: "finite_cooperative_search_session_mismatch",
                 });
@@ -754,11 +755,13 @@ fn validate_finite_build_advance_memory(
                 request_memory_limit_bytes,
                 "cooperative_finite_build_external_memory_budget_exceeded",
             )?;
-            let session = postprocess.build_probability_session.as_ref().ok_or(
-                CoreExecutionError::RuntimeUnavailable {
+            let session = postprocess
+                .inverse_session
+                .as_ref()
+                .and_then(InverseSearchSession::added_cells_evidence)
+                .ok_or(CoreExecutionError::RuntimeUnavailable {
                     component: "cooperative_finite_build_session_authority_missing",
-                },
-            )?;
+                })?;
             let result =
                 postprocess
                     .result
@@ -1412,7 +1415,7 @@ impl AppContext {
         Ok(CooperativeAppExecution {
             context: Some(self.clone()),
             state: CooperativeExecutionState::Search(CooperativeSearchExecution {
-                session: CooperativeSearchSession::BuildProbability(session),
+                session: CooperativeSearchSession::Inverse(InverseSearchSession::AddCells(session)),
                 response_kind,
                 command_kind,
                 output_policy,
@@ -1625,7 +1628,9 @@ impl AppContext {
                     Ok(session) => CooperativeAppExecution {
                         context: Some(self.clone()),
                         state: CooperativeExecutionState::Search(CooperativeSearchExecution {
-                            session: CooperativeSearchSession::Setup(session),
+                            session: CooperativeSearchSession::Inverse(
+                                InverseSearchSession::Setup(session),
+                            ),
                             response_kind,
                             command_kind,
                             output_policy,
@@ -1824,7 +1829,8 @@ impl AppContext {
                         external,
                         core::mem::size_of::<CooperativeAppAdvance>() as u128,
                     )
-                    .map(CooperativeSearchSession::BuildProbability),
+                    .map(InverseSearchSession::AddCells)
+                    .map(CooperativeSearchSession::Inverse),
                     None => Err(WasmCpuSearchError::Unsupported {
                         reason: "build_minimum_source_owner_projection_unavailable",
                     }),
@@ -1836,7 +1842,8 @@ impl AppContext {
                 finesse,
                 ..
             } => WasmBuildProbabilitySession::new(&problem, *field, *aggregation, finesse.clone())
-                .map(CooperativeSearchSession::BuildProbability),
+                .map(InverseSearchSession::AddCells)
+                .map(CooperativeSearchSession::Inverse),
             CooperativeSearchResponseKind::PcScore { authority, .. }
             | CooperativeSearchResponseKind::ScenarioScore { authority, .. } => {
                 WasmCpuSearchSession::new_shared_under_authority(
@@ -1845,7 +1852,8 @@ impl AppContext {
                         .expect("score response kind has a checked external reservation"),
                     authority.terminal_resource_authority(),
                 )
-                .map(CooperativeSearchSession::Pc)
+                .map(InverseSearchSession::FillFrame)
+                .map(CooperativeSearchSession::Inverse)
             }
             CooperativeSearchResponseKind::PcTiling { authority, .. }
             | CooperativeSearchResponseKind::ScenarioTiling { authority, .. } => {
@@ -1857,7 +1865,8 @@ impl AppContext {
                         .terminal_resource_authority()
                         .expect("cooperative tiling authority owns the terminal lease"),
                 )
-                .map(CooperativeSearchSession::Pc)
+                .map(InverseSearchSession::FillFrame)
+                .map(CooperativeSearchSession::Inverse)
             }
             _ => start_ordinary_cooperative_pc(
                 self,
@@ -2044,7 +2053,9 @@ fn advance_build_minimum_source(
     .ok_or(WasmCpuSearchError::Unsupported {
         reason: "build_minimum_source_owner_projection_unavailable",
     })?;
-    let CooperativeSearchSession::BuildProbability(session) = &mut search.session else {
+    let CooperativeSearchSession::Inverse(InverseSearchSession::AddCells(session)) =
+        &mut search.session
+    else {
         return Err(WasmCpuSearchError::Unsupported {
             reason: "build_minimum_source_session_mismatch",
         });
@@ -2554,8 +2565,7 @@ impl CooperativeAppExecution {
             context: Some(context),
             state: CooperativeExecutionState::Postprocess(CooperativePostprocessExecution {
                 result: Some(result),
-                pc_score_session: None,
-                build_probability_session: None,
+                inverse_session: None,
                 response_kind,
                 command_kind,
                 output_policy,
@@ -2845,7 +2855,11 @@ impl CooperativeAppExecution {
         ) {
             return CooperativeAppAdvance::FailedFinite(error);
         }
-        let Some(session) = postprocess.build_probability_session.as_ref() else {
+        let Some(session) = postprocess
+            .inverse_session
+            .as_ref()
+            .and_then(InverseSearchSession::added_cells_evidence)
+        else {
             return CooperativeAppAdvance::FailedFinite(CoreExecutionError::RuntimeUnavailable {
                 component: "cooperative_finite_build_session_authority_missing",
             });
@@ -2987,8 +3001,7 @@ impl CooperativeAppExecution {
 
         let CooperativePostprocessExecution {
             result: exhausted_result,
-            pc_score_session,
-            build_probability_session,
+            inverse_session,
             response_kind,
             command_kind,
             output_policy,
@@ -3013,8 +3026,7 @@ impl CooperativeAppExecution {
         let completion = after_dropping_producer_owners(
             (
                 exhausted_result,
-                pc_score_session,
-                build_probability_session,
+                inverse_session,
                 response_kind,
                 product_capability_contract,
             ),
@@ -3192,7 +3204,7 @@ impl CooperativeAppExecution {
                     if matches!(finite_caller_memory, Some(Some(_)))
                         && !matches!(
                             &search.session,
-                            CooperativeSearchSession::BuildProbability(_)
+                            CooperativeSearchSession::Inverse(InverseSearchSession::AddCells(_))
                         )
                     {
                         self.state = CooperativeExecutionState::Search(search);
@@ -3228,7 +3240,9 @@ impl CooperativeAppExecution {
                                     caller_returned_carrier_bytes,
                                 );
                             match &mut search.session {
-                                CooperativeSearchSession::BuildProbability(session) => session
+                                CooperativeSearchSession::Inverse(
+                                    InverseSearchSession::AddCells(session),
+                                ) => session
                                     .advance_finite(
                                         work_budget,
                                         control,
@@ -3379,25 +3393,19 @@ impl CooperativeAppExecution {
                                     CooperativeSearchResponseKind::BuildProbability { .. }
                                         | CooperativeSearchResponseKind::BuildCover { .. }
                                 );
-                                let (pc_score_session, build_probability_session) =
-                                    match search.session {
-                                        CooperativeSearchSession::Pc(session)
-                                            if retain_pc_score_session =>
-                                        {
-                                            (Some(session), None)
-                                        }
-                                        CooperativeSearchSession::BuildProbability(session)
-                                            if retain_build_probability_session =>
-                                        {
-                                            (None, Some(session))
-                                        }
-                                        _ => (None, None),
-                                    };
+                                let inverse_session = match search.session {
+                                    CooperativeSearchSession::Inverse(
+                                        session @ InverseSearchSession::FillFrame(_),
+                                    ) if retain_pc_score_session => Some(session),
+                                    CooperativeSearchSession::Inverse(
+                                        session @ InverseSearchSession::AddCells(_),
+                                    ) if retain_build_probability_session => Some(session),
+                                    _ => None,
+                                };
                                 self.state = CooperativeExecutionState::Postprocess(
                                     CooperativePostprocessExecution {
                                         result: Some(result),
-                                        pc_score_session,
-                                        build_probability_session,
+                                        inverse_session,
                                         response_kind: search.response_kind,
                                         command_kind: search.command_kind,
                                         output_policy: search.output_policy,
@@ -3495,8 +3503,7 @@ impl CooperativeAppExecution {
                     self.advance_plain_pc_postprocess(
                         CooperativePostprocessExecution {
                             result: Some(result),
-                            pc_score_session: None,
-                            build_probability_session: None,
+                            inverse_session: None,
                             response_kind,
                             command_kind,
                             output_policy,
@@ -3552,9 +3559,7 @@ impl CooperativeAppExecution {
                                 })
                             })
                             .and_then(|problem| {
-                                if postprocess.pc_score_session.is_some()
-                                    || postprocess.build_probability_session.is_some()
-                                {
+                                if postprocess.inverse_session.is_some() {
                                     return Err(CoreExecutionError::RuntimeUnavailable {
                                         component: "complete_replay_unexpected_live_search_owner",
                                     });
@@ -3668,7 +3673,7 @@ impl CooperativeAppExecution {
                     let mut build_score_derivation = None;
                     let result = match &postprocess.response_kind {
                         CooperativeSearchResponseKind::BuildCover { request, .. } => {
-                            match postprocess.build_probability_session.as_ref() {
+                            match postprocess.inverse_session.as_ref().and_then(InverseSearchSession::added_cells_evidence) {
                                 Some(session) => core_executor.materialize_build_probability_public_result_with_memory_guard(
                                     result, request.query().solution_probability_policy(), control,
                                     |stage_result, peak| session.validate_public_result_memory_with_future(stage_result, peak)
@@ -3691,7 +3696,7 @@ impl CooperativeAppExecution {
                             authority,
                             expected_problem,
                             product,
-                        } => match postprocess.pc_score_session.as_ref() {
+                        } => match postprocess.inverse_session.as_ref().and_then(InverseSearchSession::fill_frame_evidence) {
                             Some(session) => match product {
                                 CooperativePcScoreProduct::Summary
                                 | CooperativePcScoreProduct::ScoreFinder => {
@@ -3745,7 +3750,7 @@ impl CooperativeAppExecution {
                             solution_probability_policy,
                             result_command,
                             ..
-                        } => match postprocess.build_probability_session.as_ref() {
+                        } => match postprocess.inverse_session.as_ref().and_then(InverseSearchSession::added_cells_evidence) {
                             Some(session)
                                 if result_command
                                     .as_deref()
@@ -3829,8 +3834,7 @@ impl CooperativeAppExecution {
                     if pc_score_response {
                         let CooperativePostprocessExecution {
                             result: _,
-                            pc_score_session,
-                            build_probability_session,
+                            inverse_session,
                             response_kind,
                             command_kind,
                             output_policy,
@@ -3838,8 +3842,7 @@ impl CooperativeAppExecution {
                             resource_budget,
                             product_capability_contract,
                         } = postprocess;
-                        drop(pc_score_session);
-                        drop(build_probability_session);
+                        drop(inverse_session);
                         drop(response_kind);
                         let mut response = match result {
                             Ok(result) if pc_score_response_is_scenario => {
@@ -3911,7 +3914,7 @@ impl CooperativeAppExecution {
                     ) {
                         // Product projection allocates only after the producer
                         // session and its terminal lease have been released.
-                        drop(postprocess.build_probability_session.take());
+                        drop(postprocess.inverse_session.take());
                     }
                     let mut response = match result {
                         Ok(result) => response_from_search_with_build_score_derivation(
@@ -4902,13 +4905,15 @@ fn advance_search_session(
         CooperativeSearchSession::CompactPcFailedQueue(session) => Ok(
             project_pc_failed_queue_advance(session.advance(work_budget, control)?),
         ),
-        CooperativeSearchSession::Pc(session) => match session.advance(work_budget, control)? {
-            WasmCpuSearchAdvance::Pending => Ok(CooperativeBackendAdvance::Pending),
-            WasmCpuSearchAdvance::Completed(result) => {
-                Ok(CooperativeBackendAdvance::CompletedCore(result))
+        CooperativeSearchSession::Inverse(session) => {
+            match session.advance(work_budget, control)? {
+                InverseSearchAdvance::Pending => Ok(CooperativeBackendAdvance::Pending),
+                InverseSearchAdvance::Completed(result) => {
+                    Ok(CooperativeBackendAdvance::CompletedCore(result))
+                }
+                InverseSearchAdvance::Cancelled => Ok(CooperativeBackendAdvance::Cancelled),
             }
-            WasmCpuSearchAdvance::Cancelled => Ok(CooperativeBackendAdvance::Cancelled),
-        },
+        }
         #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
         CooperativeSearchSession::NativePc(session) => {
             match session.advance(work_budget, control)? {
@@ -4917,22 +4922,6 @@ fn advance_search_session(
                     Ok(CooperativeBackendAdvance::CompletedNativePc(result))
                 }
                 NativePcCooperativeAdvance::Cancelled => Ok(CooperativeBackendAdvance::Cancelled),
-            }
-        }
-        CooperativeSearchSession::Setup(session) => match session.advance(work_budget, control)? {
-            WasmSetupSearchAdvance::Pending => Ok(CooperativeBackendAdvance::Pending),
-            WasmSetupSearchAdvance::Completed(result) => {
-                Ok(CooperativeBackendAdvance::CompletedCore(result))
-            }
-            WasmSetupSearchAdvance::Cancelled => Ok(CooperativeBackendAdvance::Cancelled),
-        },
-        CooperativeSearchSession::BuildProbability(session) => {
-            match session.advance(work_budget, control)? {
-                WasmBuildProbabilityAdvance::Pending => Ok(CooperativeBackendAdvance::Pending),
-                WasmBuildProbabilityAdvance::Completed(result) => {
-                    Ok(CooperativeBackendAdvance::CompletedCore(result))
-                }
-                WasmBuildProbabilityAdvance::Cancelled => Ok(CooperativeBackendAdvance::Cancelled),
             }
         }
         CooperativeSearchSession::Forward(session) => match session

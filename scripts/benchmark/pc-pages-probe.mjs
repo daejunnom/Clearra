@@ -111,7 +111,7 @@
     check(option('--rule') === rule && Number(option('--lines')) === height &&
       option(queue.includes('P') ? '--patterns' : '--queue') === queue &&
       option('--count') === 'unique' && option('--queue-knowledge') === 'oracle' &&
-      argv.includes('--no-tablebase') && !argv.includes('--no-hold') &&
+      !argv.includes('--no-hold') &&
       !argv.includes('--solution-probabilities'), 'Unexpected command from the workspace');
     run.report = Object.fromEntries(['count_complete', 'probability_complete', 'resource_truncated',
       'workers_used', 'unique_solution_count', 'covered_pattern_count', 'normalized_solution_set_hash',
@@ -259,7 +259,7 @@
         'Worker count outside browser capacity');
       const useAll = all || workers > hostCapabilitySnapshot.automaticWorkerCap;
       const command = ['clearra pc --lines', height, queue.includes('P') ? '--patterns' : '--queue', queue,
-        '--count unique --rule', rule, '--no-tablebase --no-build-dependency-dag --queue-knowledge oracle',
+        '--count unique --rule', rule, '--queue-knowledge oracle',
         '--backend cpu --no-backend-fallback --workers', workers,
         ...(useAll ? ['--use-all-cpu-threads'] : [])].join(' ');
       started = performance.now();

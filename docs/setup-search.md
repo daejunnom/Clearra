@@ -79,11 +79,10 @@ supply state and retains only compatible patterns. The retained patterns keep
 their original universe IDs and weights, so the result is not renormalized into
 a false conditional 100%.
 
-QB uses the same inverse lock-clear family quotient and partial BuildUp search
-as residue mode. QB prefix conditioning and the optional terminal inventory
-filter are separate axes and may be combined. The PC4 tablebase changes only
-candidate geometry generation; tablebase candidates pass through the same QB
-conditioned coverage universe as ordinary candidates.
+QB and residue mode share the Clearra Inverse Search Engine. They use
+the same inverse lock-clear geometry and partial setup verification.
+QB prefix conditioning and the optional terminal inventory filter are
+independent and can be combined.
 
 ## Queue Knowledge
 

@@ -124,7 +124,6 @@ pub struct SetupSearchQuery {
     queue_observation_policy: QueueObservationPolicy,
     next_cycle_remaining_pieces: Option<Vec<PieceKind>>,
     path_detail: Option<SetupPathDetail>,
-    tablebase_requested: bool,
     exact_legal_board_enabled: bool,
     conditioned_reachability_enabled: bool,
 }
@@ -160,7 +159,6 @@ impl SetupSearchQuery {
             queue_observation_policy: QueueObservationPolicy::default(),
             next_cycle_remaining_pieces: None,
             path_detail: None,
-            tablebase_requested: false,
             exact_legal_board_enabled: true,
             conditioned_reachability_enabled: true,
         }
@@ -246,10 +244,6 @@ impl SetupSearchQuery {
 
     pub fn path_detail(&self) -> Option<&SetupPathDetail> {
         self.path_detail.as_ref()
-    }
-
-    pub const fn tablebase_requested(&self) -> bool {
-        self.tablebase_requested
     }
 
     pub const fn exact_legal_board_enabled(&self) -> bool {
@@ -351,11 +345,6 @@ impl SetupSearchQuery {
         self
     }
 
-    pub fn with_tablebase_requested(mut self, requested: bool) -> Self {
-        self.tablebase_requested = requested;
-        self
-    }
-
     pub fn with_exact_legal_board_enabled(mut self, enabled: bool) -> Self {
         self.exact_legal_board_enabled = enabled;
         self
@@ -408,7 +397,6 @@ impl Default for SetupSearchQuery {
             queue_observation_policy: QueueObservationPolicy::default(),
             next_cycle_remaining_pieces: None,
             path_detail: None,
-            tablebase_requested: false,
             exact_legal_board_enabled: true,
             conditioned_reachability_enabled: true,
         }

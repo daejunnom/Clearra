@@ -20,7 +20,6 @@ pub(crate) fn parse_setup(args: &[String]) -> Result<ParsedCliCommand, CliParseE
     let mut path_detail_setup_id = None;
     let mut path_detail_condition_id = None;
     let mut queue_observation_policy = QueueObservationPolicy::default();
-    let mut tablebase_requested = None;
     let mut exact_legal_board_enabled = None;
     let mut conditioned_reachability_enabled = None;
     let mut workers = None;
@@ -119,14 +118,6 @@ pub(crate) fn parse_setup(args: &[String]) -> Result<ParsedCliCommand, CliParseE
                     })?;
                 index += 2;
             }
-            "--tablebase" | "--tb" => {
-                tablebase_requested = Some(true);
-                index += 1;
-            }
-            "--no-tablebase" | "--no-tb" => {
-                tablebase_requested = Some(false);
-                index += 1;
-            }
             "--legal-board" => {
                 select_exact_accelerator_once(
                     &mut exact_legal_board_enabled,
@@ -204,7 +195,6 @@ pub(crate) fn parse_setup(args: &[String]) -> Result<ParsedCliCommand, CliParseE
         .with_max_setup_pieces(max_setup_pieces)
         .with_search_mode(search_mode)
         .with_queue_observation_policy(queue_observation_policy)
-        .with_tablebase_requested(tablebase_requested)
         .with_exact_legal_board_enabled(exact_legal_board_enabled)
         .with_conditioned_reachability_enabled(conditioned_reachability_enabled)
         .with_workers(workers)

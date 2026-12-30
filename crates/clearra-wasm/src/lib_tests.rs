@@ -1129,7 +1129,7 @@ fn full_height_replay_payload_keeps_four_words_and_uses_the_live_lazy_page_sourc
     {
         let input: Vec<_> = row.split('\t').collect();
         let command = format!(
-            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --no-tablebase",
+            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let result = WasmCommandRuntime::default()
@@ -2020,9 +2020,11 @@ fn build_probability_hybrid_unavailable_selects_cpu_without_fallback() {
 
 #[test]
 fn inverse_b2b_constraint_removes_a_normal_non_pc_line_clear() {
+    // Direct AppContext has no native worker provider. The distributed B2B
+    // parity test above exercises the worker path through the WASM runtime.
     let request = WasmCommandRuntime::default()
         .compile_command_text(
-            "clearra build-probability --base-mask 0x803f0 --target-mask 0xf --height 4 --queue I --no-hold --preserve-b2b --spin-profile t-spins",
+            "clearra build-probability --base-mask 0x803f0 --target-mask 0xf --height 4 --queue I --no-hold --preserve-b2b --spin-profile t-spins --workers 1",
         )
         .expect("constrained request");
     let response = AppContext::new(
@@ -2152,7 +2154,7 @@ fn wasm_worker_replays_an_extended_visible_seven_token_without_distribution() {
         .run_command_text(concat!(
             "clearra pc --lines 7 --height 7 --board-mask 0x3fdff7fdff3feffbfe ",
             "--pieces 2 --queue II --no-hold --rule srs-plus --backend cpu ",
-            "--no-tablebase --no-legal-board --no-conditioned-reachability ",
+            "--no-legal-board --no-conditioned-reachability ",
             "--objective all --count all --queue-knowledge visible-7 --workers 1",
         ))
         .expect("generate a 7L replay token");

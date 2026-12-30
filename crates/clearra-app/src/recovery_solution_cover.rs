@@ -1,6 +1,6 @@
 //! Recovery's adapter to the existing exact minimum/pinned portfolio engine.
 //! The input is a COMPLETE solution coverage catalog, never representative
-//! replay samples. Render pagination and GIF/PNG choices are not solver inputs.
+//! replay samples. PNG pagination does not affect solver inputs.
 use clearra_coverage::{
     cover::pinned_minimum_cover::{PinnedMinimumCoverError, PinnedMinimumCoverInput},
     pattern::pattern_bitset::PatternBitSet,

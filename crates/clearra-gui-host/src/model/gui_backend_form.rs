@@ -43,7 +43,6 @@ pub struct GuiBackendForm {
     use_all_logical_processors: bool,
     deterministic: bool,
     precompute_build_dependencies: bool,
-    tablebase_requested: bool,
     exact_legal_board_enabled: bool,
     conditioned_reachability_enabled: bool,
     memory_budget_mb: u32,
@@ -158,11 +157,6 @@ impl GuiBackendForm {
     }
 }
 impl GuiBackendForm {
-    pub const fn with_tablebase_requested(mut self, value: bool) -> Self {
-        self.tablebase_requested = value;
-        self
-    }
-
     pub const fn with_exact_legal_board_enabled(mut self, value: bool) -> Self {
         self.exact_legal_board_enabled = value;
         self
@@ -198,10 +192,6 @@ impl GuiBackendForm {
     }
 }
 impl GuiBackendForm {
-    pub const fn tablebase_requested(&self) -> bool {
-        self.tablebase_requested
-    }
-
     pub const fn exact_legal_board_enabled(&self) -> bool {
         self.exact_legal_board_enabled
     }
@@ -238,7 +228,6 @@ impl Default for GuiBackendForm {
             use_all_logical_processors: false,
             deterministic: true,
             precompute_build_dependencies: false,
-            tablebase_requested: false,
             exact_legal_board_enabled: true,
             conditioned_reachability_enabled: true,
             memory_budget_mb: 0,

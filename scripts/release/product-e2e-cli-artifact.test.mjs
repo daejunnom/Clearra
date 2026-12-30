@@ -126,6 +126,16 @@ test('rejects extra files in either artifact directory', (t) => {
   }
 });
 
+test('a prior CLI with the retired tablebase feature cannot serve as the shipping receipt', (t) => {
+  const paths = fixture(t);
+  sealSuccessfully(paths);
+  const receipt = JSON.parse(readFileSync(paths.receiptFile, 'utf8'));
+  assert.deepEqual(receipt.recipe.features, ['wasm-cpu-runtime']);
+  receipt.recipe.features.unshift('online-pc4-tablebase');
+  writeFileSync(paths.receiptFile, `${JSON.stringify(receipt)}\n`);
+  assertVerifyRejected(paths);
+});
+
 test('cannot use the historical C ProductE2E receipt as shipping authority', (t) => {
   for (const historicalSchema of [true, false]) {
     const paths = fixture(t);

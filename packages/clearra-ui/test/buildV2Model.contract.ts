@@ -37,14 +37,10 @@ for (const capability of BUILD_V2_CAPABILITIES) {
   assert.equal('memory_budget_mb' in desktop, false);
   assert.equal('max_memory_mib' in desktop, false);
 
-  if (buildV2SourceKind(capability) === 'target-document') {
-    assert.match(command, / --target-format ctk3 --target-document ctk3_test /u);
-    assert.equal(optionValue(desktop.arguments, '--target-document'), 'ctk3_test');
-    assert.equal(desktop.arguments.includes('--solution-document'), false);
-  } else if (buildV2SourceKind(capability) === 'solution-document') {
+  assert.equal(desktop.arguments.includes('--target-document'), false);
+  if (buildV2SourceKind(capability) === 'solution-document') {
     assert.match(command, / --solution-format ctk3 --solution-document ctk3_test /u);
     assert.equal(optionValue(desktop.arguments, '--solution-document'), 'ctk3_test');
-    assert.equal(desktop.arguments.includes('--target-document'), false);
   } else {
     assert.match(
       command,
@@ -54,7 +50,7 @@ for (const capability of BUILD_V2_CAPABILITIES) {
   }
 }
 
-const switched = validRequest('build.setup-cover-score');
+const switched = validRequest('build.evaluate.score');
 switched.objective = 'all';
 assert.deepEqual(buildV2ValidationCodes(switched), ['objective_invalid']);
 assert.match(buildV2Command(switched), / --objective max-score-cover /u);
@@ -63,9 +59,9 @@ const invalidB2b = validRequest('build.evaluate.score');
 invalidB2b.initialB2B = 65_536;
 assert.deepEqual(buildV2ValidationCodes(invalidB2b), ['initial_b2b_invalid']);
 
-const invalidNominalTarget = validRequest('build.setup');
-invalidNominalTarget.targetDocument = 'v115@wrong-nominal-format';
-assert.deepEqual(buildV2ValidationCodes(invalidNominalTarget), ['target_document_invalid']);
+const invalidNominalSolution = validRequest('build.evaluate.cover');
+invalidNominalSolution.solutionDocument = 'v115@wrong-nominal-format';
+assert.deepEqual(buildV2ValidationCodes(invalidNominalSolution), ['solution_document_invalid']);
 
 const score = buildV2RequestForDesktop(validRequest('build.evaluate.score'), 'en');
 assert.equal(optionValue(score.arguments, '--score-profile'), 'tetrio');
@@ -98,14 +94,14 @@ assert.equal(
 );
 
 const spacedDocument = {
-  ...validRequest('build.setup'),
-  targetDocument: 'ctk3_test with-space'
+  ...validRequest('build.evaluate.cover'),
+  solutionDocument: 'ctk3_test with-space'
 };
 assert.equal(
-  optionValue(buildV2CommandArguments(spacedDocument), '--target-document'),
+  optionValue(buildV2CommandArguments(spacedDocument), '--solution-document'),
   'ctk3_test with-space'
 );
-assert.match(buildV2Command(spacedDocument), /--target-document "ctk3_test with-space"/u);
+assert.match(buildV2Command(spacedDocument), /--solution-document "ctk3_test with-space"/u);
 assert.deepEqual(
   buildV2RequestForDesktop(spacedDocument, 'en').arguments,
   buildV2CommandArguments(spacedDocument)
@@ -116,7 +112,6 @@ function validRequest(capability: BuildV2Capability): BuildV2Request {
     ...createDefaultBuildV2Request(),
     capability,
     objective: buildV2DefaultObjective(capability),
-    targetDocument: 'ctk3_test',
     solutionDocument: 'ctk3_test',
     pinSolutionDocument: capability === 'build.pinned-minimals' ? 'ctk3_selected' : '',
     queue: 'I',
@@ -135,12 +130,19 @@ function optionValue(arguments_: readonly string[], option: string): string | un
   return index < 0 ? undefined : arguments_[index + 1];
 }
 
-assert.equal(BUILD_V2_CAPABILITIES.length, 13);
+assert.equal(BUILD_V2_CAPABILITIES.length, 7);
+for (const retired of ['build.setup', 'build.congruent', 'build.congruent-cover',
+  'build.setup-cover', 'build.setup-cover-percent', 'build.setup-cover-score']) {
+  const capability = retired as BuildV2Capability;
+  assert.equal(BUILD_V2_CAPABILITIES.includes(capability), false);
+  assert.throws(() => buildV2SourceKind(capability), /unknown Build v2 capability/u);
+  assert.throws(() => buildV2CommandArguments({ ...createDefaultBuildV2Request(), capability }));
+}
 assert.deepEqual(buildV2AllowedObjectives('build.cover'), [
   'min-cover',
   'max-probability-minimum'
 ]);
-console.log(JSON.stringify({ build_v2_capabilities: 13, finite_memory_option: 'rejected' }));
+console.log(JSON.stringify({ build_v2_capabilities: BUILD_V2_CAPABILITIES.length, finite_memory_option: 'rejected' }));
 
 const changedTargetCatalog = updateBuildV2Draft(fullSourcePinned, { capability: 'build.evaluate.minimals' });
 assert.equal(changedTargetCatalog.pinSolutionDocument, '');

@@ -102,14 +102,7 @@ const fn resource_admission_reason(report: ResourceReport) -> &'static str {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WasmCpuSearchBackend;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-// Completed product results move directly across the public backend boundary.
-#[allow(clippy::large_enum_variant)]
-pub enum WasmCpuSearchAdvance {
-    Pending,
-    Completed(CoreExecutionResult),
-    Cancelled,
-}
+pub use super::InverseSearchAdvance as WasmCpuSearchAdvance;
 
 pub struct WasmCpuSearchSession {
     inner: WasmSearchSessionInner,
@@ -1972,7 +1965,6 @@ mod coverage_summary_tests {
                 .with_execution_policy(
                     PcExecutionPolicy::mvp_default()
                         .with_requested_backend(RequestedSearchBackend::Cpu)
-                        .with_tablebase_requested(false)
                         .with_workers(1),
                 ),
             )

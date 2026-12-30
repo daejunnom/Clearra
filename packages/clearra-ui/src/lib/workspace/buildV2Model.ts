@@ -18,12 +18,6 @@ import {
 export type BuildV2Capability =
   | 'build.cover'
   | 'build.pinned-minimals'
-  | 'build.setup'
-  | 'build.congruent'
-  | 'build.congruent-cover'
-  | 'build.setup-cover'
-  | 'build.setup-cover-percent'
-  | 'build.setup-cover-score'
   | 'build.evaluate.cover'
   | 'build.evaluate.minimals'
   | 'build.evaluate.score'
@@ -37,7 +31,7 @@ export type BuildV2Objective =
   | 'max-score-cover';
 export type BuildV2DocumentFormat = 'ctk3' | 'fumen';
 export type BuildV2ScoreProfile = 'tetrio' | 'guideline' | 'jstris-ultra';
-export type BuildV2SourceKind = 'mask' | 'target-document' | 'solution-document';
+export type BuildV2SourceKind = 'mask' | 'solution-document';
 
 export type BuildV2Request = {
   capability: BuildV2Capability;
@@ -45,8 +39,6 @@ export type BuildV2Request = {
   baseMask: bigint;
   targetMask: bigint;
   sourcePieceCount: number | null;
-  targetFormat: BuildV2DocumentFormat;
-  targetDocument: string;
   solutionFormat: BuildV2DocumentFormat;
   solutionDocument: string;
   pinSolutionFormat: BuildV2DocumentFormat;
@@ -70,7 +62,6 @@ export type BuildV2ValidationCode =
   | 'build_target_not_tileable'
   | 'build_target_overlap'
   | 'source_pieces_invalid'
-  | 'target_document_invalid'
   | 'solution_document_invalid'
   | 'pin_solution_document_invalid'
   | 'objective_invalid'
@@ -80,27 +71,12 @@ export type BuildV2ValidationCode =
 export const BUILD_V2_CAPABILITIES = Object.freeze([
   'build.cover',
   'build.pinned-minimals',
-  'build.setup',
-  'build.congruent',
-  'build.congruent-cover',
-  'build.setup-cover',
-  'build.setup-cover-percent',
-  'build.setup-cover-score',
   'build.evaluate.cover',
   'build.evaluate.minimals',
   'build.evaluate.score',
   'build.evaluate.b2b-cover',
   'build.evaluate.cover-percent'
 ] as const satisfies readonly BuildV2Capability[]);
-
-const TARGET_DOCUMENT_CAPABILITIES = new Set<BuildV2Capability>([
-  'build.setup',
-  'build.congruent',
-  'build.congruent-cover',
-  'build.setup-cover',
-  'build.setup-cover-percent',
-  'build.setup-cover-score'
-]);
 
 const SOLUTION_DOCUMENT_CAPABILITIES = new Set<BuildV2Capability>([
   'build.evaluate.cover',
@@ -114,12 +90,6 @@ const ALLOWED_OBJECTIVES: Readonly<Record<BuildV2Capability, readonly BuildV2Obj
   Object.freeze({
     'build.cover': ['min-cover', 'max-probability-minimum'],
     'build.pinned-minimals': ['min-cover', 'max-probability-minimum'],
-    'build.setup': ['all', 'unique'],
-    'build.congruent': ['all', 'unique'],
-    'build.congruent-cover': ['min-cover', 'max-probability-minimum'],
-    'build.setup-cover': ['min-cover', 'max-probability-minimum'],
-    'build.setup-cover-percent': ['all', 'unique'],
-    'build.setup-cover-score': ['max-score-cover'],
     'build.evaluate.cover': ['all'],
     'build.evaluate.minimals': ['min-cover'],
     'build.evaluate.score': ['max-score-cover'],
@@ -131,12 +101,6 @@ const DEFAULT_OBJECTIVES: Readonly<Record<BuildV2Capability, BuildV2Objective>> 
   Object.freeze({
     'build.cover': 'min-cover',
     'build.pinned-minimals': 'min-cover',
-    'build.setup': 'unique',
-    'build.congruent': 'unique',
-    'build.congruent-cover': 'min-cover',
-    'build.setup-cover': 'min-cover',
-    'build.setup-cover-percent': 'unique',
-    'build.setup-cover-score': 'max-score-cover',
     'build.evaluate.cover': 'all',
     'build.evaluate.minimals': 'min-cover',
     'build.evaluate.score': 'max-score-cover',
@@ -146,13 +110,11 @@ const DEFAULT_OBJECTIVES: Readonly<Record<BuildV2Capability, BuildV2Objective>> 
 
 export function createDefaultBuildV2Request(): BuildV2Request {
   return {
-    capability: 'build.setup',
+    capability: 'build.cover',
     height: DEFAULT_FIELD_HEIGHT,
     baseMask: 0n,
     targetMask: 15n,
     sourcePieceCount: null,
-    targetFormat: 'ctk3',
-    targetDocument: '',
     solutionFormat: 'ctk3',
     solutionDocument: '',
     pinSolutionFormat: 'ctk3',
@@ -161,7 +123,7 @@ export function createDefaultBuildV2Request(): BuildV2Request {
     holdEnabled: true,
     holdPiece: 'empty',
     queueKnowledge: 'oracle',
-    objective: 'unique',
+    objective: 'min-cover',
     scoreProfile: 'tetrio',
     initialB2B: 0,
     rule: 'srs-plus',
@@ -197,13 +159,12 @@ export function normalizeBuildV2Request(request: BuildV2Request): BuildV2Request
 
 export function buildV2SourceKind(capability: BuildV2Capability): BuildV2SourceKind {
   if (capability === 'build.cover' || capability === 'build.pinned-minimals') return 'mask';
-  if (TARGET_DOCUMENT_CAPABILITIES.has(capability)) return 'target-document';
   if (SOLUTION_DOCUMENT_CAPABILITIES.has(capability)) return 'solution-document';
   throw new TypeError(`unknown Build v2 capability: ${capability}`);
 }
 
 export function buildV2ScoreCapable(capability: BuildV2Capability): boolean {
-  return capability === 'build.setup-cover-score' || capability === 'build.evaluate.score';
+  return capability === 'build.evaluate.score';
 }
 
 export function buildV2AllowedObjectives(
@@ -242,11 +203,6 @@ export function buildV2ValidationCodes(request: BuildV2Request): BuildV2Validati
     ) {
       errors.push('source_pieces_invalid');
     }
-  } else if (
-    source === 'target-document' &&
-    !validBuildV2Document(request.targetFormat, request.targetDocument)
-  ) {
-    errors.push('target_document_invalid');
   } else if (
     source === 'solution-document' &&
     !validBuildV2Document(request.solutionFormat, request.solutionDocument)
@@ -326,29 +282,20 @@ export function buildV2CommandArguments(request: BuildV2Request): string[] {
   if (source === 'mask') {
     return buildMaskCoverCommandArguments(request, request.capability === 'build.pinned-minimals');
   }
-  const tokens = ['clearra', 'build', ...buildV2CommandPath(request.capability)];
-  if (source === 'target-document') {
+  const tokens = ['clearra', 'build', 'evaluate', request.capability.slice('build.evaluate.'.length)];
+  tokens.push(
+    '--solution-format',
+    request.solutionFormat,
+    '--solution-document',
+    request.solutionDocument.trim()
+  );
+  if (request.capability === 'build.evaluate.minimals' && request.pinSolutionDocument.trim()) {
     tokens.push(
-      '--target-format',
-      request.targetFormat,
-      '--target-document',
-      request.targetDocument.trim()
+      '--pin-solution-format',
+      request.pinSolutionFormat,
+      '--pin-solution-document',
+      request.pinSolutionDocument.trim()
     );
-  } else {
-    tokens.push(
-      '--solution-format',
-      request.solutionFormat,
-      '--solution-document',
-      request.solutionDocument.trim()
-    );
-    if (request.capability === 'build.evaluate.minimals' && request.pinSolutionDocument.trim()) {
-      tokens.push(
-        '--pin-solution-format',
-        request.pinSolutionFormat,
-        '--pin-solution-document',
-        request.pinSolutionDocument.trim()
-      );
-    }
   }
   appendBuildSearch(tokens, request);
   if (buildV2ScoreCapable(request.capability)) {
@@ -374,12 +321,6 @@ export function buildV2RequestForDesktop(
 }
 
 export { trimBuildV2Mask };
-
-function buildV2CommandPath(capability: BuildV2Capability): string[] {
-  return capability.startsWith('build.evaluate.')
-    ? ['evaluate', capability.slice('build.evaluate.'.length)]
-    : [capability.slice('build.'.length)];
-}
 
 function validBuildV2Document(format: BuildV2DocumentFormat, document: string): boolean {
   const value = document.trim();

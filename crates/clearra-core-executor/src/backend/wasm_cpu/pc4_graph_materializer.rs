@@ -155,7 +155,7 @@ pub fn materialize_pc4_ilc_transition(
     let expected_board = compact_target_board(WIDTH, HEIGHT, target_cells, target_deleted);
     let mut reachability = ReachabilityWorkspace::default();
     reachability.configure(1);
-    // Tablebase edge materialization is an independent qualification boundary.
+    // Offline edge materialization has independent qualification checks.
     // Do not make it silently depend on the separately versioned conditioned-
     // reachability product; product search may opt into that accelerator only
     // through its typed execution policy.

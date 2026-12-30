@@ -96,7 +96,6 @@ export function buildSlashCommandArguments(command, rawOptions = []) {
     case "build-cover":
       return buildCoverArguments(command, values);
     case "build-v2-cover":
-    case "build-v2-target":
     case "build-v2-supplied":
       return buildV2Arguments(command, values);
     case "forward-spin-v2":
@@ -1058,9 +1057,7 @@ function buildV2Arguments(command, values) {
 
   const sourceArguments = command.input === "build-v2-cover"
     ? buildV2MaskSourceArguments(values)
-    : command.input === "build-v2-target"
-      ? buildV2DocumentSourceArguments(values, "target")
-      : buildV2DocumentSourceArguments(values, "solution");
+    : buildV2SolutionSourceArguments(values);
   const supplyArguments = buildV2SupplyArguments(values);
   const holdArguments = buildV2HoldArguments(values);
   const queueKnowledge = normalizedChoice(
@@ -1166,9 +1163,9 @@ function buildV2BoardMask(source, name) {
   });
 }
 
-function buildV2DocumentSourceArguments(values, role) {
-  const formatName = `${role}-format`;
-  const documentName = `${role}-document`;
+function buildV2SolutionSourceArguments(values) {
+  const formatName = "solution-format";
+  const documentName = "solution-document";
   const format = normalizedChoice(requiredText(values, formatName, 16));
   const document = normalizeBuildV2ColoredDocument(
     requiredText(values, documentName, FIELD_MAX_LENGTH),

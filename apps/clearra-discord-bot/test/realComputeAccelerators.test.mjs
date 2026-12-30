@@ -39,7 +39,7 @@ function invoke(arguments_, options = {}) {
 function exactResult(input, profile, legalBoard, conditionedReachability) {
   const value = invoke(['--format', 'json', '--include-solution-data', 'pc', ...input.arguments,
     '--objective', 'unique', '--count', 'unique', '--solution-probabilities',
-    '--backend', 'cpu', '--workers', '1', '--rule', profile, '--no-tablebase',
+    '--backend', 'cpu', '--workers', '1', '--rule', profile,
     legalBoard ? '--legal-board' : '--no-legal-board',
     conditionedReachability ? '--conditioned-reachability' : '--no-conditioned-reachability'], {
     env: { ...process.env,
@@ -52,7 +52,6 @@ function exactResult(input, profile, legalBoard, conditionedReachability) {
   assert.equal(value.runtime_identity?.source_commit, sourceCommit);
   assert.equal(value.runtime_identity?.engine_build_id, sourceCommit);
   assert.equal(summary?.rule_profile, profile);
-  assert.equal(summary.tablebase_status, 'disabled');
   assert.equal(summary.backend_fallback_used, false);
   assert.equal(summary.workers_used, 1);
   assert.equal(value.resource_report?.truncated, false);

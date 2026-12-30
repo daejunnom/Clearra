@@ -18,7 +18,6 @@ fn preserves_independent_exact_accelerator_flags_without_changing_execution_poli
             assert_eq!(policy.requested_backend(), baseline.requested_backend());
             assert_eq!(policy.max_candidates(), baseline.max_candidates());
             assert_eq!(policy.max_memory_mib(), baseline.max_memory_mib());
-            assert_eq!(policy.tablebase_requested(), baseline.tablebase_requested());
             assert_eq!(policy.deterministic(), baseline.deterministic());
         }
     }

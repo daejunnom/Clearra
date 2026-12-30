@@ -125,7 +125,6 @@ export function preparePlayerPcFinder(
     spinProfile: state.settings.spinProfile,
     backend: "cpu",
     workers: defaultBrowserWorkerCount(options.hardwareConcurrency),
-    tablebaseEnabled: false,
     precomputeBuildDependencies: false,
   };
   const pieceWindow = scenarioPieceWindow(requestBase);
@@ -404,7 +403,6 @@ export function preparePlayerSetupFinder(
     ...createDefaultSetupFinderRequest(),
     remaining: state.setupBagRemainder.join(""),
     rule: state.settings.kickProfile,
-    tablebaseEnabled: false,
     useAllLogicalProcessors: false,
   };
   if (setupFinderValidationCodes(request).length > 0) {

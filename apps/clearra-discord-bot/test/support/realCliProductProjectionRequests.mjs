@@ -43,7 +43,7 @@ export function realCliProductProjectionRequests(profile) {
       // score-minimals owns CPU/no-fallback itself and rejects overrides.
       arguments: [...input.arguments, ...(input.kind === 'pc-score-portfolio.v2' ? [] : ['--backend', 'cpu']),
         '--rule', profile,
-        '--no-tablebase', legal ? '--legal-board' : '--no-legal-board',
+        legal ? '--legal-board' : '--no-legal-board',
         conditioned ? '--conditioned-reachability' : '--no-conditioned-reachability'],
     });
     requests.push({ name: 'setup-score', kind: 'setup-score-ranking.v1',
@@ -54,7 +54,7 @@ export function realCliProductProjectionRequests(profile) {
         legal ? '--legal-board' : '--no-legal-board',
         conditioned ? '--conditioned-reachability' : '--no-conditioned-reachability'] });
   }
-  // Build's closed public registry has no accelerator/TB override authority.
+  // Build's closed public registry has no accelerator override authority.
   // Verify the existing installed-data/default path without widening it.
   requests.push({ name: 'build-cover', kind: 'build-coverage-portfolio.v2', policy: 'default',
     arguments: ['build', 'cover', '--base-mask', '0', '--target-mask', '15', '--height', '4',

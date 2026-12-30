@@ -36,7 +36,6 @@ fn execution_policy() -> PcExecutionPolicy {
         .with_requested_backend(RequestedSearchBackend::Cpu)
         .with_allow_backend_fallback(false)
         .with_workers(1)
-        .with_tablebase_requested(false)
         .with_precompute_build_dependencies(false)
 }
 
@@ -584,10 +583,6 @@ fn physical_prefix_gate_preserves_richer_options_and_budget_boundaries() {
         ("replay-evidence", base.clone().with_build_replay_evidence()),
     ];
     for (name, policy) in [
-        (
-            "tablebase",
-            execution_policy().with_tablebase_requested(true),
-        ),
         (
             "dependency-prepass",
             execution_policy().with_precompute_build_dependencies(true),

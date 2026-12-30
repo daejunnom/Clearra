@@ -12,7 +12,6 @@ test('CTK owns the Pages render entry and executes it through the local browser 
   const ctk = source('../src/lib/workspace/CtkDrawerWorkspace.svelte');
   const documentUtilityModel = source('../src/lib/workspace/documentUtilityModel.ts');
   const wasmRuntime = source('../../../apps/clearra-web/src/workers/clearraWasmRuntime.ts');
-  const tablebaseAssets = source('../../../apps/clearra-web/src/workers/pc4TablebaseAssets.ts');
 
   assert.match(route, /<WorkspaceToolRouter[\s\S]*?\{workerFactory\}[\s\S]*?\/>/u);
   assert.match(router, /<CtkDrawerWorkspace[\s\S]*?\{workerFactory\}[\s\S]*?\/>/u);
@@ -38,17 +37,7 @@ test('CTK owns the Pages render entry and executes it through the local browser 
     Array.from(wasmRuntime.matchAll(/fetch\(([^,\n]+)/gu), (match) => match[1].trim()),
     ['manifestUrl', 'wasmUrl', 'artifactUrl']
   );
-  // Ordinary tools stay local. Explicit online TB consent is the separate
-  // HF Range transport; it must not load the retired bundled pruning asset.
-  assert.match(tablebaseAssets, /const signal = controller\.signal/u);
-  assert.match(tablebaseAssets, /qualifyPc4UpstreamGeneration\(\{ signal \}\)/u);
-  assert.match(tablebaseAssets, /touchPc4OnlineTransport\(bundle\.generation, controller\.signal\)/u);
-  assert.doesNotMatch(tablebaseAssets, /pc4-compact-exact|ARTIFACT_SHA256|response\.arrayBuffer/u);
-  const online = source('../../../scripts/release/pc4/qualify-upstream-generation.mjs');
-  const rangeReader = source('../../../scripts/release/pc4/pc4-range-reader.mjs');
-  assert.match(online, /createPc4RangeReader/u);
-  assert.match(rangeReader, /credentials: 'omit'/u);
-  assert.match(rangeReader, /response.status !== 206/u);
+  assert.doesNotMatch(wasmRuntime, /pc4|tablebase/iu);
 });
 
 test('Setup path detail preserves results while rotating stale WASM only at its next run', () => {

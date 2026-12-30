@@ -51,7 +51,6 @@ impl BackendRequestBuilder {
             .with_max_frontier_states(form.candidate_budget() as usize)
             .with_max_patterns(form.pattern_budget() as usize)
             .with_precompute_build_dependencies(form.precompute_build_dependencies())
-            .with_tablebase_requested(form.tablebase_requested())
             .with_exact_legal_board_enabled(form.exact_legal_board_enabled())
             .with_conditioned_reachability_enabled(form.conditioned_reachability_enabled())
             .with_allow_backend_fallback(form.allow_fallback());
@@ -107,7 +106,6 @@ impl BackendRequestBuilder {
             .with_worker_hardware_limit(WorkerPolicy::hardware_worker_limit())
             .with_use_all_logical_processors(form.use_all_logical_processors())
             .with_deterministic(form.deterministic())
-            .with_tablebase_requested(form.tablebase_requested())
             .with_exact_legal_board_enabled(form.exact_legal_board_enabled())
             .with_conditioned_reachability_enabled(form.conditioned_reachability_enabled())
             .with_allow_backend_fallback(false)

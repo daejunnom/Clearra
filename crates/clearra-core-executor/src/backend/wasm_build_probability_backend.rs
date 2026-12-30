@@ -12,14 +12,7 @@ use super::{
     WasmCpuSearchError,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-// The completed result stays inline so the public advance API preserves zero-copy ownership.
-#[allow(clippy::large_enum_variant)]
-pub enum WasmBuildProbabilityAdvance {
-    Pending,
-    Completed(CoreExecutionResult),
-    Cancelled,
-}
+pub use super::InverseSearchAdvance as WasmBuildProbabilityAdvance;
 
 pub struct WasmBuildProbabilitySession {
     inner: InnerSession,

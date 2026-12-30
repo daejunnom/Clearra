@@ -189,7 +189,6 @@ impl BuildCoveragePortfolioV2Result {
 pub(crate) enum BuildCoveragePortfolioResultError {
     UnsupportedCapability,
     UnsupportedObjective,
-    MissingBaseTargetQuery,
     QueryNotPortfolioCapable,
     QueryProblemMismatch,
     #[cfg(test)]
@@ -226,14 +225,9 @@ pub(crate) fn prepare_build_coverage_portfolio_v2_result(
     authority: ValidatedBuildTargetSearchResultAuthority,
     result: &CoreExecutionResult,
 ) -> Result<BuildCoveragePortfolioV2Preparation, BuildCoveragePortfolioResultError> {
-    let expected_problem = ProblemCompiler::compile_scenario_pc(
-        authority
-            .query()
-            .base_target_query()
-            .ok_or(BuildCoveragePortfolioResultError::MissingBaseTargetQuery)?
-            .core_query(),
-    )
-    .map_err(|_| BuildCoveragePortfolioResultError::QueryCompileFailed)?;
+    let expected_problem =
+        ProblemCompiler::compile_scenario_pc(authority.query().base_target_query().core_query())
+            .map_err(|_| BuildCoveragePortfolioResultError::QueryCompileFailed)?;
     prepare_build_coverage_portfolio_v2_result_with_memory_guard(
         authority,
         result,
@@ -277,10 +271,7 @@ pub(crate) fn prepare_build_coverage_portfolio_v2_result_with_pins_and_memory_gu
     ) {
         return Err(BuildCoveragePortfolioResultError::UnsupportedObjective);
     }
-    let query = authority
-        .query()
-        .base_target_query()
-        .ok_or(BuildCoveragePortfolioResultError::MissingBaseTargetQuery)?;
+    let query = authority.query().base_target_query();
     if expected_problem.problem_kind() != clearra_problem::SearchProblemKind::ScenarioPc
         || !expected_problem
             .core_query()

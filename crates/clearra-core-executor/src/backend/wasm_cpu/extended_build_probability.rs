@@ -917,19 +917,21 @@ impl ExtendedBuildProbabilitySession {
                 .map_err(WasmExactSearchError::resource_admission)?;
             let credit = memory_bound.cap_bytes() - fixed;
             let max_realizations = usize::try_from(credit / 2048).unwrap_or(usize::MAX);
-            ExtendedInverseCatalog::compile_bounded(field, max_realizations).map_err(|error| {
-                if error.reason() == "extended_catalog_memory_budget_exceeded" {
-                    WasmExactSearchError::resource_admission(
-                        memory_bound
-                            .ensure(fixed, credit.saturating_add(2048))
-                            .expect_err("catalog exceeded its finite realization credit"),
-                    )
-                } else {
-                    error
-                }
-            })?
+            super::inverse_search::InverseTarget::extended(field, Some(max_realizations)).map_err(
+                |error| {
+                    if error.reason() == "extended_catalog_memory_budget_exceeded" {
+                        WasmExactSearchError::resource_admission(
+                            memory_bound
+                                .ensure(fixed, credit.saturating_add(2048))
+                                .expect_err("catalog exceeded its finite realization credit"),
+                        )
+                    } else {
+                        error
+                    }
+                },
+            )?
         } else {
-            ExtendedInverseCatalog::compile(field)?
+            super::inverse_search::InverseTarget::extended(field, None)?
         };
         catalog_span.finish(1);
         let supply_projection_complete = universe.complete()

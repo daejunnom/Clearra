@@ -18,59 +18,30 @@ use super::build_v2_options::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BuildTargetSearchContract {
     Cover,
-    Setup,
-    Congruent,
-    CongruentCover,
-    SetupCover,
-    SetupCoverPercent,
-    SetupCoverScore,
 }
 
 impl BuildTargetSearchContract {
     pub(crate) const fn capability_id(self) -> &'static str {
         match self {
             Self::Cover => "build.cover",
-            Self::Setup => "build.setup",
-            Self::Congruent => "build.congruent",
-            Self::CongruentCover => "build.congruent-cover",
-            Self::SetupCover => "build.setup-cover",
-            Self::SetupCoverPercent => "build.setup-cover-percent",
-            Self::SetupCoverScore => "build.setup-cover-score",
         }
     }
 
     pub(crate) const fn problem_contract_id(self) -> &'static str {
         match self {
             Self::Cover => "build-base-target-search.v2",
-            Self::Setup => "build-colored-target.v2",
-            Self::Congruent => "build-colored-congruence.v1",
-            Self::CongruentCover => "build-colored-congruence-coverage.v1",
-            Self::SetupCover | Self::SetupCoverPercent => "build-setup-cover.v1",
-            Self::SetupCoverScore => "build-setup-cover-score.v1",
         }
     }
 
     pub(crate) const fn input_schema_id(self) -> &'static str {
         match self {
             Self::Cover => "build-base-target.v2",
-            Self::Setup
-            | Self::Congruent
-            | Self::CongruentCover
-            | Self::SetupCover
-            | Self::SetupCoverPercent => "build-colored-target.v2",
-            Self::SetupCoverScore => "build-colored-target-score.v1",
         }
     }
 
     pub(crate) const fn result_contract_id(self) -> &'static str {
         match self {
             Self::Cover => "build-coverage.v2",
-            Self::Setup => "build-target-family.v2",
-            Self::Congruent => "build-congruence-family.v1",
-            Self::CongruentCover => "build-congruence-coverage.v1",
-            Self::SetupCover => "build-setup-cover.v1",
-            Self::SetupCoverPercent => "build-setup-cover-probability.v1",
-            Self::SetupCoverScore => "build-setup-cover-score.v1",
         }
     }
 }
@@ -204,71 +175,6 @@ impl BuildDocumentFingerprint {
     }
 }
 
-/// Identity of a normalized colored target owned by target-search input.
-///
-/// This intentionally has no conversion to
-/// [`BuildSuppliedSolutionDocumentSnapshot`]. The same source document must be
-/// normalized again by the receiving product family before it can acquire a
-/// different authority.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BuildColoredTargetDocumentSnapshot {
-    fingerprint: BuildDocumentFingerprint,
-}
-
-impl BuildColoredTargetDocumentSnapshot {
-    pub(crate) fn new(
-        initial_board_mask: u64,
-        visible_height: u8,
-        page_count: usize,
-        normalized_target_count: usize,
-        operation_replay_available: bool,
-        document_hash: impl Into<String>,
-    ) -> Result<Self, BuildDocumentSnapshotError> {
-        Ok(Self {
-            fingerprint: BuildDocumentFingerprint::new(
-                initial_board_mask,
-                visible_height,
-                page_count,
-                normalized_target_count,
-                operation_replay_available,
-                document_hash,
-            )?,
-        })
-    }
-
-    pub(crate) const fn initial_board_mask(&self) -> u64 {
-        self.fingerprint.initial_board_mask()
-    }
-
-    pub(crate) const fn visible_height(&self) -> u8 {
-        self.fingerprint.visible_height()
-    }
-
-    pub(crate) const fn page_count(&self) -> usize {
-        self.fingerprint.page_count()
-    }
-
-    pub(crate) const fn normalized_target_count(&self) -> usize {
-        self.fingerprint.normalized_entry_count()
-    }
-
-    pub(crate) const fn operation_replay_available(&self) -> bool {
-        self.fingerprint.operation_replay_available()
-    }
-
-    pub(crate) fn document_hash(&self) -> &str {
-        self.fingerprint.document_hash()
-    }
-
-    pub(crate) const fn checked_retained_capacity_bytes(&self) -> u128 {
-        self.fingerprint.document_hash.capacity() as u128
-    }
-}
-
-/// Identity of a normalized solution document owned by supplied evaluation.
-///
-/// This is a distinct nominal type from a colored target even when both were
-/// decoded from the same external syntax.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BuildSuppliedSolutionDocumentSnapshot {
     fingerprint: BuildDocumentFingerprint,
@@ -332,71 +238,6 @@ impl BuildScoreQueryBinding {
             score_profile,
             initial_b2b,
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BuildColoredTargetScoreQuerySnapshot {
-    query: BuildProbabilityQuery,
-    document: BuildColoredTargetDocumentSnapshot,
-    score: BuildScoreQueryBinding,
-}
-
-impl BuildColoredTargetScoreQuerySnapshot {
-    pub(crate) fn new(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-        score_profile: BuildScoreProfile,
-        initial_b2b: u16,
-    ) -> Self {
-        Self {
-            query,
-            document,
-            score: BuildScoreQueryBinding::new(score_profile, initial_b2b),
-        }
-    }
-
-    pub(crate) const fn query(&self) -> &BuildProbabilityQuery {
-        &self.query
-    }
-
-    pub(crate) const fn document(&self) -> &BuildColoredTargetDocumentSnapshot {
-        &self.document
-    }
-
-    pub(crate) const fn score_profile(&self) -> BuildScoreProfile {
-        self.score.score_profile
-    }
-
-    pub(crate) const fn score_profile_id(&self) -> &'static str {
-        self.score.score_profile.as_str()
-    }
-
-    pub(crate) const fn initial_b2b(&self) -> u16 {
-        self.score.initial_b2b
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BuildColoredTargetQuerySnapshot {
-    query: BuildProbabilityQuery,
-    document: BuildColoredTargetDocumentSnapshot,
-}
-
-impl BuildColoredTargetQuerySnapshot {
-    pub(crate) fn new(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        Self { query, document }
-    }
-
-    pub(crate) const fn query(&self) -> &BuildProbabilityQuery {
-        &self.query
-    }
-
-    pub(crate) const fn document(&self) -> &BuildColoredTargetDocumentSnapshot {
-        &self.document
     }
 }
 
@@ -477,21 +318,8 @@ fn target_option_request(query: &BuildProbabilityQuery) -> BuildV2OptionRequest 
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum BuildTargetSearchQueryPayload {
-    Cover(BuildProbabilityQuery),
-    Setup(BuildColoredTargetQuerySnapshot),
-    Congruent(BuildColoredTargetQuerySnapshot),
-    CongruentCover(BuildColoredTargetQuerySnapshot),
-    SetupCover(BuildColoredTargetQuerySnapshot),
-    SetupCoverPercent(BuildColoredTargetQuerySnapshot),
-    SetupCoverScore(BuildColoredTargetScoreQuerySnapshot),
-}
-
-/// Closed target-search query owner. Its contract is derived from the payload
-/// variant and cannot be supplied independently as a possibly mismatched ID.
-#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BuildTargetSearchQuerySnapshot {
-    payload: BuildTargetSearchQueryPayload,
+    query: BuildProbabilityQuery,
     options: ValidatedBuildV2Options,
 }
 
@@ -500,107 +328,7 @@ impl BuildTargetSearchQuerySnapshot {
         let request = target_option_request(&query);
         let options =
             request.validate(BuildV2Capability::Target(BuildTargetSearchContract::Cover))?;
-        Ok(Self {
-            payload: BuildTargetSearchQueryPayload::Cover(query),
-            options,
-        })
-    }
-
-    pub(crate) fn setup(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        let options = target_option_request(&query)
-            .validate(BuildV2Capability::Target(BuildTargetSearchContract::Setup))
-            .expect("the query-bound default is valid for build.setup");
-        Self {
-            payload: BuildTargetSearchQueryPayload::Setup(BuildColoredTargetQuerySnapshot::new(
-                query, document,
-            )),
-            options,
-        }
-    }
-
-    pub(crate) fn congruent(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        let options = target_option_request(&query)
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::Congruent,
-            ))
-            .expect("the query-bound default is valid for build.congruent");
-        Self {
-            payload: BuildTargetSearchQueryPayload::Congruent(
-                BuildColoredTargetQuerySnapshot::new(query, document),
-            ),
-            options,
-        }
-    }
-
-    pub(crate) fn congruent_cover(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        let options = target_option_request(&query)
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::CongruentCover,
-            ))
-            .expect("the query-bound default is valid for build.congruent-cover");
-        Self {
-            payload: BuildTargetSearchQueryPayload::CongruentCover(
-                BuildColoredTargetQuerySnapshot::new(query, document),
-            ),
-            options,
-        }
-    }
-
-    pub(crate) fn setup_cover(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        let options = target_option_request(&query)
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::SetupCover,
-            ))
-            .expect("the query-bound default is valid for build.setup-cover");
-        Self {
-            payload: BuildTargetSearchQueryPayload::SetupCover(
-                BuildColoredTargetQuerySnapshot::new(query, document),
-            ),
-            options,
-        }
-    }
-
-    pub(crate) fn setup_cover_percent(
-        query: BuildProbabilityQuery,
-        document: BuildColoredTargetDocumentSnapshot,
-    ) -> Self {
-        let options = target_option_request(&query)
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::SetupCoverPercent,
-            ))
-            .expect("the query-bound default is valid for build.setup-cover-percent");
-        Self {
-            payload: BuildTargetSearchQueryPayload::SetupCoverPercent(
-                BuildColoredTargetQuerySnapshot::new(query, document),
-            ),
-            options,
-        }
-    }
-
-    pub(crate) fn setup_cover_score(query: BuildColoredTargetScoreQuerySnapshot) -> Self {
-        let options = target_option_request(query.query())
-            .with_score_profile(query.score_profile())
-            .with_initial_b2b(query.initial_b2b())
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::SetupCoverScore,
-            ))
-            .expect("typed score fields are valid for build.setup-cover-score");
-        Self {
-            payload: BuildTargetSearchQueryPayload::SetupCoverScore(query),
-            options,
-        }
+        Ok(Self { query, options })
     }
 
     pub(crate) fn with_options(
@@ -609,57 +337,14 @@ impl BuildTargetSearchQuerySnapshot {
     ) -> Result<Self, BuildV2QuerySnapshotError> {
         let capability = BuildV2Capability::Target(self.contract());
         let options = request.validate(capability)?;
-        match &mut self.payload {
-            BuildTargetSearchQueryPayload::Cover(query) => {
-                if request.queue_knowledge()
-                    != build_queue_knowledge_from_transport(query.queue_observation_policy())
-                {
-                    return Err(BuildV2QuerySnapshotError::QueueKnowledgeTransportMismatch);
-                }
-                if request.execution_semantics() != build_execution_semantics_from_query(query) {
-                    return Err(BuildV2QuerySnapshotError::ExecutionSemanticsTransportMismatch);
-                }
-            }
-            BuildTargetSearchQueryPayload::SetupCoverScore(query) => {
-                if request.queue_knowledge()
-                    != build_queue_knowledge_from_transport(
-                        query.query().queue_observation_policy(),
-                    )
-                {
-                    return Err(BuildV2QuerySnapshotError::QueueKnowledgeTransportMismatch);
-                }
-                if request.execution_semantics()
-                    != build_execution_semantics_from_query(query.query())
-                {
-                    return Err(BuildV2QuerySnapshotError::ExecutionSemanticsTransportMismatch);
-                }
-                query.score = BuildScoreQueryBinding::new(
-                    options
-                        .score_profile()
-                        .expect("score-capable validation supplies a profile"),
-                    options
-                        .initial_b2b()
-                        .expect("score-capable validation supplies initial B2B"),
-                );
-            }
-            BuildTargetSearchQueryPayload::Setup(query)
-            | BuildTargetSearchQueryPayload::Congruent(query)
-            | BuildTargetSearchQueryPayload::CongruentCover(query)
-            | BuildTargetSearchQueryPayload::SetupCover(query)
-            | BuildTargetSearchQueryPayload::SetupCoverPercent(query) => {
-                if request.queue_knowledge()
-                    != build_queue_knowledge_from_transport(
-                        query.query().queue_observation_policy(),
-                    )
-                {
-                    return Err(BuildV2QuerySnapshotError::QueueKnowledgeTransportMismatch);
-                }
-                if request.execution_semantics()
-                    != build_execution_semantics_from_query(query.query())
-                {
-                    return Err(BuildV2QuerySnapshotError::ExecutionSemanticsTransportMismatch);
-                }
-            }
+        let query = &self.query;
+        if request.queue_knowledge()
+            != build_queue_knowledge_from_transport(query.queue_observation_policy())
+        {
+            return Err(BuildV2QuerySnapshotError::QueueKnowledgeTransportMismatch);
+        }
+        if request.execution_semantics() != build_execution_semantics_from_query(query) {
+            return Err(BuildV2QuerySnapshotError::ExecutionSemanticsTransportMismatch);
         }
         self.options = options;
         Ok(self)
@@ -670,76 +355,15 @@ impl BuildTargetSearchQuerySnapshot {
     }
 
     pub(crate) const fn contract(&self) -> BuildTargetSearchContract {
-        match &self.payload {
-            BuildTargetSearchQueryPayload::Cover(_) => BuildTargetSearchContract::Cover,
-            BuildTargetSearchQueryPayload::Setup(_) => BuildTargetSearchContract::Setup,
-            BuildTargetSearchQueryPayload::Congruent(_) => BuildTargetSearchContract::Congruent,
-            BuildTargetSearchQueryPayload::CongruentCover(_) => {
-                BuildTargetSearchContract::CongruentCover
-            }
-            BuildTargetSearchQueryPayload::SetupCover(_) => BuildTargetSearchContract::SetupCover,
-            BuildTargetSearchQueryPayload::SetupCoverPercent(_) => {
-                BuildTargetSearchContract::SetupCoverPercent
-            }
-            BuildTargetSearchQueryPayload::SetupCoverScore(_) => {
-                BuildTargetSearchContract::SetupCoverScore
-            }
-        }
+        BuildTargetSearchContract::Cover
     }
 
-    pub(crate) fn base_target_query(&self) -> Option<&BuildProbabilityQuery> {
-        match &self.payload {
-            BuildTargetSearchQueryPayload::Cover(query) => Some(query),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn target_query(&self) -> &BuildProbabilityQuery {
-        match &self.payload {
-            BuildTargetSearchQueryPayload::Cover(query) => query,
-            BuildTargetSearchQueryPayload::Setup(query)
-            | BuildTargetSearchQueryPayload::Congruent(query)
-            | BuildTargetSearchQueryPayload::CongruentCover(query)
-            | BuildTargetSearchQueryPayload::SetupCover(query)
-            | BuildTargetSearchQueryPayload::SetupCoverPercent(query) => query.query(),
-            BuildTargetSearchQueryPayload::SetupCoverScore(query) => query.query(),
-        }
-    }
-
-    pub(crate) fn colored_target_document(&self) -> Option<&BuildColoredTargetDocumentSnapshot> {
-        match &self.payload {
-            BuildTargetSearchQueryPayload::Setup(query)
-            | BuildTargetSearchQueryPayload::Congruent(query)
-            | BuildTargetSearchQueryPayload::CongruentCover(query)
-            | BuildTargetSearchQueryPayload::SetupCover(query)
-            | BuildTargetSearchQueryPayload::SetupCoverPercent(query) => Some(query.document()),
-            BuildTargetSearchQueryPayload::Cover(_)
-            | BuildTargetSearchQueryPayload::SetupCoverScore(_) => None,
-        }
-    }
-
-    pub(crate) fn colored_target_score_query(
-        &self,
-    ) -> Option<&BuildColoredTargetScoreQuerySnapshot> {
-        match &self.payload {
-            BuildTargetSearchQueryPayload::SetupCoverScore(query) => Some(query),
-            _ => None,
-        }
+    pub(crate) fn base_target_query(&self) -> &BuildProbabilityQuery {
+        &self.query
     }
 
     pub(crate) fn checked_retained_capacity_bytes(&self) -> Option<u128> {
-        let query = self.target_query();
-        let document_bytes = self
-            .colored_target_document()
-            .map(BuildColoredTargetDocumentSnapshot::checked_retained_capacity_bytes)
-            .or_else(|| {
-                self.colored_target_score_query()
-                    .map(|query| query.document().checked_retained_capacity_bytes())
-            })
-            .unwrap_or(0);
-        query
-            .checked_retained_capacity_bytes()?
-            .checked_add(document_bytes)
+        self.query.checked_retained_capacity_bytes()
     }
 }
 
@@ -1074,7 +698,6 @@ impl ValidatedBuildSuppliedSolutionEvaluationResultAuthority {
 
 #[cfg(test)]
 mod tests {
-    use std::any::TypeId;
 
     use clearra_core_domain::piece::piece_kind::PieceKind;
     use clearra_pc_graph::request::{PcQueueInput, PcScenarioBoard, PcScenarioQuery, PieceWindow};
@@ -1090,7 +713,6 @@ mod tests {
     };
 
     use super::{
-        BuildColoredTargetDocumentSnapshot, BuildColoredTargetScoreQuerySnapshot,
         BuildDocumentSnapshotError, BuildSuppliedSolutionDocumentSnapshot,
         BuildSuppliedSolutionEvaluationContract, BuildSuppliedSolutionEvaluationQuerySnapshot,
         BuildSuppliedSolutionEvaluationResultValidationError,
@@ -1113,11 +735,6 @@ mod tests {
             BuildProbabilityField::from_words_preserving_height(4, [0; 4], [target_mask, 0, 0, 0])
                 .expect("test target fits the Build field");
         BuildProbabilityQuery::new(core, field)
-    }
-
-    fn colored_target(hash: &str) -> BuildColoredTargetDocumentSnapshot {
-        BuildColoredTargetDocumentSnapshot::new(0, 4, 2, 2, true, hash)
-            .expect("canonical colored target snapshot")
     }
 
     fn supplied_solutions(hash: &str) -> BuildSuppliedSolutionDocumentSnapshot {
@@ -1148,65 +765,15 @@ mod tests {
     }
 
     #[test]
-    fn target_search_contract_matrix_is_closed_and_exact() {
-        let rows = [
-            (
-                BuildTargetSearchContract::Cover,
-                "build.cover",
-                "build-base-target-search.v2",
-                "build-base-target.v2",
-                "build-coverage.v2",
-            ),
-            (
-                BuildTargetSearchContract::Setup,
-                "build.setup",
-                "build-colored-target.v2",
-                "build-colored-target.v2",
-                "build-target-family.v2",
-            ),
-            (
-                BuildTargetSearchContract::Congruent,
-                "build.congruent",
-                "build-colored-congruence.v1",
-                "build-colored-target.v2",
-                "build-congruence-family.v1",
-            ),
-            (
-                BuildTargetSearchContract::CongruentCover,
-                "build.congruent-cover",
-                "build-colored-congruence-coverage.v1",
-                "build-colored-target.v2",
-                "build-congruence-coverage.v1",
-            ),
-            (
-                BuildTargetSearchContract::SetupCover,
-                "build.setup-cover",
-                "build-setup-cover.v1",
-                "build-colored-target.v2",
-                "build-setup-cover.v1",
-            ),
-            (
-                BuildTargetSearchContract::SetupCoverPercent,
-                "build.setup-cover-percent",
-                "build-setup-cover.v1",
-                "build-colored-target.v2",
-                "build-setup-cover-probability.v1",
-            ),
-            (
-                BuildTargetSearchContract::SetupCoverScore,
-                "build.setup-cover-score",
-                "build-setup-cover-score.v1",
-                "build-colored-target-score.v1",
-                "build-setup-cover-score.v1",
-            ),
-        ];
-
-        for (contract, capability, problem, input, result) in rows {
-            assert_eq!(contract.capability_id(), capability);
-            assert_eq!(contract.problem_contract_id(), problem);
-            assert_eq!(contract.input_schema_id(), input);
-            assert_eq!(contract.result_contract_id(), result);
-        }
+    fn build_cover_contract_is_exact() {
+        let contract = BuildTargetSearchContract::Cover;
+        assert_eq!(contract.capability_id(), "build.cover");
+        assert_eq!(
+            contract.problem_contract_id(),
+            "build-base-target-search.v2"
+        );
+        assert_eq!(contract.input_schema_id(), "build-base-target.v2");
+        assert_eq!(contract.result_contract_id(), "build-coverage.v2");
     }
 
     #[test]
@@ -1259,34 +826,6 @@ mod tests {
 
     #[test]
     fn query_contract_is_derived_from_the_nominal_payload_variant() {
-        let query = build_cover_query(0xf);
-        let target = colored_target("colored:setup");
-        let target_score = BuildColoredTargetScoreQuerySnapshot::new(
-            query.clone(),
-            colored_target("colored:score"),
-            BuildScoreProfile::Guideline,
-            1,
-        );
-        let target_queries = [
-            BuildTargetSearchQuerySnapshot::setup(query.clone(), target.clone()),
-            BuildTargetSearchQuerySnapshot::congruent(query.clone(), target.clone()),
-            BuildTargetSearchQuerySnapshot::congruent_cover(query.clone(), target.clone()),
-            BuildTargetSearchQuerySnapshot::setup_cover(query.clone(), target.clone()),
-            BuildTargetSearchQuerySnapshot::setup_cover_percent(query, target),
-            BuildTargetSearchQuerySnapshot::setup_cover_score(target_score),
-        ];
-        let target_contracts = [
-            BuildTargetSearchContract::Setup,
-            BuildTargetSearchContract::Congruent,
-            BuildTargetSearchContract::CongruentCover,
-            BuildTargetSearchContract::SetupCover,
-            BuildTargetSearchContract::SetupCoverPercent,
-            BuildTargetSearchContract::SetupCoverScore,
-        ];
-        for (query, expected) in target_queries.iter().zip(target_contracts) {
-            assert_eq!(query.contract(), expected);
-        }
-
         let supplied = supplied_solutions("supplied:cover");
         let supplied_score = BuildSuppliedSolutionScoreQuerySnapshot::new(
             supplied_solutions("supplied:score"),
@@ -1318,27 +857,9 @@ mod tests {
     }
 
     #[test]
-    fn document_inputs_are_distinct_nominal_authorities() {
-        assert_ne!(
-            TypeId::of::<BuildColoredTargetDocumentSnapshot>(),
-            TypeId::of::<BuildSuppliedSolutionDocumentSnapshot>()
-        );
-        let target = colored_target("same-source-hash");
-        let supplied = supplied_solutions("same-source-hash");
-        assert_eq!(target.initial_board_mask(), supplied.initial_board_mask());
-        assert_eq!(target.visible_height(), supplied.visible_height());
-        assert_ne!(target.page_count(), supplied.page_count());
-        assert_eq!(target.normalized_target_count(), 2);
-        assert_eq!(supplied.normalized_solution_count(), 2);
-        assert!(target.operation_replay_available());
-        assert!(supplied.operation_replay_available());
-        assert_eq!(target.document_hash(), supplied.document_hash());
-    }
-
-    #[test]
     fn document_snapshots_fail_closed_on_non_authoritative_counts_and_ids() {
         assert_eq!(
-            BuildColoredTargetDocumentSnapshot::new(0, 4, 0, 0, false, "hash"),
+            BuildSuppliedSolutionDocumentSnapshot::new(0, 4, 0, 0, false, "hash"),
             Err(BuildDocumentSnapshotError::EmptyDocument)
         );
         assert_eq!(
@@ -1350,7 +871,7 @@ mod tests {
             Err(BuildDocumentSnapshotError::NormalizedEntryCountExceedsPageCount)
         );
         assert_eq!(
-            BuildColoredTargetDocumentSnapshot::new(0, 4, 1, 1, false, ""),
+            BuildSuppliedSolutionDocumentSnapshot::new(0, 4, 1, 1, false, ""),
             Err(BuildDocumentSnapshotError::EmptyDocumentHash)
         );
         assert_eq!(
@@ -1480,7 +1001,7 @@ mod tests {
         let wrong = [
             (
                 ReportedBuildTargetSearchResultIdentity::new(
-                    "build.setup",
+                    "unsupported.capability",
                     contract.problem_contract_id(),
                     contract.input_schema_id(),
                     contract.result_contract_id(),
@@ -1607,22 +1128,12 @@ mod tests {
 
     #[test]
     fn score_queries_keep_family_specific_documents_and_fieldwise_options() {
-        let target = BuildColoredTargetScoreQuerySnapshot::new(
-            build_cover_query(0xf),
-            colored_target("target-score"),
-            BuildScoreProfile::Guideline,
-            u16::MAX,
-        );
         let supplied = BuildSuppliedSolutionScoreQuerySnapshot::new(
             supplied_solutions("supplied-score"),
             BuildScoreProfile::JstrisUltra,
             0,
         );
 
-        assert_eq!(target.document().document_hash(), "target-score");
-        assert_eq!(target.score_profile(), BuildScoreProfile::Guideline);
-        assert_eq!(target.score_profile_id(), "guideline");
-        assert_eq!(target.initial_b2b(), u16::MAX);
         assert_eq!(supplied.document().document_hash(), "supplied-score");
         assert_eq!(supplied.score_profile(), BuildScoreProfile::JstrisUltra);
         assert_eq!(supplied.score_profile_id(), "jstris-ultra");

@@ -13,7 +13,7 @@ use clearra_wasm::{
 use serde_json::{json, Value};
 
 const QUERY: &str = "--lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 \
-    --patterns P7 --hold empty --rule srs-plus --backend cpu --workers 1 --no-tablebase";
+    --patterns P7 --hold empty --rule srs-plus --backend cpu --workers 1";
 const EXPECTED_MEMBERS: usize = 246;
 
 fn selected_document(keys: &[String]) -> String {

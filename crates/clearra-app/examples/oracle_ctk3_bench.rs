@@ -9,7 +9,7 @@
 //! never a smaller source or a completeness claim.
 
 use clearra_app::{
-    decode_ctk3_exact, AppCoreExecutorService, BuildColoredTargetDocument, Ctk3Color, Ctk3Piece,
+    decode_ctk3_exact, AppCoreExecutorService, BuildSolutionDocument, Ctk3Color, Ctk3Piece,
     ExecutionCancellationToken, ExecutionControl, ExecutionProgress, FieldDocumentFormat,
     ProductBuildIdentity, ProgressSink,
 };
@@ -308,7 +308,7 @@ fn decode_fixture(report: &mut Value) -> Result<BuildProbabilityField, String> {
         "target_after_line_clears_cells": count_cells(final_words),
         "completed_original_rows_mask": format!("0x{cleared_rows:x}"),
         "separate_colored_identity_projection": format!("{:?}",
-            BuildColoredTargetDocument::decode(FieldDocumentFormat::Ctk3, SOURCE)),
+            BuildSolutionDocument::decode(FieldDocumentFormat::Ctk3, SOURCE)),
     });
     if field.target_piece_count() != SOURCE_DRAWS
         || count_cells(base) != 22
@@ -332,7 +332,6 @@ fn build_query(
         .with_use_all_logical_processors(true)
         .with_exact_legal_board_enabled(false)
         .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false)
         .with_max_patterns(0);
     // Canonical Web Build assembly: the PC query is an extended-field supply
     // shell. The actual Board256 base/target are passed separately to Build.

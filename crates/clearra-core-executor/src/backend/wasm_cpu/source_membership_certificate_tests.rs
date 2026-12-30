@@ -219,8 +219,7 @@ fn source_certificate_admits_public_compiler_p7p4_with_request_observation_id() 
         .with_worker_hardware_limit(9)
         .with_use_all_logical_processors(true)
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     let query = OpeningPcSearchQuery::new(PcTarget::four_lines())
         .with_rule(clearra_rules::profile::builtin_rules::jstris_180())
         .with_queue(PcQueueInput::standard_7_bag())

@@ -26,8 +26,7 @@ pub(super) fn problem(probabilities: PcSolutionProbabilityPolicy) -> SearchProbl
         .with_execution_policy(
             PcExecutionPolicy::mvp_default()
                 .with_requested_backend(RequestedSearchBackend::Cpu)
-                .with_workers(1)
-                .with_tablebase_requested(false),
+                .with_workers(1),
         ),
     )
     .unwrap()

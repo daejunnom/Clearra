@@ -599,7 +599,6 @@ fn full_bag_problem(expression: &str) -> clearra_problem::SearchProblem {
     let query = full_bag_query(expression).with_execution_policy(
         PcExecutionPolicy::mvp_default()
             .with_requested_backend(RequestedSearchBackend::Cpu)
-            .with_tablebase_requested(false)
             .with_precompute_build_dependencies(false),
     );
     ProblemCompiler::compile_scenario_pc(&query)

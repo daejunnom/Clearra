@@ -183,7 +183,6 @@
         clearWasmTerminalResult();
         workerController.prewarm(
           prepared.request.workers,
-          false,
           DEFAULT_RUNTIME_WARMUP_POLICY,
           automaticWorkerAuthority(hostCapabilitySnapshot)
         );
@@ -210,7 +209,6 @@
       clearWasmTerminalResult();
       workerController.prewarm(
         workers,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(hostCapabilitySnapshot)
       );

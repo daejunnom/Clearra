@@ -143,7 +143,7 @@ pub use finesse_report::{
 pub use legal_board::{
     accelerator_profile_name, active_qualified_exact_legal_board_identity,
     built_in_binding as built_in_legal_board_binding,
-    built_in_rule_identity as built_in_legal_board_rule_identity,
+    built_in_rule_identity as built_in_legal_board_rule_identity, bundle_key_from_clearra_board,
     encode_exact_intersection as encode_exact_legal_board_intersection,
     encode_exact_intersection_streaming as encode_exact_legal_board_intersection_streaming,
     export_qualified_legal_board_synopsis, install_qualified_exact_legal_board,

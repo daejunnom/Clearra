@@ -682,7 +682,6 @@
         "all",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
@@ -699,7 +698,7 @@
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra pc --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --objective all --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
+      "canonical_text_web_command": "clearra pc --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --objective all --rule srs-plus --no-build-dependency-dag --format text",
       "alias_text_web_command": "clearra sfinder path --field-mask-v1 000000000000003f --queue I --lines 1 --format text",
       "canonical_web_command": "clearra pc --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --objective all --rule srs-plus",
       "alias_web_command": "clearra sfinder path --field-mask-v1 000000000000003f --queue I --lines 1"
@@ -802,7 +801,6 @@
         "empty",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
@@ -824,13 +822,12 @@
         "empty",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
-      "alias_text_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
+      "canonical_text_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus --no-build-dependency-dag --format text",
+      "alias_text_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus --no-build-dependency-dag --format text",
       "canonical_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus",
       "alias_web_command": "clearra pc minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --rule srs-plus"
     },
@@ -946,7 +943,6 @@
         "jstris-ultra",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
@@ -970,13 +966,12 @@
         "jstris-ultra",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
-      "alias_text_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
+      "canonical_text_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus --no-build-dependency-dag --format text",
+      "alias_text_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus --no-build-dependency-dag --format text",
       "canonical_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus",
       "alias_web_command": "clearra pc score-minimals --lines 1 --board-mask 0x3f --height 1 --pieces 1 --queue I --hold empty --score-profile jstris-ultra --rule srs-plus"
     },
@@ -1162,7 +1157,6 @@
         "all-spin-plus",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
@@ -1178,13 +1172,12 @@
         "all-spin-plus",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
-      "alias_text_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
+      "canonical_text_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus --no-build-dependency-dag --format text",
+      "alias_text_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus --no-build-dependency-dag --format text",
       "canonical_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus",
       "alias_web_command": "clearra pc allspin-sol --lines 2 --queue IIOOO --spin-profile all-spin-plus --rule srs-plus"
     },
@@ -1276,7 +1269,6 @@
         "all-mini-plus",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
@@ -1292,13 +1284,12 @@
         "all-mini-plus",
         "--rule",
         "srs-plus",
-        "--no-tablebase",
         "--no-build-dependency-dag",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
-      "alias_text_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus --no-tablebase --no-build-dependency-dag --format text",
+      "canonical_text_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus --no-build-dependency-dag --format text",
+      "alias_text_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus --no-build-dependency-dag --format text",
       "canonical_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus",
       "alias_web_command": "clearra pc allspin-pres-chance --lines 2 --patterns [IO]!OOO --spin-profile all-mini-plus --rule srs-plus"
     },
@@ -1731,7 +1722,6 @@
         "IOTS",
         "--priority",
         "all",
-        "--no-tablebase",
         "--format",
         "text"
       ],
@@ -1741,12 +1731,11 @@
         "IOTS",
         "--priority",
         "all",
-        "--no-tablebase",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority all --no-tablebase --format text",
-      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority all --no-tablebase --format text",
+      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority all --format text",
+      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority all --format text",
       "canonical_web_command": "clearra setup-finder --remaining IOTS --priority all",
       "alias_web_command": "clearra setup-finder --remaining IOTS --priority all",
       "conflict": {
@@ -1803,7 +1792,6 @@
         "IOTS",
         "--priority",
         "build",
-        "--no-tablebase",
         "--format",
         "text"
       ],
@@ -1813,12 +1801,11 @@
         "IOTS",
         "--priority",
         "build",
-        "--no-tablebase",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority build --no-tablebase --format text",
-      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority build --no-tablebase --format text",
+      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority build --format text",
+      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority build --format text",
       "canonical_web_command": "clearra setup-finder --remaining IOTS --priority build",
       "alias_web_command": "clearra setup-finder --remaining IOTS --priority build",
       "conflict": {
@@ -1875,7 +1862,6 @@
         "IOTS",
         "--priority",
         "pc",
-        "--no-tablebase",
         "--format",
         "text"
       ],
@@ -1885,12 +1871,11 @@
         "IOTS",
         "--priority",
         "pc",
-        "--no-tablebase",
         "--format",
         "text"
       ],
-      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority pc --no-tablebase --format text",
-      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority pc --no-tablebase --format text",
+      "canonical_text_web_command": "clearra setup-finder --remaining IOTS --priority pc --format text",
+      "alias_text_web_command": "clearra setup-finder --remaining IOTS --priority pc --format text",
       "canonical_web_command": "clearra setup-finder --remaining IOTS --priority pc",
       "alias_web_command": "clearra setup-finder --remaining IOTS --priority pc",
       "conflict": {

@@ -532,10 +532,6 @@ fn setup_core_result(
             report.partial_build_node_count().to_string(),
         ),
         (
-            "tablebase_requested".to_owned(),
-            query.tablebase_requested().to_string(),
-        ),
-        (
             "normalized_solution_key_algorithm".to_owned(),
             "clearra-setup-candidate-key-v2-exact-partial-state".to_owned(),
         ),

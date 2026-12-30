@@ -815,7 +815,6 @@ mod pc_placement_dependency {
                     backend.requested_backend(),
                     RequestedSearchBackend::Cpu | RequestedSearchBackend::Auto
                 )
-                || backend.tablebase_requested()
                 || self.budget().max_nodes() != 0
                 || backend.max_candidates() != 0
                 || backend.max_frontier_states() != 0
@@ -1090,7 +1089,6 @@ mod retained_capacity {
                     .queue_observation_policy()
                     .requires_observation_policy()
                     && !ordinary_source)
-                || self.backend_policy().tablebase_requested()
                 || self.backend_policy().precompute_build_dependencies()
             {
                 return None;
@@ -2214,7 +2212,6 @@ mod legacy_scenario_pc_extent {
                 .requires_observation_policy()
             || query.solution_probability_policy().requested()
             || query.verified_kick_profile().is_some()
-            || policy.tablebase_requested()
             || policy.precompute_build_dependencies()
         {
             return None;

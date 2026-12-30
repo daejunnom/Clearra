@@ -104,19 +104,6 @@
   $: runtimeView = runtime === 'web'
     ? workspaceViewFromWasm($wasmWorkerState)
     : workspaceViewFromDesktop($desktopJobState);
-  $: setupTablebaseAvailable = runtime === 'web' &&
-    ($wasmWorkerState.tablebaseWarmup.profiles ?? []).some(profile =>
-      profile.profile === request.rule &&
-      profile.status === 'ready' &&
-      profile.setupSearchTargetLines?.includes(4)
-    );
-  $: tablebaseQualificationSettled = runtime === 'web' && (
-    $wasmWorkerState.tablebaseWarmup.status === 'ready' ||
-    $wasmWorkerState.tablebaseWarmup.status === 'unavailable'
-  );
-  $: tablebaseBlocked = request.tablebaseEnabled &&
-    tablebaseQualificationSettled &&
-    !setupTablebaseAvailable;
   $: validationCodes = setupFinderValidationCodes(request);
   $: mainJobActive = runtimeView.status === 'running' || runtimeView.status === 'cancelling';
   $: active = mainJobActive || detailWorkerBusy;
@@ -129,7 +116,6 @@
     if (runtime === 'web') {
       workerController.prewarm(
         prewarmWorkerCount,
-        request.tablebaseEnabled,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -164,7 +150,6 @@
   }
 
   function updateRequest(next: SetupFinderRequest) {
-    const tablebaseChanged = next.tablebaseEnabled !== request.tablebaseEnabled;
     const useAllChanged = next.useAllLogicalProcessors !== request.useAllLogicalProcessors;
     if (useAllChanged) {
       prewarmWorkerCount = automaticWorkerCount(next.useAllLogicalProcessors);
@@ -172,10 +157,9 @@
     request = setupCycle(next.remaining) === 7
       ? next
       : { ...next, allowPostCycleBorrow: false };
-    if (runtime === 'web' && (tablebaseChanged || useAllChanged)) {
+    if (runtime === 'web' && useAllChanged) {
       workerController.prewarm(
         prewarmWorkerCount,
-        request.tablebaseEnabled,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -193,7 +177,7 @@
   }
 
   async function run() {
-    if (active || validationCodes.length || tablebaseBlocked) return;
+    if (active || validationCodes.length) return;
     disposeDetailWorker();
     pathDetails = {};
     resultRequest = { ...request };
@@ -330,7 +314,6 @@
           commandText: buildSetupPathDetailCommand(resultRequest, detail, 1)
         }),
         1,
-        resultRequest.tablebaseEnabled,
         ensureWasmWorkerOwnerId(worker),
         {
           hostCapabilitySnapshot,
@@ -623,7 +606,7 @@
   showDimension={false}
   cancelLabel={label('cancel')}
   runLabel={label('run')}
-  runDisabled={validationCodes.length > 0 || tablebaseBlocked}
+  runDisabled={validationCodes.length > 0}
   on:language={(event) => setLanguage(event.detail)}
   on:cancel={cancel}
   on:run={run}

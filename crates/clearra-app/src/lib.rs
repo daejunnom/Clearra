@@ -7,10 +7,9 @@ pub mod app_error;
 pub mod app_request;
 pub mod app_response;
 pub mod app_services;
-mod build_colored_target_document;
 mod build_pinned_solution_document;
 mod build_probability_product_result;
-mod build_setup_product_projection;
+mod build_solution_document;
 mod build_solution_probability_result;
 mod build_v2_product_projection;
 pub mod cli_compat;
@@ -49,47 +48,8 @@ mod native_recovery_build_execution;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_spin_structure_execution;
 mod objective_contract;
-#[cfg(feature = "online-pc4-tablebase")]
-mod online_pc4_fixed_queue_candidate_session;
-#[cfg(feature = "online-pc4-tablebase")]
-mod online_pc4_lookup_session;
-#[cfg(feature = "online-pc4-tablebase")]
-mod online_pc4_observation_candidate_request;
 mod parity_page_store;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_compact_candidate_session;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_compiled_pattern_source;
-#[cfg(feature = "online-pc4-tablebase")]
-#[cfg_attr(not(test), allow(dead_code))]
-mod pc4_fixed_queue_candidate_runtime;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_host_configuration;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_input_disclosure_policy;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_lookup_graph_runtime_adapter;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_observation_candidate_adapter;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_observation_candidate_runtime;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_online_candidate_runtime;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_online_host_execution;
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_host_configuration::configure as activate_pc4_host_generation;
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_online_host_execution::Pc4OnlineHostExecution;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_profile_capability_projection;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc4_search_problem_compatibility;
 mod pc_allspin_result;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc_candidate_execution_bridge;
-#[cfg(feature = "online-pc4-tablebase")]
-mod pc_candidate_page_boundary;
 mod pc_chance_probability_result;
 mod pc_failed_queue_result;
 mod pc_minimum_cover_result;
@@ -123,10 +83,6 @@ mod resource_contract;
 pub mod response;
 pub mod run_request;
 mod search_output_surface_postprocess;
-#[cfg(feature = "online-pc4-tablebase")]
-mod setup_pc_candidate_acceleration;
-#[cfg(feature = "online-pc4-tablebase")]
-mod setup_pc_candidate_execution;
 mod setup_ranked_family_result;
 #[cfg(test)]
 mod setup_ranked_fixture;
@@ -164,42 +120,28 @@ pub use app_services::{
 pub use app_services::{
     AppClock, AppCoreExecutorService, AppDiagnosticSink, AppLanguageResolverService, AppServices,
 };
-pub use build_colored_target_document::{
-    BuildColoredTargetDocument, BuildColoredTargetDocumentError,
-};
 pub use build_pinned_solution_document::BuildPinnedSolutionDocument;
 pub use build_probability_product_result::{
     BUILD_FIELD_AVERAGE_CAPABILITY, BUILD_FIELD_AVERAGE_RESULT_CONTRACT,
     BUILD_FIXED_SCORE_CAPABILITY, BUILD_FIXED_SCORE_RESULT_CONTRACT,
     BUILD_FIXED_SCORE_WINNER_CONTRACT, BUILD_PATH_CANONICAL_SELECTION,
 };
-pub use build_setup_product_projection::{
-    project_build_setup_v1, BuildSetupProductProjectionError,
-};
+pub use build_solution_document::{BuildSolutionDocument, BuildSolutionDocumentError};
 pub use build_solution_probability_result::build_v2_facade::{
-    BuildColoredTargetCandidateCoverageV1, BuildColoredTargetCompleteness,
-    BuildColoredTargetScoreWinnerV1, BuildColoredTargetSetError, BuildColoredTargetSetV1,
-    BuildColoredTargetV1FacadeError, BuildCongruentCoverV1, BuildCongruentCoverV1Request,
-    BuildCongruentV1, BuildCongruentV1Request, BuildCoverV2FacadeError, BuildCoverV2Request,
-    BuildCoveragePortfolioV2, BuildEvaluateB2bCoverV1Request,
-    BuildEvaluateCoverPercentV1FacadeError, BuildEvaluateCoverPercentV1Request,
-    BuildEvaluateCoverV1FacadeError, BuildEvaluateCoverV1Request,
-    BuildEvaluateMinimalsV1FacadeError, BuildEvaluateMinimalsV1Request,
-    BuildEvaluateScoreV1FacadeError, BuildEvaluateScoreV1Request, BuildObjective,
-    BuildQueueKnowledge, BuildScoreProfile, BuildSetupCoverPercentV1,
-    BuildSetupCoverPercentV1Request, BuildSetupCoverScoreV1, BuildSetupCoverScoreV1Request,
-    BuildSetupCoverV1, BuildSetupCoverV1Request, BuildSetupV1, BuildSetupV1Request,
-    BuildSuppliedCandidateCoverageV1, BuildSuppliedCoverPercentV1, BuildSuppliedCoverageV1,
-    BuildSuppliedMinimumCoverV1, BuildSuppliedProbabilityCompleteness,
-    BuildSuppliedReplayCompleteness, BuildSuppliedScoreV1, BuildSuppliedScoreWinnerV1,
-    BuildSuppliedSolutionSetError, BuildSuppliedSolutionSetV1,
+    BuildCoverV2FacadeError, BuildCoverV2Request, BuildCoveragePortfolioV2,
+    BuildEvaluateB2bCoverV1Request, BuildEvaluateCoverPercentV1FacadeError,
+    BuildEvaluateCoverPercentV1Request, BuildEvaluateCoverV1FacadeError,
+    BuildEvaluateCoverV1Request, BuildEvaluateMinimalsV1FacadeError,
+    BuildEvaluateMinimalsV1Request, BuildEvaluateScoreV1FacadeError, BuildEvaluateScoreV1Request,
+    BuildObjective, BuildQueueKnowledge, BuildScoreProfile, BuildSuppliedCandidateCoverageV1,
+    BuildSuppliedCoverPercentV1, BuildSuppliedCoverageV1, BuildSuppliedMinimumCoverV1,
+    BuildSuppliedProbabilityCompleteness, BuildSuppliedReplayCompleteness, BuildSuppliedScoreV1,
+    BuildSuppliedScoreWinnerV1, BuildSuppliedSolutionSetError, BuildSuppliedSolutionSetV1,
 };
 pub use build_v2_product_projection::{
-    project_build_congruent_cover_v1, project_build_congruent_v1,
-    project_build_setup_cover_percent_v1, project_build_setup_cover_score_v1,
-    project_build_setup_cover_v1, project_build_supplied_cover_percent_v1,
-    project_build_supplied_coverage_v1, project_build_supplied_minimum_cover_v1,
-    project_build_supplied_score_v1, BuildV2ProductProjectionError, ProjectedBuildV2Product,
+    project_build_supplied_cover_percent_v1, project_build_supplied_coverage_v1,
+    project_build_supplied_minimum_cover_v1, project_build_supplied_score_v1,
+    BuildV2ProductProjectionError, ProjectedBuildV2Product,
 };
 pub use clearra_core_domain::execution_cancellation::{
     CancellationHandle, CancellationToken, ExecutionCancellationHandle, ExecutionCancellationToken,
@@ -246,10 +188,6 @@ pub use cooperative_execution::{
 pub use distributed_forward_execution::{
     DistributedForwardPreparation, PreparedDistributedForwardSearch,
 };
-#[cfg(feature = "online-pc4-tablebase")]
-pub use distributed_search_execution::pc4_candidate_product::{
-    Pc4CandidateProductError, Pc4CandidateProductExecution,
-};
 pub use distributed_search_execution::{
     DistributedSearchPreparation, PreparedDistributedBuildMinimumCompletion,
     PreparedDistributedPcScoreCompletion, PreparedDistributedSearch,
@@ -267,92 +205,8 @@ pub use gui_bridge::{
     GuiCommandPreview, GuiDisabledReason, GuiFormState, GuiFormValidation, GuiGpuBackendOptionView,
     GuiStatePersistenceContract, GuiValidatedForm,
 };
-#[cfg(feature = "online-pc4-tablebase")]
-pub use online_pc4_fixed_queue_candidate_session::{
-    AppOnlinePc4CandidateSession, AppOnlinePc4CandidateStep,
-    AppOnlinePc4FixedQueueCandidateFailure, AppOnlinePc4FixedQueueCandidateGuard,
-    AppOnlinePc4FixedQueueCandidateRequest, AppOnlinePc4FixedQueueCandidateRequestError,
-    AppOnlinePc4FixedQueueCandidateSession, AppOnlinePc4FixedQueueCandidateStartError,
-    AppOnlinePc4FixedQueueCandidateStep,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use online_pc4_lookup_session::{
-    AppOnlinePc4LookupSession, AppOnlinePc4LookupStartError, AppOnlinePc4LookupStep,
-    AppOnlinePc4RangeDisposition, AppOnlinePc4RangeError, AppQualifiedPc4LookupHit,
-    Pc4FallbackCause, Pc4OfflineFallbackAuthorization, Pc4OfflineFallbackDisposition,
-    Pc4OfflineFallbackSignal, Pc4OnlineLookupField, Pc4OnlineLookupRequest,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use online_pc4_observation_candidate_request::{
-    AppOnlinePc4ObservationCandidateRequest, AppOnlinePc4ObservationCandidateRequestError,
-};
 pub use parity_page_store::{ParityReportPageSource, ParityReportPageStore};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_compiled_pattern_source::{
-    Pc4CompiledPatternError, Pc4CompiledPatternIdentity, Pc4CompiledPatternLimits,
-    Pc4CompiledPatternPreparation, Pc4CompiledPatternQueue, Pc4CompiledPatternSource,
-    PC4_COMPILED_PATTERN_SOURCE_CONTRACT,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_input_disclosure_policy::{
-    prepare_pc4_input_disclosure, Pc4BagDisclosure, Pc4BagDisclosureField,
-    Pc4BagDisclosureRequirement, Pc4HiddenQueueDisclosure, Pc4HiddenQueueSource,
-    Pc4HiddenRevealScope, Pc4HiddenRevealScopeError, Pc4InputDisclosureDecision,
-    Pc4InputDisclosureRejection, Pc4InputDisclosureRequest, Pc4InputDisclosureStop,
-    Pc4InputDisclosureStopReason, Pc4InputSurface, Pc4PartialBagRemainder, Pc4PreparedOnlineInput,
-    Pc4PreparedQueueInput, Pc4QueueDisclosure,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_lookup_graph_runtime_adapter::{
-    Pc4LookupAdjacencyError, Pc4LookupCompleteAdjacencyProvider, Pc4LookupGraphCache,
-    Pc4LookupGraphCacheAdmission, Pc4LookupGraphCacheBudgetKind, Pc4LookupGraphCacheError,
-    Pc4LookupGraphCacheLimits, Pc4LookupGraphCacheStartError, Pc4LookupGraphCacheUsage,
-    Pc4LookupMaterializationError, Pc4LookupMaterializationField, Pc4LookupPlacementMaterializer,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_observation_candidate_adapter::{
-    prepare_pc4_observation_candidate_session, ManifestQualifiedPc4ObservationTerminal,
-    Pc4CompleteObservationCandidateFamily, Pc4ObservationCandidateAdapterRequest,
-    Pc4ObservationCandidateAdvance, Pc4ObservationCandidateAdvanceStatus,
-    Pc4ObservationCandidateBindingError, Pc4ObservationCandidateBudgetExceeded,
-    Pc4ObservationCandidateBudgetKind, Pc4ObservationCandidateBudgets,
-    Pc4ObservationCandidateError, Pc4ObservationCandidateGuard, Pc4ObservationCandidateOutcome,
-    Pc4ObservationCandidateProvenance, Pc4ObservationCandidateSemanticError,
-    Pc4ObservationCandidateSession, Pc4ObservationCandidateSessionError,
-    Pc4ObservationCanonicalCandidate, Pc4ObservationRevealEvidence,
-    QualifiedPc4ObservationCandidateTerminalPredicate, PC4_OBSERVATION_CANDIDATE_FAMILY_CONTRACT,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_profile_capability_projection::{
-    project_pc4_profile_capabilities, Pc4ProfileCapabilityProjection, Pc4ProfileCapabilitySlot,
-    Pc4ProfileCapabilityStatus, Pc4TargetCapabilitySlot, Pc4TargetCapabilityStatus,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc4_search_problem_compatibility::{
-    validate_pc4_search_problem_compatibility, Pc4SearchProblemCompatibility,
-    Pc4SearchProblemCompatibilityError,
-};
 pub use pc_allspin_result::{PcAllSpinResultReport, PcAllSpinWitness};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc_candidate_execution_bridge::{
-    execute_validated_pc_candidate_input, PcCandidateExecutionError,
-    ValidatedPcCandidateExecutionEvidence,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc_candidate_page_boundary::graph_candidate_adapter::{
-    Pc4GraphCandidateAdapterBudgets, Pc4GraphCandidateBudgetExceeded, Pc4GraphCandidateBudgetKind,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use pc_candidate_page_boundary::{
-    PcCandidateBoundaryError, PcCandidateCollection, PcCandidateCollectionCompleteness,
-    PcCandidateCompletenessEvidence, PcCandidatePageCollector, PcCandidatePageCursor,
-    PcCandidatePageGuard, PcCandidateProviderKind, PcCandidateReducerInput,
-    PcCandidateRequestIdentity, PcCandidateRequestIdentityError, PcCandidateSessionId,
-    PcCandidateSetDigest, PcCandidateSourceBinding, PcCandidateSourceBindingError,
-    PcCandidateSourceIdentity, PcCandidateUniverseIdentity, PcConcreteCandidatePage,
-    PC_CANDIDATE_PAGE_CONTRACT, PC_CANDIDATE_REQUEST_IDENTITY_ALGORITHM,
-    PC_CANDIDATE_SET_DIGEST_ALGORITHM,
-};
 pub use pc_chance_probability_result::{
     PcChanceIngressOrigin, PcChanceProblemPreset, PcChanceQuerySnapshot,
     PcProbabilityCompletenessEvidence, PcProbabilityV2Result,
@@ -435,19 +289,6 @@ pub use product_retention_budget::ProductRetentionBudget;
 pub use render::{AppMessage, AppRenderModel, AppResultKind, SetupRenderModel};
 pub use request_profile_selection::{
     RequestProfileSelection, RequestProfileSelectionError, RequestStructuralProfiles,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use setup_pc_candidate_acceleration::{
-    admit_setup_pc_candidate_input, PreparedSetupPcCandidateInput,
-    SetupPcAccelerationCompatibilityProof, SetupPcAccelerationDisposition,
-    SetupPcAccelerationObjective, SetupPcAccelerationRequestBinding, SetupPcCandidateAvailability,
-    SetupPcCandidateProviderFailure, SetupPcNoAccelerationReason,
-    SETUP_PC_CANDIDATE_ACCELERATION_CONTRACT,
-};
-#[cfg(feature = "online-pc4-tablebase")]
-pub use setup_pc_candidate_execution::{
-    execute_prepared_setup_pc_candidate_input, SetupPcCandidateExecutionError,
-    ValidatedSetupPcCandidateExecutionEvidence,
 };
 pub use setup_ranked_family_result::{
     setup_ranked_candidate_id, SetupRankedCandidateIdentity, SetupRankedFamilyResult,

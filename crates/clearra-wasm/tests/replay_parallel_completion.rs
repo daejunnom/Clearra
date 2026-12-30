@@ -33,7 +33,7 @@ fn run_completion_fixtures() {
     let runtime = WasmCommandRuntime::default().with_host_capabilities(
         WasmHostCapabilities::new(8, false, false).with_product_retention_budget(Some(budget)),
     );
-    let compact = "clearra pc path --lines 2 --board-mask 0xfc3f0 --height 2 --pieces 2 --queue OO --no-hold --rule srs-plus --backend cpu --no-tablebase".to_owned();
+    let compact = "clearra pc path --lines 2 --board-mask 0xfc3f0 --height 2 --pieces 2 --queue OO --no-hold --rule srs-plus --backend cpu".to_owned();
     let mut field =
         clearra_core_domain::board::standard_pc_board::Board256Mask::all_cells(70).unwrap();
     for (column, start) in [(0_u16, 0_u16), (1, 3)] {
@@ -47,7 +47,7 @@ fn run_completion_fixtures() {
         }
     }
     let [a, b, c, d] = field.words();
-    let full = format!("clearra pc path --lines 7 --board-mask 0x{d:016x}{c:016x}{b:016x}{a:016x} --height 7 --pieces 2 --queue II --no-hold --rule srs-plus --backend cpu --no-tablebase");
+    let full = format!("clearra pc path --lines 7 --board-mask 0x{d:016x}{c:016x}{b:016x}{a:016x} --height 7 --pieces 2 --queue II --no-hold --rule srs-plus --backend cpu");
     let compact_hold = compact.replace("--no-hold", "--hold empty");
     let full_hold = full.replace("--no-hold", "--hold empty");
     for base in [&compact, &full, &compact_hold, &full_hold] {

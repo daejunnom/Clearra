@@ -5,9 +5,6 @@ use clearra_core_executor::{
     enumerate_pc4_ilc_geometric_predecessor_fields, enumerate_pc4_ilc_target_fields,
     Pc4IlcForwardMembershipWorkspace,
 };
-use clearra_pc4_tablebase::{
-    clearra_board64_mask_to_hydra_field_hash_v1, hydra_field_hash_v1_to_clearra_board64_mask,
-};
 use clearra_rules::kicks::KickTableProfileId;
 use sha2::{Digest, Sha256};
 use std::{
@@ -53,6 +50,15 @@ const LEGAL_PREDECESSOR_TARGET_CHUNK_SIZE: usize = 2;
 const FORWARD_SOURCE_CHUNK_SIZE: usize = 1024;
 #[cfg(test)]
 const FORWARD_SOURCE_CHUNK_SIZE: usize = 2;
+
+/// The legal-board key reflects each ten-cell row independently. The same
+/// involution handles both directions, and no high bits may be discarded.
+fn convert_field_order(field: u64) -> Result<u64, &'static str> {
+    if field & !FIELD_MASK != 0 {
+        return Err("pc4_hydra_field_hash_outside_40_bit_domain");
+    }
+    Ok(clearra_core_executor::bundle_key_from_clearra_board(field))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct DomainBinding {
@@ -666,8 +672,7 @@ fn generate_forward_layer(
                         break;
                     }
                     for &field_hash in &input[begin..input.len().min(begin + 8)] {
-                        let cells = hydra_field_hash_v1_to_clearra_board64_mask(field_hash)
-                            .map_err(|error| error.reason().to_owned())?;
+                        let cells = convert_field_order(field_hash)?;
                         for piece in PieceKind::STANDARD_TETROMINOES {
                             for candidate in
                                 enumerate_pc4_ilc_target_fields(cells, piece, binding.kick_profile)
@@ -677,9 +682,7 @@ fn generate_forward_layer(
                                     return Err("generated field belongs to the wrong area layer"
                                         .to_owned());
                                 }
-                                let candidate_hash =
-                                    clearra_board64_mask_to_hydra_field_hash_v1(candidate)
-                                        .map_err(|error| error.reason().to_owned())?;
+                                let candidate_hash = convert_field_order(candidate)?;
                                 if filter.is_none_or(|allowed| {
                                     allowed.binary_search(&candidate_hash).is_ok()
                                 }) {
@@ -1506,8 +1509,7 @@ fn validate_reverse_sources(
                         .iter()
                         .enumerate()
                     {
-                        let source = hydra_field_hash_v1_to_clearra_board64_mask(source_hash)
-                            .map_err(|error| error.reason().to_owned())?;
+                        let source = convert_field_order(source_hash)?;
                         let mut reaches_domain = false;
                         for (piece_index, piece) in
                             PieceKind::STANDARD_TETROMINOES.iter().copied().enumerate()
@@ -1552,18 +1554,21 @@ fn reaches_any_domain_target(
 ) -> Result<bool, String> {
     let mut invalid_target = None;
     let found = workspace
-        .any_target(source, piece, kick_profile, |target| {
-            match clearra_board64_mask_to_hydra_field_hash_v1(target) {
+        .any_target(
+            source,
+            piece,
+            kick_profile,
+            |target| match convert_field_order(target) {
                 Ok(hash) => {
                     target_prefilter.may_contain(hash)
                         && sorted_target_hashes.binary_search(&hash).is_ok()
                 }
                 Err(error) => {
-                    invalid_target = Some(error.reason());
+                    invalid_target = Some(error);
                     true
                 }
-            }
-        })
+            },
+        )
         .map_err(|error| error.reason().to_owned())?;
     if let Some(reason) = invalid_target {
         return Err(reason.to_owned());
@@ -1725,8 +1730,7 @@ fn visit_reverse_layer_spilled(
                         let Some(&target_hash) = input_chunk.get(target_index) else {
                             break;
                         };
-                        let cells = hydra_field_hash_v1_to_clearra_board64_mask(target_hash)
-                            .map_err(|error| error.reason().to_owned())?;
+                        let cells = convert_field_order(target_hash)?;
                         for piece in PieceKind::STANDARD_TETROMINOES {
                             for source in enumerate_pc4_ilc_geometric_predecessor_fields(
                                 cells,
@@ -1741,9 +1745,7 @@ fn visit_reverse_layer_spilled(
                                             .to_owned(),
                                     );
                                 }
-                                let source_hash =
-                                    clearra_board64_mask_to_hydra_field_hash_v1(source)
-                                        .map_err(|error| error.reason().to_owned())?;
+                                let source_hash = convert_field_order(source)?;
                                 let keep = match forward_filter {
                                     None => true,
                                     Some(ForwardMembership::SortedDomain { prefilter, .. }) => {
@@ -1980,8 +1982,7 @@ fn generate_reverse_layer_bounded(
                         let Some(&target_hash) = input_chunk.get(index) else {
                             break;
                         };
-                        let target = hydra_field_hash_v1_to_clearra_board64_mask(target_hash)
-                            .map_err(|error| error.reason().to_owned())?;
+                        let target = convert_field_order(target_hash)?;
                         for piece in PieceKind::STANDARD_TETROMINOES {
                             for source in enumerate_pc4_ilc_geometric_predecessor_fields(
                                 target,
@@ -1996,9 +1997,7 @@ fn generate_reverse_layer_bounded(
                                             .to_owned(),
                                     );
                                 }
-                                let source_hash =
-                                    clearra_board64_mask_to_hydra_field_hash_v1(source)
-                                        .map_err(|error| error.reason().to_owned())?;
+                                let source_hash = convert_field_order(source)?;
                                 candidates.push((source_hash, piece));
                             }
                         }
@@ -2034,8 +2033,7 @@ fn generate_reverse_layer_bounded(
                         for &(source_hash, piece) in
                             &candidate_pairs[begin..candidate_pairs.len().min(begin + 4)]
                         {
-                            let source = hydra_field_hash_v1_to_clearra_board64_mask(source_hash)
-                                .map_err(|error| error.reason().to_owned())?;
+                            let source = convert_field_order(source_hash)?;
                             let reaches_domain = reaches_any_domain_target(
                                 &mut workspace,
                                 source,
@@ -2628,6 +2626,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storage_key_reverses_only_columns_and_rejects_high_bits() {
+        for row in 0..4 {
+            for cells in 0..1024_u64 {
+                let field = cells << (10 * row);
+                let key = convert_field_order(field).unwrap();
+                assert_eq!(key, (cells.reverse_bits() >> 54) << (10 * row));
+                assert_eq!(convert_field_order(key).unwrap(), field);
+            }
+        }
+        assert_eq!(convert_field_order(FIELD_MASK), Ok(FIELD_MASK));
+        for high in 40..64 {
+            assert!(convert_field_order(1 << high).is_err());
+        }
+    }
+
+    #[test]
     fn reverse_domain_membership_matches_complete_forward_enumeration() {
         let mut workspace = Pc4IlcForwardMembershipWorkspace::default();
         for profile in [
@@ -2642,7 +2656,7 @@ mod tests {
                     let complete = enumerate_pc4_ilc_target_fields(source, piece, profile).unwrap();
                     let mut hashes = complete
                         .into_iter()
-                        .map(clearra_board64_mask_to_hydra_field_hash_v1)
+                        .map(convert_field_order)
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap();
                     hashes.sort_unstable();
@@ -3469,7 +3483,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|&source_hash| {
-                let source = hydra_field_hash_v1_to_clearra_board64_mask(source_hash).unwrap();
+                let source = convert_field_order(source_hash).unwrap();
                 PieceKind::STANDARD_TETROMINOES
                     .iter()
                     .copied()
@@ -3478,8 +3492,7 @@ mod tests {
                             .unwrap()
                             .into_iter()
                             .any(|target| {
-                                let hash =
-                                    clearra_board64_mask_to_hydra_field_hash_v1(target).unwrap();
+                                let hash = convert_field_order(target).unwrap();
                                 targets.binary_search(&hash).is_ok()
                             })
                     })

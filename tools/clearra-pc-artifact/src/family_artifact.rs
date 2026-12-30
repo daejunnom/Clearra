@@ -88,8 +88,7 @@ fn run_and_write(args: &ArtifactArgs, output: &Path) -> Result<(), String> {
         .execution_policy()
         .clone()
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     let query = query
         .with_execution_policy(policy)
         .with_retained_trace_limit(0)

@@ -106,15 +106,10 @@ await verifyCancelledPortfolioPrefetchDoesNotForgeSealedEnumeration();
 verifyCoveragePortfolioPageValidator();
 
 const buildV2Capabilities = [
-  'build.congruent',
   'build.evaluate.cover',
   'build.evaluate.b2b-cover',
-  'build.setup-cover-percent',
   'build.evaluate.cover-percent',
-  'build.congruent-cover',
-  'build.setup-cover',
   'build.evaluate.minimals',
-  'build.setup-cover-score',
   'build.evaluate.score',
   'build.highest-score-minimum-set'
 ] as const;
@@ -153,10 +148,6 @@ for (const invalidHash of ['d'.repeat(64), 'cts1:abc', 'ea2c4fa12ddc1b01']) {
   malformed.content.payload.normalized_solution_set_hash = invalidHash;
   assert.equal(validateProductResultPayload(malformed), 'invalid Build coverage portfolio payload');
 }
-
-const buildSetup = buildSetupFamilyPayload();
-assert.equal(validateProductResultPayload(buildSetup), null);
-assert.match(productResultIdentity(buildSetup), /a{64}:b{64}$/u);
 
 const setupRanked = setupRankedFamilyPayload();
 assert.equal(validateProductResultPayload(setupRanked), null);
@@ -232,7 +223,7 @@ const forgedBuildObjective = buildV2Payload('build.evaluate.minimals');
 forgedBuildObjective.content.payload.objective = 'unique';
 assert.equal(validateProductResultPayload(forgedBuildObjective), 'invalid Build v2 payload');
 
-const forgedBuildReachability = buildV2Payload('build.congruent');
+const forgedBuildReachability = buildV2Payload('build.evaluate.cover');
 forgedBuildReachability.content.payload.reachable_candidate_count = '2';
 assert.equal(
   validateProductResultPayload(forgedBuildReachability),
@@ -674,7 +665,7 @@ function buildV2Payload(capability: BuildV2Capability): BuildV2ProductResult {
   const payload: ClearraBuildV2ProductPayload = {
     kind: 'candidate-family',
     capability_id: capability,
-    result_contract: 'build-congruence-family.v1',
+    result_contract: 'build-supplied-coverage.v1',
     input_identity_sha256: 'a'.repeat(64),
     evaluation_identity_sha256: 'b'.repeat(64),
     replay_basis: null,
@@ -713,9 +704,6 @@ function buildV2Payload(capability: BuildV2Capability): BuildV2ProductResult {
   };
 
   switch (capability) {
-    case 'build.congruent':
-      payload.objective = 'unique';
-      break;
     case 'build.evaluate.cover':
       payload.result_contract = 'build-supplied-coverage.v1';
       payload.b2b_preservation_required = false;
@@ -724,38 +712,20 @@ function buildV2Payload(capability: BuildV2Capability): BuildV2ProductResult {
       payload.result_contract = 'build-supplied-b2b-coverage.v1';
       payload.b2b_preservation_required = true;
       break;
-    case 'build.setup-cover-percent':
     case 'build.evaluate.cover-percent':
       payload.kind = 'probability';
-      payload.result_contract =
-        capability === 'build.setup-cover-percent'
-          ? 'build-setup-cover-probability.v1'
-          : 'build-supplied-probability.v1';
+      payload.result_contract = 'build-supplied-probability.v1';
       payload.objective = 'unique';
-      payload.replay_basis =
-        capability === 'build.evaluate.cover-percent'
-          ? 'normalized-colored-solution-replay.v1'
-          : null;
+      payload.replay_basis = 'normalized-colored-solution-replay.v1';
       payload.b2b_preservation_required = null;
       payload.candidates = [];
       break;
-    case 'build.congruent-cover':
-    case 'build.setup-cover':
     case 'build.evaluate.minimals':
       payload.kind = 'portfolio';
-      payload.result_contract =
-        capability === 'build.congruent-cover'
-          ? 'build-congruence-coverage.v1'
-          : capability === 'build.setup-cover'
-            ? 'build-setup-cover.v1'
-            : 'build-supplied-minimum-cover.v1';
-      payload.objective =
-        capability === 'build.congruent-cover' ? 'max-probability-minimum' : 'min-cover';
+      payload.result_contract = 'build-supplied-minimum-cover.v1';
+      payload.objective = 'min-cover';
       payload.evaluation_identity_sha256 = null;
-      payload.replay_basis =
-        capability === 'build.evaluate.minimals'
-          ? 'normalized-colored-solution-replay.v1'
-          : null;
+      payload.replay_basis = 'normalized-colored-solution-replay.v1';
       payload.reachable_candidate_count = '2';
       payload.selected_candidate_count = '1';
       payload.covered_pattern_count = null;
@@ -767,16 +737,13 @@ function buildV2Payload(capability: BuildV2Capability): BuildV2ProductResult {
       payload.page_source_available = true;
       payload.page_source_identity_sha256 = 'c'.repeat(64);
       break;
-    case 'build.setup-cover-score':
     case 'build.evaluate.score':
     case 'build.highest-score-minimum-set':
       payload.kind = 'score-portfolio';
       payload.result_contract =
-        capability === 'build.setup-cover-score'
-          ? 'build-setup-cover-score.v1'
-          : capability === 'build.evaluate.score'
-            ? 'build-supplied-score.v1'
-            : 'build-probability-score-minimum.v1';
+        capability === 'build.evaluate.score'
+          ? 'build-supplied-score.v1'
+          : 'build-probability-score-minimum.v1';
       payload.objective = 'max-score-cover';
       payload.evaluation_identity_sha256 = null;
       payload.reachable_candidate_count = '2';
@@ -867,41 +834,6 @@ function emptyCoveragePayload(): Extract<
   payload.content.payload.total_member_pages = '1';
   payload.content.payload.members = [];
   return payload;
-}
-
-function buildSetupFamilyPayload(): Extract<
-  ClearraProductResultPayload,
-  { content: { payload_kind: 'build-setup-family-v1' } }
-> {
-  return {
-    contract: 'build.setup',
-    result_kind: 'build-target-family.v2',
-    content: {
-      payload_kind: 'build-setup-family-v1',
-      payload: {
-        contract: 'build-target-family.v2',
-        input_identity_sha256: 'a'.repeat(64),
-        evaluation_identity_sha256: 'b'.repeat(64),
-        objective: 'unique',
-        source_candidate_count: '2',
-        reachable_candidate_count: '1',
-        pattern_count: '2',
-        covered_pattern_count: '1',
-        union_probability: '0.5',
-        completeness: {
-          input_identity_bound: true,
-          producer_filter_bound: true,
-          buildability_replay_complete: true,
-          coverage_rows_complete: true,
-          probability_weights_complete: true
-        },
-        candidates: [
-          { candidate_key: 'candidate-a', covered_pattern_count: '1' },
-          { candidate_key: 'candidate-b', covered_pattern_count: '0' }
-        ]
-      }
-    }
-  };
 }
 
 function solutionSetArtifactPayload(): ClearraSolutionSetArtifactPayload {

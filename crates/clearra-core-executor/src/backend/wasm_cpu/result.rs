@@ -1062,7 +1062,6 @@ pub(super) fn physical_pc_prefix_mode(
         || problem.solution_probability_policy().requested()
         || problem.build_replay_evidence_requested()
         || problem.allowed_colored_solution_identities().is_some()
-        || backend.tablebase_requested()
         || backend.precompute_build_dependencies()
         || problem.budget().max_nodes() != 0
         || backend.max_candidates() != 0
@@ -1163,11 +1162,6 @@ pub(crate) struct WasmExactSearchSession {
     gpu_failure_stage: Option<&'static str>,
     discarded_partial_gpu_result: bool,
     gpu_original_result_incomplete: bool,
-    tablebase_requested: bool,
-    tablebase_status: &'static str,
-    tablebase_artifact_bytes: usize,
-    tablebase_retained_bytes: usize,
-    tablebase_payload_sha256: Option<String>,
     truncated_reason: Option<&'static str>,
     dense_pattern_preflight: DensePatternPreflight,
     _execution_admission: ExecutionAdmission,
@@ -1204,7 +1198,6 @@ impl WasmExactSearchSession {
         problem: &SearchProblem,
         problem_retention: SearchProblemRetention,
         catalog: &GeometryCatalog,
-        tablebase_retained_bytes: usize,
     ) -> Option<u128> {
         let external = match problem_retention {
             SearchProblemRetention::ParentAuthorizedSharedInput {
@@ -1223,8 +1216,7 @@ impl WasmExactSearchSession {
         external
             .checked_add(core::mem::size_of::<Self>() as u128)?
             .checked_add(core::mem::size_of::<GeometryCatalog>() as u128)?
-            .checked_add(catalog.retained_bytes() as u128)?
-            .checked_add(tablebase_retained_bytes as u128)
+            .checked_add(catalog.retained_bytes() as u128)
     }
 
     #[cfg(all(
@@ -1285,7 +1277,6 @@ impl WasmExactSearchSession {
             || !(1..=6).contains(&problem.compact_pc_geometry_height())
             || backend.requested_backend() != RequestedSearchBackend::Cpu
             || backend.worker_policy() != WorkerPolicy::Fixed(1)
-            || backend.tablebase_requested()
             || backend.precompute_build_dependencies()
             || problem.count_policy() != PcCountPolicy::CountUnique
             || problem.objective() != ObjectivePolicy::unique()
@@ -1790,7 +1781,6 @@ impl WasmExactSearchSession {
                 || problem
                     .queue_observation_policy()
                     .requires_observation_policy()
-                || problem.backend_policy().tablebase_requested()
                 || problem.backend_policy().precompute_build_dependencies())
         {
             return Err(WasmExactSearchError::InvalidProblem(
@@ -1808,10 +1798,6 @@ impl WasmExactSearchSession {
         dense_pattern_preflight: DensePatternPreflight,
         execution_admission: ExecutionAdmission,
     ) -> Result<Self, WasmExactSearchError> {
-        let tablebase_requested = problem.backend_policy().tablebase_requested();
-        let tablebase_artifact_bytes = 0;
-        let tablebase_retained_bytes = 0;
-        let tablebase_payload_sha256 = None;
         let required_cells = catalog.required_cells().count_ones() as usize;
         let target_piece_count =
             if let Some(family_depth) = problem.compact_pc_proven_empty_family_depth() {
@@ -1847,7 +1833,6 @@ impl WasmExactSearchSession {
             &problem,
             problem_retention,
             catalog.as_ref(),
-            tablebase_retained_bytes,
         )
         .ok_or_else(|| Self::initialization_memory_projection_unavailable(&execution_admission))?;
         let multiset_family = if matches!(
@@ -1881,11 +1866,6 @@ impl WasmExactSearchSession {
                 "wasm_supply_has_no_reachable_piece_multiset",
             ));
         }
-        let tablebase_status = if tablebase_requested {
-            "unavailable"
-        } else {
-            "disabled"
-        };
         supply_span.finish(universe.pattern_count() as u64);
         let family_retained_bytes = multiset_family.checked_retained_bytes().ok_or_else(|| {
             Self::initialization_memory_projection_unavailable(&execution_admission)
@@ -2009,8 +1989,7 @@ impl WasmExactSearchSession {
         geometry_span.finish(geometry.targets().map_or(0, |targets| targets.len()) as u64);
         let peak_cpu_bytes = catalog
             .retained_bytes()
-            .saturating_add(geometry.retained_bytes())
-            .saturating_add(tablebase_retained_bytes);
+            .saturating_add(geometry.retained_bytes());
         let compact_tiling_identity_supported = problem.objective().kind() == ObjectiveKind::Tiling
             && catalog.skeleton_count() <= PACKED_TILING_MAX_ROW_ID as usize + 1;
         if problem.output_policy() == SearchOutputPolicy::TilingOnly
@@ -2151,11 +2130,6 @@ impl WasmExactSearchSession {
             gpu_failure_stage: None,
             discarded_partial_gpu_result: false,
             gpu_original_result_incomplete: false,
-            tablebase_requested,
-            tablebase_status,
-            tablebase_artifact_bytes,
-            tablebase_retained_bytes,
-            tablebase_payload_sha256,
             truncated_reason: None,
             dense_pattern_preflight,
             _execution_admission: execution_admission,
@@ -2590,7 +2564,6 @@ impl WasmExactSearchSession {
                 // while current retention no longer charges dropped family
                 // and optional prefix-count owners after worker completion.
                 .saturating_add(self.geometry.parallel_family_dispatch_bytes())
-                .saturating_add(self.tablebase_retained_bytes)
                 .saturating_add(self.parallel_worker_retained_bytes)
                 .saturating_add(
                     outcome
@@ -3172,7 +3145,6 @@ impl WasmExactSearchSession {
             self.buildup_workspace.retained_bytes(),
             self.coverage_evaluator.retained_bytes(),
             self.covered_patterns.retained_bytes(),
-            self.tablebase_retained_bytes,
         ] {
             bytes = bytes.checked_add(retained as u128)?;
         }
@@ -3195,9 +3167,6 @@ impl WasmExactSearchSession {
             (self.representative_path.capacity() as u128)
                 .checked_mul(core::mem::size_of::<CorePathStep>() as u128)?,
         )?;
-        if let Some(value) = &self.tablebase_payload_sha256 {
-            bytes = bytes.checked_add(value.capacity() as u128)?;
-        }
         Some(bytes)
     }
 
@@ -4012,7 +3981,6 @@ impl WasmExactSearchSession {
         self.peak_cpu_bytes = self.peak_cpu_bytes.max(
             self.catalog.retained_bytes()
                 + self.geometry.retained_bytes()
-                + self.tablebase_retained_bytes
                 + result.retained_bytes
                 + self.coverage_evaluator.retained_bytes()
                 + self.buildup_workspace.retained_bytes()
@@ -4111,7 +4079,6 @@ impl WasmExactSearchSession {
             self.catalog
                 .retained_bytes()
                 .saturating_add(self.geometry.retained_bytes())
-                .saturating_add(self.tablebase_retained_bytes)
                 .saturating_add(self.coverage_evaluator.retained_bytes())
                 .saturating_add(self.buildup_workspace.retained_bytes())
                 .saturating_add(self.solution_identity_retained_bytes())
@@ -4198,7 +4165,6 @@ impl WasmExactSearchSession {
             self.catalog
                 .retained_bytes()
                 .saturating_add(self.geometry.retained_bytes())
-                .saturating_add(self.tablebase_retained_bytes)
                 .saturating_add(self.solution_identity_retained_bytes()),
         );
         if self.memory_budget_exceeded() {
@@ -4808,7 +4774,6 @@ impl WasmExactSearchSession {
             self.catalog
                 .retained_bytes()
                 .saturating_add(self.geometry.retained_bytes())
-                .saturating_add(self.tablebase_retained_bytes)
                 .saturating_add(self.parallel_worker_retained_bytes),
         );
         if let Some(reason) = summary.truncated_reason {
@@ -4894,7 +4859,6 @@ impl WasmExactSearchSession {
                             self.catalog
                                 .retained_bytes()
                                 .saturating_add(self.geometry.retained_bytes())
-                                .saturating_add(self.tablebase_retained_bytes)
                                 .saturating_add(self.coverage_evaluator.retained_bytes())
                                 .saturating_add(self.buildup_workspace.retained_bytes())
                                 .saturating_add(self.solution_identity_retained_bytes())
@@ -5868,19 +5832,6 @@ impl WasmExactSearchSession {
                 "pc_placement_dependency_selected",
                 super::uses_pc_placement_dependency(&self.problem)
                     || super::buildup::uses_complete_placement_language(&self.problem),
-            ),
-            field("tablebase_requested", self.tablebase_requested),
-            field("tablebase_status", self.tablebase_status),
-            field("tablebase_tier", "none"),
-            field("tablebase_semantics", "generic-exact"),
-            field("tablebase_artifact_bytes", self.tablebase_artifact_bytes),
-            field(
-                "tablebase_payload_sha256",
-                self.tablebase_payload_sha256.as_deref().unwrap_or("none"),
-            ),
-            field(
-                "tablebase_pruned_states",
-                self.geometry.tablebase_pruned_states(),
             ),
             field(
                 "supply_window_resolution",

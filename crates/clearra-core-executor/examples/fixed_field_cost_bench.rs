@@ -573,8 +573,7 @@ mod run {
             .with_worker_hardware_limit(capacity.hard_limit())
             .with_use_all_logical_processors(true)
             .with_exact_legal_board_enabled(false)
-            .with_conditioned_reachability_enabled(false)
-            .with_tablebase_requested(false);
+            .with_conditioned_reachability_enabled(false);
         let mixed = fixture.mixed();
         let queue = if fixture == Fixture::HeldOP7P7 {
             PcQueueInput::standard_7_bag()

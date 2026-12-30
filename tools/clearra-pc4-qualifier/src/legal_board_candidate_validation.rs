@@ -6,12 +6,10 @@
 
 use std::sync::Arc;
 
-use clearra_core_executor::{ExactLegalBoard, LegalBoardExpectation};
+use clearra_core_executor::{built_in_legal_board_binding, ExactLegalBoard, LegalBoardExpectation};
 use clearra_rules::kicks::KickTableProfileId;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-
-use crate::domain::DomainBinding;
 
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const LAYERS: usize = 11;
@@ -36,7 +34,7 @@ pub fn validate_legal_board_candidate_catalog(
     }
     let catalog: Value = serde_json::from_slice(catalog_bytes)
         .map_err(|_| "legal-board candidate catalog invalid")?;
-    let binding = DomainBinding::legal_board(profile)
+    let binding = built_in_legal_board_binding(profile)
         .map_err(|_| "legal-board candidate profile unsupported")?;
     let profile_name = clearra_core_executor::accelerator_profile_name(profile)
         .map_err(|_| "legal-board candidate profile unsupported")?;
@@ -45,7 +43,7 @@ pub fn validate_legal_board_candidate_catalog(
         || catalog["construction"] != "bidirectional_exact_intersection_v1"
         || catalog["meet_layer"] != MEET_LAYER
         || catalog["profile"] != profile_name
-        || catalog["rule_identity"] != binding.identity_string()
+        || catalog["rule_identity"] != digest_label(&binding.rule_identity)
         || catalog["bundle"]["file"] != expected_bundle_name
         || !catalog["bundle"]["url"].is_null()
         || catalog["qualification"]["exact_intersection"] != true
@@ -67,7 +65,7 @@ pub fn validate_legal_board_candidate_catalog(
     let loaded = ExactLegalBoard::load(
         bundle,
         LegalBoardExpectation {
-            binding: binding.legal_board_binding(),
+            binding,
             generation_identity: None,
         },
     )
@@ -134,23 +132,20 @@ mod tests {
     use clearra_core_executor::encode_exact_legal_board_intersection_streaming;
 
     fn fixture() -> (Arc<[u8]>, Value) {
-        let binding = DomainBinding::legal_board(KickTableProfileId::SrsPlus).unwrap();
-        let bytes = encode_exact_legal_board_intersection_streaming(
-            binding.legal_board_binding(),
-            |layer, emit| {
-                if layer == 0 {
-                    emit(0)?;
-                } else if layer == 10 {
-                    emit((1_u64 << 40) - 1)?;
-                }
-                Ok::<(), clearra_core_executor::LegalBoardAssetError>(())
-            },
-        )
+        let binding = built_in_legal_board_binding(KickTableProfileId::SrsPlus).unwrap();
+        let bytes = encode_exact_legal_board_intersection_streaming(binding, |layer, emit| {
+            if layer == 0 {
+                emit(0)?;
+            } else if layer == 10 {
+                emit((1_u64 << 40) - 1)?;
+            }
+            Ok::<(), clearra_core_executor::LegalBoardAssetError>(())
+        })
         .unwrap();
         let loaded = ExactLegalBoard::load(
             Arc::from(bytes.clone()),
             LegalBoardExpectation {
-                binding: binding.legal_board_binding(),
+                binding,
                 generation_identity: None,
             },
         )
@@ -173,7 +168,7 @@ mod tests {
             "construction": "bidirectional_exact_intersection_v1",
             "meet_layer": MEET_LAYER,
             "profile": "srs-plus",
-            "rule_identity": binding.identity_string(),
+            "rule_identity": digest_label(&binding.rule_identity),
             "generation_identity": digest_label(&loaded.generation_identity()),
             "bundle": {
                 "file": "legal-board-srs-plus-v2.cllb",

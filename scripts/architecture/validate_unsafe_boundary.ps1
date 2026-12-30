@@ -4,10 +4,7 @@ function Test-RustUnsafeBoundaryAllowed([string]$RelativePath) {
         return $true
     }
 
-    if ($normalized -in @(
-            "crates/clearra-wasm-abi/src/lib.rs",
-            "crates/clearra-wasm-abi/src/online_pc4_exports.rs"
-        )) {
+    if ($normalized -eq "crates/clearra-wasm-abi/src/lib.rs") {
         return $true
     }
 

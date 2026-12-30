@@ -13,7 +13,6 @@ use crate::{
     typed_document_utility_cli::prepare_native_typed_utility,
 };
 use clearra_app::{io::AppFilePolicy, AppContext, AppRequest, AppResponse, AppStatus};
-use clearra_i18n::LanguageId;
 
 const TILING_ONLY_WARNING: &str = "WARNING: Tiling-only search skips reachability and probability calculation. Results may include solutions that cannot be built.";
 
@@ -65,23 +64,6 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
                 );
             }
             return crate::conditioned_reachability_assets::run(
-                args,
-                language,
-                matches!(format, crate::output::RenderFormat::Json),
-            );
-        }
-        if let ParsedCliCommand::Tablebase(args) = &command {
-            if explicit_ties.active()
-                || solution_artifact_output.is_some()
-                || solution_stdout_format.is_some()
-                || include_solution_data
-            {
-                return CliOutput::error(
-                    CliErrorCode::CliInvalidValue,
-                    "tablebase management does not return a solution set",
-                );
-            }
-            return crate::tablebase_download::run(
                 args,
                 language,
                 matches!(format, crate::output::RenderFormat::Json),
@@ -168,15 +150,6 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
                 if tokens.get(1).is_some_and(|root| root == "pc")
                     && tokens.get(2).is_some_and(|mode| mode == "tiling")
         );
-        let online_tablebase = command_requests_tablebase(&command);
-        #[cfg(not(feature = "online-pc4-tablebase"))]
-        if online_tablebase {
-            return CliOutput::error(
-                CliErrorCode::TablebaseLookupFailed,
-                tablebase_lookup_failure_message("pc4_online_unavailable", language),
-            );
-        }
-
         let assembly = match CliAppRequestAssembler::assemble(command, format) {
             Ok(assembly) => assembly,
             Err(output) => return output,
@@ -193,10 +166,9 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
             .with_language(language)
             .with_file_policy(AppFilePolicy::new(verbose_paths));
         // Only ordinary field summaries can release the private winner
-        // family. Export, tie and tablebase routes need their own owners.
+        // family. Export and tie routes need their own owners.
         #[cfg(all(feature = "wasm-cpu-runtime", not(target_family = "wasm")))]
-        if !online_tablebase
-            && typed_document_plan.is_none()
+        if typed_document_plan.is_none()
             && solution_artifact_output.is_none()
             && solution_stdout_format.is_none()
             && !include_solution_data
@@ -220,21 +192,6 @@ pub(crate) fn route_invocation(invocation: ParsedCliInvocation) -> CliOutput {
                 };
             }
         }
-        #[cfg(feature = "online-pc4-tablebase")]
-        let response = if online_tablebase {
-            match crate::tablebase_download::execute(context, request) {
-                Ok(response) => response,
-                Err(reason) => {
-                    return CliOutput::error(
-                        CliErrorCode::TablebaseLookupFailed,
-                        tablebase_lookup_failure_message(reason, language),
-                    )
-                }
-            }
-        } else {
-            run_local_product_request(&context, request)
-        };
-        #[cfg(not(feature = "online-pc4-tablebase"))]
         let response = run_local_product_request(&context, request);
         if let Some(plan) = typed_document_plan.as_ref() {
             if response.status() == AppStatus::Success {
@@ -361,57 +318,6 @@ fn run_local_product_request(context: &AppContext, request: AppRequest) -> AppRe
     }
 }
 
-fn tablebase_lookup_failure_message(reason: &str, language: LanguageId) -> &'static str {
-    let class = match reason {
-        "pc4_online_field_miss" => 0,
-        "pc4_online_offline" => 1,
-        "pc4_online_rate_limited" => 2,
-        "pc4_online_timeout" => 3,
-        "pc4_online_unavailable"
-        | "pc4_online_generation_unavailable"
-        | "pc4_online_profile_or_target_unavailable" => 4,
-        _ => 5,
-    };
-    match (language, class) {
-        (LanguageId::Ko, 0) => "선택한 테이블베이스에 이 필드의 항목이 없습니다. 오프라인 탐색은 시작하지 않았습니다. --tablebase를 제거하거나 --no-tablebase로 다시 실행하면 오프라인으로 탐색하며 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ko, 1) => "테이블베이스 서비스에 연결할 수 없습니다. 오프라인 탐색은 시작하지 않았습니다. --tablebase를 제거하거나 --no-tablebase로 다시 실행하면 오프라인으로 탐색하며 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ko, 2) => "테이블베이스 서비스의 요청 한도에 도달했습니다. 오프라인 탐색은 시작하지 않았습니다. 잠시 뒤 다시 시도하거나 --tablebase를 제거하고 오프라인으로 다시 실행해 주세요. 오프라인 탐색은 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ko, 3) => "테이블베이스 요청 시간이 초과되었습니다. 오프라인 탐색은 시작하지 않았습니다. 다시 시도하거나 --tablebase를 제거하고 오프라인으로 다시 실행해 주세요. 오프라인 탐색은 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ko, 4) => "이 규칙과 목표에 사용할 수 있도록 검증된 테이블베이스가 없습니다. 오프라인 탐색은 시작하지 않았습니다. --tablebase를 제거하거나 --no-tablebase로 다시 실행하면 오프라인으로 탐색하며 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ko, _) => "테이블베이스 조회를 완료하지 못했습니다. 오프라인 탐색은 시작하지 않았습니다. --tablebase를 제거하거나 --no-tablebase로 다시 실행하면 오프라인으로 탐색하며 Ctrl+C로 중단할 수 있습니다.",
-        (LanguageId::Ja, 0) => "選択したテーブルベースにこのフィールドの項目がありません。オフライン探索は開始していません。--tablebaseを外すか--no-tablebaseで再実行するとオフラインで探索でき、Ctrl+Cで中断できます。",
-        (LanguageId::Ja, 1) => "テーブルベースサービスに接続できません。オフライン探索は開始していません。--tablebaseを外すか--no-tablebaseで再実行するとオフラインで探索でき、Ctrl+Cで中断できます。",
-        (LanguageId::Ja, 2) => "テーブルベースサービスのリクエスト上限に達しました。オフライン探索は開始していません。しばらく待って再試行するか、--tablebaseを外してオフラインで再実行してください。オフライン探索はCtrl+Cで中断できます。",
-        (LanguageId::Ja, 3) => "テーブルベースのリクエストがタイムアウトしました。オフライン探索は開始していません。再試行するか、--tablebaseを外してオフラインで再実行してください。オフライン探索はCtrl+Cで中断できます。",
-        (LanguageId::Ja, 4) => "このルールと目標に利用できる検証済みテーブルベースがありません。オフライン探索は開始していません。--tablebaseを外すか--no-tablebaseで再実行するとオフラインで探索でき、Ctrl+Cで中断できます。",
-        (LanguageId::Ja, _) => "テーブルベースの照会を完了できませんでした。オフライン探索は開始していません。--tablebaseを外すか--no-tablebaseで再実行するとオフラインで探索でき、Ctrl+Cで中断できます。",
-        (LanguageId::En, 0) => "The selected tablebase has no entry for this field. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 1) => "The tablebase service could not be reached. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 2) => "The tablebase service rate limit was reached. Offline search was not started. Wait and retry, or re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 3) => "The tablebase request timed out. Offline search was not started. Retry, or re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, 4) => "No qualified tablebase is available for this rule and target. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-        (LanguageId::En, _) => "The tablebase lookup could not be completed. Offline search was not started. Re-run without --tablebase or with --no-tablebase to search offline; press Ctrl+C to stop it.",
-    }
-}
-
-fn command_requests_tablebase(command: &ParsedCliCommand) -> bool {
-    match command {
-        ParsedCliCommand::Pc(args) => args.tablebase_requested() == Some(true),
-        ParsedCliCommand::FailedQueue(args) => args.pc().tablebase_requested() == Some(true),
-        ParsedCliCommand::Setup(args) => args.tablebase_requested() == Some(true),
-        ParsedCliCommand::Product(tokens) => tokens
-            .iter()
-            .rev()
-            .find_map(|token| match token.as_str() {
-                "--tablebase" | "--tb" => Some(true),
-                "--no-tablebase" | "--no-tb" => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
 pub(crate) fn product_app_context() -> AppContext {
     AppContext::rust_cpu_product()
 }
@@ -423,7 +329,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{route_invocation, tablebase_lookup_failure_message, LanguageId};
+    use super::route_invocation;
     use crate::args::CliParser;
     use crate::exit::ExitCode;
     use clearra_app::decode_ctk3_exact;
@@ -1025,34 +931,6 @@ mod tests {
                 assert_eq!(winners[0]["group"]["conditional_probability_given_pc"], 1.0);
                 assert!(!output.stdout().contains("portfolio"));
             }
-        }
-    }
-
-    #[test]
-    fn tablebase_failures_are_publicly_typed_without_starting_offline_work() {
-        for (reason, expected) in [
-            ("pc4_online_field_miss", "no entry"),
-            ("pc4_online_offline", "could not be reached"),
-            ("pc4_online_rate_limited", "rate limit"),
-            ("pc4_online_timeout", "timed out"),
-            (
-                "pc4_online_profile_or_target_unavailable",
-                "No qualified tablebase",
-            ),
-            ("private_internal_detail", "could not be completed"),
-        ] {
-            let message = tablebase_lookup_failure_message(reason, LanguageId::En);
-            assert!(message.contains(expected), "{reason}: {message}");
-            assert!(message.contains("Offline search was not started"));
-            assert!(message.contains("--no-tablebase"));
-            assert!(message.contains("Ctrl+C"));
-            assert!(!message.contains(reason));
-        }
-        for language in [LanguageId::Ko, LanguageId::Ja] {
-            let message = tablebase_lookup_failure_message("pc4_online_timeout", language);
-            assert!(message.contains("Ctrl+C"));
-            assert!(message.contains("--tablebase"));
-            assert!(!message.contains("pc4_online_"));
         }
     }
 }

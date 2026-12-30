@@ -1917,19 +1917,13 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     render: ["exact field-document render", "정확한 field-document 렌더"],
     to_gray: ["occupied-color normalization", "점유 색상 회색화"],
     mirror: ["mirror transform", "좌우 반전"],
-    setup: ["colored-target build family", "색상 목표 구축 패밀리"],
-    congruent: ["colored-target congruence family", "색상 목표 합동 패밀리"],
-    congruent_cover: ["congruence coverage portfolio", "합동 커버리지 포트폴리오"],
-    setup_cover: ["setup coverage portfolio", "셋업 커버리지 포트폴리오"],
-    setup_cover_percent: ["setup coverage probability", "셋업 커버리지 확률"],
-    setup_cover_score: ["score-only setup coverage portfolio", "점수 전용 셋업 커버리지 포트폴리오"],
     evaluate_cover: ["supplied-solution coverage family", "제공 해법 커버리지 패밀리"],
     evaluate_minimals: ["supplied-solution minimum portfolio", "제공 해법 최소 포트폴리오"],
     evaluate_score: ["supplied-solution score portfolio", "제공 해법 점수 포트폴리오"],
     evaluate_b2b_cover: ["supplied-solution B2B coverage family", "제공 해법 B2B 커버리지 패밀리"],
     evaluate_cover_percent: ["supplied-solution coverage probability", "제공 해법 커버리지 확률"],
   };
-  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 38);
+  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 32);
   assert.equal(Object.isFrozen(DISCORD_PUBLIC_SEARCH_CONTRACT), true);
   assert.equal(
     DISCORD_PUBLIC_SEARCH_CONTRACT.every((entry) =>
@@ -2857,21 +2851,13 @@ function oracleMessage(id, content) {
 
 function validBuildV2Structured(capabilityId, resultContract) {
   const payloadKind = new Set([
-    "build.setup",
-    "build.congruent",
     "build.evaluate.cover",
     "build.evaluate.b2b-cover",
   ]).has(capabilityId)
     ? "candidate-family"
-    : new Set([
-        "build.setup-cover-percent",
-        "build.evaluate.cover-percent",
-      ]).has(capabilityId)
+    : capabilityId === "build.evaluate.cover-percent"
       ? "probability"
-      : new Set([
-          "build.setup-cover-score",
-          "build.evaluate.score",
-        ]).has(capabilityId)
+      : capabilityId === "build.evaluate.score"
         ? "score-portfolio"
         : "portfolio";
   return {
@@ -2939,12 +2925,6 @@ function validSearchOptions(command, field, finesseDocument, coloredDocument) {
         { name: "base-mask", value: "0" },
         { name: "target-mask", value: "15" },
         { name: "height", value: 1 },
-        { name: "queue", value: "I" },
-      ];
-    case "build-v2-target":
-      return [
-        { name: "target-format", value: "fumen" },
-        { name: "target-document", value: coloredDocument },
         { name: "queue", value: "I" },
       ];
     case "build-v2-supplied":

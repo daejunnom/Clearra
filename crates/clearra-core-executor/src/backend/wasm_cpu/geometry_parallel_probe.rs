@@ -81,7 +81,6 @@ fn parallel_completed_subtree_probe() {
                 .with_use_all_logical_processors(true)
                 .with_exact_legal_board_enabled(false)
                 .with_conditioned_reachability_enabled(false)
-                .with_tablebase_requested(false)
                 .with_precompute_build_dependencies(false),
         );
     let problem = ProblemCompiler::compile_scenario_pc(&query)

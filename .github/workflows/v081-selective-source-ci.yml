@@ -567,7 +567,7 @@ jobs:
         if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.rust.outcome == 'success' }}
         run: >-
           node scripts/ci/run-independent-checks.mjs --
-          cargo test --locked -p clearra-app --lib app_context::tests:: --features bitmap-render,online-pc4-tablebase,parallel -- --test-threads=1 :::
+          cargo test --locked -p clearra-app --lib app_context::tests:: --features bitmap-render,parallel -- --test-threads=1 :::
           cargo test --locked -p clearra-core-executor --lib extended_requested_partials_reject_missing_duplicate_foreign_shape_and_domain_surfaces --features parallel -- --test-threads=1 :::
           cargo test --locked -p clearra-core-executor --lib extended_retained_bytes_count_owned_problem_nested_heap_once --features parallel -- --test-threads=1
       - name: Test the real Desktop replay job and cancel-page boundary on the native host stack

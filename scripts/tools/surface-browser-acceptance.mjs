@@ -698,7 +698,11 @@ try {
         const paths = recovery.locator('.recovery-path-gallery');
         await runRecovery('paired Build normal, with an actual line clear');
         await paths.locator('[data-recovery-path="normal"]').waitFor();
-        assert.equal(await paths.locator('.pc-path-replay-gif img').count(), 1);
+        const normalPng = paths.locator('img.recovery-png');
+        await normalPng.waitFor({ state: 'visible' });
+        await normalPng.evaluate(node => node.decode());
+        assert.equal(await normalPng.count(), 1);
+        assert.equal(await paths.locator('.pc-path-replay-gif').count(), 0);
         assert.equal(await paths.locator('details,code,.frame-count').count(), 0);
         assert.equal(await recovery.locator('.invalid-evidence,.invalid-replay').count(), 0);
         assert.equal(await recovery.locator('.solution-toolbar .copy-format').count(), 1);
@@ -731,11 +735,14 @@ try {
           { middleMask: 0x3c0n, resultMask: afterMiddleResult }
         ]);
         for (const card of await recoveryCards.all()) {
-          const image = card.locator('.pc-path-replay-gif img');
+          const image = card.locator('img.recovery-png');
           await image.waitFor({ state: 'visible' });
-          await image.evaluate(node => node.decode());
+          assert.equal(await image.evaluate(async node => {
+            await node.decode();
+            return (await (await fetch(node.src)).blob()).type;
+          }), 'image/png');
         }
-        assert.equal(await paths.locator('.pc-path-replay-gif img').count(), recoveryRecords.length);
+        assert.equal(await paths.locator('img.recovery-png').count(), recoveryRecords.length);
         assert.equal(await paths.locator('details,code,.frame-count').count(), 0);
         assert.equal(await recovery.locator('.invalid-evidence,.invalid-replay').count(), 0);
         assert.deepEqual(await recovery.locator('.recovery-metrics strong').allTextContents(), ['0%', '100%', '0%']);

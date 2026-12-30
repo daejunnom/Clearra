@@ -553,30 +553,23 @@ impl BuildV2ProductPayload {
         let contract_pair_valid = match self.kind {
             BuildV2PayloadKind::CandidateFamily => matches!(
                 (self.capability_id.as_str(), self.result_contract.as_str()),
-                ("build.congruent", "build-congruence-family.v1")
-                    | ("build.evaluate.cover", "build-supplied-coverage.v1")
+                ("build.evaluate.cover", "build-supplied-coverage.v1")
                     | ("build.evaluate.b2b-cover", "build-supplied-b2b-coverage.v1")
             ),
             BuildV2PayloadKind::Probability => matches!(
                 (self.capability_id.as_str(), self.result_contract.as_str()),
                 (
-                    "build.setup-cover-percent",
-                    "build-setup-cover-probability.v1"
-                ) | (
                     "build.evaluate.cover-percent",
                     "build-supplied-probability.v1"
                 )
             ),
             BuildV2PayloadKind::Portfolio => matches!(
                 (self.capability_id.as_str(), self.result_contract.as_str()),
-                ("build.congruent-cover", "build-congruence-coverage.v1")
-                    | ("build.setup-cover", "build-setup-cover.v1")
-                    | ("build.evaluate.minimals", "build-supplied-minimum-cover.v1")
+                ("build.evaluate.minimals", "build-supplied-minimum-cover.v1")
             ),
             BuildV2PayloadKind::ScorePortfolio => matches!(
                 (self.capability_id.as_str(), self.result_contract.as_str()),
-                ("build.setup-cover-score", "build-setup-cover-score.v1")
-                    | ("build.evaluate.score", "build-supplied-score.v1")
+                ("build.evaluate.score", "build-supplied-score.v1")
                     | (
                         "build.highest-score-minimum-set",
                         "build-probability-score-minimum.v1"
@@ -679,7 +672,6 @@ impl BuildV2ProductPayload {
                     return Err(BuildV2ProductPayloadError::CountMismatch);
                 }
                 let expected_b2b = match self.capability_id.as_str() {
-                    "build.congruent" => None,
                     "build.evaluate.cover" => Some(false),
                     "build.evaluate.b2b-cover" => Some(true),
                     _ => unreachable!("contract pair checked above"),
@@ -785,24 +777,14 @@ impl BuildV2ProductPayload {
     fn validate_objective(&self) -> Result<(), BuildV2ProductPayloadError> {
         let valid = match self.kind {
             BuildV2PayloadKind::CandidateFamily => match self.capability_id.as_str() {
-                "build.congruent" => matches!(self.objective.as_str(), "all" | "unique"),
                 "build.evaluate.cover" | "build.evaluate.b2b-cover" => self.objective == "all",
                 _ => false,
             },
             BuildV2PayloadKind::Probability => match self.capability_id.as_str() {
-                "build.setup-cover-percent" => {
-                    matches!(self.objective.as_str(), "all" | "unique")
-                }
                 "build.evaluate.cover-percent" => self.objective == "unique",
                 _ => false,
             },
-            BuildV2PayloadKind::Portfolio => match self.capability_id.as_str() {
-                "build.evaluate.minimals" => self.objective == "min-cover",
-                _ => matches!(
-                    self.objective.as_str(),
-                    "min-cover" | "max-probability-minimum"
-                ),
-            },
+            BuildV2PayloadKind::Portfolio => self.objective == "min-cover",
             BuildV2PayloadKind::ScorePortfolio => self.objective == "max-score-cover",
         };
         valid

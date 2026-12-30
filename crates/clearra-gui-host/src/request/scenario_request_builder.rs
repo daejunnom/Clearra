@@ -128,8 +128,7 @@ impl ScenarioRequestBuilder {
                 || form
                     .queue_observation_policy()
                     .requires_observation_policy()
-                || backend.precompute_build_dependencies()
-                || backend.tablebase_requested())
+                || backend.precompute_build_dependencies())
         {
             return Err(RequestBuildError::new(
                 RequestBuildErrorCode::ValidationFailed,
@@ -202,12 +201,11 @@ impl ScenarioRequestBuilder {
                 || form
                     .queue_observation_policy()
                     .requires_observation_policy()
-                || backend.precompute_build_dependencies()
-                || backend.tablebase_requested())
+                || backend.precompute_build_dependencies())
         {
             return Err(RequestBuildError::new(
                 RequestBuildErrorCode::ValidationFailed,
-                "canonical GUI pc score-finder requires one fixed queue, jstris-ultra/t-spins, initial B2B 0 or 1, count-all, and no probability, observation, tablebase, or dependency-analysis override",
+                "canonical GUI pc score-finder requires one fixed queue, jstris-ultra/t-spins, initial B2B 0 or 1, count-all, and no probability, observation, or dependency-analysis override",
             ));
         }
         if canonical_pc_save
@@ -219,12 +217,11 @@ impl ScenarioRequestBuilder {
                     .queue_observation_policy()
                     .requires_observation_policy()
                 || backend.memory_budget_mb() != 0
-                || backend.precompute_build_dependencies()
-                || backend.tablebase_requested())
+                || backend.precompute_build_dependencies())
         {
             return Err(RequestBuildError::new(
                 RequestBuildErrorCode::ValidationFailed,
-                "canonical GUI pc save request requires count-all bag provenance, the full-queue oracle, and no probability, constraint, memory, tablebase, or dependency-analysis override",
+                "canonical GUI pc save request requires count-all bag provenance, the full-queue oracle, and no probability, constraint, memory, or dependency-analysis override",
             ));
         }
         let objective = execution_constraint_objective_policy(

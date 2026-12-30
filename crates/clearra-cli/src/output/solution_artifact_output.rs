@@ -512,13 +512,12 @@ fn materialize_response(
             response
                 .product_capability_result()
                 .map(|product| product.contract()),
-            Some(ProductCapabilityContract::BuildCover | ProductCapabilityContract::BuildSetup)
+            Some(ProductCapabilityContract::BuildCover)
         ) || response.public_result_payload().is_some_and(|payload| {
             matches!(
                 payload.content(),
                 ProductResultPayloadContent::BuildV2(_)
                     | ProductResultPayloadContent::BuildCoveragePortfolioV2(_)
-                    | ProductResultPayloadContent::BuildSetupFamilyV1(_)
             )
         });
         if !direct_build_product {
@@ -1515,11 +1514,6 @@ mod tests {
 
     fn build_v2_artifact_cases() -> Vec<(String, bool)> {
         let document = build_v2_artifact_document();
-        let target = |path: &str, suffix: &str| {
-            format!(
-                "clearra build {path} --target-format ctk3 --target-document {document} --queue I --no-hold {suffix} --workers 2"
-            )
-        };
         let supplied = |path: &str, suffix: &str| {
             format!(
                 "clearra build evaluate {path} --solution-format ctk3 --solution-document {document} --queue I --no-hold {suffix} --workers 2"
@@ -1528,24 +1522,6 @@ mod tests {
         vec![
             (
                 "clearra build cover --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --objective min-cover --workers 2".to_owned(),
-                true,
-            ),
-            (target("setup", "--objective unique"), true),
-            (target("congruent", "--objective all"), false),
-            (
-                target("congruent-cover", "--objective min-cover"),
-                true,
-            ),
-            (target("setup-cover", "--objective min-cover"), true),
-            (
-                target("setup-cover-percent", "--objective unique"),
-                false,
-            ),
-            (
-                target(
-                    "setup-cover-score",
-                    "--objective max-score-cover --score-profile guideline --initial-b2b 9",
-                ),
                 true,
             ),
             (supplied("cover", "--objective all"), false),
@@ -1658,7 +1634,7 @@ mod tests {
         crate::execution_resource_test_support::register_build_test_host();
         let document = build_v2_artifact_document();
         let source = format!(
-            "clearra build setup-cover-score --target-format ctk3 --target-document {document} --queue I --no-hold --objective max-score-cover --score-profile tetrio --initial-b2b 0 --workers 2"
+            "clearra build evaluate score --solution-format ctk3 --solution-document {document} --queue I --no-hold --objective max-score-cover --score-profile tetrio --initial-b2b 0 --workers 2"
         );
         let invocation = CliParser::parse(source.split_whitespace()).expect("native score CLI");
         let request =

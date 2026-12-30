@@ -710,15 +710,6 @@ export function productResultIdentity(payload: ClearraProductResultPayload | nul
       portfolio.page_source_identity_sha256 ?? ''
     ].join(':');
   }
-  if (payload.content.payload_kind === 'build-setup-family-v1') {
-    const family = payload.content.payload;
-    return [
-      payload.contract,
-      payload.result_kind,
-      family.input_identity_sha256,
-      family.evaluation_identity_sha256
-    ].join(':');
-  }
   if (payload.content.payload_kind === 'coverage-portfolio') {
     const page = payload.content.payload;
     return [
@@ -841,7 +832,6 @@ export function productResultOwnsSolutionPage(
   if (
     payload.content.payload_kind === 'coverage-portfolio' ||
     payload.content.payload_kind === 'build-coverage-portfolio-v2' ||
-    payload.content.payload_kind === 'build-setup-family-v1' ||
     payload.content.payload_kind === 'score-pattern-winner-family'
   ) {
     return true;
@@ -996,32 +986,6 @@ export function validateProductResultPayload(
       complete.query_bound === true
       ? null
       : 'invalid Build coverage portfolio payload';
-  }
-  if (payload.content.payload_kind === 'build-setup-family-v1') {
-    const family = payload.content.payload;
-    const complete = family.completeness;
-    return payload.contract === 'build.setup' &&
-      payload.result_kind === 'build-target-family.v2' &&
-      family.contract === 'build-target-family.v2' &&
-      /^[0-9a-f]{64}$/u.test(family.input_identity_sha256) &&
-      /^[0-9a-f]{64}$/u.test(family.evaluation_identity_sha256) &&
-      ['all', 'unique'].includes(family.objective) &&
-      [
-        family.source_candidate_count,
-        family.reachable_candidate_count,
-        family.pattern_count,
-        family.covered_pattern_count
-      ].every(isCanonicalDecimal) &&
-      isCanonicalProbability(family.union_probability) &&
-      family.source_candidate_count === family.candidates.length.toString() &&
-      canonicalBuildCandidateRows(family.candidates) &&
-      complete.input_identity_bound === true &&
-      complete.producer_filter_bound === true &&
-      complete.buildability_replay_complete === true &&
-      complete.coverage_rows_complete === true &&
-      complete.probability_weights_complete === true
-      ? null
-      : 'invalid Build setup family payload';
   }
   if (payload.content.payload_kind === 'setup-ranked-family') {
     return validateSetupRankedFamily(
@@ -1696,46 +1660,21 @@ function validateBuildV2(
   >['content']['payload']
 ): string | null {
   const pairs: Record<string, readonly [string, string, readonly string[]]> = {
-    'build.congruent': [
-      'candidate-family',
-      'build-congruence-family.v1',
-      ['all', 'unique']
-    ],
     'build.evaluate.cover': ['candidate-family', 'build-supplied-coverage.v1', ['all']],
     'build.evaluate.b2b-cover': [
       'candidate-family',
       'build-supplied-b2b-coverage.v1',
       ['all']
     ],
-    'build.setup-cover-percent': [
-      'probability',
-      'build-setup-cover-probability.v1',
-      ['all', 'unique']
-    ],
     'build.evaluate.cover-percent': [
       'probability',
       'build-supplied-probability.v1',
       ['unique']
     ],
-    'build.congruent-cover': [
-      'portfolio',
-      'build-congruence-coverage.v1',
-      ['min-cover', 'max-probability-minimum']
-    ],
-    'build.setup-cover': [
-      'portfolio',
-      'build-setup-cover.v1',
-      ['min-cover', 'max-probability-minimum']
-    ],
     'build.evaluate.minimals': [
       'portfolio',
       'build-supplied-minimum-cover.v1',
       ['min-cover']
-    ],
-    'build.setup-cover-score': [
-      'score-portfolio',
-      'build-setup-cover-score.v1',
-      ['max-score-cover']
     ],
     'build.evaluate.score': [
       'score-portfolio',
@@ -1782,7 +1721,6 @@ function validateBuildV2(
   }
   if (build.kind === 'candidate-family') {
     const b2b = build.capability_id === 'build.evaluate.b2b-cover';
-    const expectedB2b = build.capability_id === 'build.congruent' ? null : b2b;
     if (
       build.evaluation_identity_sha256 === null ||
       build.replay_basis !== null ||
@@ -1812,18 +1750,15 @@ function validateBuildV2(
       build.profile_specific_exact !== null ||
       build.score_equality_basis !== null ||
       build.informational_attack_basis !== null ||
-      build.b2b_preservation_required !== expectedB2b
+      build.b2b_preservation_required !== b2b
     ) {
       return 'invalid Build v2 candidate family';
     }
     return null;
   }
   if (build.kind === 'probability') {
-    const supplied = build.capability_id === 'build.evaluate.cover-percent';
     return build.evaluation_identity_sha256 !== null &&
-      (supplied
-        ? build.replay_basis !== null && build.replay_basis.length > 0
-        : build.replay_basis === null) &&
+      build.replay_basis !== null && build.replay_basis.length > 0 &&
       build.covered_pattern_count !== null &&
       compareCanonicalDecimals(build.covered_pattern_count, build.pattern_count) <= 0 &&
       build.union_probability !== null &&

@@ -1857,7 +1857,6 @@ mod tests {
         let policy = PcExecutionPolicy::mvp_default()
             .with_workers(1)
             .with_worker_hardware_limit(1)
-            .with_tablebase_requested(false)
             .with_precompute_build_dependencies(false);
         let query = PcScenarioQuery::new(
             PcScenarioBoard::standard_10(4, 0),
@@ -1890,7 +1889,6 @@ mod tests {
             PcExecutionPolicy::mvp_default()
                 .with_workers(1)
                 .with_worker_hardware_limit(1)
-                .with_tablebase_requested(false)
                 .with_precompute_build_dependencies(false),
             false,
         )

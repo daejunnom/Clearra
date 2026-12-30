@@ -537,7 +537,6 @@ fn verify_oracle_case(
                 .with_workers(1)
                 .with_exact_legal_board_enabled(false)
                 .with_conditioned_reachability_enabled(false)
-                .with_tablebase_requested(false)
                 .with_max_memory_mib(Some(256)),
         ),
     )

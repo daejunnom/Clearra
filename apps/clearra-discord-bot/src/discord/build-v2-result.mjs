@@ -9,12 +9,6 @@ const DISPLAY_FAMILY_LIMIT = 24;
 
 const BUILD_V2_RESULT_CONTRACTS = new Map([
   ["build.cover", ["build-coverage-portfolio.v2", "portfolio"]],
-  ["build.setup", ["build-target-family.v2", "candidate-family"]],
-  ["build.congruent", ["build-congruence-family.v1", "candidate-family"]],
-  ["build.congruent-cover", ["build-congruence-coverage.v1", "portfolio"]],
-  ["build.setup-cover", ["build-setup-cover.v1", "portfolio"]],
-  ["build.setup-cover-percent", ["build-setup-cover-probability.v1", "probability"]],
-  ["build.setup-cover-score", ["build-setup-cover-score.v1", "score-portfolio"]],
   ["build.evaluate.cover", ["build-supplied-coverage.v1", "candidate-family"]],
   ["build.evaluate.minimals", ["build-supplied-minimum-cover.v1", "portfolio"]],
   ["build.evaluate.score", ["build-supplied-score.v1", "score-portfolio"]],

@@ -366,11 +366,11 @@ async function browserAcceptance() {
                 ? '--board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty '
                 : '--board-mask 0 --pieces 10 --queue IIOOOIIOOO --no-hold ') +
               '--objective unique --count unique ' +
-              `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} --no-tablebase ` +
+              `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} ` +
               acceleratorFlags;
           }
           rootWorker.postMessage({ type: 'run_command_text', commandText,
-            prewarmWorkerCount: requestedWorkers, tablebaseRequested: false,
+            prewarmWorkerCount: requestedWorkers,
             hostCapabilitySnapshot: snapshot,
             workerAuthority: requestedWorkers === workers ? workerAuthority : resolveWorkerAuthority(snapshot, requestedWorkers),
             warmupPolicy: { backend: 'cpu', cpuWarmup: options.cpuWarmup === true, gpuWarmup: false } });
@@ -577,7 +577,7 @@ async function browserAcceptance() {
       try {
         const ordinaryArgs = ['pc', '--lines', '4', '--height', '4', '--board-mask', '0x3c0f03c0f',
           '--pieces', '6', '--patterns', 'P7', '--hold', 'empty', '--count', 'unique',
-          '--backend', 'cpu', '--rule', 'srs-plus', '--no-tablebase', '--no-legal-board',
+          '--backend', 'cpu', '--rule', 'srs-plus', '--no-legal-board',
           '--no-conditioned-reachability'];
         ordinaryRootRuns.push(await runOnWorker(ordinaryRootWorker, 'srs-plus', false, false,
           ordinaryArgs, { workers: 1 }));
@@ -595,7 +595,7 @@ async function browserAcceptance() {
         // Omit --backend here to exercise the PC parser's new CPU default.
         const singleBagArgs = ['pc', '--lines', '4', '--height', '4', '--board-mask', '0x30080f67',
           '--pieces', '7', '--patterns', 'P7', '--hold', 'empty', '--count', 'unique',
-          '--rule', 'srs-plus', '--no-tablebase', '--no-legal-board',
+          '--rule', 'srs-plus', '--no-legal-board',
           '--no-conditioned-reachability'];
         singleBagRuns.push(await runOnWorker(ordinaryRootWorker, 'srs-plus', false, false,
           singleBagArgs, { workers: 1 }));
@@ -926,8 +926,8 @@ async function browserAcceptance() {
               commandText: 'clearra pc --lines 4 --height 4 --board-mask 0 --pieces 10 ' +
                 '--queue IIOOOIIOOO --no-hold --objective unique --count unique ' +
                 '--solution-probabilities --backend cpu --workers 1 --rule srs-x ' +
-                '--no-tablebase --legal-board --no-conditioned-reachability',
-              prewarmWorkerCount: 1, tablebaseRequested: false,
+                '--legal-board --no-conditioned-reachability',
+              prewarmWorkerCount: 1,
               hostCapabilitySnapshot: snapshot,
               workerAuthority: resolveWorkerAuthority(snapshot, 1),
               warmupPolicy: { backend: 'cpu', cpuWarmup: false, gpuWarmup: false }

@@ -10,8 +10,7 @@ default = []
 stage-profiling = ["clearra-app/wasm-stage-profiling"]
 
 [dependencies]
-clearra-app = { path = "../clearra-app", default-features = false, features = ["bitmap-render", "online-pc4-tablebase"] }
-clearra-pc4-tablebase = { path = "../clearra-pc4-tablebase" }
+clearra-app = { path = "../clearra-app", default-features = false, features = ["bitmap-render"] }
 serde_json.workspace = true
 clearra-core-domain = { path = "../clearra-core-domain" }
 clearra-core-executor = { path = "../clearra-core-executor", default-features = false, features = ["placement-dependency-pc"] }

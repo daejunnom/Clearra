@@ -5,10 +5,6 @@
 // bypass when materializing the canonical App response.
 use std::sync::Arc;
 
-#[cfg(feature = "online-pc4-tablebase")]
-#[path = "pc4_candidate_product_execution.rs"]
-pub(crate) mod pc4_candidate_product;
-
 use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_executor::{
     CoreExecutionError, CoreExecutionResult, PcFailedQueueEvidence,

@@ -17,7 +17,6 @@ fn preserves_independent_setup_exact_accelerator_flags() {
             assert_eq!(query.conditioned_reachability_enabled(), conditioned);
             assert_eq!(query.rule(), baseline.rule());
             assert_eq!(query.residue(), baseline.residue());
-            assert_eq!(query.tablebase_requested(), baseline.tablebase_requested());
             assert_eq!(
                 query.queue_observation_policy(),
                 baseline.queue_observation_policy()

@@ -207,8 +207,8 @@ test('extended workspace guards result and option capabilities separately from t
     assert.ok(!workspaceValidationCodes(corrected, 'desktop')
       .includes('visible-seven-minimum-cover-unsupported'));
   }
-  assert.ok(workspaceValidationCodes({ ...base, tablebaseEnabled: true }, 'web')
-    .includes('pc_extended_options_unavailable'));
+  assert.deepEqual(buildWorkspaceCommandArguments({ ...base, tablebaseEnabled: true }),
+    buildWorkspaceCommandArguments(base), 'obsolete persisted settings cannot change a PC request');
   const retiredPrepass = { ...base, precomputeBuildDependencies: true };
   assert.deepEqual(workspaceValidationCodes(retiredPrepass, 'web'), workspaceValidationCodes(base, 'web'));
   assert.deepEqual(buildWorkspaceCommandArguments(retiredPrepass), buildWorkspaceCommandArguments(base),

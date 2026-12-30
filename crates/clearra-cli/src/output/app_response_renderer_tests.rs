@@ -159,11 +159,6 @@ fn build_v2_render_document() -> String {
 
 fn build_v2_render_cases() -> Vec<(String, &'static str, &'static str, &'static str)> {
     let document = build_v2_render_document();
-    let target = |path: &str, suffix: &str| {
-        format!(
-            "clearra build {path} --target-format ctk3 --target-document {document} --queue I --no-hold {suffix} --workers 2"
-        )
-    };
     let supplied = |path: &str, suffix: &str| {
         format!(
             "clearra build evaluate {path} --solution-format ctk3 --solution-document {document} --queue I --no-hold {suffix} --workers 2"
@@ -175,45 +170,6 @@ fn build_v2_render_cases() -> Vec<(String, &'static str, &'static str, &'static 
             "build.cover",
             "build-coverage-portfolio.v2",
             "portfolio",
-        ),
-        (
-            target("setup", "--objective unique"),
-            "build.setup",
-            "build-target-family.v2",
-            "candidate-family",
-        ),
-        (
-            target("congruent", "--objective all"),
-            "build.congruent",
-            "build-congruence-family.v1",
-            "candidate-family",
-        ),
-        (
-            target("congruent-cover", "--objective min-cover"),
-            "build.congruent-cover",
-            "build-congruence-coverage.v1",
-            "portfolio",
-        ),
-        (
-            target("setup-cover", "--objective min-cover"),
-            "build.setup-cover",
-            "build-setup-cover.v1",
-            "portfolio",
-        ),
-        (
-            target("setup-cover-percent", "--objective unique"),
-            "build.setup-cover-percent",
-            "build-setup-cover-probability.v1",
-            "probability",
-        ),
-        (
-            target(
-                "setup-cover-score",
-                "--objective max-score-cover --score-profile guideline --initial-b2b 9",
-            ),
-            "build.setup-cover-score",
-            "build-setup-cover-score.v1",
-            "score-portfolio",
         ),
         (
             supplied("cover", "--objective all"),

@@ -234,32 +234,6 @@ test('concrete supply and observation diagnostics take precedence over generic f
   }
 });
 
-test('tablebase transport failures remain distinct and never imply automatic offline fallback', () => {
-  for (const [reason, expected] of [
-    ['pc4_online_field_miss', 'tablebase-miss'],
-    ['pc4_online_offline', 'tablebase-offline'],
-    ['pc4_online_rate_limited', 'tablebase-rate-limited'],
-    ['pc4_online_timeout', 'tablebase-timeout'],
-    ['pc4_online_unavailable', 'tablebase-unavailable'],
-    ['pc4_online_profile_or_target_unavailable', 'tablebase-unavailable']
-  ]) {
-    const projected = production.projectWorkspacePublicFailure({
-      status: 'failed', responseStatus: 'execution-failed',
-      diagnostics: [{ code: reason, severity: 'error', message: reason }]
-    });
-    assert.deepEqual(projected.publicFailures, [{ code: expected, severity: 'error' }]);
-    for (const language of ['en', 'ko', 'ja']) {
-      const message = production.workspacePublicFailureMessage(language, projected.publicFailures[0]);
-      assert.match(message, language === 'ko'
-        ? /오프라인 탐색은 시작하지 않았|요청 한도/u
-        : language === 'ja'
-          ? /オフライン探索は開始していません|リクエスト上限/u
-          : /Offline search was not started|rate limit/u);
-      assert.doesNotMatch(message, /pc4_online_|execution-failed|resource-limit|unsupported/u);
-    }
-  }
-});
-
 test('workspace shows one concrete replay failure and retains every wrapping diagnostic', () => {
   const diagnostics = [
     { code: 'I_PC_QUERY_MVP_SUPPORTED', severity: 'info', message: 'PC query is supported' },
@@ -395,7 +369,7 @@ test('Build v2 workspace owns all surfaces without collapsing nominal document s
   assert.match(workspace, /buildV2RequestForDesktop/u);
   assert.match(workspace, /loadNextDesktopProductPage/u);
   assert.match(workspace, /loadProductMemberPage/u);
-  assertComponentPhrase(source, 'theColoredTargetDocumentRemainsAProducer', /colored target document remains a producer input/u);
+  assert.doesNotMatch(source, /targetDocument|target-document|targetFormat/u);
   assertComponentPhrase(source, 'theSuppliedSolutionDocumentIsReplayedAnd', /never reinterpreted as a target/u);
   assertComponentPhrase(controls, 'equalitySelectionAndOrderingUseScoreOnly', /Equality, selection, and ordering use score only/u);
   assertComponentPhrase(controls, 'buildV2IsCpuOnlyMemoryOptions', /Memory options remain unavailable/u);
@@ -414,7 +388,6 @@ test('draft mode roundtrips preserve inactive PC and build selections', () => {
       preserveB2B: true,
       initialB2B: 9,
       queueKnowledge: 'visible-7',
-      tablebaseEnabled: true,
       precomputeBuildDependencies: true
     }
   );
@@ -423,7 +396,6 @@ test('draft mode roundtrips preserve inactive PC and build selections', () => {
   });
   const pcExecution = production.normalizeWorkspaceRequest(pcTilingDraft);
   assert.equal(pcExecution.queueKnowledge, 'oracle');
-  assert.equal(pcExecution.tablebaseEnabled, false);
   assert.equal(pcTilingDraft.queueKnowledge, 'visible-7');
   assert.equal(pcTilingDraft.scoreProfile, 'guideline');
   assert.equal(pcTilingDraft.initialB2B, 9);
@@ -433,7 +405,6 @@ test('draft mode roundtrips preserve inactive PC and build selections', () => {
   assert.equal(pcRestored.scoreProfile, 'guideline');
   assert.equal(pcRestored.spinProfile, 'all-mini-plus');
   assert.equal(pcRestored.preserveB2B, true);
-  assert.equal(pcRestored.tablebaseEnabled, true);
 
   const buildSelected = production.updateBuildProbabilityDraft(
     production.createDefaultBuildProbabilityRequest(),
@@ -472,10 +443,10 @@ test('manual worker edits and all-thread switches reach the browser run message'
   const worker = new FakeWorker(4);
   const controller = new production.WasmTerminalWorkerController(() => worker, snapshot);
   const initial = production.automaticWorkerAuthority(snapshot);
-  controller.prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, initial);
+  controller.prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, initial);
   const manual = production.editedWorkerAuthority(snapshot, request, { ...request, workers: 2 });
   assert.equal(manual.reason, 'explicit-request');
-  controller.prewarm(2, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, manual);
+  controller.prewarm(2, production.CPU_ONLY_RUNTIME_WARMUP_POLICY, manual);
   production.clearWasmTerminalResult();
   production.updateWasmCommandText('clearra setup score --workers 2');
   assert.equal(controller.run(), true);
@@ -506,7 +477,6 @@ test('one main-thread capability snapshot survives a lower worker hardware repor
   const controller = new production.WasmTerminalWorkerController(() => worker, snapshot);
   controller.prewarm(
     authority.workersEffective,
-    false,
     production.DEFAULT_RUNTIME_WARMUP_POLICY,
     authority
   );
@@ -648,7 +618,7 @@ test('serial product warmup preserves requested worker authority and legacy poli
     const authority = production.automaticWorkerAuthority(snapshot, useAll);
     const worker = new FakeWorker(4);
     const controller = new production.WasmTerminalWorkerController(() => worker, snapshot);
-    controller.prewarm(authority.workersEffective, false, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY, authority);
+    controller.prewarm(authority.workersEffective, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY, authority);
     production.clearWasmTerminalResult();
     production.updateWasmCommandText(`clearra setup score --workers ${authority.workersEffective}`);
     assert.equal(controller.run(), true);
@@ -684,20 +654,20 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
     normalizeRuntimeWarmupPolicy: production.normalizeRuntimeWarmupPolicy,
     resolveWorkerAuthority: (_snapshot, workers) => ({ workersEffective: workers }),
     hostCapabilitySnapshot: {}, MAX_EAGER_PREWARM_TOTAL_WORKERS: 9,
-    requestedPrewarmWorkerCount: 1, deferredTablebaseRequested: false,
-    tablebaseRequested: false, active: null, runtimePrewarm: null,
+    requestedPrewarmWorkerCount: 1,
+    active: null, runtimePrewarm: null,
     pendingRuntimePrewarm: null, failClosed: false,
     dedicatedManagerWorker: null,
     completedPrewarmWorkerCount: 0, completedRootOnlyPrewarm: false,
     loadedWasm: null, runtimePrewarmGeneration: 0,
     lifecycleOwnerId: 'test', RUNTIME_PREWARM_TIMEOUT_MS: 30000,
-    setTablebaseRequested: () => {}, postRuntimePrewarmPhase: (...args) => phases.push(args),
+    postRuntimePrewarmPhase: (...args) => phases.push(args),
     loadClearraWasmModule: async () => {
       rootLoads++;
       if (failRoot) throw new Error('injected root load failure');
       return { compiled_module: () => ({}) };
     },
-    wasmHostCapabilities: () => ({}), startTablebaseWarmupAfterWasm: async () => {},
+    wasmHostCapabilities: () => ({}),
     prewarmDistributedWorkers: async (workers) => {
       peers.push(workers);
       if (failPeers) throw new Error('injected verifier warmup failure');
@@ -706,7 +676,7 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
     disposeDistributedWorkers: () => { disposedPools++; }, console: { warn() {} }
   };
   const prewarm = runInNewContext(`${code}\nstartRuntimePrewarm`, state);
-  prewarm(7, false, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.equal(rootLoads, 1);
   assert.deepEqual(peers, []);
@@ -714,22 +684,22 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   assert.deepEqual(phases, [['started', 1], ['finished', 1]]);
 
   // A subsequent ordinary/distributed warmup is not mistaken for the root-only one.
-  prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.deepEqual(peers, [7]);
   assert.equal(state.requestedPrewarmWorkerCount, 7);
-  prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   assert.deepEqual(peers, [7]);
   assert.equal(disposedPools, 0);
 
   failPeers = true;
-  prewarm(8, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(8, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.equal(disposedPools, 1);
   assert.equal(state.completedPrewarmWorkerCount, 0);
   assert.equal(state.completedRootOnlyPrewarm, true);
   failPeers = false;
-  prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.deepEqual(peers, [7, 8, 7]);
 
@@ -737,9 +707,9 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   state.completedRootOnlyPrewarm = false;
   state.completedPrewarmWorkerCount = 0;
   peers.length = 0;
-  prewarm(1, false, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(1, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
-  prewarm(1, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(1, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.deepEqual(peers, [1]);
 
@@ -748,14 +718,14 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   state.loadedWasm = null;
   phases.length = 0;
   failRoot = true;
-  prewarm(7, false, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.deepEqual(phases, [['started', 1], ['finished', 0]]);
   assert.equal(state.completedRootOnlyPrewarm, false);
   failRoot = false;
   failPeers = true;
   phases.length = 0;
-  prewarm(7, false, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
   assert.deepEqual(phases, [['started', 7], ['finished', 1]]);
   assert.equal(state.completedRootOnlyPrewarm, true);
@@ -774,7 +744,7 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
   };
   const { code } = await transform([
     extract('startRuntimePrewarm', 'interruptIncompleteRuntimePrewarm'),
-    extract('interruptIncompleteRuntimePrewarm', 'setTablebaseRequested'),
+    extract('interruptIncompleteRuntimePrewarm', 'updateLifecycleOwner'),
     extract('disposeRuntime', 'postStarted')
   ].join('\n'), { loader: 'ts', format: 'cjs' });
 
@@ -789,38 +759,36 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
       normalizeRuntimeWarmupPolicy: production.normalizeRuntimeWarmupPolicy,
       resolveWorkerAuthority: (_snapshot, workers) => ({ workersEffective: workers }),
       hostCapabilitySnapshot: {}, MAX_EAGER_PREWARM_TOTAL_WORKERS: 9,
-      requestedPrewarmWorkerCount: 1, deferredTablebaseRequested: false,
-      tablebaseRequested: false, active: null, runtimePrewarm: null,
+      requestedPrewarmWorkerCount: 1,
+      active: null, runtimePrewarm: null,
       pendingRuntimePrewarm: null, failClosed: false,
       dedicatedManagerWorker: null,
       completedPrewarmWorkerCount: 0, completedRootOnlyPrewarm: false,
       loadedWasm: null, runtimePrewarmGeneration: 0,
-      tablebaseWarmupGeneration: 0, tablebaseWarmup: null,
       lifecycleOwnerId: 'test', RUNTIME_PREWARM_TIMEOUT_MS: 30000,
-      setTablebaseRequested: () => {}, postRuntimePrewarmPhase: () => {},
+      postRuntimePrewarmPhase: () => {},
       loadClearraWasmModule: () => load, wasmHostCapabilities: () => ({}),
-      startTablebaseWarmupAfterWasm: async () => {},
       prewarmDistributedWorkers: async (workers) => {
         peers.push(workers);
         if (scenario === 'already-started') await peerGate;
       },
       withTimeout: (promise) => promise, disposeDistributedWorkers: () => {},
       releaseSourceManager: () => { managerReleases += 1; },
-      releasePc4TablebaseAssets: () => {}, releaseJobResources: () => {},
+      releaseJobResources: () => {},
       closeFailClosedWorker: () => { state.failClosed = true; }, console
     };
     const api = runInNewContext(`${code}\n({ startRuntimePrewarm, interruptIncompleteRuntimePrewarm, disposeRuntime })`, state);
     const rootOnly = production.CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY;
     const full = production.CPU_ONLY_RUNTIME_WARMUP_POLICY;
-    api.startRuntimePrewarm(7, false, ['full-to-root', 'already-started'].includes(scenario) ? full : rootOnly);
+    api.startRuntimePrewarm(7, ['full-to-root', 'already-started'].includes(scenario) ? full : rootOnly);
     const first = state.runtimePrewarm;
     if (scenario === 'already-started') {
       resolveLoad({ compiled_module: () => ({}) });
       await Promise.resolve();
       assert.deepEqual(peers, [7]);
     }
-    api.startRuntimePrewarm(7, false, ['full-to-root', 'already-started'].includes(scenario) ? rootOnly : full);
-    if (scenario === 'latest-only') api.startRuntimePrewarm(7, false, rootOnly);
+    api.startRuntimePrewarm(7, ['full-to-root', 'already-started'].includes(scenario) ? rootOnly : full);
+    if (scenario === 'latest-only') api.startRuntimePrewarm(7, rootOnly);
     if (scenario === 'foreground') {
       state.active = { id: 1 };
       api.interruptIncompleteRuntimePrewarm();
@@ -874,14 +842,14 @@ test('active search retains the latest warmup policy, while cancellation remains
       hostCapabilitySnapshot: { wasmTransferByteCap: 1 }, workerAuthority: { workersRequested: 7, workersEffective: 7 },
       warmupPolicy: scenario === 'full-to-root' ? full : root,
       MAX_EAGER_PREWARM_TOTAL_WORKERS: 9, requestedPrewarmWorkerCount: 1,
-      deferredTablebaseRequested: false, tablebaseRequested: false, active: null,
+      active: null,
       runtimePrewarm: null, pendingRuntimePrewarm: null, runtimePrewarmGeneration: 0,
       completedPrewarmWorkerCount: 0, completedRootOnlyPrewarm: false, failClosed: false,
       dedicatedManagerWorker: null, lastExecutionUsedDedicatedManager: false,
       nextJobId: 1, loadedWasm: wasm, lifecycleOwnerId: 'test', RUNTIME_PREWARM_TIMEOUT_MS: 30000,
-      setTablebaseRequested: () => {}, postStarted: () => {}, interruptIncompleteRuntimePrewarm: () => {},
+      postStarted: () => {}, interruptIncompleteRuntimePrewarm: () => {},
       wasmHostCapabilities: () => ({}), releaseProductPages: () => {},
-      activateLocalAccelerators: async () => ({}), startTablebaseWarmupAfterWasm: async () => {},
+      activateLocalAccelerators: async () => ({}),
       ClearraProductJobRunner: class {
         async run() { reportStarted(); return terminal; }
         cancel() { finishJob({ event: 'cancelled' }); }
@@ -895,11 +863,11 @@ test('active search retains the latest warmup policy, while cancellation remains
       withTimeout: (promise) => promise, disposeDistributedWorkers: () => {}, console
     };
     const api = runInNewContext(`${code}\n({ runCommandText, startRuntimePrewarm, updateRuntimeAuthority, cancelActiveJob })`, state);
-    const running = api.runCommandText('clearra setup score', 7, false);
+    const running = api.runCommandText('clearra setup score', 7);
     await jobStarted;
     const latest = scenario === 'full-to-root' ? root : full;
     api.updateRuntimeAuthority({ warmupPolicy: latest }, 7);
-    api.startRuntimePrewarm(7, false, state.warmupPolicy);
+    api.startRuntimePrewarm(7, state.warmupPolicy);
     assert.deepEqual(peers, [], scenario);
     if (scenario === 'cancel') api.cancelActiveJob(1);
     else finishJob({ event: 'final_response', response: { status: 'success' } });

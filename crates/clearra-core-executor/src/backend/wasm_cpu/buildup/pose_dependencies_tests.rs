@@ -24,7 +24,7 @@ fn fixture(
     placements: &[(PieceKind, u64)],
 ) -> (GeometryCatalog, GeometryCandidate, BuildCompletion) {
     let target = placements.iter().fold(0, |mask, (_, cells)| mask | cells);
-    let catalog = GeometryCatalog::compile_build_stage(4, base, target).unwrap();
+    let catalog = GeometryCatalog::compile_inverse_stage(4, base, target).unwrap();
     let rows: Vec<_> = placements
         .iter()
         .map(|&(piece, cells)| catalog.skeleton_id(piece, cells).unwrap())
@@ -211,7 +211,7 @@ fn all_fifteen_operations_keep_their_rotations_when_rows_drop_away() {
     // Five independent stacks of three Os. Each stack admits four prefix
     // heights, and each of its three possible advances has four lock poses.
     let problem = profile_problem(builtin_rules::no_kick());
-    let catalog = GeometryCatalog::compile_build_stage(6, 0, (1_u64 << 60) - 1).unwrap();
+    let catalog = GeometryCatalog::compile_inverse_stage(6, 0, (1_u64 << 60) - 1).unwrap();
     let rows: Vec<_> = (0..15)
         .map(|op| {
             let mask = 0xc03_u64 << (20 * (op / 5) + 2 * (op % 5));

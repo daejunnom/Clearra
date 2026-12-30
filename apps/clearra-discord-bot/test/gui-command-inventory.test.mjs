@@ -41,7 +41,6 @@ const operation = encodeCtk3({
 const inputs = {
   "build-cover": { base: field, target: "XXXX______", next: "I" },
   "build-v2-cover": { "base-mask": "0", "target-mask": "15", height: 1, queue: "I" },
-  "build-v2-target": { "target-format": "ctk3", "target-document": document, queue: "I" },
   "build-v2-supplied": { "solution-format": "ctk3", "solution-document": document, queue: "I" },
   "setup-v2": { remaining: "OTS", "max-setup-pieces": 1, mode: "qb", qb: "IOTSZJL" },
   "setup-score-v1": { "document-format": "ctk3", document, "setup-queue": "I", "solution-queue": "OOOI", clear: 2, hold: "off" },
@@ -80,7 +79,7 @@ test("every GUI command has one registered path and one result authority", () =>
     "pc", "build", "setup", "forward", "spin-structure", "utility", "Get original GIF",
   ]);
   const ids = commands.map(command => command.capabilityId).sort();
-  assert.equal(ids.length, 38);
+  assert.equal(ids.length, 32);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(activeDiscordSearchCapabilities().map(c => c.id).sort(), ids);
   assert.deepEqual(DISCORD_PUBLIC_SEARCH_CONTRACT.map(c => c.capabilityId).sort(), ids);
@@ -210,7 +209,7 @@ test("every registered choice reaches the same worker argv through text and slas
       }
     }
   }
-  assert.equal(checked, 690);
+  assert.equal(checked, 568);
 });
 
 test("field-based minimum solutions and masked Build cover share the same request at all heights", () => {

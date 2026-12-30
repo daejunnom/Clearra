@@ -443,11 +443,13 @@ impl CooperativeAppExecution {
                     let future = external
                         .checked_add(preparation_peak)
                         .ok_or_else(projection_error)?;
-                    let session = postprocess.build_probability_session.as_ref().ok_or(
-                        CoreExecutionError::RuntimeUnavailable {
+                    let session = postprocess
+                        .inverse_session
+                        .as_ref()
+                        .and_then(InverseSearchSession::added_cells_evidence)
+                        .ok_or(CoreExecutionError::RuntimeUnavailable {
                             component: "build_minimum_source_memory_authority_missing",
-                        },
-                    )?;
+                        })?;
                     session
                         .validate_public_result_memory_with_future(&result, future)
                         .map_err(WasmCpuSearchError::into_core_execution_error)?;
@@ -535,7 +537,7 @@ impl CooperativeAppExecution {
             }
             Ok((response, Some(preparation)))
         })();
-        drop(postprocess.build_probability_session.take());
+        drop(postprocess.inverse_session.take());
         match outcome {
             Ok((response, Some(preparation))) => {
                 control.report_progress(preparation.progress_stage(), 0, None);

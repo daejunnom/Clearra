@@ -31,8 +31,7 @@ pub fn compile(workers: usize, score: bool) -> SearchProblem {
         .with_use_all_logical_processors(true)
         .with_cpu_warmup(false)
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     let query = PcScenarioQuery::new(
         PcScenarioBoard::standard_10(4, 0),
         PcQueueInput::standard_7_bag(),

@@ -90,7 +90,6 @@
     if (runtime === 'web') {
       workerController.prewarm(
         request.workers,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors)
       );
@@ -135,7 +134,7 @@
     const authority = editedWorkerAuthority(hostCapabilitySnapshot, request, next);
     request = authority ? { ...next, workers: authority.workersRequested } : next;
     if (runtime === 'web' && authority) {
-      workerController.prewarm(request.workers, false, CPU_ONLY_RUNTIME_WARMUP_POLICY, authority);
+      workerController.prewarm(request.workers, CPU_ONLY_RUNTIME_WARMUP_POLICY, authority);
     }
   }
 

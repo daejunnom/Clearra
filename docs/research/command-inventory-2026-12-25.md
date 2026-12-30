@@ -35,7 +35,7 @@ flowchart TD
 | 화면 | 실제 명령 경로 | 처리 |
 | --- | --- | --- |
 | PC | `pc`, `pc tiling`, `pc path`, `pc minimals`, `pc pinned-minimals`, `pc score`, `pc score-finder`, `pc score-minimals`, `pc failed-queue` | 일반 해법, 경로, 점수, 실패 큐가 각각 지정한 결과를 유지한다. |
-| Build | `build cover`, `pinned-minimals`, `setup`, `congruent`, `congruent-cover`, `setup-cover`, `setup-cover-percent`, `setup-cover-score` | 첫 단어는 모두 `build`다. 필수 도면과 원래 대상 도면을 구별한다. |
+| Build | `build cover`, `build pinned-minimals` | 목표는 마스크로 지정한다. 필수 해법은 별도로 검증한다. |
 | 주어진 해법 평가 | `build evaluate` 아래 `cover`, `minimals`, `score`, `b2b-cover`, `cover-percent` | 사용자가 제공한 해법 집합을 평가한다. |
 | 구축 확률 | `build-probability` | 전체 해법, 전체 경로, 필드별 점수, 고정 큐 최고점, 최고점 최소 집합, 실패 큐를 구분한다. 최소 해법은 `build cover`를 사용한다. 결과 종류는 `--result-mode`로만 지정한다. |
 | Setup | `setup joint`, `setup pc`, `setup build`, `setup score`, `setup-finder --paths-for … --condition …` | 상세 경로 조회에는 이전 검색의 해법과 조건 식별자가 필요하다. |

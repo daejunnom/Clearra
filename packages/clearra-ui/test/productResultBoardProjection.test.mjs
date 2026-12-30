@@ -249,7 +249,6 @@ test('typed product ownership suppresses only normalized field families, not rep
   for (const product of [
     payload('coverage-portfolio'),
     payload('build-coverage-portfolio-v2'),
-    payload('build-setup-family-v1'),
     payload('score-pattern-winner-family'),
     payload('build-v2', 'candidate-family'),
     payload('build-v2', 'portfolio'),

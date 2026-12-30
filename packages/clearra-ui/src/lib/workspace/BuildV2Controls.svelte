@@ -37,7 +37,6 @@
       build_target_not_tileable: 'targetCellCountMustBeDivisibleBy',
       build_target_overlap: 'existingAndTargetMasksOverlap',
       source_pieces_invalid: 'sourcePieceCountIsOutOfRange',
-      target_document_invalid: 'enterAColoredTargetDocumentInThe',
       solution_document_invalid: 'enterASuppliedSolutionDocumentInThe',
       pin_solution_document_invalid: 'pinnedDocumentInvalid',
       objective_invalid: 'theObjectiveIsNotAllowedForThis',

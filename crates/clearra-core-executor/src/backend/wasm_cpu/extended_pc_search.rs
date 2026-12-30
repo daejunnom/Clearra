@@ -2,8 +2,7 @@
 //! The typed minimum producer retains coverage proof for the common reducer;
 //! score and replay authorities are not interchangeable with that family.
 use clearra_core_domain::{
-    board::standard_pc_board::Board256Mask, execution_cancellation::ExecutionControl,
-    objective::objective_kind::ObjectiveKind,
+    execution_cancellation::ExecutionControl, objective::objective_kind::ObjectiveKind,
 };
 use clearra_pc_graph::request::PcCountPolicy;
 use clearra_problem::{
@@ -136,7 +135,6 @@ pub(super) fn validate_pc_family_problem(
             .queue_observation_policy()
             .requires_observation_policy()
             && !observation_source)
-        || problem.backend_policy().tablebase_requested()
         || problem.backend_policy().precompute_build_dependencies()
     {
         return Err(WasmExactSearchError::InvalidProblem(
@@ -233,27 +231,7 @@ impl ExtendedPcSearchSession {
                 "extended_pc_family_parallel_not_connected",
             ));
         }
-        // The engine owns the shared Geometry/BuildUp node debit. A requested
-        // multiworker execution must not be downgraded for an explicit cap.
-        let height = problem.visible_height() as u8;
-        let initial = Board256Mask::from_words(problem.initial_board().occupied_words());
-        let full = Board256Mask::all_cells(u16::from(height) * 10)
-            .map_err(|_| WasmExactSearchError::InvalidProblem("extended_pc_height_invalid"))?;
-        let required = full.without(initial);
-        if required.is_empty()
-            || !required.count_ones().is_multiple_of(4)
-            || problem.exact_pieces() != Some(required.count_ones() as usize / 4)
-        {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "extended_pc_area_invalid",
-            ));
-        }
-        BuildProbabilityField::from_words_preserving_height(
-            height,
-            initial.words(),
-            required.words(),
-        )
-        .map_err(|_| WasmExactSearchError::InvalidProblem("extended_pc_field_invalid"))
+        super::inverse_search::InverseTarget::extended_pc(problem)
     }
 
     fn admit_direct_owner(

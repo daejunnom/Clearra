@@ -93,7 +93,6 @@ pub struct WebCommandRequest {
     use_all_logical_processors: bool,
     cpu_warmup: bool,
     gpu_warmup: bool,
-    tablebase_requested: bool,
     precompute_build_dependencies: bool,
     exact_legal_board_enabled: bool,
     conditioned_reachability_enabled: bool,
@@ -166,7 +165,6 @@ impl WebCommandRequest {
             use_all_logical_processors: false,
             cpu_warmup: false,
             gpu_warmup: false,
-            tablebase_requested: false,
             precompute_build_dependencies: false,
             exact_legal_board_enabled: true,
             conditioned_reachability_enabled: true,
@@ -524,11 +522,6 @@ impl WebCommandRequest {
         self
     }
 
-    pub fn with_tablebase_requested(mut self, value: bool) -> Self {
-        self.tablebase_requested = value;
-        self
-    }
-
     pub fn with_precompute_build_dependencies(mut self, value: bool) -> Self {
         self.precompute_build_dependencies = value;
         self
@@ -620,8 +613,7 @@ impl WebCommandRequest {
                 PcResultProjection::Standard
             }
             ProductCapabilityContract::BuildCover
-            | ProductCapabilityContract::BuildPinnedMinimals
-            | ProductCapabilityContract::BuildSetup => PcResultProjection::Standard,
+            | ProductCapabilityContract::BuildPinnedMinimals => PcResultProjection::Standard,
         };
         self.product_capability_contract = Some(contract);
         self
@@ -924,15 +916,6 @@ impl WebCommandRequest {
                         "pc path does not accept probability or build-dependency semantics",
                     ));
                 }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc path does not accept supplied colored solution identities",
-                    ));
-                }
             }
             PcResultProjection::TilingFamilyV1(_) => {
                 if self.objective != ObjectivePolicy::tiling() {
@@ -945,18 +928,9 @@ impl WebCommandRequest {
                         "pc tiling does not accept per-solution probability calculation",
                     ));
                 }
-                if self.tablebase_requested || self.precompute_build_dependencies {
+                if self.precompute_build_dependencies {
                     return Err(invalid(
-                        "pc tiling does not accept tablebase or build-dependency semantics",
-                    ));
-                }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc tiling does not accept supplied colored solution identities",
+                        "pc tiling does not accept build-dependency semantics",
                     ));
                 }
             }
@@ -984,18 +958,9 @@ impl WebCommandRequest {
                 if self.queue_observation_policy != QueueObservationPolicy::FullQueueOracle {
                     return Err(invalid("pc saves requires full-queue oracle knowledge"));
                 }
-                if self.tablebase_requested || self.precompute_build_dependencies {
+                if self.precompute_build_dependencies {
                     return Err(invalid(
-                        "pc saves does not accept tablebase or build-dependency semantics",
-                    ));
-                }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc saves does not accept supplied colored solution identities",
+                        "pc saves does not accept build-dependency semantics",
                     ));
                 }
             }
@@ -1022,15 +987,6 @@ impl WebCommandRequest {
                         "pc chance does not accept per-solution probability calculation",
                     ));
                 }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc chance does not accept supplied colored solution identities",
-                    ));
-                }
             }
             PcResultProjection::MinimumCoverV2(_) => {
                 if self.max_memory_mib.is_some() {
@@ -1051,15 +1007,6 @@ impl WebCommandRequest {
                 if self.precompute_build_dependencies {
                     return Err(invalid(
                         "pc minimals does not accept build-dependency semantics",
-                    ));
-                }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc minimals does not accept supplied colored solution identities",
                     ));
                 }
             }
@@ -1134,15 +1081,6 @@ impl WebCommandRequest {
                 if self.solution_probabilities {
                     return Err(invalid(
                         "pc score does not accept per-solution probability calculation",
-                    ));
-                }
-                if self
-                    .scenario
-                    .as_ref()
-                    .is_some_and(WebPcScenarioInput::has_allowed_colored_solution_identities)
-                {
-                    return Err(invalid(
-                        "pc score does not accept supplied colored solution identities",
                     ));
                 }
             }
@@ -1238,10 +1176,8 @@ impl WebCommandRequest {
                 "Build v2 does not accept max-memory-mib until governed request and response memory authority exists",
             ));
         }
-        if self.tablebase_requested || self.precompute_build_dependencies {
-            return Err(invalid(
-                "Build v2 does not accept tablebase or dependency-DAG overrides",
-            ));
+        if self.precompute_build_dependencies {
+            return Err(invalid("Build v2 does not accept dependency-DAG overrides"));
         }
         if self.solution_probabilities {
             return Err(invalid(
@@ -1308,13 +1244,12 @@ impl WebCommandRequest {
         if self.max_nodes.is_some()
             || self.max_frontier_states.is_some()
             || self.max_candidates.is_some()
-            || self.tablebase_requested
             || self.precompute_build_dependencies
             || self.cpu_warmup
             || self.solution_probabilities
         {
             return Err(invalid(
-                "Setup score does not accept legacy search-limit, warmup, tablebase, dependency, or solution-probability overrides",
+                "Setup score does not accept legacy search-limit, warmup, dependency, or solution-probability overrides",
             ));
         }
         if self.scenario.is_some()
@@ -1623,7 +1558,6 @@ impl WebCommandRequest {
                 .with_rule(self.rule)
                 .with_remaining_pieces(remaining)
                 .with_queue_observation_policy(self.queue_observation_policy)
-                .with_tablebase_requested(self.tablebase_requested)
                 .with_exact_legal_board_enabled(self.exact_legal_board_enabled)
                 .with_conditioned_reachability_enabled(self.conditioned_reachability_enabled);
             match self.setup_search_mode {
@@ -1713,7 +1647,6 @@ impl WebCommandRequest {
             .with_use_all_logical_processors(self.use_all_logical_processors)
             .with_cpu_warmup(self.cpu_warmup)
             .with_gpu_warmup(self.gpu_warmup)
-            .with_tablebase_requested(self.tablebase_requested)
             .with_precompute_build_dependencies(self.precompute_build_dependencies)
             .with_exact_legal_board_enabled(self.exact_legal_board_enabled)
             .with_conditioned_reachability_enabled(self.conditioned_reachability_enabled);

@@ -206,8 +206,10 @@ test('p95 gate review needs sufficient complete uncensored samples in both arms'
 });
 
 test('fixture rejects embedded toggles, tablebase, output paths and ambiguous oracles', () => {
-  assert.throws(() => validateCases({ schema: 'clearra.v081.accelerator-benchmark-cases.v1',
-    cases: [{ ...fixture, args: [...fixture.args, '--tablebase'] }] }));
+  for (const flag of ['--tablebase', '--no-tablebase', '--tb', '--no-tb']) {
+    assert.throws(() => validateCases({ schema: 'clearra.v081.accelerator-benchmark-cases.v1',
+      cases: [{ ...fixture, args: [...fixture.args, flag] }] }));
+  }
   assert.throws(() => validateCases({ schema: 'clearra.v081.accelerator-benchmark-cases.v1',
     cases: [{ ...fixture, args: [...fixture.args, '--deterministic'] }] }));
   assert.throws(() => validateCases({ schema: 'clearra.v081.accelerator-benchmark-cases.v1',

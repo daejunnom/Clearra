@@ -32,23 +32,15 @@ import {
   type ClearraWasmHostCapabilities,
   type ClearraWasmModule
 } from './clearraWasmRuntime';
-import {
-  pc4TablebaseArtifactSha256,
-  getPc4OnlineGeneration,
-  prewarmPc4TablebaseAssets,
-  releasePc4TablebaseAssets
-} from './pc4TablebaseAssets';
 import { currentQualifiedAcceleratorIdentity, readQualifiedAccelerator } from './acceleratorLocalStore';
 
 const MAX_EAGER_PREWARM_TOTAL_WORKERS = 9;
 const RUNTIME_PREWARM_TIMEOUT_MS = 15_000;
-const TABLEBASE_WARMUP_TIMEOUT_MS = 30_000;
 
 type ClearraWorkerMessage =
   | {
       type: 'prewarm_runtime';
       workerCount: number;
-      tablebaseRequested?: boolean;
       lifecycleOwnerId?: string;
       hostCapabilitySnapshot?: HostCapabilitySnapshot;
       workerAuthority?: WorkerAuthorityReport;
@@ -58,7 +50,6 @@ type ClearraWorkerMessage =
       type: 'run_command_text';
       commandText?: string;
       prewarmWorkerCount?: number;
-      tablebaseRequested?: boolean;
       lifecycleOwnerId?: string;
       hostCapabilitySnapshot?: HostCapabilitySnapshot;
       workerAuthority?: WorkerAuthorityReport;
@@ -95,7 +86,6 @@ let runtimePrewarm: Promise<void> | null = null;
 let runtimePrewarmGeneration = 0;
 let pendingRuntimePrewarm: {
   workerCount: number;
-  tablebaseRequested: boolean;
   warmupPolicy: RuntimeWarmupPolicy;
 } | null = null;
 let requestedPrewarmWorkerCount = 1;
@@ -104,10 +94,6 @@ let completedRootOnlyPrewarm = false;
 let loadedWasm: ClearraWasmModule | null = null;
 let dedicatedManagerWorker: Worker | null = null;
 let lastExecutionUsedDedicatedManager = false;
-let tablebaseRequested = false;
-let deferredTablebaseRequested = false;
-let tablebaseWarmup: Promise<void> | null = null;
-let tablebaseWarmupGeneration = 0;
 let failClosed = false;
 let lifecycleOwnerId = '';
 let hostCapabilitySnapshot = createHostCapabilitySnapshot({
@@ -142,7 +128,6 @@ self.onmessage = (message: MessageEvent<ClearraWorkerMessage>) => {
     updateRuntimeAuthority(message.data, message.data.workerCount);
     startRuntimePrewarm(
       workerAuthority.workersEffective,
-      message.data.tablebaseRequested ?? false,
       warmupPolicy
     );
     return;
@@ -158,8 +143,7 @@ self.onmessage = (message: MessageEvent<ClearraWorkerMessage>) => {
   );
   void runCommandText(
     message.data.commandText ?? '',
-    workerAuthority.workersEffective,
-    message.data.tablebaseRequested ?? false
+    workerAuthority.workersEffective
   );
 };
 
@@ -233,8 +217,7 @@ self.addEventListener('unhandledrejection', (event) => {
 
 async function runCommandText(
   commandText: string,
-  prewarmWorkerCount: number,
-  requestedTablebase: boolean
+  prewarmWorkerCount: number
 ) {
   const profileStarted = isLocalSearchProfileMode(import.meta.env.MODE) ? performance.now() : null;
   if (active) {
@@ -242,8 +225,6 @@ async function runCommandText(
     return;
   }
   requestedPrewarmWorkerCount = Math.max(1, Math.floor(prewarmWorkerCount));
-  deferredTablebaseRequested = requestedTablebase;
-  setTablebaseRequested(requestedTablebase);
   const jobId = nextJobId++;
   const job: ActiveJob = {
     id: jobId,
@@ -272,7 +253,6 @@ async function runCommandText(
       wasm, commandText, hostCapabilitySnapshot.wasmTransferByteCap,
       workerAuthority.workersEffective
     );
-    await startTablebaseWarmupAfterWasm(wasm);
     if (job.cancelled) {
       releaseJobResources(job);
       emitCancelled(job);
@@ -300,8 +280,7 @@ async function runCommandText(
       });
       if (isTerminal(emitted)) job.terminalPosted = true;
       postWorkerEvent(emitted);
-    }, { transportProfile: isLocalSearchProfileMode(import.meta.env.MODE),
-      onlinePc4: tablebaseRequested ? getPc4OnlineGeneration() : null, tablebaseRequested });
+    }, { transportProfile: isLocalSearchProfileMode(import.meta.env.MODE) });
     if (requiresFailClosedRelease(terminal)) {
       releaseJobResources(job);
       closeFailClosedWorker();
@@ -321,7 +300,6 @@ async function runCommandText(
     if (!failClosed && !lastExecutionUsedDedicatedManager) {
       startRuntimePrewarm(
         requestedPrewarmWorkerCount,
-        deferredTablebaseRequested,
         warmupPolicy
       );
     }
@@ -533,11 +511,10 @@ async function activateLocalAccelerators(
 
 function startRuntimePrewarm(
   workerCount: number,
-  requestedTablebase = tablebaseRequested,
   requestedWarmupPolicy: RuntimeWarmupPolicy = warmupPolicy
 ) {
   // The retained manager already owns the reusable verifier pool. UI prewarm
-  // requests may still prepare root/TB state, but must not create a second
+  // requests may still prepare root state, but must not create a second
   // speculative compute pool in this source realm.
   const normalizedWarmupPolicy = normalizeRuntimeWarmupPolicy(dedicatedManagerWorker
     ? { ...requestedWarmupPolicy, verifierWarmup: false }
@@ -550,18 +527,8 @@ function startRuntimePrewarm(
     ? 1
     : Math.min(boundedWorkerCount, MAX_EAGER_PREWARM_TOTAL_WORKERS);
   requestedPrewarmWorkerCount = boundedWorkerCount;
-  deferredTablebaseRequested = requestedTablebase;
-  if (active) {
-    // A running non-TB search still leaves the network handshake on the
-    // critical path of the next explicit TB request. Starting transport
-    // preparation is safe because it owns no WASM/search state; defer only
-    // the feature-off transition so an active TB job cannot lose its runtime
-    // tables underneath it.
-    if (requestedTablebase && !tablebaseRequested) setTablebaseRequested(true);
-    return;
-  }
-  setTablebaseRequested(requestedTablebase);
-  if (!normalizedWarmupPolicy.cpuWarmup && !requestedTablebase) {
+  if (active) return;
+  if (!normalizedWarmupPolicy.cpuWarmup) {
     postRuntimePrewarmPhase('finished', 0);
     return;
   }
@@ -571,13 +538,11 @@ function startRuntimePrewarm(
   if (runtimePrewarm) {
     pendingRuntimePrewarm = {
       workerCount: boundedWorkerCount,
-      tablebaseRequested: requestedTablebase,
       warmupPolicy: normalizedWarmupPolicy
     };
     return;
   }
   if (prewarmCompleted) {
-    if (loadedWasm) void startTablebaseWarmupAfterWasm(loadedWasm);
     return;
   }
   const generation = ++runtimePrewarmGeneration;
@@ -593,7 +558,6 @@ function startRuntimePrewarm(
       loadedWasm = wasm;
       rootWarmupCompleted = true;
       completedRootOnlyPrewarm = true;
-      void startTablebaseWarmupAfterWasm(wasm);
       if (
         normalizedWarmupPolicy.cpuWarmup &&
         normalizedWarmupPolicy.verifierWarmup !== false &&
@@ -634,7 +598,7 @@ function startRuntimePrewarm(
         const pending = pendingRuntimePrewarm;
         pendingRuntimePrewarm = null;
         if (pending && !active && !failClosed) {
-          startRuntimePrewarm(pending.workerCount, pending.tablebaseRequested, pending.warmupPolicy);
+          startRuntimePrewarm(pending.workerCount, pending.warmupPolicy);
         }
       }
     });
@@ -650,28 +614,6 @@ function interruptIncompleteRuntimePrewarm() {
   // Keep already-ready clients and their in-flight prewarm promises. The
   // foreground pool initialization can reuse each client independently and
   // schedule its first batch without joining the slowest speculative worker.
-}
-
-function setTablebaseRequested(requested: boolean) {
-  if (tablebaseRequested === requested) return;
-  tablebaseRequested = requested;
-  if (requested) {
-    // Begin revision discovery and the bounded qualification reads as soon as
-    // the host expresses intent. This intentionally overlaps DNS/TCP/TLS/ALPN
-    // establishment with WASM compilation and worker preparation. The later
-    // WASM join still owns the runtime-capability check.
-    void startTablebaseTransportWarmup();
-    return;
-  }
-  // The online generation preparation is owned by this worker lifetime, not
-  // by the visible feature toggle. Let an
-  // already-started qualification finish and retain its immutable revision so
-  // re-enabling TB does not repeat discovery/TLS setup. The generation guard
-  // below prevents the completed promise from publishing a ready UI state
-  // while the feature is disabled. Runtime disposal and fail-closed shutdown
-  // remain the only owners that abort and clear this cache. The retired
-  // static-beta installer has no v0.9 runtime state to release here.
-  postTablebaseWarmupPhase('disabled', 0);
 }
 
 function updateLifecycleOwner(ownerId: string | undefined) {
@@ -725,41 +667,6 @@ function wasmHostCapabilities(
   };
 }
 
-async function startTablebaseWarmupAfterWasm(wasm: ClearraWasmModule): Promise<void> {
-  await startTablebaseTransportWarmup();
-  if (tablebaseRequested && !wasm.configure_online_pc4) {
-    throw new Error('pc4_online_wasm_update_required');
-  }
-}
-
-function startTablebaseTransportWarmup(): Promise<void> {
-  if (!tablebaseRequested) return Promise.resolve();
-  if (tablebaseWarmup) return tablebaseWarmup;
-  const generation = ++tablebaseWarmupGeneration;
-  postTablebaseWarmupPhase('loading', 0);
-  tablebaseWarmup = withTimeout(
-    prewarmPc4TablebaseAssets(),
-    TABLEBASE_WARMUP_TIMEOUT_MS,
-    'tablebase warmup',
-    releasePc4TablebaseAssets
-  )
-    .then((bundle) => {
-      if (generation !== tablebaseWarmupGeneration || !tablebaseRequested) return;
-      postTablebaseWarmupPhase('loading', bundle.byteLength);
-      postTablebaseWarmupPhase(bundle.generation.profiles.some(slot => slot.status === 'ready') ? 'ready' : 'unavailable', bundle.byteLength);
-    })
-    .catch((error) => {
-      if (generation !== tablebaseWarmupGeneration || !tablebaseRequested) return;
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn('Clearra tablebase data warmup was unavailable', error);
-      postTablebaseWarmupPhase('unavailable', 0, message);
-    })
-    .finally(() => {
-      if (generation === tablebaseWarmupGeneration) tablebaseWarmup = null;
-    });
-  return tablebaseWarmup;
-}
-
 function withTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,
@@ -802,11 +709,6 @@ function disposeRuntime() {
   pendingRuntimePrewarm = null;
   completedPrewarmWorkerCount = 0;
   completedRootOnlyPrewarm = false;
-  tablebaseRequested = false;
-  deferredTablebaseRequested = false;
-  tablebaseWarmupGeneration += 1;
-  tablebaseWarmup = null;
-  releasePc4TablebaseAssets();
   const job = active;
   if (job) releaseJobResources(job);
   else {
@@ -876,10 +778,6 @@ function closeFailClosedWorker() {
   pendingRuntimePrewarm = null;
   completedPrewarmWorkerCount = 0;
   completedRootOnlyPrewarm = false;
-  deferredTablebaseRequested = false;
-  tablebaseWarmupGeneration += 1;
-  tablebaseWarmup = null;
-  releasePc4TablebaseAssets();
   loadedWasm = null;
   self.close();
 }
@@ -1026,31 +924,4 @@ function currentRuntimeMemoryBytes(): number | undefined {
     // runtime must still be able to publish its original terminal event.
     return undefined;
   }
-}
-
-function postTablebaseWarmupPhase(
-  phase: 'disabled' | 'loading' | 'ready' | 'unavailable',
-  byteLength: number,
-  message?: string
-) {
-  self.postMessage({
-    type: 'tablebase_warmup',
-    phase,
-    artifactSha256: pc4TablebaseArtifactSha256(),
-    byteLength,
-    profiles: getPc4OnlineGeneration()?.profiles.map(({
-      profile,
-      status,
-      reason,
-      pc_search_target_lines,
-      setup_search_target_lines
-    }) => ({
-      profile,
-      status,
-      reason,
-      pcSearchTargetLines: pc_search_target_lines ?? [],
-      setupSearchTargetLines: setup_search_target_lines ?? []
-    })) ?? [],
-    ...(message ? { message } : {})
-  });
 }

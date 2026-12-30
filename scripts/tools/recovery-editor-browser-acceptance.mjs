@@ -26,7 +26,7 @@ const fixture = `<script>
   const names = Object.fromEntries([
     ...['undo', 'redo', 'rule', 'spinProfile', 'hold', 'useAllThreads', 'preserveB2B', 'minimumSolutions']
       .map(key => [key, workspaceMessage(language, key)]),
-    ...['early', 'exchange', 'addMiddle', 'removeMiddle', 'perSolutionProbability', 'pngRender']
+    ...['early', 'exchange', 'addMiddle', 'removeMiddle', 'perSolutionProbability']
       .map(key => [key, recoveryBuildMessage(language, key)])
   ]);
 </script>
@@ -37,7 +37,7 @@ const fixture = `<script>
   </fieldset>
   <output hidden data-testid="request">{JSON.stringify({
     names, validation, masks: [request.startMask, request.middleMask, request.resultMask].map(String),
-    maxEarly: request.maxEarly, pngRender: request.pngRender, perSolutionProbability: request.solutionProbabilities,
+    maxEarly: request.maxEarly, perSolutionProbability: request.solutionProbabilities,
     args: validation.length ? [] : recoveryBuildArguments(request)
   })}</output>
 </main>`;
@@ -168,15 +168,13 @@ try {
         await activate(toggle);
         assert.deepEqual((await state(page)).args, initial.args);
       }
-      for (const key of ['perSolutionProbability', 'pngRender']) {
-        const toggle = byName('checkbox', names[key]);
-        for (const expected of [true, false]) {
-          await toggle.press('Space');
-          await flush(page);
-          const current = await state(page);
-          assert.equal(current[key], expected);
-          assert.deepEqual(current.args, initial.args);
-        }
+      const probability = byName('checkbox', names.perSolutionProbability);
+      for (const expected of [true, false]) {
+        await probability.press('Space');
+        await flush(page);
+        const current = await state(page);
+        assert.equal(current.perSolutionProbability, expected);
+        assert.deepEqual(current.args, initial.args);
       }
 
       // A populated extra middle is promoted with its own supply on removal.

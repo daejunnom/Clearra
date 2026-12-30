@@ -26,11 +26,9 @@
 <section class="source-editor" aria-label={componentMessage(language, 'buildInputOwner')}>
   <header>
     <h2>{componentMessage(language, 'buildInput')}</h2>
-    <p>{sourceKind === 'target-document'
-      ? (componentMessage(language, 'theColoredTargetDocumentRemainsAProducer'))
-      : sourceKind === 'solution-document'
-        ? (componentMessage(language, 'theSuppliedSolutionDocumentIsReplayedAnd'))
-        : (componentMessage(language, 'enterDisjointExistingFieldAndTargetCell'))}</p>
+    <p>{sourceKind === 'solution-document'
+      ? componentMessage(language, 'theSuppliedSolutionDocumentIsReplayedAnd')
+      : componentMessage(language, 'enterDisjointExistingFieldAndTargetCell')}</p>
   </header>
 
   {#if sourceKind === 'mask'}
@@ -86,27 +84,6 @@
       </label>
       <BuildV2PinnedSelector {request} {language} on:change={(event) => dispatch('change', event.detail)} />
     {/if}
-  {:else if sourceKind === 'target-document'}
-    <label>
-      <span>{componentMessage(language, 'targetDocumentFormat')}</span>
-      <select
-        value={request.targetFormat}
-        on:change={(event) => dispatch('change', { targetFormat: (event.currentTarget as HTMLSelectElement).value as 'ctk3' | 'fumen' })}
-      >
-        <option value="ctk3">CTK3</option>
-        <option value="fumen">Fumen</option>
-      </select>
-    </label>
-    <label>
-      <span>{componentMessage(language, 'coloredTargetDocument')}</span>
-      <textarea
-        rows="10"
-        spellcheck="false"
-        value={request.targetDocument}
-        placeholder={request.targetFormat === 'ctk3' ? 'ctk3_…' : 'v115@…'}
-        on:input={(event) => dispatch('change', { targetDocument: (event.currentTarget as HTMLTextAreaElement).value })}
-      ></textarea>
-    </label>
   {:else}
     <label>
       <span>{componentMessage(language, 'suppliedSolutionFormat')}</span>

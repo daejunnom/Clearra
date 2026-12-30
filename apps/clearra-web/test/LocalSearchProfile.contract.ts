@@ -7,30 +7,13 @@ for (const mode of ['production', 'development', 'test', '']) assert.equal(isLoc
 assert.equal(localSearchProfileText({ event: 'progress', search_profile: {} }), null);
 assert.equal(localSearchProfileText({ event: 'started', job_id: 2 }), '');
 // The existing presenter replaces text on a non-null value; a new job clears
-// stale online counters even when subsequent ordinary progress has no profile.
-let display = '{"pc4_online":{"requests":17}}';
+// stale metrics even when subsequent ordinary progress has no profile.
+let display = 'previous profile';
 for (const event of [{ event: 'started', job_id: 2 }, { event: 'progress', job_id: 2 }]) {
   const next = localSearchProfileText(event);
   if (next !== null) display = next;
 }
 assert.equal(display, '');
-const online = JSON.parse(localSearchProfileText({ event: 'progress', pc4_online: {
-  provider: 'hf-graph', requests: 17, transferred_bytes: 1248, elapsed_ms: 2500,
-  logical_reads: 40, cache_hits: 20, joined_requests: 3, cache_bytes: 1024,
-  revision: 'a'.repeat(40), input: 'private', arbitrary: 'never include'
-} })!);
-assert.deepEqual(online.pc4_online, { provider: 'hf-graph', requests: 17,
-  transferred_bytes: 1248, logical_reads: 40, cache_hits: 20, joined_requests: 3,
-  cache_bytes: 1024, elapsed_ms: 2500, revision: 'a'.repeat(40) });
-const local = JSON.parse(localSearchProfileText({ event: 'progress', pc4_online: {
-  provider: 'local-graph', requests: 0, transferred_bytes: 0, local_file_reads: 5,
-  local_bytes: 4096, logical_reads: 30, elapsed_ms: 100, local_file_access: 'sync-access-handle', input: 'private'
-} })!);
-assert.deepEqual(local.pc4_online, { provider: 'local-graph', requests: 0,
-  transferred_bytes: 0, local_file_reads: 5, local_bytes: 4096, logical_reads: 30, elapsed_ms: 100, local_file_access: 'sync-access-handle' });
-assert.deepEqual(JSON.parse(localSearchProfileText({ event: 'progress', pc4_online: {
-  provider: 'local-graph', local_file_access: '/private/location'
-} })!).pc4_online, { provider: 'local-graph' });
 assert.equal(localSearchProfileText({ event: 'final_response', search_profile: { input: 'private' } }), null);
 const text = localSearchProfileText({ event: 'final_response', search_profile: {
   input: 'private', verifier_transport: { timings: {

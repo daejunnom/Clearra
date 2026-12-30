@@ -16,7 +16,6 @@ pub struct SetupArgs {
     path_detail_setup_id: Option<String>,
     path_detail_condition_id: Option<String>,
     queue_observation_policy: QueueObservationPolicy,
-    tablebase_requested: Option<bool>,
     exact_legal_board_enabled: Option<bool>,
     conditioned_reachability_enabled: Option<bool>,
     workers: Option<usize>,
@@ -40,7 +39,6 @@ impl SetupArgs {
             path_detail_setup_id: None,
             path_detail_condition_id: None,
             queue_observation_policy: QueueObservationPolicy::default(),
-            tablebase_requested: None,
             exact_legal_board_enabled: None,
             conditioned_reachability_enabled: None,
             workers: None,
@@ -101,10 +99,6 @@ impl SetupArgs {
 
     pub fn queue_observation_policy(&self) -> QueueObservationPolicy {
         self.queue_observation_policy
-    }
-
-    pub fn tablebase_requested(&self) -> Option<bool> {
-        self.tablebase_requested
     }
 
     pub fn exact_legal_board_enabled(&self) -> Option<bool> {
@@ -180,11 +174,6 @@ impl SetupArgs {
 
     pub fn with_queue_observation_policy(mut self, policy: QueueObservationPolicy) -> Self {
         self.queue_observation_policy = policy;
-        self
-    }
-
-    pub fn with_tablebase_requested(mut self, requested: Option<bool>) -> Self {
-        self.tablebase_requested = requested;
         self
     }
 

@@ -499,12 +499,10 @@ red again if any nonterminal row were reintroduced.
 
 ## Portfolio alternative applicability
 
-`portfolio_alternative_policy` is exhaustive for v0.8 public portfolio ties.
-It applies to `pc.minimals`; `pc.score-minimals`; the minimum-cover and
-maximum-probability-minimum forms of `build.cover`, `build.congruent-cover`,
-`build.setup-cover`, and `build.evaluate.minimals`; the max-score-cover forms
-of `build.setup-cover-score` and `build.evaluate.score`; and
-`spin-structure.cover`.
+The portfolio alternative policy applies to `pc.minimals`, `pc.score-minimals`,
+the minimum-cover and maximum-probability-minimum forms of `build.cover` and
+`build.evaluate.minimals`, the maximum-score cover in `build.evaluate.score`,
+and `spin-structure.cover`.
 
 The final representative metric for each form is minimum integer member
 cardinality after the form's eligible set is fixed. For

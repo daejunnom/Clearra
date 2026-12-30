@@ -32,7 +32,6 @@ export type SetupFinderRequest = {
   candidatePriority: SetupCandidatePriority;
   lengthPreference: SetupLengthPreference;
   maxSetupPieces: number;
-  tablebaseEnabled: boolean;
   legalBoardEnabled: boolean;
   conditionedReachabilityEnabled: boolean;
   useAllLogicalProcessors: boolean;
@@ -79,7 +78,6 @@ export function createDefaultSetupFinderRequest(): SetupFinderRequest {
     candidatePriority: 'all',
     lengthPreference: 'auto',
     maxSetupPieces: 9,
-    tablebaseEnabled: false,
     legalBoardEnabled: true,
     conditionedReachabilityEnabled: true,
     useAllLogicalProcessors: false
@@ -225,7 +223,6 @@ function buildSetupFinderCommandArgumentsWithRoute(
     tokens.push('--next-cycle-remaining', nextCycleRemaining);
   }
   tokens.push('--rule', request.rule);
-  tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
   tokens.push(...acceleratorOptOuts(request));
   if (!canonicalRankedRoute && request.candidatePriority !== 'all') {
     tokens.push('--priority', request.candidatePriority);

@@ -4,7 +4,7 @@
 pub(super) struct ClearRowDomain(u32);
 
 impl ClearRowDomain {
-    /// PC and graph materialization retain their original catalog contract.
+    /// Open graph slices can receive further cells outside the supplied mask.
     pub const fn unrestricted() -> Self {
         Self(u32::MAX)
     }

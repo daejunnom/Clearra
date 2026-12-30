@@ -13,12 +13,12 @@ use clearra_app::{
     PC_SCORE_PATTERN_WINNER_CONTRACT,
 };
 use clearra_host_contract::{
-    BuildCoveragePortfolioV2Payload, BuildPathFamilyPayload, BuildSetupFamilyV1Payload,
-    BuildV2PayloadKind, BuildV2ProductPayload, CoveragePortfolioPagePayload,
-    ExecutionAvailabilityState, ExecutionCompletenessState, PcPathFamilyPayload,
-    PcPathWitnessPayload, PcScoreFieldSummaryPayload, ProductResultPayload,
-    ProductResultPayloadContent, ScorePatternWinnerFamilyPayload, SetupRankedFamilyPayload,
-    SetupScoreRankingPayload, SpinStructureFamilyPayload,
+    BuildCoveragePortfolioV2Payload, BuildPathFamilyPayload, BuildV2PayloadKind,
+    BuildV2ProductPayload, CoveragePortfolioPagePayload, ExecutionAvailabilityState,
+    ExecutionCompletenessState, PcPathFamilyPayload, PcPathWitnessPayload,
+    PcScoreFieldSummaryPayload, ProductResultPayload, ProductResultPayloadContent,
+    ScorePatternWinnerFamilyPayload, SetupRankedFamilyPayload, SetupScoreRankingPayload,
+    SpinStructureFamilyPayload,
 };
 use clearra_spin_structure_search::{SpinStructureOutcome, SpinStructureQuery, StructureOperation};
 
@@ -1126,9 +1126,6 @@ fn render_public_build_result(
         ProductResultPayloadContent::BuildCoveragePortfolioV2(build) => {
             build_cover_fields(payload.contract(), build)
         }
-        ProductResultPayloadContent::BuildSetupFamilyV1(build) => {
-            build_setup_fields(payload.contract(), build)
-        }
         ProductResultPayloadContent::SetupRankedFamily(family) => {
             setup_ranked_family_fields(payload.contract(), family)
         }
@@ -2209,72 +2206,6 @@ fn build_cover_fields(
         RenderField::new(
             "page_source_identity_sha256",
             optional_string_value(payload.page_source_identity_sha256()),
-        ),
-    ]
-}
-
-fn build_setup_fields(
-    capability_id: &str,
-    payload: &BuildSetupFamilyV1Payload,
-) -> Vec<RenderField> {
-    let completeness = payload.completeness();
-    vec![
-        RenderField::new("capability_id", capability_id),
-        RenderField::new("result_contract", payload.contract()),
-        RenderField::new("payload_kind", "candidate-family"),
-        RenderField::new("input_identity_sha256", payload.input_identity_sha256()),
-        RenderField::new(
-            "evaluation_identity_sha256",
-            payload.evaluation_identity_sha256(),
-        ),
-        RenderField::new("objective", payload.objective()),
-        RenderField::new("source_candidate_count", payload.source_candidate_count()),
-        RenderField::new(
-            "reachable_candidate_count",
-            payload.reachable_candidate_count(),
-        ),
-        RenderField::new("pattern_count", payload.pattern_count()),
-        RenderField::new("covered_pattern_count", payload.covered_pattern_count()),
-        RenderField::new("union_probability", payload.union_probability()),
-        RenderField::new(
-            "candidates",
-            RenderFieldValue::array(payload.candidates().iter().map(|candidate| {
-                RenderFieldValue::object([
-                    (
-                        "candidate_key",
-                        RenderFieldValue::string(candidate.candidate_key()),
-                    ),
-                    (
-                        "covered_pattern_count",
-                        RenderFieldValue::string(candidate.covered_pattern_count()),
-                    ),
-                ])
-            })),
-        ),
-        RenderField::new(
-            "completeness",
-            RenderFieldValue::object([
-                (
-                    "input_identity_bound",
-                    RenderFieldValue::bool(completeness.input_identity_bound()),
-                ),
-                (
-                    "producer_filter_bound",
-                    RenderFieldValue::bool(completeness.producer_filter_bound()),
-                ),
-                (
-                    "buildability_replay_complete",
-                    RenderFieldValue::bool(completeness.buildability_replay_complete()),
-                ),
-                (
-                    "coverage_rows_complete",
-                    RenderFieldValue::bool(completeness.coverage_rows_complete()),
-                ),
-                (
-                    "probability_weights_complete",
-                    RenderFieldValue::bool(completeness.probability_weights_complete()),
-                ),
-            ]),
         ),
     ]
 }

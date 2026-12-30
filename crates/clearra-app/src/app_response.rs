@@ -2,7 +2,7 @@
 
 use crate::{
     app_error::{AppError, AppErrorCode},
-    build_solution_probability_result::build_v2_facade::{BuildCoveragePortfolioV2, BuildSetupV1},
+    build_solution_probability_result::build_v2_facade::BuildCoveragePortfolioV2,
     diagnostics::AppDiagnosticReport,
     objective_contract::objective_diagnostics_from_render_model,
     pc_chance_probability_result::ValidatedPcChanceExecutionEvidence,
@@ -456,25 +456,6 @@ impl AppResponse {
     }
 }
 impl AppResponse {
-    pub fn with_build_setup_v1(
-        mut self,
-        report: BuildSetupV1,
-    ) -> Result<Self, ProductCapabilityContractError> {
-        if self.status != AppStatus::Success {
-            return Err(ProductCapabilityContractError::ResponseStatusNotSuccessful);
-        }
-        if self.product_capability_result.is_some()
-            || self.public_result_payload.is_some()
-            || self.public_page_source_owner.is_some()
-        {
-            return Err(ProductCapabilityContractError::ResponseAlreadyWrapped);
-        }
-        let result = ProductCapabilityResult::from_build_setup_v1(report)?;
-        self.command = Some(AppCommandKind::BuildProbability);
-        self.product_capability_result = Some(result);
-        Ok(self)
-    }
-
     pub fn with_build_coverage_portfolio_v2(
         mut self,
         report: BuildCoveragePortfolioV2,

@@ -114,20 +114,6 @@
   $: runtimeView = runtime === 'web'
     ? workspaceViewFromWasm($wasmWorkerState)
     : workspaceViewFromDesktop($desktopJobState);
-  $: tablebaseProfiles = runtime === 'web'
-    ? $wasmWorkerState.tablebaseWarmup.profiles ?? []
-    : [];
-  $: pcTablebaseAvailable = tablebaseProfiles.some(profile =>
-    profile.profile === request.rule &&
-    profile.status === 'ready' &&
-    profile.pcSearchTargetLines?.includes(request.lines)
-  );
-  $: tablebaseQualificationSettled =
-    $wasmWorkerState.tablebaseWarmup.status === 'ready' ||
-    $wasmWorkerState.tablebaseWarmup.status === 'unavailable';
-  $: tablebaseBlocked = request.tablebaseEnabled &&
-    tablebaseQualificationSettled &&
-    !pcTablebaseAvailable;
   $: validationCodes = workspaceValidationCodes(request, runtime);
   $: active = runtimeView.status === 'running' || runtimeView.status === 'cancelling';
   $: label = (
@@ -146,7 +132,6 @@
     if (runtime === 'web') {
       workerController.prewarm(
         workers,
-        request.tablebaseEnabled,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -180,21 +165,15 @@
   }
 
   function updateRequest(next: SolverWorkspaceRequest) {
-    const targetIdentityChanged = next.rule !== request.rule || next.lines !== request.lines;
-    const targetBoundNext = targetIdentityChanged
-      ? { ...next, tablebaseEnabled: false }
-      : next;
-    const useAllChanged = targetBoundNext.useAllLogicalProcessors !== request.useAllLogicalProcessors;
+    const useAllChanged = next.useAllLogicalProcessors !== request.useAllLogicalProcessors;
     const draftRequest = useAllChanged
-      ? { ...targetBoundNext, workers: automaticWorkerCount(targetBoundNext.useAllLogicalProcessors) }
-      : targetBoundNext;
+      ? { ...next, workers: automaticWorkerCount(next.useAllLogicalProcessors) }
+      : next;
     const workersChanged = draftRequest.workers !== request.workers;
-    const tablebaseChanged = draftRequest.tablebaseEnabled !== request.tablebaseEnabled;
     request = draftRequest;
-    if (runtime === 'web' && (workersChanged || tablebaseChanged)) {
+    if (runtime === 'web' && workersChanged) {
       workerController.prewarm(
         draftRequest.workers,
-        draftRequest.tablebaseEnabled,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -217,8 +196,7 @@
     updateRequest({
       ...request,
       lines: bounded,
-      boardMask: trimBoardMask(request.boardMask, bounded),
-      tablebaseEnabled: bounded === request.lines ? request.tablebaseEnabled : false
+      boardMask: trimBoardMask(request.boardMask, bounded)
     });
   }
 
@@ -231,7 +209,7 @@
   }
 
   async function run() {
-    if (active || validationCodes.length || tablebaseBlocked) return;
+    if (active || validationCodes.length) return;
     const cpuRequest = normalizeWorkspaceRequest(request);
     const normalized = normalizeWorkspaceInitialField(cpuRequest);
     const executionRequest = normalized.request;
@@ -276,8 +254,7 @@
     updateRequest({
       ...request,
       lines,
-      boardMask: trimBoardMask(event.detail.boardMask, lines),
-      tablebaseEnabled: lines === request.lines ? request.tablebaseEnabled : false
+      boardMask: trimBoardMask(event.detail.boardMask, lines)
     });
   }
 </script>
@@ -299,7 +276,7 @@
     dimensionMax={WORKSPACE_PC_MAX_LINES}
     cancelLabel={label('cancel')}
     runLabel={label('run')}
-    runDisabled={validationCodes.length > 0 || tablebaseBlocked}
+    runDisabled={validationCodes.length > 0}
     on:language={(event) => setLanguage(event.detail)}
     on:dimension={(event) => setLines(event.detail)}
     on:cancel={cancel}

@@ -12,12 +12,6 @@ export const CLI_COMMAND_LOWERING_AUTHORITY = "clearra.cli-command.v1";
 // Shared by registration, slash/text lowering and the job runner.
 export const BUILD_V2_OBJECTIVES = Object.freeze({
   "build.cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup": Object.freeze(["unique", "all"]),
-  "build.congruent": Object.freeze(["unique", "all"]),
-  "build.congruent-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover": Object.freeze(["min-cover", "max-probability-minimum"]),
-  "build.setup-cover-percent": Object.freeze(["unique", "all"]),
-  "build.setup-cover-score": Object.freeze(["max-score-cover"]),
   "build.evaluate.cover": Object.freeze(["all"]),
   "build.evaluate.minimals": Object.freeze(["min-cover"]),
   "build.evaluate.score": Object.freeze(["max-score-cover"]),
@@ -63,12 +57,6 @@ const CURRENT_CAPABILITY_ROWS = [
 ];
 
 const PLANNED_CAPABILITY_ROWS = [
-  ["build.setup", ["build", "setup"], "build.setup", "build_inverse_lock_clear", "build_long"],
-  ["build.congruent", ["build", "congruent"], "build.congruent", "build_inverse_lock_clear", "build_long"],
-  ["build.congruent-cover", ["build", "congruent-cover"], "build.congruent-cover", "build_inverse_lock_clear", "build_long"],
-  ["build.setup-cover", ["build", "setup-cover"], "build.setup-cover", "build_inverse_lock_clear", "build_long"],
-  ["build.setup-cover-percent", ["build", "setup-cover-percent"], "build.setup-cover-percent", "build_inverse_lock_clear", "build_long"],
-  ["build.setup-cover-score", ["build", "setup-cover-score"], "build.setup-cover-score", "build_inverse_lock_clear", "build_long"],
   ["build.evaluate.cover-percent", ["build", "cover-percent"], "build.evaluate.cover-percent", "build_inverse_lock_clear", "build_long"],
   ["build.evaluate.cover", ["build", "evaluate-cover"], "build.evaluate.cover", "build_inverse_lock_clear", "build_long"],
   ["build.evaluate.minimals", ["build", "evaluate-minimals"], "build.evaluate.minimals", "build_inverse_lock_clear", "build_long"],
@@ -110,37 +98,6 @@ const BUILD_V2_DISCORD_SURFACE_ROWS = Object.freeze(new Map([
     engine: { input: "build-v2-cover", argvPrefix: ["build", "cover"] },
     discordSurfaceStatus: "ready", productActivationReady: true,
   }],
-  ["build.setup", buildV2SurfaceRow(
-    "build.setup", "setup", "build-colored-target.v2", "build-colored-target.v2",
-    "build-target-family.v2", "build-v2-target",
-    ["search_space", "supply_semantics", "reachability_semantics", "result_materialization"],
-  )],
-  ["build.congruent", buildV2SurfaceRow(
-    "build.congruent", "congruent", "build-colored-congruence.v1", "build-colored-target.v2",
-    "build-congruence-family.v1", "build-v2-target",
-    ["search_space", "supply_semantics", "result_materialization"],
-  )],
-  ["build.congruent-cover", buildV2SurfaceRow(
-    "build.congruent-cover", "congruent-cover", "build-colored-congruence-coverage.v1",
-    "build-colored-target.v2", "build-congruence-coverage.v1", "build-v2-target",
-    ["search_space", "supply_semantics", "probability_semantics", "result_materialization"],
-  )],
-  ["build.setup-cover", buildV2SurfaceRow(
-    "build.setup-cover", "setup-cover", "build-setup-cover.v1", "build-colored-target.v2",
-    "build-setup-cover.v1", "build-v2-target",
-    ["search_space", "supply_semantics", "probability_semantics", "result_materialization"],
-  )],
-  ["build.setup-cover-percent", buildV2SurfaceRow(
-    "build.setup-cover-percent", "setup-cover-percent", "build-setup-cover.v1",
-    "build-colored-target.v2", "build-setup-cover-probability.v1", "build-v2-target",
-    ["search_space", "probability_semantics"],
-  )],
-  ["build.setup-cover-score", buildV2SurfaceRow(
-    "build.setup-cover-score", "setup-cover-score", "build-setup-cover-score.v1",
-    "build-colored-target-score.v1", "build-setup-cover-score.v1", "build-v2-target",
-    ["search_space", "probability_semantics", "score_semantics", "objective_selection"],
-    scoreOnlyBuildV2Semantics(),
-  )],
   ["build.evaluate.cover-percent", buildV2SurfaceRow(
     "build.evaluate.cover-percent", "evaluate-cover-percent", "supplied-solution-build-evaluation.v1",
     "build-solution-document.v1", "build-supplied-probability.v1", "build-v2-supplied",

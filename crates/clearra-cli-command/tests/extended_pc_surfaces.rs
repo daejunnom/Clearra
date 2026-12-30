@@ -161,7 +161,7 @@ fn canonical_full_height_pinned_drawings_resolve_only_against_the_complete_minim
     let context = context();
     for input in inputs() {
         let base = format!(
-            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-tablebase --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let ordinary = context.run(
@@ -271,7 +271,7 @@ fn full_height_pinned_drawing_rejects_touching_same_kind_placement_ambiguity() {
     );
     let input = ["ambiguous-eight", "8", mask.as_str(), "5", "IIIII"];
     let command = format!(
-        "clearra pc pinned-minimals --lines 8 --height 8 --board-mask 0x{mask} --pieces 5 --queue IIIII --no-hold --rule srs-plus --backend cpu --workers 1 --no-tablebase --no-build-dependency-dag --required-format ctk3 --required-document {}",
+        "clearra pc pinned-minimals --lines 8 --height 8 --board-mask 0x{mask} --pieces 5 --queue IIIII --no-hold --rule srs-plus --backend cpu --workers 1 --no-build-dependency-dag --required-format ctk3 --required-document {}",
         selected_i_drawing(&input),
     );
     let response = context().run(
@@ -300,7 +300,7 @@ fn extended_minimum_publishes_first_canonical_set_and_keeps_equal_minima_lazy() 
     }
     let words = Board256Mask::all_cells(80).unwrap().without(holes).words();
     let command = format!(
-        "clearra pc minimals --lines 8 --height 8 --pieces 5 --board-mask 0x{:016x}{:016x}{:016x}{:016x} --queue IIIII --no-hold --rule srs-plus --no-tablebase --no-build-dependency-dag --backend cpu --workers 1",
+        "clearra pc minimals --lines 8 --height 8 --pieces 5 --board-mask 0x{:016x}{:016x}{:016x}{:016x} --queue IIIII --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
         words[3], words[2], words[1], words[0],
     );
     let request = CliCommandParser::parse(&command)
@@ -425,7 +425,7 @@ fn canonical_full_height_gui_and_discord_replay_commands_share_one_lazy_source()
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-tablebase --no-build-dependency-dag --backend auto --allow-backend-fallback --workers 1 --gpu-warmup",
+            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend auto --allow-backend-fallback --workers 1 --gpu-warmup",
             input[1], input[2], input[1], input[3], input[4],
         );
         let request = CliCommandParser::parse(&command)
@@ -666,7 +666,7 @@ fn canonical_full_height_chance_preserves_four_word_authority_and_exact_probabil
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc chance --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-tablebase --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc chance --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4]
         );
         let request = CliCommandParser::parse(&command)
@@ -786,7 +786,7 @@ fn canonical_extended_gui_commands_complete_with_the_same_direct_and_cooperative
             // Exact options emitted by SolverWorkspace, including the automatic
             // backend choice but explicitly selected, unchanged worker count.
             let options = if product == "pc" {
-                " --rule srs-plus --count unique --no-tablebase --no-build-dependency-dag --queue-knowledge oracle --no-legal-board --no-conditioned-reachability"
+                " --rule srs-plus --count unique --no-build-dependency-dag --queue-knowledge oracle --no-legal-board --no-conditioned-reachability"
             } else {
                 ""
             };
@@ -884,7 +884,7 @@ fn canonical_extended_gui_and_discord_minimum_commands_use_the_exact_common_redu
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {} --rule srs-plus --no-tablebase --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {} --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let request = CliCommandParser::parse(&command)

@@ -1174,7 +1174,7 @@ mod symbolic_completion_tests {
             (3, (bottom_two_rows & !o) | (1 << 20), 1, 0b11),
             (2, bottom_two_rows & !o, 0, 0b11),
         ] {
-            let catalog = GeometryCatalog::compile_build_stage(height, initial, o).unwrap();
+            let catalog = GeometryCatalog::compile_inverse_stage(height, initial, o).unwrap();
             let row = catalog.skeleton_id(PieceKind::O, o).unwrap();
             let candidate = GeometryCandidate::from_rows(&catalog, 0, &[row]).unwrap();
             let geometry =
@@ -1219,7 +1219,7 @@ mod symbolic_completion_tests {
     #[test]
     fn symbolic_completion_rejects_empty_and_incomplete_candidates() {
         let o = 3 | (3 << 10);
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, o | (o << 4)).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(2, 0, o | (o << 4)).unwrap();
         let empty = GeometryCandidate::from_rows(&catalog, 0, &[]).unwrap();
         assert!(CandidateGeometry::for_symbolic_prefix_completion(&catalog, &empty, 0).is_none());
 
@@ -1235,7 +1235,7 @@ mod symbolic_completion_tests {
     #[test]
     fn symbolic_completion_preserves_initial_full_row_rejection() {
         let o = 3 | (3 << 10);
-        let catalog = GeometryCatalog::compile_build_stage(3, (1 << 10) - 1, o << 10).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(3, (1 << 10) - 1, o << 10).unwrap();
         let row = catalog.skeleton_id(PieceKind::O, o << 10).unwrap();
         let candidate = GeometryCandidate::from_rows(&catalog, 0, &[row]).unwrap();
         assert!(

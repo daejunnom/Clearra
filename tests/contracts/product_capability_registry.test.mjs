@@ -256,16 +256,11 @@ test('portfolio alternatives are exact result-unit ties and score equality never
   assert.equal(policy.attack_affects_score_tie, false);
   assert.equal(policy.discord_policy, 'canonical-first-portfolio-only-without-tie-metadata');
   assert.deepEqual(pairs, [
-    'build.congruent-cover/max-probability-minimum',
-    'build.congruent-cover/min-cover',
     'build.cover/max-probability-minimum',
     'build.cover/min-cover',
     'build.evaluate.minimals/max-probability-minimum',
     'build.evaluate.minimals/min-cover',
     'build.evaluate.score/max-score-cover',
-    'build.setup-cover-score/max-score-cover',
-    'build.setup-cover/max-probability-minimum',
-    'build.setup-cover/min-cover',
     'pc.minimals/min-cover',
     'pc.score-minimals/max-score-cover',
     'spin-structure.cover/min-cover',
@@ -664,8 +659,6 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     .map(({ id }) => id)
     .sort();
   assert.deepEqual(runtimeBoundImplementedIds, [
-    'build.congruent',
-    'build.congruent-cover',
     'build.cover',
     'build.evaluate.b2b-cover',
     'build.evaluate.cover',
@@ -674,10 +667,6 @@ test('implemented Discord runtime capabilities are a complete fieldwise product-
     'build.evaluate.score',
     'build.finesse-score',
     'build.probability',
-    'build.setup',
-    'build.setup-cover',
-    'build.setup-cover-percent',
-    'build.setup-cover-score',
     'diagnostic.verify',
     'forward.damage',
     'forward.ren',

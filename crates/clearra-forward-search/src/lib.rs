@@ -1,4 +1,6 @@
-//! Exact forward search for damage, REN and spin outcomes on queues and patterns.
+//! Clearra Forward Search Engine. Damage, REN, spin and guaranteed-field
+//! discovery share queue, hold, reachable locks and movement state. Fixed
+//! recovery stages consume inverse domains and verify the live boundary here.
 
 /// Physical ten-column field used by forward movement and build discovery.
 pub const FORWARD_BOARD_HEIGHT: u8 = 24;

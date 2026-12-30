@@ -102,7 +102,6 @@
       clearWasmTerminalResult();
       workerController.prewarm(
         workerCount,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -189,7 +188,6 @@
       if (runtime === 'web') {
         workerController.prewarm(
           workerCount,
-          false,
           CPU_ONLY_RUNTIME_WARMUP_POLICY,
           automaticWorkerAuthority(
             hostCapabilitySnapshot,

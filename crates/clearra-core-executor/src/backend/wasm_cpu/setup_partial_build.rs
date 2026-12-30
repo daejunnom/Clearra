@@ -317,13 +317,11 @@ pub(super) enum PartialBuildAdvance {
         graph: PartialBuildGraph,
         geometry_family_count: String,
         geometry_expanded_nodes: usize,
-        tablebase_pruned_states: usize,
     },
     PrefixComplete {
         prefix: SetupPartialBuildPrefix,
         geometry_family_count: String,
         geometry_expanded_nodes: usize,
-        tablebase_pruned_states: usize,
     },
     Cancelled,
 }
@@ -586,7 +584,6 @@ pub(super) struct PartialBuildGraphBuilder {
     next_placement_sets: PlacementSetIndex,
     geometry_family_count: String,
     geometry_expanded_nodes: usize,
-    tablebase_pruned_states: usize,
     placement_identity_depth: u8,
     preserve_edge_row_identity_depth: u8,
     residuals: Vec<PartialBuildResidual>,
@@ -699,7 +696,6 @@ impl PartialBuildGraphBuilder {
             next_placement_sets: PlacementSetIndex::new(placement_identity_depth),
             geometry_family_count,
             geometry_expanded_nodes: compiled.expanded_nodes,
-            tablebase_pruned_states: compiled.tablebase_pruned_states,
             placement_identity_depth,
             preserve_edge_row_identity_depth: 0,
             residuals: vec![PartialBuildResidual {
@@ -771,7 +767,6 @@ impl PartialBuildGraphBuilder {
                 prefix,
                 geometry_family_count: self.geometry_family_count.clone(),
                 geometry_expanded_nodes: self.geometry_expanded_nodes,
-                tablebase_pruned_states: self.tablebase_pruned_states,
             }));
         }
         if self.current_cursor == self.current_states.len() {
@@ -781,7 +776,6 @@ impl PartialBuildGraphBuilder {
                     graph,
                     geometry_family_count: self.geometry_family_count.clone(),
                     geometry_expanded_nodes: self.geometry_expanded_nodes,
-                    tablebase_pruned_states: self.tablebase_pruned_states,
                 }));
             }
             std::mem::swap(&mut self.current_states, &mut self.next_states);
@@ -1997,9 +1991,8 @@ mod tests {
     #[test]
     #[ignore = "full empty-4L setup graph acceptance"]
     fn line_clear_prefix_retains_its_exact_pc_completion_family() {
-        let query = SetupSearchQuery::default()
-            .with_remaining_pieces(vec![PieceKind::S, PieceKind::Z])
-            .with_tablebase_requested(false);
+        let query =
+            SetupSearchQuery::default().with_remaining_pieces(vec![PieceKind::S, PieceKind::Z]);
         let conditions = compile_setup_search_conditions(&query).expect("setup conditions");
         let catalog = GeometryCatalog::compile(conditions[0].problem()).expect("geometry catalog");
         let rows = [
@@ -2165,9 +2158,8 @@ mod tests {
     #[test]
     #[ignore = "full empty-4L setup geometry acceptance"]
     fn mirrored_s_setup_retains_known_exact_pc_suffix() {
-        let query = SetupSearchQuery::default()
-            .with_remaining_pieces(vec![PieceKind::S, PieceKind::Z])
-            .with_tablebase_requested(false);
+        let query =
+            SetupSearchQuery::default().with_remaining_pieces(vec![PieceKind::S, PieceKind::Z]);
         let conditions = compile_setup_search_conditions(&query).expect("setup conditions");
         let catalog = GeometryCatalog::compile(conditions[0].problem()).expect("geometry catalog");
         let control = ExecutionControl::new(ExecutionCancellationToken::new());

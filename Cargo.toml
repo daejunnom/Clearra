@@ -15,7 +15,6 @@ members = [
     "crates/clearra-rules",
     "crates/clearra-supply",
     "crates/clearra-pc-graph",
-    "crates/clearra-pc4-tablebase",
     "crates/clearra-accelerator-activation",
     "crates/clearra-accelerator-product-host",
     "crates/clearra-accelerator-runtime",

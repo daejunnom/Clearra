@@ -288,8 +288,7 @@ fn compile_case_with_workers(source: Source, workers: usize) -> SearchProblem {
             .with_use_all_logical_processors(true)
             .with_cpu_warmup(false)
             .with_exact_legal_board_enabled(false)
-            .with_conditioned_reachability_enabled(false)
-            .with_tablebase_requested(false),
+            .with_conditioned_reachability_enabled(false),
     );
     ProblemCompiler::compile_scenario_pc(&query).expect("compile candidate diagnosis request")
 }

@@ -43,8 +43,7 @@ fn problem(queue: [PieceKind; 5], max_candidates: Option<usize>) -> SearchProble
         .with_workers(1)
         .with_worker_hardware_limit(1)
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     if let Some(max_candidates) = max_candidates {
         policy = policy.with_max_candidates(max_candidates);
     }
@@ -128,8 +127,7 @@ fn count_all_problem(workers: usize) -> SearchProblem {
         .with_worker_hardware_limit(workers)
         .with_use_all_logical_processors(true)
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     ProblemCompiler::compile_opening_pc(
         &OpeningPcSearchQuery::new(PcTarget::two_lines())
             .with_queue(PcQueueInput::fixed_sequence(FixedSequence::new(

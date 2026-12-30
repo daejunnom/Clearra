@@ -1,5 +1,5 @@
-mod build_stage_domain;
-pub use build_stage_domain::{BuildStageDomain, BuildStageDomainError};
+mod inverse_stage_domain;
+pub use inverse_stage_domain::{InverseStageDomain, InverseStageDomainError};
 #[cfg(test)]
 mod build_clear_row_pruning_tests;
 mod build_clear_rows;
@@ -60,6 +60,7 @@ mod hydra_offline;
 #[cfg(all(test, feature = "local-search-ab", not(target_family = "wasm")))]
 mod hydra_writer;
 mod inverse_projection;
+mod inverse_search;
 mod kick_profiles;
 mod operation_dependencies;
 #[cfg(feature = "parallel")]
@@ -517,7 +518,6 @@ fn fixed_compact_scenario_has_same_playable_kicks(
         || !(1..=6).contains(&problem.compact_pc_geometry_height())
         || backend.requested_backend() != RequestedSearchBackend::Cpu
         || backend.worker_policy() != WorkerPolicy::Fixed(1)
-        || backend.tablebase_requested()
         || backend.precompute_build_dependencies()
         || !matches!(
             problem.count_policy(),
@@ -672,6 +672,5 @@ fn supports_independent_pc_coverage(problem: &clearra_problem::SearchProblem) ->
         && !problem
             .queue_observation_policy()
             .requires_observation_policy()
-        && !problem.backend_policy().tablebase_requested()
         && standard_bag_coverage::StandardBagCoverage::supports(universe, problem.initial_hold())
 }

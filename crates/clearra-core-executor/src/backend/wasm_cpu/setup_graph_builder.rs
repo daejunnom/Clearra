@@ -76,8 +76,6 @@ pub(super) struct SetupSharedGraph {
     pub(super) coverage_graph: Arc<SetupCoverageGraph>,
     pub(super) geometry_family_count: String,
     pub(super) geometry_expanded_nodes: usize,
-    pub(super) tablebase_status: &'static str,
-    pub(super) tablebase_pruned_states: usize,
     pub(super) cached_coverage: Option<Arc<[CompletedSetupCoverage]>>,
     pub(super) condition_pattern_word_counts: Vec<usize>,
     pub(super) condition_pattern_indices: Vec<Arc<PatternPiecePositionIndex>>,
@@ -107,7 +105,6 @@ enum SetupGraphBuildStage {
         session: SetupSuffixCoverageSession,
         geometry_family_count: String,
         geometry_expanded_nodes: usize,
-        tablebase_pruned_states: usize,
     },
     Finished,
 }
@@ -120,9 +117,9 @@ pub(super) struct SetupGraphBuildSession {
     catalog: Option<Arc<GeometryCatalog>>,
     complete_candidates: Option<Arc<[StandardBoard64TilingIdentity]>>,
     cached_detail_coverage: Option<Arc<[CompletedSetupCoverage]>>,
-    tablebase_status: &'static str,
     parallel_task_count_hint: usize,
     retain_pattern_indices: bool,
+    cacheable_source: bool,
     stage: SetupGraphBuildStage,
 }
 
@@ -132,8 +129,6 @@ struct CachedSetupGraph {
     compact_continuation: bool,
     geometry_family_count: String,
     geometry_expanded_nodes: usize,
-    tablebase_status: &'static str,
-    tablebase_pruned_states: usize,
     coverage: Option<Arc<[CompletedSetupCoverage]>>,
 }
 
@@ -144,8 +139,6 @@ pub(super) struct SetupGraphCacheEntry {
     compact_continuation: bool,
     geometry_family_count: String,
     geometry_expanded_nodes: usize,
-    tablebase_status: &'static str,
-    tablebase_pruned_states: usize,
     coverage: Option<Arc<[CompletedSetupCoverage]>>,
 }
 
@@ -214,9 +207,9 @@ impl SetupGraphBuildSession {
             condition_pattern_word_counts: None,
             condition_pattern_indices: None,
             catalog: None,
+            cacheable_source: complete_candidates.is_none(),
             complete_candidates,
             cached_detail_coverage: None,
-            tablebase_status: "disabled",
             parallel_task_count_hint,
             retain_pattern_indices: !parallel || cfg!(not(target_family = "wasm")),
             stage: SetupGraphBuildStage::Conditions { cached },
@@ -414,15 +407,6 @@ impl SetupGraphBuildSession {
                         "setup_finder_requires_empty_10x4_target",
                     ));
                 }
-                if self.complete_candidates.is_some() {
-                    self.tablebase_status = "online-complete-candidates";
-                } else {
-                    self.tablebase_status = if self.query.tablebase_requested() {
-                        "unavailable"
-                    } else {
-                        "disabled"
-                    };
-                }
                 self.catalog = Some(catalog);
                 self.stage = SetupGraphBuildStage::Prefixes(
                     SetupAdmissiblePrefixCompileSession::new_with_retained_indices(
@@ -548,8 +532,6 @@ impl SetupGraphBuildSession {
                     )?,
                     geometry_family_count: cached.geometry_family_count,
                     geometry_expanded_nodes: cached.geometry_expanded_nodes,
-                    tablebase_status: cached.tablebase_status,
-                    tablebase_pruned_states: cached.tablebase_pruned_states,
                     cached_coverage: cached.coverage,
                     condition_pattern_word_counts,
                     condition_pattern_indices,
@@ -617,7 +599,6 @@ impl SetupGraphBuildSession {
                         prefix,
                         geometry_family_count,
                         geometry_expanded_nodes,
-                        tablebase_pruned_states,
                     } => {
                         let session = SetupSuffixCoverageSession::new(
                             prefix,
@@ -628,7 +609,6 @@ impl SetupGraphBuildSession {
                             session,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_pruned_states,
                         };
                         Ok(SetupGraphBuildAdvance::Pending)
                     }
@@ -636,7 +616,6 @@ impl SetupGraphBuildSession {
                         graph,
                         geometry_family_count,
                         geometry_expanded_nodes,
-                        tablebase_pruned_states,
                     } => {
                         let graph = Arc::new(graph);
                         let span = SearchStageSpan::begin(
@@ -652,8 +631,6 @@ impl SetupGraphBuildSession {
                             coverage_graph,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_status: self.tablebase_status,
-                            tablebase_pruned_states,
                             cached_coverage: self.cached_detail_coverage.take(),
                             condition_pattern_word_counts: self
                                 .condition_pattern_word_counts
@@ -668,7 +645,9 @@ impl SetupGraphBuildSession {
                                     "setup_pattern_indices_missing",
                                 ))?,
                         };
-                        cache_setup_graph(&shared);
+                        if self.cacheable_source {
+                            cache_setup_graph(&shared);
+                        }
                         Ok(SetupGraphBuildAdvance::Complete(shared))
                     }
                 }
@@ -677,7 +656,6 @@ impl SetupGraphBuildSession {
                 mut session,
                 geometry_family_count,
                 geometry_expanded_nodes,
-                tablebase_pruned_states,
             } => {
                 let span =
                     SearchStageSpan::begin(ExecutorSearchStage::WasmSetupCoverageGraphCompile);
@@ -690,7 +668,6 @@ impl SetupGraphBuildSession {
                             session,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_pruned_states,
                         };
                         Ok(SetupGraphBuildAdvance::Pending)
                     }
@@ -708,8 +685,6 @@ impl SetupGraphBuildSession {
                             coverage_graph,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_status: self.tablebase_status,
-                            tablebase_pruned_states,
                             cached_coverage: None,
                             condition_pattern_word_counts: self
                                 .condition_pattern_word_counts
@@ -724,7 +699,9 @@ impl SetupGraphBuildSession {
                                     "setup_pattern_indices_missing",
                                 ))?,
                         };
-                        cache_setup_graph(&shared);
+                        if self.cacheable_source {
+                            cache_setup_graph(&shared);
+                        }
                         Ok(SetupGraphBuildAdvance::Complete(shared))
                     }
                 }
@@ -755,18 +732,13 @@ fn cached_setup_graph(query: &SetupSearchQuery) -> Option<CachedSetupGraph> {
             compact_continuation: entry.compact_continuation,
             geometry_family_count: entry.geometry_family_count.clone(),
             geometry_expanded_nodes: entry.geometry_expanded_nodes,
-            tablebase_status: entry.tablebase_status,
-            tablebase_pruned_states: entry.tablebase_pruned_states,
             coverage: entry.coverage.as_ref().map(Arc::clone),
         })
     })
 }
 
 fn cache_setup_graph(shared: &SetupSharedGraph) {
-    if shared.query.path_detail().is_some()
-        || shared.graph.resource_truncated
-        || shared.tablebase_status == "online-complete-candidates"
-    {
+    if shared.query.path_detail().is_some() || shared.graph.resource_truncated {
         return;
     }
     SETUP_GRAPH_CACHE.with(|cache| {
@@ -778,8 +750,6 @@ fn cache_setup_graph(shared: &SetupSharedGraph) {
             compact_continuation,
             geometry_family_count: shared.geometry_family_count.clone(),
             geometry_expanded_nodes: shared.geometry_expanded_nodes,
-            tablebase_status: shared.tablebase_status,
-            tablebase_pruned_states: shared.tablebase_pruned_states,
             coverage: None,
         });
     });
@@ -818,8 +788,6 @@ pub(super) fn install_setup_graph_cache_for_test(
         coverage_graph,
         geometry_family_count: "1".to_owned(),
         geometry_expanded_nodes: 1,
-        tablebase_status: "disabled",
-        tablebase_pruned_states: 0,
         cached_coverage: None,
         condition_pattern_word_counts: Vec::new(),
         condition_pattern_indices: Vec::new(),

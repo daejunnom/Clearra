@@ -13,6 +13,7 @@ use super::{
     geometry_projection::ProjectionCatalog,
     geometry_separator::SeparatorCatalog,
     inverse_projection::{inverse_projection_policy, ProjectionAvailability, ProjectionRowFilter},
+    inverse_search::{Goal, InverseTarget},
     mix_digest, piece_index, WasmExactSearchError,
 };
 
@@ -340,47 +341,12 @@ impl GeometryCatalog {
     }
 
     pub fn compile(problem: &SearchProblem) -> Result<Self, WasmExactSearchError> {
-        let width = u8::try_from(problem.initial_board().width())
-            .map_err(|_| WasmExactSearchError::InvalidProblem("wasm_board_width_overflow"))?;
-        // Geometry is compiled in the target frame. The larger spawn/search
-        // height belongs to reachability and must not expand the exact-cover
-        // universe beyond the active PC rows.
-        let height = u8::try_from(problem.compact_pc_geometry_height()).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_target_frame_height_overflow")
-        })?;
-        let cell_count = usize::from(width) * usize::from(height);
-        if width == 0 || height == 0 || cell_count > u64::BITS as usize || height > 16 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_geometry_requires_board64_target_height_at_most_16",
-            ));
-        }
-        let all_cells = if cell_count == u64::BITS as usize {
-            u64::MAX
-        } else {
-            (1_u64 << cell_count) - 1
-        };
-        let initial_board = problem.initial_board().occupied_mask();
-        if initial_board & !all_cells != 0 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_initial_board_outside_search_region",
-            ));
-        }
-        let required_cells = all_cells & !initial_board;
-        let proven_empty = problem.compact_pc_proven_empty_family_depth().is_some();
-        if !required_cells.count_ones().is_multiple_of(4) && !proven_empty {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_required_fill_area_not_tetromino_aligned",
-            ));
-        }
-
-        Self::compile_with_clear_row_domain(
-            width,
-            height,
-            initial_board,
-            required_cells,
-            false,
-            proven_empty,
-        )
+        InverseTarget::for_problem(
+            problem,
+            problem.initial_board().occupied_mask(),
+            Goal::FillFrame,
+        )?
+        .compile()
     }
 
     #[cfg(test)]
@@ -402,19 +368,7 @@ impl GeometryCatalog {
         initial_board: u64,
         required_cells: u64,
     ) -> Result<Self, WasmExactSearchError> {
-        let width = u8::try_from(problem.initial_board().width())
-            .map_err(|_| WasmExactSearchError::InvalidProblem("wasm_board_width_overflow"))?;
-        let height = u8::try_from(problem.visible_height()).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("wasm_target_frame_height_overflow")
-        })?;
-        Self::compile_with_clear_row_domain(
-            width,
-            height,
-            initial_board,
-            required_cells,
-            true,
-            false,
-        )
+        InverseTarget::for_problem(problem, initial_board, Goal::Add(required_cells))?.compile()
     }
 
     /// Compile the same inverse lock-clear catalog for an already qualified
@@ -428,77 +382,36 @@ impl GeometryCatalog {
         initial_board: u64,
         required_cells: u64,
     ) -> Result<Self, WasmExactSearchError> {
-        Self::compile_with_clear_row_domain(
+        // A graph slice need not describe an entire solution. Cells outside it
+        // may complete rows. Do not impose a closed product target here.
+        let target = InverseTarget::new(
+            width,
+            height,
+            initial_board,
+            Goal::Add(required_cells),
+            false,
+        )?;
+        Self::compile_inverse(target, ClearRowDomain::unrestricted())
+    }
+    pub(super) fn compile_inverse_stage(
+        height: u8,
+        base: u64,
+        cells: u64,
+    ) -> Result<Self, WasmExactSearchError> {
+        InverseTarget::new(10, height, base, Goal::Add(cells), false)?.compile()
+    }
+    pub(super) fn compile_inverse(
+        target: InverseTarget,
+        clear_rows: ClearRowDomain,
+    ) -> Result<Self, WasmExactSearchError> {
+        let InverseTarget {
             width,
             height,
             initial_board,
             required_cells,
-            false,
-            false,
-        )
-    }
-
-    pub(super) fn compile_build_stage(
-        height: u8,
-        base: u64,
-        target: u64,
-    ) -> Result<Self, WasmExactSearchError> {
-        Self::compile_with_clear_row_domain(10, height, base, target, true, false)
-    }
-
-    fn compile_with_clear_row_domain(
-        width: u8,
-        height: u8,
-        initial_board: u64,
-        required_cells: u64,
-        build_target: bool,
-        legacy_proven_empty: bool,
-    ) -> Result<Self, WasmExactSearchError> {
+            completed_rows,
+        } = target;
         let cell_count = usize::from(width) * usize::from(height);
-        if width == 0 || height == 0 || cell_count > u64::BITS as usize || height > 16 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_geometry_requires_board64_target_height_at_most_16",
-            ));
-        }
-        let all_cells = if cell_count == u64::BITS as usize {
-            u64::MAX
-        } else {
-            (1_u64 << cell_count) - 1
-        };
-        if initial_board & !all_cells != 0 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_initial_board_outside_search_region",
-            ));
-        }
-        if required_cells & !all_cells != 0 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_build_target_outside_search_region",
-            ));
-        }
-        if required_cells & initial_board != 0 {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_build_target_overlaps_initial_board",
-            ));
-        }
-        if !required_cells.count_ones().is_multiple_of(4) && !legacy_proven_empty {
-            return Err(WasmExactSearchError::InvalidProblem(
-                "wasm_required_fill_area_not_tetromino_aligned",
-            ));
-        }
-
-        let full_row = if width == 64 {
-            u64::MAX
-        } else {
-            (1_u64 << width) - 1
-        };
-        let completed_rows = ClearRowDomain::for_completed_target(width, height, |row| {
-            ((initial_board | required_cells) >> (u32::from(row) * u32::from(width))) & full_row
-        });
-        let clear_rows = if build_target {
-            completed_rows
-        } else {
-            ClearRowDomain::unrestricted()
-        };
         let realization_capacity = checked_realization_capacity(width, height).ok_or(
             WasmExactSearchError::InvalidProblem("wasm_geometry_catalog_projection_overflow"),
         )?;
@@ -719,6 +632,16 @@ impl GeometryCatalog {
 
     pub const fn completed_rows(&self) -> u32 {
         self.completed_rows.bits()
+    }
+
+    /// Canonical terminal for a closed target. Logical rows collapse once.
+    pub fn terminal_board(&self) -> u64 {
+        super::buildup::place_and_clear(
+            self.width(),
+            self.height(),
+            self.initial_board() | self.required_cells(),
+        )
+        .0
     }
 
     pub const fn required_cells(&self) -> u64 {

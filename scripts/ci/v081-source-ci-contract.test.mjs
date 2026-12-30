@@ -9,6 +9,10 @@ import { assertFixtureCoverage }
   from '../../apps/clearra-discord-bot/test/support/fixtureCoverage.mjs';
 
 
+function assertNoRetiredLookupFlags(args) {
+  assert.ok(!args.some(arg => /^--(?:no-)?(?:tablebase|tb)(?:=|$)/u.test(arg)));
+}
+
 const scoreExecutionOverrides = ['--backend', '--no-backend-fallback', '--count', '--objective', '--max-patterns'];
 
 test('every actual Discord product fixture obeys the existing closed command registry', () => {
@@ -27,6 +31,8 @@ test('every actual Discord product fixture obeys the existing closed command reg
     for (const request of requests) {
       const prepared = prepareClearraArguments(request.arguments, { workers: 1,
         logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
+      assertNoRetiredLookupFlags(request.arguments);
+      assertNoRetiredLookupFlags(prepared);
       assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
       assert.ok(prepared.includes('--include-solution-data'));
       assert.deepEqual(prepared.slice(-3), ['--format', 'json', '--include-solution-data']);
@@ -114,6 +120,8 @@ test('full-height native and Discord score inputs obey product-owned execution b
     for (const request of requests) {
       const prepared = prepareClearraArguments(request.arguments, { workers: 1,
         logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
+      assertNoRetiredLookupFlags(request.arguments);
+      assertNoRetiredLookupFlags(prepared);
       assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
       if (['score', 'score-minimals', 'score-finder'].includes(request.product)) {
         for (const forbidden of scoreExecutionOverrides) {
@@ -122,8 +130,8 @@ test('full-height native and Discord score inputs obey product-owned execution b
         }
       }
       if (request.product === 'score-finder') {
-        for (const forbidden of ['--tablebase', '--no-tablebase', '--tb', '--no-tb', '--score-profile', '--spin-profile']) {
-          assert.ok(!request.arguments.includes(forbidden), 'Finder owns score and excludes TB semantics');
+        for (const forbidden of ['--score-profile', '--spin-profile']) {
+          assert.ok(!request.arguments.includes(forbidden), 'Finder owns the scoring profiles');
           assert.ok(!prepared.includes(forbidden));
         }
       }

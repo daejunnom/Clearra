@@ -3,12 +3,7 @@
 //! App-owned execution seam for the first actual Build v2 vertical.
 //!
 //! The legacy `build-probability` command still owns its byte-compatible
-//! response. This facade adds a nominal, query-bound v2 result without
-//! reinterpreting that response at a Host boundary. The facade deliberately
-//! exposes only portfolio forms that the current producer can prove end to
-//! end: target-search `build.cover` and supplied-solution
-//! `build.evaluate.minimals`. Colored-target contracts and the other supplied
-//! evaluators remain unavailable until their full typed producers exist.
+//! response. This facade adds query-bound v2 results for cover and supplied evaluations.
 
 use std::sync::Arc;
 
@@ -17,7 +12,6 @@ use clearra_core_domain::solution::StandardBoard64ColoredTilingIdentity;
 use clearra_coverage::{
     cover::ExactMinimumCoverError,
     pattern::{pattern_bitset::PatternBitSet, weighted_pattern_set::WeightedPatternSet},
-    probability::union_probability::union_probability,
 };
 use clearra_objectives::policy::score_objective_policy::{
     ScoreProfileSelection, SpinProfileSelection,
@@ -36,10 +30,6 @@ use crate::{
 };
 
 pub use super::{
-    build_v2_colored_result::{
-        BuildColoredTargetCandidateCoverageV1, BuildColoredTargetScoreWinnerV1,
-        BuildColoredTargetSetError, BuildColoredTargetSetV1,
-    },
     build_v2_options::{BuildObjective, BuildQueueKnowledge, BuildScoreProfile},
     build_v2_supplied_result::{
         BuildSuppliedCandidateCoverageV1, BuildSuppliedScoreWinnerV1,
@@ -48,17 +38,10 @@ pub use super::{
 };
 
 use super::{
-    build_v2_colored_result::{
-        validate_build_colored_family_v1_result, validate_build_colored_portfolio_v1_result,
-        validate_build_colored_probability_v1_result, validate_build_colored_score_v1_result,
-        BuildColoredTargetFamilyV1Result, BuildColoredTargetPortfolioV1Result,
-        BuildColoredTargetProbabilityV1Result, BuildColoredTargetScoreV1Result,
-    },
     build_v2_contract::{
-        BuildColoredTargetDocumentSnapshot, BuildColoredTargetScoreQuerySnapshot,
         BuildSuppliedSolutionDocumentSnapshot, BuildSuppliedSolutionEvaluationContract,
         BuildSuppliedSolutionEvaluationQuerySnapshot, BuildSuppliedSolutionScoreQuerySnapshot,
-        BuildTargetSearchContract, BuildTargetSearchQuerySnapshot, BuildV2QuerySnapshotError,
+        BuildTargetSearchQuerySnapshot, BuildV2QuerySnapshotError,
         ReportedBuildSuppliedSolutionEvaluationResultIdentity,
         ReportedBuildTargetSearchResultIdentity,
         ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
@@ -144,288 +127,6 @@ pub enum BuildEvaluateScoreV1FacadeError {
     ResultRejected { detail: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BuildColoredTargetV1FacadeError {
-    QueryNotReplayCapable,
-    ColoredInputDoesNotMatchQuery,
-    ObjectiveUnavailable,
-    QuerySnapshotRejected { detail: String },
-    QueryCompileFailed { detail: String },
-    ExecutionFailed { detail: String },
-    ResultRejected { detail: String },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct BuildColoredTargetV1Request {
-    query: BuildProbabilityQuery,
-    target: BuildColoredTargetSetV1,
-    snapshot: BuildTargetSearchQuerySnapshot,
-}
-
-impl BuildColoredTargetV1Request {
-    fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        contract: BuildTargetSearchContract,
-        objective: BuildObjective,
-        score: Option<(BuildScoreProfile, u16)>,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        let objective_supported = match contract {
-            BuildTargetSearchContract::Setup | BuildTargetSearchContract::Congruent => {
-                matches!(objective, BuildObjective::All | BuildObjective::Unique)
-            }
-            BuildTargetSearchContract::CongruentCover | BuildTargetSearchContract::SetupCover => {
-                matches!(
-                    objective,
-                    BuildObjective::MinCover | BuildObjective::MaxProbabilityMinimum
-                )
-            }
-            BuildTargetSearchContract::SetupCoverPercent => {
-                matches!(objective, BuildObjective::All | BuildObjective::Unique)
-            }
-            BuildTargetSearchContract::SetupCoverScore => {
-                objective == BuildObjective::MaxScoreCover
-            }
-            BuildTargetSearchContract::Cover => false,
-        };
-        if !objective_supported {
-            return Err(BuildColoredTargetV1FacadeError::ObjectiveUnavailable);
-        }
-        if query.aggregation() != BuildProbabilityAggregation::Buildability
-            || query.finesse_metric().requested()
-            || query.solution_probability_policy() != BuildSolutionProbabilityPolicy::Include
-        {
-            return Err(BuildColoredTargetV1FacadeError::QueryNotReplayCapable);
-        }
-        if !target.matches_query(&query) {
-            return Err(BuildColoredTargetV1FacadeError::ColoredInputDoesNotMatchQuery);
-        }
-        let query =
-            query.with_allowed_colored_solution_identities(target.identities().iter().copied());
-        let document = BuildColoredTargetDocumentSnapshot::new(
-            target.initial_board_mask(),
-            target.visible_height(),
-            target.page_count(),
-            target.identities().len(),
-            true,
-            target.input_identity_sha256(),
-        )
-        .map_err(
-            |error| BuildColoredTargetV1FacadeError::QuerySnapshotRejected {
-                detail: format!("document:{error:?}"),
-            },
-        )?;
-        let snapshot = match (contract, score) {
-            (BuildTargetSearchContract::Setup, None) => {
-                BuildTargetSearchQuerySnapshot::setup(query.clone(), document)
-            }
-            (BuildTargetSearchContract::Congruent, None) => {
-                BuildTargetSearchQuerySnapshot::congruent(query.clone(), document)
-            }
-            (BuildTargetSearchContract::CongruentCover, None) => {
-                BuildTargetSearchQuerySnapshot::congruent_cover(query.clone(), document)
-            }
-            (BuildTargetSearchContract::SetupCover, None) => {
-                BuildTargetSearchQuerySnapshot::setup_cover(query.clone(), document)
-            }
-            (BuildTargetSearchContract::SetupCoverPercent, None) => {
-                BuildTargetSearchQuerySnapshot::setup_cover_percent(query.clone(), document)
-            }
-            (BuildTargetSearchContract::SetupCoverScore, Some((profile, initial_b2b))) => {
-                BuildTargetSearchQuerySnapshot::setup_cover_score(
-                    BuildColoredTargetScoreQuerySnapshot::new(
-                        query.clone(),
-                        document,
-                        profile,
-                        initial_b2b,
-                    ),
-                )
-            }
-            _ => return Err(BuildColoredTargetV1FacadeError::ObjectiveUnavailable),
-        };
-        let queue_knowledge = match query.queue_observation_policy() {
-            QueueObservationPolicy::FullQueueOracle => BuildQueueKnowledge::Oracle,
-            QueueObservationPolicy::VisibleSeven => BuildQueueKnowledge::VisibleSeven,
-        };
-        let mut options = BuildV2OptionRequest::default()
-            .with_queue_knowledge(queue_knowledge)
-            .with_execution_semantics(BuildExecutionSemantics::Reachable)
-            .with_objective(objective);
-        if let Some((profile, initial_b2b)) = score {
-            options = options
-                .with_score_profile(profile)
-                .with_initial_b2b(initial_b2b);
-        }
-        let snapshot = snapshot.with_options(options).map_err(|error| {
-            BuildColoredTargetV1FacadeError::QuerySnapshotRejected {
-                detail: format!("options:{error:?}"),
-            }
-        })?;
-        Ok(Self {
-            query,
-            target,
-            snapshot,
-        })
-    }
-
-    fn authority(
-        &self,
-    ) -> Result<ValidatedBuildTargetSearchResultAuthority, BuildColoredTargetV1FacadeError> {
-        let contract = self.snapshot.contract();
-        ValidatedBuildTargetSearchResultAuthority::validate(
-            self.snapshot.clone(),
-            ReportedBuildTargetSearchResultIdentity::new(
-                contract.capability_id(),
-                contract.problem_contract_id(),
-                contract.input_schema_id(),
-                contract.result_contract_id(),
-            ),
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("identity:{error:?}"),
-        })
-    }
-
-    fn execute(
-        &self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<clearra_core_executor::CoreExecutionResult, BuildColoredTargetV1FacadeError> {
-        let problem =
-            ProblemCompiler::compile_scenario_pc(self.query.core_query()).map_err(|error| {
-                BuildColoredTargetV1FacadeError::QueryCompileFailed {
-                    detail: format!("{error:?}"),
-                }
-            })?;
-        executor
-            .execute_build_probability_with_control(
-                &problem,
-                self.query.field(),
-                self.query.aggregation(),
-                self.query.finesse_request().clone(),
-                self.query.solution_probability_policy(),
-                control,
-            )
-            .map_err(|error| BuildColoredTargetV1FacadeError::ExecutionFailed {
-                detail: format!("{error:?}"),
-            })
-    }
-
-    fn execute_score(
-        &self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<
-        (
-            clearra_core_executor::CoreExecutionResult,
-            crate::pc_score_postprocess::PcScoreDerivation,
-        ),
-        BuildColoredTargetV1FacadeError,
-    > {
-        let problem =
-            ProblemCompiler::compile_scenario_pc(self.query.core_query()).map_err(|error| {
-                BuildColoredTargetV1FacadeError::QueryCompileFailed {
-                    detail: format!("{error:?}"),
-                }
-            })?;
-        executor
-            .execute_build_probability_with_score_derivation_with_control(
-                &problem,
-                self.query.field(),
-                self.query.aggregation(),
-                self.query.finesse_request().clone(),
-                self.query.solution_probability_policy(),
-                control,
-            )
-            .map_err(|error| BuildColoredTargetV1FacadeError::ExecutionFailed {
-                detail: format!("{error:?}"),
-            })
-    }
-
-    fn checked_retained_capacity_bytes(&self) -> Option<u128> {
-        self.query
-            .checked_retained_capacity_bytes()?
-            .checked_add(self.target.checked_retained_capacity_bytes()?)?
-            .checked_add(self.snapshot.checked_retained_capacity_bytes()?)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BuildColoredTargetCompleteness {
-    input_identity_bound: bool,
-    producer_filter_bound: bool,
-    buildability_replay_complete: bool,
-    coverage_rows_complete: bool,
-    probability_weights_complete: bool,
-    score_evidence_complete: bool,
-    exact_minimum_proven: bool,
-}
-
-impl BuildColoredTargetCompleteness {
-    pub const fn input_identity_bound(self) -> bool {
-        self.input_identity_bound
-    }
-
-    pub const fn producer_filter_bound(self) -> bool {
-        self.producer_filter_bound
-    }
-
-    pub const fn buildability_replay_complete(self) -> bool {
-        self.buildability_replay_complete
-    }
-
-    pub const fn coverage_rows_complete(self) -> bool {
-        self.coverage_rows_complete
-    }
-
-    pub const fn probability_weights_complete(self) -> bool {
-        self.probability_weights_complete
-    }
-
-    pub const fn score_evidence_complete(self) -> bool {
-        self.score_evidence_complete
-    }
-
-    pub const fn exact_minimum_proven(self) -> bool {
-        self.exact_minimum_proven
-    }
-
-    pub const fn replay_complete(self) -> bool {
-        self.input_identity_bound
-            && self.producer_filter_bound
-            && self.buildability_replay_complete
-            && self.coverage_rows_complete
-            && self.probability_weights_complete
-    }
-
-    pub const fn portfolio_complete(self) -> bool {
-        self.replay_complete() && self.exact_minimum_proven
-    }
-
-    pub const fn score_portfolio_complete(self) -> bool {
-        self.portfolio_complete() && self.score_evidence_complete
-    }
-}
-
-fn colored_completeness(
-    evidence: super::build_v2_colored_result::BuildColoredTargetCompletenessEvidence,
-) -> BuildColoredTargetCompleteness {
-    BuildColoredTargetCompleteness {
-        input_identity_bound: evidence.input_identity_bound(),
-        producer_filter_bound: evidence.producer_filter_bound(),
-        buildability_replay_complete: evidence.buildability_replay_complete(),
-        coverage_rows_complete: evidence.coverage_rows_complete(),
-        probability_weights_complete: evidence.probability_weights_complete(),
-        score_evidence_complete: evidence.score_evidence_complete(),
-        exact_minimum_proven: evidence.exact_minimum_proven(),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
 /// Complete producer-bound coverage evidence used by `setup.score` before its
 /// score-only reduction. This is intentionally crate-private: public callers
 /// receive the closed Setup score payload, never mutable coverage rows.
@@ -455,70 +156,40 @@ impl SetupScoreCoverageEvidence {
     }
 }
 
-impl BuildSetupV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        objective: BuildObjective,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::Setup,
-                objective,
-                None,
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildSetupV1, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let validated = validate_build_colored_family_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildSetupV1 { result: validated })
-    }
-
-    /// Runs the same actual Build producer and fieldwise replay validator as
-    /// `build.setup`, retaining the one candidate's complete pattern row for
-    /// Setup score reduction. An unreachable candidate is a valid empty row;
-    /// producer incompleteness and identity drift still fail closed.
+impl BuildEvaluateCoverV1Request {
+    /// Setup score replays a single candidate through the supplied coverage
+    /// producer. Unreachable candidates contribute an empty row. Incomplete
+    /// producers or mismatched identities still fail validation.
     pub(crate) fn execute_setup_score_coverage(
         self,
         executor: &AppCoreExecutorService,
         control: &ExecutionControl,
-    ) -> Result<SetupScoreCoverageEvidence, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let authority = self.request.authority()?;
-        super::build_v2_colored_result::validate_target_binding_for_setup_score(
-            &authority,
-            &self.request.query,
-            &self.request.target,
+    ) -> Result<SetupScoreCoverageEvidence, BuildEvaluateCoverV1FacadeError> {
+        let SuppliedCoverageExecution {
+            query,
+            authority,
+            problem,
+            result,
+        } = run_supplied_coverage(
+            self.query,
+            &self.supplied,
+            BuildSuppliedSolutionEvaluationContract::Cover,
+            executor,
+            control,
         )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
+        .map_err(|detail| BuildEvaluateCoverV1FacadeError::ExecutionFailed { detail })?;
         let (replay, ordinals) = validate_build_colored_replay_for_setup_score(
-            &self.request.query,
-            &self.request.target,
+            &authority,
+            &query,
+            &self.supplied,
+            &problem,
             &result,
         )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
+        .map_err(|error| BuildEvaluateCoverV1FacadeError::ResultRejected {
             detail: format!("replay:{error:?}"),
         })?;
         if replay.rows.len() != 1 || replay.pattern_count != replay.weights.len() {
-            return Err(BuildColoredTargetV1FacadeError::ResultRejected {
+            return Err(BuildEvaluateCoverV1FacadeError::ResultRejected {
                 detail: "setup-score coverage row cardinality mismatch".to_owned(),
             });
         }
@@ -527,12 +198,9 @@ impl BuildSetupV1Request {
             .into_iter()
             .next()
             .expect("validated one-row cardinality");
-        let covered_probability = union_probability(&row, &replay.weights)
-            .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-                detail: format!("setup-score probability:{error:?}"),
-            })?
-            .get()
-            .to_string();
+        // Replay verified the union against the producer. With one row it is
+        // exactly the candidate probability, even when coverage is empty.
+        let covered_probability = replay.union_probability;
         Ok(SetupScoreCoverageEvidence {
             row,
             weights: replay.weights,
@@ -542,11 +210,13 @@ impl BuildSetupV1Request {
     }
 
     pub(crate) fn checked_retained_capacity_bytes(&self) -> Option<u128> {
-        self.request.checked_retained_capacity_bytes()
+        self.query
+            .checked_retained_capacity_bytes()?
+            .checked_add(self.supplied.checked_retained_capacity_bytes()?)
     }
 
     pub(crate) fn setup_score_max_patterns(&self) -> usize {
-        let query = self.request.query.core_query();
+        let query = self.query.core_query();
         let requested = query.execution_policy().max_patterns();
         let actual_upper = match query.remaining_queue() {
             clearra_pc_graph::request::PcQueueInput::FixedSequence(_) => 1,
@@ -581,464 +251,6 @@ impl BuildSetupV1Request {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildCongruentV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
-impl BuildCongruentV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        objective: BuildObjective,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::Congruent,
-                objective,
-                None,
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildCongruentV1, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let validated = validate_build_colored_family_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildCongruentV1 { result: validated })
-    }
-}
-
-macro_rules! colored_family_result {
-    ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq)]
-        pub struct $name {
-            result: BuildColoredTargetFamilyV1Result,
-        }
-
-        impl $name {
-            pub fn contract_id(&self) -> &'static str {
-                self.result.contract_id()
-            }
-
-            pub fn input_identity_sha256(&self) -> &str {
-                self.result.input_identity_sha256()
-            }
-
-            pub fn evaluation_identity_sha256(&self) -> &str {
-                self.result.evaluation_identity_sha256()
-            }
-
-            pub fn objective(&self) -> BuildObjective {
-                self.result.objective()
-            }
-
-            pub fn source_candidate_count(&self) -> usize {
-                self.result.source_candidate_count()
-            }
-
-            pub fn reachable_candidate_count(&self) -> usize {
-                self.result.reachable_candidate_count()
-            }
-
-            pub fn pattern_count(&self) -> usize {
-                self.result.pattern_count()
-            }
-
-            pub fn covered_pattern_count(&self) -> usize {
-                self.result.covered_pattern_count()
-            }
-
-            pub fn union_probability(&self) -> &str {
-                self.result.union_probability()
-            }
-
-            pub fn candidates(&self) -> &[BuildColoredTargetCandidateCoverageV1] {
-                self.result.candidates()
-            }
-
-            pub fn completeness(&self) -> BuildColoredTargetCompleteness {
-                colored_completeness(self.result.completeness())
-            }
-        }
-    };
-}
-
-colored_family_result!(BuildSetupV1);
-colored_family_result!(BuildCongruentV1);
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildCongruentCoverV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
-impl BuildCongruentCoverV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        objective: BuildObjective,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::CongruentCover,
-                objective,
-                None,
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildCongruentCoverV1, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let validated = validate_build_colored_portfolio_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildCongruentCoverV1 { result: validated })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupCoverV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
-impl BuildSetupCoverV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        objective: BuildObjective,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::SetupCover,
-                objective,
-                None,
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildSetupCoverV1, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let validated = validate_build_colored_portfolio_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildSetupCoverV1 { result: validated })
-    }
-}
-
-macro_rules! colored_portfolio_result {
-    ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq)]
-        pub struct $name {
-            result: BuildColoredTargetPortfolioV1Result,
-        }
-
-        impl $name {
-            pub fn contract_id(&self) -> &'static str {
-                self.result.contract_id()
-            }
-
-            pub fn input_identity_sha256(&self) -> &str {
-                self.result.input_identity_sha256()
-            }
-
-            pub fn objective(&self) -> BuildObjective {
-                self.result.objective()
-            }
-
-            pub fn source_candidate_count(&self) -> usize {
-                self.result.source_candidate_count()
-            }
-
-            pub fn reachable_candidate_count(&self) -> usize {
-                self.result.reachable_candidate_count()
-            }
-
-            pub fn selected_candidate_count(&self) -> usize {
-                self.result.selected_candidate_count()
-            }
-
-            pub fn pattern_count(&self) -> usize {
-                self.result.pattern_count()
-            }
-
-            pub fn required_pattern_count(&self) -> usize {
-                self.result.required_pattern_count()
-            }
-
-            pub fn union_probability(&self) -> &str {
-                self.result.union_probability()
-            }
-
-            pub fn canonical_candidate_keys(&self) -> &[String] {
-                self.result.canonical_candidate_keys()
-            }
-
-            pub fn portfolio_alternative_owner(
-                &self,
-            ) -> Option<&Arc<CoveragePortfolioAlternativeSet>> {
-                self.result.portfolio_alternative_owner()
-            }
-
-            pub fn completeness(&self) -> BuildColoredTargetCompleteness {
-                colored_completeness(self.result.completeness())
-            }
-        }
-    };
-}
-
-colored_portfolio_result!(BuildCongruentCoverV1);
-colored_portfolio_result!(BuildSetupCoverV1);
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupCoverPercentV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
-impl BuildSetupCoverPercentV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        objective: BuildObjective,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::SetupCoverPercent,
-                objective,
-                None,
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildSetupCoverPercentV1, BuildColoredTargetV1FacadeError> {
-        let result = self.request.execute(executor, control)?;
-        let validated = validate_build_colored_probability_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildSetupCoverPercentV1 { result: validated })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupCoverPercentV1 {
-    result: BuildColoredTargetProbabilityV1Result,
-}
-
-impl BuildSetupCoverPercentV1 {
-    pub fn contract_id(&self) -> &'static str {
-        self.result.contract_id()
-    }
-
-    pub fn input_identity_sha256(&self) -> &str {
-        self.result.input_identity_sha256()
-    }
-
-    pub fn evaluation_identity_sha256(&self) -> &str {
-        self.result.evaluation_identity_sha256()
-    }
-
-    pub fn objective(&self) -> BuildObjective {
-        self.result.objective()
-    }
-
-    pub fn source_candidate_count(&self) -> usize {
-        self.result.source_candidate_count()
-    }
-
-    pub fn reachable_candidate_count(&self) -> usize {
-        self.result.reachable_candidate_count()
-    }
-
-    pub fn pattern_count(&self) -> usize {
-        self.result.pattern_count()
-    }
-
-    pub fn covered_pattern_count(&self) -> usize {
-        self.result.covered_pattern_count()
-    }
-
-    pub fn union_probability(&self) -> &str {
-        self.result.union_probability()
-    }
-
-    pub fn completeness(&self) -> BuildColoredTargetCompleteness {
-        colored_completeness(self.result.completeness())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupCoverScoreV1Request {
-    request: BuildColoredTargetV1Request,
-}
-
-impl BuildSetupCoverScoreV1Request {
-    pub fn new(
-        query: BuildProbabilityQuery,
-        target: BuildColoredTargetSetV1,
-        score_profile: BuildScoreProfile,
-        initial_b2b: u16,
-    ) -> Result<Self, BuildColoredTargetV1FacadeError> {
-        let query = query.with_score_summary(score_profile_selection(score_profile), initial_b2b);
-        Ok(Self {
-            request: BuildColoredTargetV1Request::new(
-                query,
-                target,
-                BuildTargetSearchContract::SetupCoverScore,
-                BuildObjective::MaxScoreCover,
-                Some((score_profile, initial_b2b)),
-            )?,
-        })
-    }
-
-    pub fn execute(
-        self,
-        executor: &AppCoreExecutorService,
-        control: &ExecutionControl,
-    ) -> Result<BuildSetupCoverScoreV1, BuildColoredTargetV1FacadeError> {
-        let (result, derivation) = self.request.execute_score(executor, control)?;
-        let validated = validate_build_colored_score_v1_result(
-            self.request.authority()?,
-            &self.request.query,
-            &self.request.target,
-            &result,
-            &derivation,
-        )
-        .map_err(|error| BuildColoredTargetV1FacadeError::ResultRejected {
-            detail: format!("evidence:{error:?}"),
-        })?;
-        Ok(BuildSetupCoverScoreV1 { result: validated })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildSetupCoverScoreV1 {
-    result: BuildColoredTargetScoreV1Result,
-}
-
-impl BuildSetupCoverScoreV1 {
-    pub fn contract_id(&self) -> &'static str {
-        self.result.contract_id()
-    }
-
-    pub fn input_identity_sha256(&self) -> &str {
-        self.result.input_identity_sha256()
-    }
-
-    pub fn score_profile(&self) -> &str {
-        self.result.score_profile()
-    }
-
-    pub fn initial_b2b(&self) -> u16 {
-        self.result.initial_b2b()
-    }
-
-    pub const fn score_accuracy(&self) -> &'static str {
-        "basic-approximation"
-    }
-
-    pub const fn profile_specific_exact(&self) -> bool {
-        false
-    }
-
-    pub const fn score_equality_basis(&self) -> &'static str {
-        "score-only"
-    }
-
-    pub const fn informational_attack_basis(&self) -> &'static str {
-        "canonical-equal-score-trace"
-    }
-
-    pub fn source_candidate_count(&self) -> usize {
-        self.result.source_candidate_count()
-    }
-
-    pub fn reachable_candidate_count(&self) -> usize {
-        self.result.reachable_candidate_count()
-    }
-
-    pub fn selected_candidate_count(&self) -> usize {
-        self.result.selected_candidate_count()
-    }
-
-    pub fn pattern_count(&self) -> usize {
-        self.result.pattern_count()
-    }
-
-    pub fn required_pattern_count(&self) -> usize {
-        self.result.required_pattern_count()
-    }
-
-    pub fn canonical_candidate_keys(&self) -> &[String] {
-        self.result.canonical_candidate_keys()
-    }
-
-    pub fn winners(&self) -> &[BuildColoredTargetScoreWinnerV1] {
-        self.result.winners()
-    }
-
-    pub fn portfolio_alternative_owner(&self) -> Option<&Arc<CoveragePortfolioAlternativeSet>> {
-        self.result.portfolio_alternative_owner()
-    }
-
-    pub fn completeness(&self) -> BuildColoredTargetCompleteness {
-        colored_completeness(self.result.completeness())
-    }
-}
-
-/// Fully validated request for the actual `build.cover` portfolio vertical.
-///
-/// Validation happens before compilation or solver execution. In particular,
-/// a caller cannot smuggle `visible-7` through a tiling-only request, request
-/// a non-portfolio objective, or omit the coverage/weight evidence required
-/// by the exact reducer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildCoverV2Request {
     query: BuildProbabilityQuery,
@@ -1474,6 +686,7 @@ impl BuildEvaluateMinimalsV1Request {
             authority,
             &query,
             &self.supplied,
+            &problem,
             &result,
             &self.pinned_candidate_keys,
         )
@@ -1675,6 +888,7 @@ impl BuildEvaluateCoverPercentV1Request {
             authority,
             &query,
             &self.supplied,
+            &problem,
             &result,
         )
         .map_err(
@@ -1939,27 +1153,6 @@ pub(crate) trait BuildV2RequestProfileQuery {
     fn request_profile_query(&self) -> &BuildProbabilityQuery;
 }
 
-macro_rules! impl_colored_request_profile_query {
-    ($($request:ty),+ $(,)?) => {
-        $(
-            impl BuildV2RequestProfileQuery for $request {
-                fn request_profile_query(&self) -> &BuildProbabilityQuery {
-                    &self.request.query
-                }
-            }
-        )+
-    };
-}
-
-impl_colored_request_profile_query!(
-    BuildSetupV1Request,
-    BuildCongruentV1Request,
-    BuildCongruentCoverV1Request,
-    BuildSetupCoverV1Request,
-    BuildSetupCoverPercentV1Request,
-    BuildSetupCoverScoreV1Request,
-);
-
 macro_rules! impl_direct_request_profile_query {
     ($($request:ty),+ $(,)?) => {
         $(
@@ -2058,6 +1251,7 @@ impl BuildEvaluateScoreV1Request {
             authority,
             &query,
             &self.supplied,
+            &problem,
             &result,
             &derivation,
         )
@@ -2426,9 +1620,33 @@ fn execute_supplied_coverage(
     executor: &AppCoreExecutorService,
     control: &ExecutionControl,
 ) -> Result<BuildSuppliedCoverageV1Result, String> {
+    let SuppliedCoverageExecution {
+        query,
+        authority,
+        problem,
+        result,
+    } = run_supplied_coverage(query, &supplied, contract, executor, control)?;
+    validate_build_supplied_coverage_v1_result(authority, &query, &supplied, &problem, &result)
+        .map_err(|error| format!("evidence:{error:?}"))
+}
+
+struct SuppliedCoverageExecution {
+    query: BuildProbabilityQuery,
+    authority: ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
+    problem: clearra_problem::SearchProblem,
+    result: clearra_core_executor::CoreExecutionResult,
+}
+
+fn run_supplied_coverage(
+    query: BuildProbabilityQuery,
+    supplied: &BuildSuppliedSolutionSetV1,
+    contract: BuildSuppliedSolutionEvaluationContract,
+    executor: &AppCoreExecutorService,
+    control: &ExecutionControl,
+) -> Result<SuppliedCoverageExecution, String> {
     let query =
         query.with_allowed_colored_solution_identities(supplied.identities().iter().copied());
-    let snapshot = validated_supplied_coverage_snapshot(&query, &supplied, contract)?;
+    let snapshot = validated_supplied_coverage_snapshot(&query, supplied, contract)?;
     let reported_contract = snapshot.contract();
     let authority = ValidatedBuildSuppliedSolutionEvaluationResultAuthority::validate(
         snapshot,
@@ -2452,8 +1670,12 @@ fn execute_supplied_coverage(
             control,
         )
         .map_err(|error| format!("execution:{error:?}"))?;
-    validate_build_supplied_coverage_v1_result(authority, &query, &supplied, &result)
-        .map_err(|error| format!("evidence:{error:?}"))
+    Ok(SuppliedCoverageExecution {
+        query,
+        authority,
+        problem,
+        result,
+    })
 }
 
 fn validated_supplied_score_snapshot(
@@ -2516,13 +1738,10 @@ mod tests {
     use clearra_supply::{queue::fixed_sequence::FixedSequence, QueueObservationPolicy};
 
     use super::{
-        BuildColoredTargetSetV1, BuildColoredTargetV1FacadeError, BuildCongruentCoverV1Request,
-        BuildCongruentV1Request, BuildCoverV2FacadeError, BuildCoverV2Request,
-        BuildEvaluateB2bCoverV1Request, BuildEvaluateCoverPercentV1Request,
-        BuildEvaluateCoverV1Request, BuildEvaluateMinimalsV1FacadeError,
-        BuildEvaluateMinimalsV1Request, BuildEvaluateScoreV1Request, BuildObjective,
-        BuildQueueKnowledge, BuildScoreProfile, BuildSetupCoverPercentV1Request,
-        BuildSetupCoverScoreV1Request, BuildSetupCoverV1Request, BuildSetupV1Request,
+        BuildCoverV2FacadeError, BuildCoverV2Request, BuildEvaluateB2bCoverV1Request,
+        BuildEvaluateCoverPercentV1Request, BuildEvaluateCoverV1Request,
+        BuildEvaluateMinimalsV1FacadeError, BuildEvaluateMinimalsV1Request,
+        BuildEvaluateScoreV1Request, BuildObjective, BuildQueueKnowledge, BuildScoreProfile,
         BuildSuppliedSolutionSetV1,
     };
     use crate::{
@@ -2553,14 +1772,28 @@ mod tests {
             .expect("four colored cells")
     }
 
-    fn colored_target(label: &str) -> BuildColoredTargetSetV1 {
-        BuildColoredTargetSetV1::new(
-            4,
-            2,
-            label,
-            [colored_identity(0, 0xf), colored_identity(1, 0xf)],
-        )
-        .expect("same-mask target candidates")
+    #[test]
+    fn setup_score_reuses_supplied_replay_including_unreachable_candidates() {
+        let _resource_guard = build_probability_resource_test_guard();
+        for (piece, expected) in [(0, "1"), (1, "0")] {
+            let supplied = BuildSuppliedSolutionSetV1::new(
+                4,
+                1,
+                "setup-score-single-candidate",
+                [colored_identity(piece, 0xf)],
+            )
+            .unwrap();
+            let evidence = BuildEvaluateCoverV1Request::new(one_piece_query(), supplied)
+                .unwrap()
+                .execute_setup_score_coverage(
+                    &AppCoreExecutorService::wasm_cpu(),
+                    &ExecutionControl::default(),
+                )
+                .expect("one complete candidate row, including zero coverage");
+            assert_eq!(evidence.covered_probability(), expected);
+            assert_eq!(evidence.row().count_ones().to_string(), expected);
+            assert_eq!(evidence.weights().len(), 1);
+        }
     }
 
     #[test]
@@ -2595,10 +1828,15 @@ mod tests {
                 .with_execution_policy(PcExecutionPolicy::default().with_max_patterns(budget));
                 let query = BuildProbabilityQuery::new(core, one_piece_query().field())
                     .with_solution_probability_policy(BuildSolutionProbabilityPolicy::Include);
-                let setup = BuildSetupV1Request::new(
+                let setup = BuildEvaluateCoverV1Request::new(
                     query,
-                    colored_target("pattern-projection"),
-                    BuildObjective::Unique,
+                    BuildSuppliedSolutionSetV1::new(
+                        4,
+                        1,
+                        "pattern-projection",
+                        [colored_identity(0, 0xf)],
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
                 assert_eq!(setup.setup_score_max_patterns(), expected);
@@ -2801,293 +2039,6 @@ mod tests {
                 reason: "source-set-hash-mismatch"
             })
         ));
-    }
-
-    #[test]
-    fn colored_setup_and_congruent_are_actual_replayed_families() {
-        let _resource_guard = build_probability_resource_test_guard();
-        let setup = BuildSetupV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:setup"),
-            BuildObjective::Unique,
-        )
-        .expect("setup request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("setup replay");
-        let congruent = BuildCongruentV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:congruent"),
-            BuildObjective::All,
-        )
-        .expect("congruent request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("congruent replay");
-
-        assert_eq!(setup.contract_id(), "build-target-family.v2");
-        assert_eq!(setup.objective(), BuildObjective::Unique);
-        assert_eq!(congruent.contract_id(), "build-congruence-family.v1");
-        assert_eq!(congruent.objective(), BuildObjective::All);
-        for (source, reachable, probability, candidates, complete) in [
-            (
-                setup.source_candidate_count(),
-                setup.reachable_candidate_count(),
-                setup.union_probability(),
-                setup.candidates(),
-                setup.completeness(),
-            ),
-            (
-                congruent.source_candidate_count(),
-                congruent.reachable_candidate_count(),
-                congruent.union_probability(),
-                congruent.candidates(),
-                congruent.completeness(),
-            ),
-        ] {
-            assert_eq!(source, 2);
-            assert_eq!(reachable, 1);
-            assert_eq!(probability, "1");
-            assert_eq!(candidates.len(), 2);
-            assert_eq!(
-                candidates
-                    .iter()
-                    .map(|candidate| candidate.covered_pattern_count())
-                    .sum::<usize>(),
-                1
-            );
-            assert!(complete.replay_complete());
-            assert!(!complete.exact_minimum_proven());
-            assert!(!complete.score_evidence_complete());
-        }
-    }
-
-    #[test]
-    fn build_setup_app_command_projects_the_actual_family_into_the_host_contract() {
-        let _resource_guard = build_probability_resource_test_guard();
-        let app = crate::AppContext::new(
-            crate::AppServices::default().with_core_executor(AppCoreExecutorService::wasm_cpu()),
-        );
-        let response = app.run(crate::AppRequest::new(crate::AppCommand::BuildV2(
-            crate::commands::BuildV2AppCommand::build_setup(
-                BuildSetupV1Request::new(
-                    one_piece_query(),
-                    colored_target("colored-target:app-build-setup"),
-                    BuildObjective::Unique,
-                )
-                .expect("checked build.setup request"),
-            ),
-        )));
-
-        assert_eq!(response.status(), crate::AppStatus::Success);
-        assert_eq!(
-            response.command(),
-            Some(clearra_host_contract::AppCommandKind::BuildProbability)
-        );
-        let product = response
-            .product_capability_result()
-            .expect("validated build.setup product result");
-        assert_eq!(product.contract().as_str(), "build.setup");
-        assert_eq!(product.result_kind().as_str(), "build-target-family.v2");
-        assert!(product.public_page_source_owner().is_none());
-        assert!(response.public_page_source_owner().is_none());
-
-        let host = response.to_host_response();
-        assert_eq!(
-            host.result().map(|result| result.kind()),
-            Some("build-target-family.v2")
-        );
-        let clearra_host_contract::ProductResultPayloadContent::BuildSetupFamilyV1(payload) = host
-            .product_result_payload()
-            .expect("public build.setup Host payload")
-            .content()
-        else {
-            panic!("build.setup must use the typed family payload");
-        };
-        assert_eq!(payload.contract(), "build-target-family.v2");
-        assert_eq!(payload.objective(), "unique");
-        assert_eq!(payload.source_candidate_count(), "2");
-        assert_eq!(payload.reachable_candidate_count(), "1");
-        assert_eq!(payload.pattern_count(), "1");
-        assert_eq!(payload.covered_pattern_count(), "1");
-        assert_eq!(payload.union_probability(), "1");
-        assert_eq!(payload.candidates().len(), 2);
-        assert_eq!(
-            payload
-                .candidates()
-                .iter()
-                .filter(|candidate| candidate.covered_pattern_count() == "1")
-                .count(),
-            1
-        );
-        assert!(payload.completeness().complete());
-    }
-
-    #[test]
-    fn colored_cover_forms_retain_the_shared_all_optimal_store() {
-        let _resource_guard = build_probability_resource_test_guard();
-        let congruent = BuildCongruentCoverV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:congruent-cover"),
-            BuildObjective::MinCover,
-        )
-        .expect("congruent-cover request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("congruent-cover replay");
-        let setup = BuildSetupCoverV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:setup-cover"),
-            BuildObjective::MaxProbabilityMinimum,
-        )
-        .expect("setup-cover request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("setup-cover replay");
-
-        assert_eq!(congruent.contract_id(), "build-congruence-coverage.v1");
-        assert_eq!(setup.contract_id(), "build-setup-cover.v1");
-        for (output_objective, selected, probability, complete, owner) in [
-            (
-                congruent.objective(),
-                congruent.selected_candidate_count(),
-                congruent.union_probability(),
-                congruent.completeness(),
-                congruent.portfolio_alternative_owner(),
-            ),
-            (
-                setup.objective(),
-                setup.selected_candidate_count(),
-                setup.union_probability(),
-                setup.completeness(),
-                setup.portfolio_alternative_owner(),
-            ),
-        ] {
-            assert!(matches!(
-                output_objective,
-                BuildObjective::MinCover | BuildObjective::MaxProbabilityMinimum
-            ));
-            assert_eq!(selected, 1);
-            assert_eq!(probability, "1");
-            assert!(complete.portfolio_complete());
-            let owner = owner.expect("complete portfolio owner");
-            assert_eq!(Arc::strong_count(owner), 1);
-            assert_eq!(owner.canonical_page().portfolio().candidate_ids(), &[1]);
-        }
-    }
-
-    #[test]
-    fn colored_setup_cover_percent_uses_or_union_and_has_no_portfolio_claim() {
-        let _resource_guard = build_probability_resource_test_guard();
-        let output = BuildSetupCoverPercentV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:setup-cover-percent"),
-            BuildObjective::Unique,
-        )
-        .expect("percent request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("percent replay");
-        assert_eq!(output.contract_id(), "build-setup-cover-probability.v1");
-        assert_eq!(output.source_candidate_count(), 2);
-        assert_eq!(output.reachable_candidate_count(), 1);
-        assert_eq!(output.covered_pattern_count(), 1);
-        assert_eq!(output.union_probability(), "1");
-        assert!(output.completeness().replay_complete());
-        assert!(!output.completeness().exact_minimum_proven());
-    }
-
-    #[test]
-    fn colored_setup_cover_score_uses_score_only_and_retains_approximation_contract() {
-        let _resource_guard = build_probability_resource_test_guard();
-        let output = BuildSetupCoverScoreV1Request::new(
-            one_piece_query(),
-            colored_target("colored-target:setup-cover-score"),
-            BuildScoreProfile::Guideline,
-            u16::MAX,
-        )
-        .expect("score request")
-        .execute(
-            &AppCoreExecutorService::wasm_cpu(),
-            &ExecutionControl::default(),
-        )
-        .expect("score replay");
-        assert_eq!(output.contract_id(), "build-setup-cover-score.v1");
-        assert_eq!(output.score_profile(), "guideline");
-        assert_eq!(output.initial_b2b(), u16::MAX);
-        assert_eq!(output.score_accuracy(), "basic-approximation");
-        assert!(!output.profile_specific_exact());
-        assert_eq!(output.score_equality_basis(), "score-only");
-        assert_eq!(
-            output.informational_attack_basis(),
-            "canonical-equal-score-trace"
-        );
-        assert_eq!(output.winners().len(), 1);
-        assert_eq!(output.selected_candidate_count(), 1);
-        assert!(output.completeness().score_portfolio_complete());
-        assert!(output.portfolio_alternative_owner().is_some());
-    }
-
-    #[test]
-    fn every_colored_target_form_rejects_wrong_objective_or_identity_before_execution() {
-        let wrong_height = BuildColoredTargetSetV1::new(
-            1,
-            1,
-            "colored-target:wrong-height",
-            [colored_identity(0, 0xf)],
-        )
-        .expect("internally valid target");
-        for rejected in [
-            BuildSetupV1Request::new(
-                one_piece_query(),
-                colored_target("colored-target:setup-objective"),
-                BuildObjective::MinCover,
-            )
-            .map(|_| ()),
-            BuildCongruentV1Request::new(
-                one_piece_query(),
-                colored_target("colored-target:congruent-objective"),
-                BuildObjective::MaxProbabilityMinimum,
-            )
-            .map(|_| ()),
-            BuildCongruentCoverV1Request::new(
-                one_piece_query(),
-                colored_target("colored-target:congruent-cover-objective"),
-                BuildObjective::Unique,
-            )
-            .map(|_| ()),
-            BuildSetupCoverV1Request::new(
-                one_piece_query(),
-                colored_target("colored-target:setup-cover-objective"),
-                BuildObjective::All,
-            )
-            .map(|_| ()),
-            BuildSetupCoverPercentV1Request::new(
-                one_piece_query(),
-                colored_target("colored-target:percent-objective"),
-                BuildObjective::MinCover,
-            )
-            .map(|_| ()),
-        ] {
-            assert_eq!(
-                rejected,
-                Err(BuildColoredTargetV1FacadeError::ObjectiveUnavailable)
-            );
-        }
-        assert_eq!(
-            BuildSetupV1Request::new(one_piece_query(), wrong_height, BuildObjective::Unique),
-            Err(BuildColoredTargetV1FacadeError::ColoredInputDoesNotMatchQuery)
-        );
     }
 
     #[test]

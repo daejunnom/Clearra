@@ -667,7 +667,6 @@ fn fixed_visible_policy_parallel_query() -> SetupSearchQuery {
         .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z, PieceKind::J, PieceKind::L])
         .with_max_setup_pieces(1)
         .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven)
-        .with_tablebase_requested(false)
 }
 
 #[test]
@@ -1169,8 +1168,7 @@ fn mirrored_one_lock_setups_have_identical_coverage_and_tiling_counts() {
 
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::S, PieceKind::Z])
-        .with_max_setup_pieces(1)
-        .with_tablebase_requested(false);
+        .with_max_setup_pieces(1);
     let control = ExecutionControl::new(ExecutionCancellationToken::new());
     let result = run(&query, &control);
     let report = result.setup_finder_report().expect("setup report");
@@ -1227,7 +1225,6 @@ fn selected_one_lock_detail_enumerates_complete_pc_suffixes() {
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::S, PieceKind::Z])
         .with_max_setup_pieces(1)
-        .with_tablebase_requested(false)
         .with_path_detail(detail);
     let control = ExecutionControl::new(ExecutionCancellationToken::new());
     let mut session = WasmSetupSearchSession::new(&query).expect("setup detail session");
@@ -1417,7 +1414,6 @@ fn setup_product_probe() {
         .parse()
         .unwrap();
     let mut query = SetupSearchQuery::default()
-        .with_tablebase_requested(false)
         .with_remaining_pieces(if case.contains("iots") {
             vec![I, O, T, S]
         } else {

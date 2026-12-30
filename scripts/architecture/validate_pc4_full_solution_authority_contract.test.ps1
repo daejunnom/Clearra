@@ -32,33 +32,6 @@ $temporaryRoot = Join-Path (
 [void][System.IO.Directory]::CreateDirectory($temporaryRoot)
 
 try {
-    # Exercise the real production adapter, not only the synthetic authority
-    # fixtures below. Its evidence constructor is private; a raw struct-literal
-    # requirement would reject the stronger source-binding boundary.
-    $candidateAdapter = Get-RustProductionContents (
-        Get-Content -LiteralPath (Join-Path $repositoryRoot `
-            'crates/clearra-app/src/pc4_graph_candidate_adapter.rs') -Raw
-    )
-    $Errors.Clear()
-    Assert-Pc4GraphCandidateAdapterCompleteness $candidateAdapter
-    Assert-Contract ($Errors.Count -eq 0) 'real complete adapter no longer matches its authority contract'
-
-    foreach ($removedGuard in @(
-        'PcCandidateCompletenessEvidence::from_verified_complete_source(',
-        'if !self.is_exhausted() {'
-    )) {
-        $Errors.Clear()
-        Assert-Pc4GraphCandidateAdapterCompleteness ($candidateAdapter.Replace($removedGuard, ''))
-        Assert-Contract (($Errors -join "`n").Contains($removedGuard)) `
-            "candidate adapter mutation did not reject missing $removedGuard"
-    }
-    $Errors.Clear()
-    Assert-Pc4GraphCandidateAdapterCompleteness ($candidateAdapter.Replace(
-        'PcCandidateCompletenessEvidence::from_verified_complete_source(',
-        'PcCandidateCompletenessEvidence {'
-    ))
-    Assert-Contract ($Errors.Count -ne 0) 'raw evidence construction was accepted as the verified constructor'
-
     $Root = $temporaryRoot
 
     $scannedFixtures = [ordered]@{
@@ -157,31 +130,21 @@ const DATASET_REPOSITORY: &str = "muse918/tetris-4lpc-mdp-vstar-policy";
         'packages/clearra-ui/test/legacy-static-beta.test.mjs' `
         'const legacyTestFixture = "pc4-compact-exact-v12.bin";'
 
+    Write-ContractFixture $temporaryRoot 'crates/clearra-wasm-abi/src/lib.rs' 'pub fn clearra_wasm_online_pc4_admit() {}'
+    Write-ContractFixture $temporaryRoot 'apps/clearra-web/src/workers/worker.ts' 'const tablebaseRequested = true;'
+    Write-ContractFixture $temporaryRoot 'packages/clearra-ui/src/lib/solver.ts' 'const args = ["--no-tablebase"];'
     $Errors.Clear()
-    Assert-Pc4V090LegacyStaticBetaMigration
-    Assert-Contract ($Errors.Count -eq 0) 'v0.8.1 compatibility mode rejected the retained static beta'
-
-    $migrationMarker = 'scripts/architecture/pc4-v090-online-authority.mode'
-    Write-ContractFixture $temporaryRoot $migrationMarker `
-        'pc4-product-authority=v0.9-online-graph-v1'
-    $Errors.Clear()
-    Assert-Pc4V090LegacyStaticBetaMigration
+    Assert-RetiredTablebaseAbsence
     $migrationErrors = $Errors -join "`n"
     Assert-Contract ($migrationErrors.Contains('pc4-compact-exact-v12.bin')) `
-        'v0.9 migration mode did not reject the retained static asset'
+        'the retired static asset was accepted'
     Assert-Contract ($migrationErrors.Contains('pc4_tablebase.rs')) `
-        'v0.9 migration mode did not reject the live CLR4TB12 loader'
+        'the retired CLR4TB12 loader was accepted'
     Assert-Contract (-not $migrationErrors.Contains('legacy-static-beta.test.mjs')) `
-        'v0.9 migration mode rejected a test-only legacy fixture'
-
-    [System.IO.File]::WriteAllText(
-        (Join-Path $temporaryRoot $migrationMarker),
-        'pc4-product-authority=unqualified'
-    )
-    $Errors.Clear()
-    Assert-Pc4V090LegacyStaticBetaMigration
-    Assert-Contract (($Errors -join "`n").Contains('must contain exactly')) `
-        'an invalid v0.9 migration marker did not fail closed'
+        'a test-only legacy fixture was rejected'
+    foreach ($path in @('clearra-wasm-abi/src/lib.rs', 'workers/worker.ts', 'lib/solver.ts')) {
+        Assert-Contract ($migrationErrors.Contains($path)) "retired product reference was accepted in $path"
+    }
 
     Write-Output 'PC4 full-solution authority validator contract tests passed.'
 } finally {

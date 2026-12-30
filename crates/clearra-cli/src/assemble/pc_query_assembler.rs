@@ -232,7 +232,6 @@ fn validate_tiling_only_options(args: &PcArgs) -> Result<(), PcQueryAssemblyErro
         (args.initial_b2b().is_some(), "--initial-b2b"),
         (args.rule().is_some(), "--rule"),
         (args.kick_profile_json().is_some(), "--kick-profile-json"),
-        (args.tablebase_requested() == Some(true), "--tablebase"),
         (
             args.precompute_build_dependencies() == Some(true),
             "--build-dependency-dag",

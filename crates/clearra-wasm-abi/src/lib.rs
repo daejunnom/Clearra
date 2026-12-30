@@ -11,7 +11,6 @@ use clearra_core_executor::backend::GpuSearchWarmupReport;
 use clearra_pc_graph::request::GpuDeviceSelection;
 mod accelerator_exports;
 mod accelerator_peer_exports;
-mod online_pc4_exports;
 #[cfg(feature = "stage-profiling")]
 use clearra_wasm::ExecutorSearchProfileSession;
 use clearra_wasm::{

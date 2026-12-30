@@ -10,13 +10,11 @@ autotests = false
 workspace = true
 
 [features]
-default = ["online-pc4-tablebase", "wasm-cpu-runtime", "native-tools"]
-native-tools = ["clearra-cli-command/native-tools"]
+default = ["wasm-cpu-runtime", "native-tools"]
+native-tools = ["clearra-cli-command/native-tools", "clearra-pc4-qualifier/legal-board-assets"]
 gui-only = ["wasm-cpu-runtime"]
 wasm-cpu-runtime = ["clearra-app/parallel"]
 local-search-ab = ["clearra-app/local-search-ab"]
-online-pc4-tablebase = ["clearra-app/online-pc4-tablebase"]
-native-pc4-libcurl = ["online-pc4-tablebase", "dep:curl"]
 
 [[bin]]
 name = "clearra"
@@ -83,12 +81,11 @@ clearra-spin-structure-search = { path = "../clearra-spin-structure-search" }
 clearra-supply = { path = "../clearra-supply" }
 clearra-validation = { path = "../clearra-validation" }
 clearra-cli-command = { path = "../clearra-cli-command" }
-clearra-pc4-qualifier = { path = "../../tools/clearra-pc4-qualifier", default-features = false, features = ["legal-board-assets"] }
+clearra-pc4-qualifier = { path = "../../tools/clearra-pc4-qualifier", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 getrandom = "0.4.3"
 sha2 = "0.10.9"
-curl = { version = "0.4.50", optional = true, features = ["http2"] }
 
 [dev-dependencies]
 clearra-problem = { path = "../clearra-problem" }

@@ -90,11 +90,11 @@ test("host and performance controls remain explicit result-neutral exclusions", 
     "fallback",
     "workers",
     "logical-processors",
-    "tablebase",
     "dependency-dag",
     "gpu-device",
   ]);
   const exclusions = rows.filter(({ option }) => hostOptions.has(option));
+  assert.equal(rows.some(({option}) => option === "tablebase"), false);
   assert.ok(exclusions.length >= 12);
   for (const row of exclusions) {
     assert.equal(row.disposition, "excluded", `${row.family}.${row.option}`);

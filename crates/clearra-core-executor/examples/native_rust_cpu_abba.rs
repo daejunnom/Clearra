@@ -80,8 +80,7 @@ fn compile_case(case: &str, workers: usize) -> Result<SearchProblem, String> {
         .with_use_all_logical_processors(true)
         .with_cpu_warmup(false)
         .with_exact_legal_board_enabled(false)
-        .with_conditioned_reachability_enabled(false)
-        .with_tablebase_requested(false);
+        .with_conditioned_reachability_enabled(false);
     match case {
         "fixed-2l" => ProblemCompiler::compile_opening_pc(
             &OpeningPcSearchQuery::new(PcTarget::two_lines())

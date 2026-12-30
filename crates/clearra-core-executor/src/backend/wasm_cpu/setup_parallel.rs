@@ -571,8 +571,6 @@ impl WasmSetupParallelCoordinator {
             completed,
             shared.geometry_family_count,
             shared.geometry_expanded_nodes,
-            shared.tablebase_status,
-            shared.tablebase_pruned_states,
             if parallel {
                 workers_used.min(self.worker_count).max(1)
             } else {

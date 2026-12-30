@@ -287,7 +287,7 @@ mod tests {
         let i = 0xf;
         let o = (3 << 6) | (3 << 16);
         let target = i | o;
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, target).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(2, 0, target).unwrap();
         let rows = [
             catalog.skeleton_id(PieceKind::I, i).unwrap(),
             catalog.skeleton_id(PieceKind::O, o).unwrap(),

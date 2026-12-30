@@ -26,11 +26,6 @@ fn build_v2_colored_document() -> String {
 
 fn build_v2_cli_cases() -> Vec<(String, &'static str)> {
     let document = build_v2_colored_document();
-    let target = |path: &str, suffix: &str| {
-        format!(
-            "clearra build {path} --target-format ctk3 --target-document {document} --queue I --no-hold {suffix}"
-        )
-    };
     let supplied = |path: &str, suffix: &str| {
         format!(
             "clearra build evaluate {path} --solution-format ctk3 --solution-document {document} --queue I --no-hold {suffix}"
@@ -40,30 +35,6 @@ fn build_v2_cli_cases() -> Vec<(String, &'static str)> {
         (
             "clearra build cover --base-mask 0 --target-mask 15 --height 4 --queue I --no-hold --objective max-probability-minimum".to_owned(),
             "cover",
-        ),
-        (target("setup", ""), "setup"),
-        (target("congruent", "--objective all"), "congruent"),
-        (
-            target("congruent-cover", "--objective minimum-cover"),
-            "congruent-cover",
-        ),
-        (
-            target(
-                "setup-cover",
-                "--objective max-probability-minimum --queue-knowledge visible-7",
-            ),
-            "setup-cover",
-        ),
-        (
-            target("setup-cover-percent", "--objective unique"),
-            "setup-cover-percent",
-        ),
-        (
-            target(
-                "setup-cover-score",
-                "--objective max-score-cover --score-profile guideline --initial-b2b 65535",
-            ),
-            "setup-cover-score",
         ),
         (
             supplied("cover", "--objective all"),
@@ -94,12 +65,6 @@ fn build_v2_cli_cases() -> Vec<(String, &'static str)> {
 fn build_v2_request_name(request: &BuildV2AppRequest) -> &'static str {
     match request {
         BuildV2AppRequest::BuildCover(_) => "cover",
-        BuildV2AppRequest::BuildSetup(_) => "setup",
-        BuildV2AppRequest::BuildCongruent(_) => "congruent",
-        BuildV2AppRequest::BuildCongruentCover(_) => "congruent-cover",
-        BuildV2AppRequest::BuildSetupCover(_) => "setup-cover",
-        BuildV2AppRequest::BuildSetupCoverPercent(_) => "setup-cover-percent",
-        BuildV2AppRequest::BuildSetupCoverScore(_) => "setup-cover-score",
         BuildV2AppRequest::BuildEvaluateCover(_) => "evaluate-cover",
         BuildV2AppRequest::BuildEvaluateMinimals(_) => "evaluate-minimals",
         BuildV2AppRequest::BuildEvaluateScore(_) => "evaluate-score",

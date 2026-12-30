@@ -163,16 +163,13 @@
   $: buildV2 = payload?.content.payload_kind === 'build-v2'
     ? payload.content.payload
     : null;
-  $: buildSetupFamily = payload?.content.payload_kind === 'build-setup-family-v1'
-    ? payload.content.payload
-    : null;
   $: buildCoveragePortfolio =
     payload?.content.payload_kind === 'build-coverage-portfolio-v2'
       ? payload.content.payload
       : null;
   $: buildCandidateRows = buildV2?.kind === 'candidate-family'
     ? buildV2.candidates
-    : buildSetupFamily?.candidates ?? [];
+    : [];
   $: buildCandidatePageCount = buildCandidateRows.length
     ? Math.ceil(buildCandidateRows.length / PRODUCT_MEMBER_PAGE_SIZE)
     : 0;
@@ -801,38 +798,6 @@
           {language}
         />
       {/if}
-    </section>
-  {:else if buildSetupFamily}
-    <section class="product-pager build-family" aria-label={componentMessage(language, 'buildSetupCandidates')}>
-      <header>
-        <div>
-          <strong>{componentMessage(language, 'completeBuildSetupCandidateFamily')}</strong>
-          <span>{componentMessage(language, 'thisIsAnOrdinaryCandidateFamilyWithout')}</span>
-        </div>
-        {#if buildCandidatePageCount > 1}
-          <nav aria-label={componentMessage(language, 'buildSetupCandidateNavigation')}>
-            <button type="button" disabled={buildCandidatePageIndex === 0} on:click={() => (buildCandidatePageIndex -= 1)}><ChevronLeft size={16} /></button>
-            <span>{buildCandidatePageIndex + 1} / {buildCandidatePageCount}</span>
-            <button type="button" disabled={buildCandidatePageIndex + 1 >= buildCandidatePageCount} on:click={() => (buildCandidatePageIndex += 1)}><ChevronRight size={16} /></button>
-          </nav>
-        {/if}
-      </header>
-      <div class="member-meta">
-        <span>{componentMessage(language, 'objective')}: {objectiveLabel(buildSetupFamily.objective)}</span>
-        <span>{componentMessage(language, 'reachableCandidates')}: {buildSetupFamily.reachable_candidate_count} / {buildSetupFamily.source_candidate_count}</span>
-        <span>{componentMessage(language, 'unionProbability')}: {buildSetupFamily.union_probability}</span>
-      </div>
-      <SolutionSubsetPage
-        solutionKeys={buildCandidateSolutionKeys}
-        exportSolutionKeys={allBuildCandidateSolutionKeys}
-        solutionCaptions={buildCandidateCaptions}
-        solutionSetIdentity={`${activeIdentity}:build-setup-family:${buildCandidatePageIndex}`}
-        exportSetIdentity={`${activeIdentity}:build-setup-family`}
-        solutionOrdinalBase={(buildCandidatePageIndex * PRODUCT_MEMBER_PAGE_SIZE).toString()}
-        bind:copyFormat={solutionCopyFormat}
-        {targetLines}
-        {language}
-      />
     </section>
   {:else if setupRankedFamily}
     <section class="product-pager ordinary-family" aria-label={componentMessage(language, 'setupRankingResult')}>

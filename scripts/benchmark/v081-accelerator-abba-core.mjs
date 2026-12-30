@@ -10,7 +10,7 @@ export const PAIRS = Object.freeze({
 const FORBIDDEN_CASE_OPTIONS = new Set([
   '--legal-board', '--no-legal-board', '--conditioned-reachability',
   '--no-conditioned-reachability', '--workers', '--auto-workers',
-  '--cpu-threads', '--use-all-cpu-threads', '--rule', '--tablebase',
+  '--cpu-threads', '--use-all-cpu-threads', '--rule', '--tablebase', '--no-tablebase', '--tb', '--no-tb',
   '--offline-fallback', '--solution-output', '--include-solution-data',
   '--format', '--lang', '--tiling-only', '--input', '--file', '--fixture',
   '--output', '--target-file', '--target-document', '--solution-document',

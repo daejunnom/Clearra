@@ -5,7 +5,7 @@
       "id": "pc-p7p4-srs",
       "profile": "srs",
       "size": "large",
-      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete", "summary.packing_candidate_set_digest"],
       "expected": {"summary.unique_solution_count": 438791, "summary.normalized_solution_set_hash": "cts1:e7de12adf5a07b7e", "summary.count_complete": true}
     },
@@ -13,7 +13,7 @@
       "id": "pc-p7p4-srs-plus",
       "profile": "srs-plus",
       "size": "large",
-      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete", "summary.packing_candidate_set_digest"],
       "expected": {"summary.unique_solution_count": 456923, "summary.normalized_solution_set_hash": "cts1:98ebe8726537b29f", "summary.count_complete": true}
     },
@@ -21,7 +21,7 @@
       "id": "pc-p7p4-srs-x",
       "profile": "srs-x",
       "size": "large",
-      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete", "summary.packing_candidate_set_digest"],
       "expected": {"summary.unique_solution_count": 529730, "summary.normalized_solution_set_hash": "cts1:3e20f1fe11051463", "summary.count_complete": true}
     },
@@ -29,7 +29,7 @@
       "id": "pc-p7p4-jstris-180",
       "profile": "jstris-180",
       "size": "large",
-      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete", "summary.packing_candidate_set_digest"],
       "expected": {"summary.unique_solution_count": 456459, "summary.normalized_solution_set_hash": "cts1:2fcbc950acdffa31", "summary.count_complete": true}
     },
@@ -37,7 +37,7 @@
       "id": "pc-p7p4-no-kick",
       "profile": "no-kick",
       "size": "large",
-      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0", "--height", "4", "--pieces", "10", "--lines", "4", "--patterns", "P7P4", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete", "summary.packing_candidate_set_digest"],
       "expected": {"summary.unique_solution_count": 238368, "summary.normalized_solution_set_hash": "cts1:da73cb0ed368c7b7", "summary.count_complete": true}
     },
@@ -45,7 +45,7 @@
       "id": "pc-existing-field-p7-srs-plus",
       "profile": "srs-plus",
       "size": "small",
-      "args": ["pc", "--board-mask", "0x3c0f03c0f", "--height", "4", "--lines", "4", "--pieces", "6", "--patterns", "P7", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--board-mask", "0x3c0f03c0f", "--height", "4", "--lines", "4", "--pieces", "6", "--patterns", "P7", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete"],
       "expected": {"summary.count_complete": true}
     },
@@ -53,7 +53,7 @@
       "id": "pc-one-line-fixed-srs-plus",
       "profile": "srs-plus",
       "size": "small",
-      "args": ["pc", "--lines", "1", "--board-mask", "0x3f", "--height", "1", "--pieces", "1", "--queue", "I", "--hold", "empty", "--count", "unique", "--backend", "cpu", "--no-tablebase"],
+      "args": ["pc", "--lines", "1", "--board-mask", "0x3f", "--height", "1", "--pieces", "1", "--queue", "I", "--hold", "empty", "--count", "unique", "--backend", "cpu"],
       "compare_fields": ["summary.unique_solution_count", "summary.normalized_solution_set_hash", "summary.count_complete"],
       "expected": {"summary.count_complete": true}
     },

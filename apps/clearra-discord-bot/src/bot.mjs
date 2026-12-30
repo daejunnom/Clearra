@@ -2683,7 +2683,7 @@ function looksLikeUnsafeCommandOutput(source) {
 }
 
 function containsPrivateOperationalDetail(message) {
-  return /(?:oracle|cloud\s*run|gateway|job service|job id|job state|protocol|endpoint|authorization|token|worker|logical processor|process signal|exit code|runtime|vCPU|OCI|vault|engine|server|backend|tablebase|Web?GPU|WASM|spawn|EACCES|EPERM|ENOENT|node_modules|\bsyscall\b|\bat\s+file:|https?:\/\/|(?:^|\s)[A-Za-z]:[\\/]|\/(?:home|root|var|tmp|opt|workspace)\/)/i.test(message);
+  return /(?:oracle|cloud\s*run|gateway|job service|job id|job state|protocol|endpoint|authorization|token|worker|logical processor|process signal|exit code|runtime|vCPU|OCI|vault|engine|server|backend|Web?GPU|WASM|spawn|EACCES|EPERM|ENOENT|node_modules|\bsyscall\b|\bat\s+file:|https?:\/\/|(?:^|\s)[A-Za-z]:[\\/]|\/(?:home|root|var|tmp|opt|workspace)\/)/i.test(message);
 }
 
 function safeSearchPreviewDocument(command, rawOptions) {

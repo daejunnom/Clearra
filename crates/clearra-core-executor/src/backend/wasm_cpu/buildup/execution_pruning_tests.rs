@@ -117,7 +117,6 @@ fn execution_policy() -> PcExecutionPolicy {
         .with_allow_backend_fallback(false)
         .with_workers(1)
         .with_exact_legal_board_enabled(false)
-        .with_tablebase_requested(false)
 }
 
 fn fixed_problem(

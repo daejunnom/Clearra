@@ -58,7 +58,6 @@ fn one_lock_problem(
                     .with_allow_backend_fallback(false)
                     .with_workers(1)
                     .with_max_memory_mib(max_memory_mib)
-                    .with_tablebase_requested(false)
                     .with_precompute_build_dependencies(false),
             ),
     )
@@ -249,7 +248,6 @@ fn dependency_product_selects_trace_and_summary_for_every_builtin_without_legacy
                         .with_requested_backend(RequestedSearchBackend::Cpu)
                         .with_allow_backend_fallback(false)
                         .with_workers(1)
-                        .with_tablebase_requested(false)
                         .with_precompute_build_dependencies(false),
                 ),
             )
@@ -369,7 +367,6 @@ fn compare_fixed_trace(
                 .with_requested_backend(RequestedSearchBackend::Cpu)
                 .with_allow_backend_fallback(false)
                 .with_workers(1)
-                .with_tablebase_requested(false)
                 .with_precompute_build_dependencies(false),
         ),
     )

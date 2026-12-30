@@ -3732,7 +3732,6 @@ fn wasm_pc_tiling_publication_contract_is_valid(result: &CoreExecutionResult) ->
 pub struct WasmCommandRuntime {
     app_context: AppContext,
     host_capabilities: WasmHostCapabilities,
-    online_pc4_snapshot: Option<clearra_pc4_tablebase::ActivatedSnapshot>,
     #[cfg(test)]
     preserve_build_height_for_test: bool,
 }
@@ -3749,10 +3748,6 @@ pub(crate) struct PreparedWasmExecution {
     // that complete session on the Windows test/runtime stack.
     execution: Option<Box<CooperativeAppExecution>>,
     webgpu_requested: bool,
-    // The online PC4 state owns several resumable product sessions. Keeping it
-    // inline makes every ordinary WASM execution reserve the largest PC4 frame
-    // on the Windows test/runtime stack even when tablebase use is disabled.
-    pub(crate) online_pc4: Option<Result<Box<clearra_app::Pc4OnlineHostExecution>, &'static str>>,
 }
 
 pub(crate) enum PreparedWasmAdvance {
@@ -3769,7 +3764,6 @@ impl WasmCommandRuntime {
         Self {
             app_context,
             host_capabilities: WasmHostCapabilities::default(),
-            online_pc4_snapshot: None,
             #[cfg(test)]
             preserve_build_height_for_test: false,
         }
@@ -3792,15 +3786,6 @@ impl WasmCommandRuntime {
         self.host_capabilities = capabilities;
         self.app_context
             .set_product_retention_budget(capabilities.product_retention_budget());
-    }
-
-    pub(crate) fn configure_online_pc4(
-        &mut self,
-        json: &str,
-    ) -> Result<(), WasmCommandRuntimeError> {
-        self.online_pc4_snapshot = crate::online_pc4_configuration::configure(json)
-            .map_err(|code| WasmCommandRuntimeError::new(code, code))?;
-        Ok(())
     }
 
     pub fn set_product_retention_budget(
@@ -3980,14 +3965,6 @@ impl WasmCommandRuntime {
     ) -> Result<WasmExecutionResult, WasmCommandRuntimeError> {
         let control = ExecutionControl::default();
         let mut execution = self.start_prepared_execution(prepared);
-        // The synchronous convenience API has no asynchronous Range host.
-        // Never spin forever waiting for bytes it cannot supply.
-        if matches!(execution.online_pc4, Some(Ok(_))) {
-            return Err(WasmCommandRuntimeError::new(
-                "pc4_online_host_transport_required",
-                "online PC4 requires the cooperative worker transport",
-            ));
-        }
         loop {
             match execution.advance(4096, &control) {
                 PreparedWasmAdvance::Pending | PreparedWasmAdvance::Progress => {}
@@ -4014,39 +3991,12 @@ impl WasmCommandRuntime {
         &self,
         prepared: PreparedWasmCommand,
     ) -> PreparedWasmExecution {
-        let tablebase_requested = match prepared.request.command() {
-            AppCommand::Pc(command) => command.query().execution_policy().tablebase_requested(),
-            AppCommand::Scenario(command) => {
-                command.query().execution_policy().tablebase_requested()
-            }
-            AppCommand::Setup(command) => command.query().tablebase_requested(),
-            _ => false,
-        };
-        // A configured online host must not silently execute a different
-        // product through the ordinary/offline path (for example setup).
-        if tablebase_requested || self.online_pc4_snapshot.is_some() {
-            let online = self
-                .online_pc4_snapshot
-                .clone()
-                .ok_or("pc4_online_generation_unavailable")
-                .and_then(|snapshot| {
-                    self.app_context
-                        .start_online_pc4_execution(prepared.request, snapshot)
-                        .map(Box::new)
-                });
-            return PreparedWasmExecution {
-                execution: None,
-                webgpu_requested: false,
-                online_pc4: Some(online),
-            };
-        }
         PreparedWasmExecution {
             execution: Some(Box::new(
                 self.app_context
                     .start_cooperative_wasm_worker_execution(prepared.request),
             )),
             webgpu_requested: prepared.webgpu_requested,
-            online_pc4: None,
         }
     }
 
@@ -4083,7 +4033,6 @@ impl WasmCommandRuntime {
         Ok(PreparedWasmExecution {
             execution: Some(Box::new(execution)),
             webgpu_requested,
-            online_pc4: None,
         })
     }
 }
@@ -4214,37 +4163,6 @@ impl PreparedWasmExecution {
         work_budget: usize,
         control: &ExecutionControl,
     ) -> PreparedWasmAdvance {
-        if let Some(online) = &mut self.online_pc4 {
-            let advance = match online {
-                Ok(online) => online.advance(work_budget, control),
-                Err(code) => Err(*code),
-            };
-            return match advance {
-                Ok(CooperativeAppAdvance::Completed(response)) => {
-                    self.online_pc4 = None;
-                    PreparedWasmAdvance::Completed(WasmExecutionResult::from_app_response(
-                        response, false,
-                    ))
-                }
-                Ok(CooperativeAppAdvance::Cancelled) => {
-                    self.online_pc4 = None;
-                    PreparedWasmAdvance::Cancelled
-                }
-                Ok(CooperativeAppAdvance::Pending) => PreparedWasmAdvance::Pending,
-                Ok(CooperativeAppAdvance::Progress) => PreparedWasmAdvance::Progress,
-                Ok(_) => {
-                    self.online_pc4 = None;
-                    PreparedWasmAdvance::Failed(WasmCommandRuntimeError::new(
-                        "pc4_online_terminal_unsupported",
-                        "pc4_online_terminal_unsupported",
-                    ))
-                }
-                Err(code) => {
-                    self.online_pc4 = None;
-                    PreparedWasmAdvance::Failed(WasmCommandRuntimeError::new(code, code))
-                }
-            };
-        }
         let execution = self
             .execution
             .as_mut()
@@ -4406,9 +4324,8 @@ impl std::error::Error for WasmCommandRuntimeError {}
 #[cfg(test)]
 mod finite_memory_tests {
     use super::*;
-    use clearra_app::{render::AppRenderModel, SetupAppCommand};
+    use clearra_app::render::AppRenderModel;
     use clearra_host_contract::{AppCommandKind, ResourceBudget};
-    use clearra_problem::SetupSearchQuery;
     use std::{
         collections::{hash_map::DefaultHasher, VecDeque},
         hash::{Hash, Hasher},
@@ -4448,33 +4365,11 @@ mod finite_memory_tests {
     }
 
     #[test]
-    fn release_regression_ordinary_prepared_execution_does_not_inline_the_online_pc4_session() {
+    fn prepared_execution_keeps_a_bounded_stack_frame() {
         assert!(
             core::mem::size_of::<PreparedWasmExecution>() <= 512,
             "ordinary WASM jobs must keep a bounded stack frame"
         );
-    }
-
-    #[test]
-    fn explicit_setup_tablebase_request_without_snapshot_fails_closed() {
-        let runtime = WasmCommandRuntime::default();
-        let request = AppRequest::new(AppCommand::Setup(SetupAppCommand::new(
-            SetupSearchQuery::default().with_tablebase_requested(true),
-        )));
-        let prepared = PreparedWasmCommand {
-            request,
-            webgpu_requested: false,
-        };
-
-        let mut execution = runtime.start_prepared_execution(prepared);
-        assert!(execution.execution.is_none());
-        assert!(execution.online_pc4.is_some());
-        match execution.advance(1, &ExecutionControl::default()) {
-            PreparedWasmAdvance::Failed(error) => {
-                assert_eq!(error.code(), "pc4_online_generation_unavailable");
-            }
-            _ => panic!("an explicit Setup tablebase request must not fall back offline"),
-        }
     }
 
     struct UnmeasuredProgressSink;

@@ -333,7 +333,7 @@ function command(profile, workers, legal, relation, input = 'existing') {
     ? '--board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty'
     : '--board-mask 0 --pieces 10 --queue IIOOOIIOOO --no-hold';
   return `clearra pc --lines 4 --height 4 ${args} --objective unique --count unique ` +
-    `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} --no-tablebase ` +
+    `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} ` +
     (legal ? '--legal-board ' : '--no-legal-board ') +
     (relation ? '--conditioned-reachability' : '--no-conditioned-reachability');
 }
@@ -453,7 +453,7 @@ async function guaranteedFieldWorkers() {
 async function oneIProductWithoutAccelerators() {
   const base = 'clearra pc --lines 1 --height 1 --board-mask 0x3f0 --pieces 1 --queue I --no-hold ' +
     '--rule srs-plus --objective unique --count unique --queue-knowledge oracle --backend cpu ' +
-    '--no-tablebase --no-legal-board --no-conditioned-reachability';
+    '--no-legal-board --no-conditioned-reachability';
   const serial = await new ClearraProductJobRunner(wasm, jobId++, '', caps)
     .run(`${base} --workers 1`, () => {});
   assert.equal(serial.response.result?.kind, 'pc-scenario');
@@ -692,7 +692,7 @@ try {
     for (const profile of profiles) {
       const base = `clearra pc --lines ${height} --height ${height} --board-mask 0x${boardHex} ` +
         `--pieces ${pieces} --queue ${queue} --no-hold --count unique --backend cpu ` +
-        `--rule ${profile} --no-tablebase --no-legal-board --no-conditioned-reachability`;
+        `--rule ${profile} --no-legal-board --no-conditioned-reachability`;
       const baseline = result(await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {}));
       assert.ok(baseline.keys.length > 0, `${id}/${profile} must execute the connected physical family`);
       assert.ok(baseline.keys.every(key => key.startsWith(`ctk2|height=${height}|initial=`)),
@@ -746,7 +746,7 @@ try {
       ['score', 'summary', 'pc-score-summary.v2'], ['score-finder', 'score-finder', 'pc-fixed-score-witness.v2'],
       ['score-minimals', 'score-minimals', 'pc-score-portfolio.v2'], ['path', 'path', 'pc-path-family.v2']]) {
       // Exercise the same canonical argv adapter used by the GUI. In
-      // particular, tiling rejects rule/TB options and score-finder owns its
+      // particular, tiling rejects rule options and score-finder owns its
       // profile. The explicit occupied scenario plus --queue lowers to a
       // FixedSequence in WebCommandRequest, not a seven-bag opening preset.
       const request = { ...createDefaultWorkspaceRequest(), lines: Number(height),
@@ -780,7 +780,7 @@ try {
     ]) {
       const base = `clearra pc ${mode} --lines ${height} --height ${height} --board-mask 0x${boardHex} ` +
         `--pieces ${pieces} --queue ${supply} --no-hold --backend cpu --rule srs-plus ` +
-        '--no-tablebase --no-legal-board --no-conditioned-reachability' +
+        '--no-legal-board --no-conditioned-reachability' +
         (mode === 'failed-queue' ? ' --failed-count 1' : '');
       const label = `${id}/${mode}/${missed === null ? 'solvable' : 'impossible'}`;
       const baseline = productProjection(await new WasmJobRunner(wasm).run(`${base} --workers 1`, () => {}));

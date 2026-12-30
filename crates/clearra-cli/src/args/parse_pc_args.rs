@@ -33,7 +33,6 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
     let mut use_all_logical_processors = None;
     let mut cpu_warmup = None;
     let mut gpu_warmup = None;
-    let mut tablebase_requested = None;
     let mut precompute_build_dependencies = None;
     let mut exact_legal_board_enabled = None;
     let mut conditioned_reachability_enabled = None;
@@ -123,14 +122,6 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
             }
             "--gpu-warmup" => {
                 gpu_warmup = Some(true);
-                index += 1;
-            }
-            "--tablebase" | "--tb" => {
-                tablebase_requested = Some(true);
-                index += 1;
-            }
-            "--no-tablebase" | "--no-tb" => {
-                tablebase_requested = Some(false);
                 index += 1;
             }
             "--build-dependency-dag" => {
@@ -272,7 +263,6 @@ pub(crate) fn parse_pc_args(args: &[String]) -> Result<PcArgs, CliParseError> {
         .with_use_all_logical_processors(use_all_logical_processors)
         .with_cpu_warmup(cpu_warmup)
         .with_gpu_warmup(gpu_warmup)
-        .with_tablebase_requested(tablebase_requested)
         .with_precompute_build_dependencies(precompute_build_dependencies)
         .with_exact_legal_board_enabled(exact_legal_board_enabled)
         .with_conditioned_reachability_enabled(conditioned_reachability_enabled)

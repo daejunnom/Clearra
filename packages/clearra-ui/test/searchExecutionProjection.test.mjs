@@ -250,11 +250,6 @@ const PC_TILING_RISKS = [
     apply: (request) => ({ ...request, solutionProbabilities: true })
   },
   {
-    option: 'tablebase',
-    representatives: ['on'],
-    apply: (request) => ({ ...request, tablebaseEnabled: true })
-  },
-  {
     option: 'dependency-dag',
     representatives: ['on'],
     apply: (request) => ({ ...request, precomputeBuildDependencies: true })
@@ -340,7 +335,6 @@ function assertPcTilingProjection(request, label) {
   assert.equal(normalized.preserveB2B, false, label);
   assert.equal(normalized.initialB2B, 0, label);
   assert.equal(normalized.solutionProbabilities, false, label);
-  assert.equal(normalized.tablebaseEnabled, false, label);
   assert.equal(normalized.precomputeBuildDependencies, false, label);
 
   const command = production.buildWorkspaceCommand(request);
@@ -830,13 +824,12 @@ test('PC minimum-cover and score GUI modes lower only to their canonical product
     boardMask: 0x3fn,
     queue: 'I',
     holdEnabled: true,
-    tablebaseEnabled: true,
     precomputeBuildDependencies: true
   };
   const minimals = { ...base, scoreMode: 'minimum-cover' };
   const minimalsTokens = commandTokens(production.buildWorkspaceCommand(minimals));
   assert.deepEqual(minimalsTokens.slice(0, 3), ['clearra', 'pc', 'minimals']);
-  assert.equal(hasOption(minimalsTokens, '--tablebase'), true);
+  assert.equal(hasOption(minimalsTokens, '--tablebase'), false);
   assert.equal(hasOption(minimalsTokens, '--no-tablebase'), false);
   for (const option of [
     '--objective',
@@ -872,7 +865,6 @@ test('PC minimum-cover and score GUI modes lower only to their canonical product
   assert.equal(optionValue(scoreTokens, '--workers'), '8');
   assert.equal(hasOption(scoreTokens, '--cpu-warmup'), false);
   assert.equal(hasOption(scoreTokens, '--use-all-cpu-threads'), true);
-  assert.equal(hasOption(scoreTokens, '--tablebase'), true);
   assert.equal(hasOption(scoreTokens, '--no-tablebase'), false);
   for (const option of [
     '--objective',
@@ -907,7 +899,6 @@ test('PC path GUI mode lowers to the complete ordinary replay-family contract', 
     initialB2B: 7,
     preserveB2B: true,
     solutionProbabilities: true,
-    tablebaseEnabled: true,
     precomputeBuildDependencies: true
   };
   const normalized = production.normalizeWorkspaceRequest(request);
@@ -917,14 +908,12 @@ test('PC path GUI mode lowers to the complete ordinary replay-family contract', 
   assert.equal(normalized.initialB2B, 0);
   assert.equal(normalized.preserveB2B, false);
   assert.equal(normalized.solutionProbabilities, false);
-  assert.equal(normalized.tablebaseEnabled, true);
   assert.equal(normalized.precomputeBuildDependencies, false);
 
   const tokens = commandTokens(production.buildWorkspaceCommand(request));
   assert.deepEqual(tokens.slice(0, 3), ['clearra', 'pc', 'path']);
   assert.equal(optionValue(tokens, '--queue'), 'I');
   assert.equal(optionValue(tokens, '--rule'), request.rule);
-  assert.equal(hasOption(tokens, '--tablebase'), true);
   assert.equal(hasOption(tokens, '--no-tablebase'), false);
   for (const option of [
     '--objective',
@@ -962,7 +951,6 @@ test('PC score-finder GUI mode owns one fixed queue and its fixed score policy',
     useAllLogicalProcessors: true,
     preserveB2B: true,
     solutionProbabilities: true,
-    tablebaseEnabled: true,
     precomputeBuildDependencies: true,
     maxPatterns: 7
   };
@@ -978,7 +966,6 @@ test('PC score-finder GUI mode owns one fixed queue and its fixed score policy',
   assert.equal(normalized.useAllLogicalProcessors, true);
   assert.equal(normalized.preserveB2B, false);
   assert.equal(normalized.solutionProbabilities, false);
-  assert.equal(normalized.tablebaseEnabled, false);
   assert.equal(normalized.precomputeBuildDependencies, false);
   assert.equal(normalized.maxPatterns, undefined);
 
@@ -1043,7 +1030,6 @@ test('PC score-minimals GUI mode binds score-only minimum cover with CPU worker 
     useAllLogicalProcessors: true,
     preserveB2B: true,
     solutionProbabilities: true,
-    tablebaseEnabled: true,
     precomputeBuildDependencies: true,
     maxPatterns: 7
   };
@@ -1059,7 +1045,6 @@ test('PC score-minimals GUI mode binds score-only minimum cover with CPU worker 
   assert.equal(normalized.gpuDevice, 'auto');
   assert.equal(normalized.workers, 8);
   assert.equal(normalized.useAllLogicalProcessors, true);
-  assert.equal(normalized.tablebaseEnabled, true);
   assert.equal(normalized.precomputeBuildDependencies, false);
   assert.equal(normalized.maxPatterns, undefined);
 
@@ -1071,7 +1056,6 @@ test('PC score-minimals GUI mode binds score-only minimum cover with CPU worker 
   assert.equal(optionValue(tokens, '--workers'), '8');
   assert.equal(hasOption(tokens, '--cpu-warmup'), false);
   assert.equal(hasOption(tokens, '--use-all-cpu-threads'), true);
-  assert.equal(hasOption(tokens, '--tablebase'), true);
   assert.equal(hasOption(tokens, '--no-tablebase'), false);
   for (const option of [
     '--objective',
@@ -1225,7 +1209,7 @@ test('empty PC and build sources normalize to the shared Standard7Bag projection
     { ...pc, tablebaseEnabled: true },
     'en'
   );
-  assert.equal(hasOption(tablebase.arguments, '--tablebase'), true);
+  assert.deepEqual(tablebase.arguments, pcDesktop.arguments);
 
   const build = {
     ...production.createDefaultBuildProbabilityRequest(),

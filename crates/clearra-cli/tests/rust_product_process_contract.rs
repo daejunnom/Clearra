@@ -130,7 +130,6 @@ fn patterned_pc_uses_two_workers_without_changing_the_exact_result() {
             "cpu",
             "--workers",
             workers,
-            "--no-tablebase",
             "--no-legal-board",
             "--no-conditioned-reachability",
             "--no-build-dependency-dag",

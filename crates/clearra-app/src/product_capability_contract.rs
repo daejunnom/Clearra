@@ -43,7 +43,6 @@ pub enum ProductCapabilityContract {
     PcAllSpinPreservationChance,
     BuildCover,
     BuildPinnedMinimals,
-    BuildSetup,
 }
 
 impl ProductCapabilityContract {
@@ -64,7 +63,6 @@ impl ProductCapabilityContract {
             Self::PcAllSpinPreservationChance => "pc.allspin-pres-chance",
             Self::BuildCover => "build.cover",
             Self::BuildPinnedMinimals => "build.pinned-minimals",
-            Self::BuildSetup => "build.setup",
         }
     }
 

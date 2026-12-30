@@ -23,7 +23,7 @@ use crate::{
     app_error::{AppError, AppErrorCode},
     app_response::{AppResponse, AppStatus},
     build_solution_probability_result::build_v2_facade::{
-        BuildColoredTargetSetV1, BuildObjective, BuildSetupV1Request, BuildV2RequestProfileQuery,
+        BuildEvaluateCoverV1Request, BuildSuppliedSolutionSetV1, BuildV2RequestProfileQuery,
     },
     commands::execution_error_response::core_execution_error_response,
     pc_score_summary_result::{
@@ -52,7 +52,7 @@ pub enum SetupScoreAppCommandError {
 struct SetupScoreCandidateRequest {
     candidate_id: String,
     completed_board_mask: u64,
-    coverage: BuildSetupV1Request,
+    coverage: BuildEvaluateCoverV1Request,
     continuation: PcScenarioQuery,
 }
 
@@ -156,14 +156,14 @@ impl SetupScoreAppCommand {
                 .with_solution_probability_policy(BuildSolutionProbabilityPolicy::Include);
             let candidate_document_hash =
                 candidate_document_hash(document_hash.as_str(), candidate.candidate_id());
-            let target = BuildColoredTargetSetV1::new(
+            let target = BuildSuppliedSolutionSetV1::new(
                 clear_height,
                 1,
                 candidate_document_hash,
                 [candidate.identity()],
             )
             .map_err(|_| SetupScoreAppCommandError::CoverageRequestInvalid)?;
-            let coverage = BuildSetupV1Request::new(coverage_query, target, BuildObjective::Unique)
+            let coverage = BuildEvaluateCoverV1Request::new(coverage_query, target)
                 .map_err(|_| SetupScoreAppCommandError::CoverageRequestInvalid)?;
 
             let normalized_board =
@@ -873,7 +873,6 @@ mod tests {
             );
             assert!(!continuation.allow_backend_fallback());
             assert!(!continuation.gpu_warmup());
-            assert!(!continuation.tablebase_requested());
             assert!(!continuation.precompute_build_dependencies());
             assert_eq!(continuation.max_memory_mib(), None);
             assert_eq!(continuation.max_patterns(), PC_SCORE_MAX_PATTERNS);

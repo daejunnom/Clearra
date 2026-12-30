@@ -87,12 +87,6 @@ const CATALOGS = Object.freeze({
     "result.kind.public.render": "exact field-document render",
     "result.kind.public.to_gray": "occupied-color normalization",
     "result.kind.public.mirror": "mirror transform",
-    "result.kind.public.setup": "colored-target build family",
-    "result.kind.public.congruent": "colored-target congruence family",
-    "result.kind.public.congruent_cover": "congruence coverage portfolio",
-    "result.kind.public.setup_cover": "setup coverage portfolio",
-    "result.kind.public.setup_cover_percent": "setup coverage probability",
-    "result.kind.public.setup_cover_score": "score-only setup coverage portfolio",
     "result.kind.public.evaluate_cover": "supplied-solution coverage family",
     "result.kind.public.evaluate_minimals": "supplied-solution minimum portfolio",
     "result.kind.public.evaluate_score": "supplied-solution score portfolio",
@@ -289,12 +283,6 @@ const CATALOGS = Object.freeze({
     "result.kind.public.render": "정확한 field-document 렌더",
     "result.kind.public.to_gray": "점유 색상 회색화",
     "result.kind.public.mirror": "좌우 반전",
-    "result.kind.public.setup": "색상 목표 구축 패밀리",
-    "result.kind.public.congruent": "색상 목표 합동 패밀리",
-    "result.kind.public.congruent_cover": "합동 커버리지 포트폴리오",
-    "result.kind.public.setup_cover": "셋업 커버리지 포트폴리오",
-    "result.kind.public.setup_cover_percent": "셋업 커버리지 확률",
-    "result.kind.public.setup_cover_score": "점수 전용 셋업 커버리지 포트폴리오",
     "result.kind.public.evaluate_cover": "제공 해법 커버리지 패밀리",
     "result.kind.public.evaluate_minimals": "제공 해법 최소 포트폴리오",
     "result.kind.public.evaluate_score": "제공 해법 점수 포트폴리오",
@@ -547,7 +535,7 @@ function koreanValidationMessage(message) {
 }
 
 function containsInternalSurface(message) {
-  return /(oracle|cloud\s*run|gateway|job service|job id|job state|protocol|endpoint|authorization|token|worker|logical processor|process signal|exit code|runtime|vCPU|OCI|vault|engine|calculation server|schema|catalog|contract|allocation|policy|out of bounds|component IDs?|(?:field|candidate|problem|pattern|operation|group|schema)[_\s-]*IDs?|canonical candidate|(?:normalized[_\s-]*)?trace(?:[_\s-]*(?:identity|key))?|ctk1|Discord supplied|Discord (?:command )?(?:input )?form|Discord Modal|Modal (?:input|select|component|limit)|payload URL|cannot be represented|received an invalid|\bE(?:ACCES|PERM|NOENT|IO)\b|\bsyscall\b|\b(?:backend|tablebase|Web?GPU|WASM)\b|node_modules|\bat\s+file:|(?:^|\s)[A-Za-z]:[\\/]|\/(?:home|root|var|tmp|opt|workspace)\/)/i.test(message);
+  return /(oracle|cloud\s*run|gateway|job service|job id|job state|protocol|endpoint|authorization|token|worker|logical processor|process signal|exit code|runtime|vCPU|OCI|vault|engine|calculation server|schema|catalog|contract|allocation|policy|out of bounds|component IDs?|(?:field|candidate|problem|pattern|operation|group|schema)[_\s-]*IDs?|canonical candidate|(?:normalized[_\s-]*)?trace(?:[_\s-]*(?:identity|key))?|ctk1|Discord supplied|Discord (?:command )?(?:input )?form|Discord Modal|Modal (?:input|select|component|limit)|payload URL|cannot be represented|received an invalid|\bE(?:ACCES|PERM|NOENT|IO)\b|\bsyscall\b|\b(?:backend|Web?GPU|WASM)\b|node_modules|\bat\s+file:|(?:^|\s)[A-Za-z]:[\\/]|\/(?:home|root|var|tmp|opt|workspace)\/)/i.test(message);
 }
 
 const KOREAN_VALIDATION_MESSAGES = new Map([

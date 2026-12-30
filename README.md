@@ -6,6 +6,13 @@ Clearra is a Rust toolkit for perfect-clear search, setup analysis, build
 coverage, and queue-aware solving. It is an independent analysis toolkit. Public
 docs and CLI output use generic falling-block terminology.
 
+## Search engines
+
+The **Clearra Inverse Search Engine** compiles fixed logical targets for
+PC, Build, Setup Finder and the fixed stages of Boundary Recovery. The
+**Clearra Forward Search Engine** explores damage, REN, spin and guaranteed
+field discovery. See the [engine map and verification notes](docs/research/inverse-forward-2026-12-30.md).
+
 ## MVP1
 
 MVP1 targets standard 10-wide boards, tetromino pieces, standard 7-bag supply,

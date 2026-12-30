@@ -68,7 +68,7 @@ function workspaceCommands(includeOptions = false) {
   for (const capability of build.BUILD_V2_CAPABILITIES) {
     const request = {
       ...build.createDefaultBuildV2Request(), capability, objective: build.buildV2DefaultObjective(capability),
-      targetDocument: target, solutionDocument: target, holdEnabled: false, workers: 1,
+      solutionDocument: target, holdEnabled: false, workers: 1,
       pinSolutionDocument: capability === 'build.pinned-minimals' ? target : ''
     };
     assert.deepEqual(build.buildV2ValidationCodes(request), [], capability);
@@ -249,7 +249,7 @@ function optionCases(check, field, target, finder) {
         const format = i % 2 ? 'fumen' : 'ctk3';
         const doc = i % 2 ? fumen : target;
         const req = { ...build.createDefaultBuildV2Request(), capability, objective, rule,
-          targetFormat: format, targetDocument: doc, solutionFormat: format, solutionDocument: doc,
+          solutionFormat: format, solutionDocument: doc,
           pinSolutionFormat: format, pinSolutionDocument: doc, queue: i % 2 ? '[IT]' : 'I',
           queueKnowledge: i < 2 ? 'oracle' : 'visible-7', sourcePieceCount: 1,
           workers: 1, useAllLogicalProcessors: true, scoreProfile: profiles[i % profiles.length], initialB2B: 1 };
@@ -362,7 +362,7 @@ function optionCases(check, field, target, finder) {
     const tokens = check('recovery build', req, recovery.recoveryBuildCommand, recovery.recoveryBuildDesktopRequest, 1);
     has(tokens, '--minimum-solutions');
     has(tokens, '--stage-target', i % 2 === 1);
-    assert.deepEqual(tokens, recovery.recoveryBuildArguments({ ...req, pngRender: true, solutionProbabilities: true }, 1));
+    assert.deepEqual(tokens, recovery.recoveryBuildArguments({ ...req, solutionProbabilities: true }, 1));
   }
   for (const capability of ['sequence', 'sequence-dependencies']) {
     for (const ruleProfile of extendedRules) for (const kickProfile of extendedRules) {

@@ -24,7 +24,7 @@ fn context() -> AppContext {
 
 fn command(input: &[&str], product: &str, options: &str) -> String {
     format!(
-        "clearra pc {product} --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --no-tablebase --no-build-dependency-dag {options}",
+        "clearra pc {product} --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --no-build-dependency-dag {options}",
         input[1], input[2], input[1], input[3], input[4],
     )
 }

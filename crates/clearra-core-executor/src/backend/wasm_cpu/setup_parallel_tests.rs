@@ -47,7 +47,7 @@ fn parallel_setup_defers_exact_task_metadata_until_graph_preparation_advances() 
 #[test]
 #[cfg(not(target_family = "wasm"))]
 fn default_setup_preparation_yields_progress_before_pattern_materialization_finishes() {
-    let query = SetupSearchQuery::default().with_tablebase_requested(false);
+    let query = SetupSearchQuery::default();
     let token = ExecutionCancellationToken::new();
     let handle = token.handle();
     let control = ExecutionControl::new(token);
@@ -95,9 +95,11 @@ fn scheduled_setup_worker_matches_atomic_task_result_and_yields() {
     )
     .expect("coverage graph");
     let shapes = vec![SetupShape::new(0, 0, 0)];
-    let query = SetupSearchQuery::default()
-        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
-        .with_tablebase_requested(false);
+    let query = SetupSearchQuery::default().with_remaining_pieces(vec![
+        PieceKind::I,
+        PieceKind::O,
+        PieceKind::T,
+    ]);
     let initialization =
         encode_initialization(&query, &graph, &shapes).expect("worker initialization");
     let task = SetupParallelTask {
@@ -161,7 +163,7 @@ fn scheduled_setup_worker_cancels_during_default_pattern_compile() {
     )
     .expect("coverage graph");
     let shapes = vec![SetupShape::new(0, 0, 0)];
-    let query = SetupSearchQuery::default().with_tablebase_requested(false);
+    let query = SetupSearchQuery::default();
     let initialization =
         encode_initialization(&query, &graph, &shapes).expect("worker initialization");
     let batch = encode_tasks(&[SetupParallelTask {
@@ -271,11 +273,7 @@ fn native_setup_preparation_keeps_the_request_caller_out_of_its_bound_compute_sl
         reports: AtomicUsize::new(0),
     });
     let control = control.with_progress_sink(probe.clone());
-    let result = execute_setup_parallel_native(
-        &SetupSearchQuery::default().with_tablebase_requested(false),
-        8,
-        &control,
-    );
+    let result = execute_setup_parallel_native(&SetupSearchQuery::default(), 8, &control);
     assert!(matches!(result, Err(WasmExactSearchError::Cancelled)));
     assert!(probe.reports.load(Ordering::Relaxed) > 0);
     assert_eq!(control.parallelism(), 1);
@@ -292,7 +290,6 @@ fn native_multiworker_matches_serial_setup_result() {
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::I])
         .with_max_setup_pieces(1)
-        .with_tablebase_requested(false)
         .with_limits(limits);
     let serial_control = ExecutionControl::new(ExecutionCancellationToken::new());
     let mut serial_session =
@@ -379,8 +376,7 @@ fn native_compact_detail_rebuild_reuses_cached_coverage() {
     clear_setup_graph_cache_for_test();
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
-        .with_max_setup_pieces(1)
-        .with_tablebase_requested(false);
+        .with_max_setup_pieces(1);
     let control = ExecutionControl::default();
     let search = execute_setup_parallel_native(&query, 2, &control).unwrap();
     let report = &search.setup_finder_report().unwrap().hold_conditions()[0];
@@ -442,8 +438,7 @@ fn install_cached_detail_fixture() -> SetupSearchQuery {
     clear_setup_graph_cache_for_test();
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
-        .with_hold_policy(SetupHoldPolicy::Disabled)
-        .with_tablebase_requested(false);
+        .with_hold_policy(SetupHoldPolicy::Disabled);
     let condition = compile_setup_search_conditions(&query)
         .expect("cached setup condition")
         .into_iter()
@@ -661,7 +656,6 @@ fn initialization_wire_preserves_observed_qb_terminal_inventory_and_setup_piece_
             PieceKind::Z,
         ])
         .with_max_setup_pieces(10)
-        .with_tablebase_requested(true)
         .with_path_detail(SetupPathDetail::new(0, 3, 1, "hold-T").expect("exact path detail"));
 
     let encoded = encode_initialization(&query, &graph, &shapes).expect("encode initialization");
@@ -670,7 +664,6 @@ fn initialization_wire_preserves_observed_qb_terminal_inventory_and_setup_piece_
     assert_eq!(decoded.query.hold_policy(), query.hold_policy());
     assert_eq!(decoded.query.rule(), srs_x());
     assert_eq!(decoded.query.max_setup_pieces(), 10);
-    assert!(decoded.query.tablebase_requested());
     assert_eq!(decoded.query.path_detail(), query.path_detail());
     assert_eq!(
         decoded.query.queue_observation_policy(),

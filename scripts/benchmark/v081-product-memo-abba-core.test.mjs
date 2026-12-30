@@ -12,7 +12,7 @@ test('small and large fixed cases preserve exact input and completeness oracles'
   assert(small.args.includes('0x3c0f03c0f'));
   assert(small.args.includes('P7'));
   for (const entry of [large, small]) {
-    assert(entry.args.includes('--no-tablebase'));
+    assert(!entry.args.some(arg => /^--(?:no-)?(?:tablebase|tb)(?:=|$)/u.test(arg)));
     assert(!entry.args.includes('--max-candidates'));
     assert(entry.compare_fields.includes('summary.packing_candidate_set_digest'));
     assert.equal(entry.expected['summary.count_complete'], true);

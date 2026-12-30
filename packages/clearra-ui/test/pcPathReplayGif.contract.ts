@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 
 import type { ClearraPcPathWitnessPayload } from '../src/lib/wasm/wasmCommandClient';
 import { encodePcPathReplayGif } from '../src/lib/workspace/pcPathReplayGif';
+import { PALETTE, rasterizePcPathReplayFrame, renderFrame, TILE_SIZE } from '../src/lib/workspace/pcPathReplayRaster';
 import {
   PC_PATH_REPLAY_FRAME_DELAY_MS,
   buildPcPathReplayFrames,
@@ -79,6 +80,12 @@ assert.deepEqual(frames[1].cells.slice(0, 10), [
 ]);
 assert.ok(frames.at(-1)?.cells.every((cell) => cell === null));
 
+const raster = rasterizePcPathReplayFrame(frames[1]);
+assert.equal(raster.width, 10 * TILE_SIZE);
+assert.equal(raster.height, frames[1].height * TILE_SIZE);
+const indexed = renderFrame(frames[1], TILE_SIZE);
+assert.deepEqual(raster.rgba, new Uint8ClampedArray(Array.from(indexed).flatMap(i => [...PALETTE[i], 255])));
+assert.throws(() => rasterizePcPathReplayFrame({ ...frames[1], height: 25 }), /invalid replay raster dimensions/u);
 const gif = encodePcPathReplayGif(frames);
 assert.equal(new TextDecoder().decode(gif.subarray(0, 6)), 'GIF89a');
 const delays = gifFrameDelays(gif);

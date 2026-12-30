@@ -4,7 +4,7 @@ use super::{CliHelpTopic, ProductHelpTopic};
 pub(super) fn help_body(topic: CliHelpTopic) -> &'static str {
     match topic {
         CliHelpTopic::TopLevel => {
-            r#"使い方: clearra [--format text|json|ctk3|fumen] [--lang en|ko|ja] [--verbose] [--verbose-paths] [--include-solution-data] [--solution-output PATH] [--solution-artifact-format compact|json|ctk3|fumen] <pc|pc-scenario|pc-replay|percent|failed-queue|setup|setup-finder|build|build-probability|damage|spin-finder|ren|spin-structure|build-coverage|rules|scoring|convert|continue|utility|tablebase|legal-board|reachability-pack> [オプション]
+            r#"使い方: clearra [--format text|json|ctk3|fumen] [--lang en|ko|ja] [--verbose] [--verbose-paths] [--include-solution-data] [--solution-output PATH] [--solution-artifact-format compact|json|ctk3|fumen] <pc|pc-scenario|pc-replay|percent|failed-queue|setup|setup-finder|build|build-probability|damage|spin-finder|ren|spin-structure|build-coverage|rules|scoring|convert|continue|utility|legal-board|reachability-pack> [オプション]
 グローバルオプションはコマンドの前後のどちらにも指定できます。
 build-probabilityで最小入力数を調べるには --finesse inputs [--pattern-knowledge both|oracle|visible-7] を追加します。
 spin-structureは順序のないミノの集合を検索し、通常スピンとミニスピンの構造を分けて扱います。spin-finder、damage、renの動作は変わりません。
@@ -16,9 +16,9 @@ spin-structureの使い方: --pieces IOTSZ [--spin-profile t-spins|t-spins-plus|
 開幕プリセットの実行例: clearra pc --lines 2"#
         }
         CliHelpTopic::Pc => {
-            r#"使い方: clearra pc --lines 2 [--queue IOTSZJL] [--fixed|--observed] [--hold|--no-hold] [--queue-knowledge oracle|visible-7] [--objective all|unique] [--solution-probabilities] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--kick-profile-json JSON] [--backend auto|cpu] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability] [--build-dependency-dag|--no-build-dependency-dag] [--deterministic] [--max-candidates N] [--max-patterns N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
+            r#"使い方: clearra pc --lines 2 [--queue IOTSZJL] [--fixed|--observed] [--hold|--no-hold] [--queue-knowledge oracle|visible-7] [--objective all|unique] [--solution-probabilities] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--kick-profile-json JSON] [--backend auto|cpu] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability] [--build-dependency-dag|--no-build-dependency-dag] [--deterministic] [--max-candidates N] [--max-patterns N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
 --auto-workersはCPUの自動並列数に上限を設定します。小規模な検索を強制的に並列実行するものではありません。
-pc tilingは、BuildUpによる構築可能性の検証や確率計算を行わず、正確な幾何学的配置を列挙します。実際には組めない配置が含まれる場合があります。ホールドは使用可能なミノの種類と個数に引き続き影響します。ルール、スコア、B2B、visible-7、tablebase、依存DAG、解法別確率のオプションは利用できません。
+pc tilingは、BuildUpによる構築可能性の検証や確率計算を行わず、正確な幾何学的配置を列挙します。実際には組めない配置が含まれる場合があります。ホールドは使用可能なミノの種類と個数に引き続き影響します。ルール、スコア、B2B、visible-7、依存DAG、解法別確率のオプションは利用できません。
 ASCとARSはルールレジストリで確認できますが、出現位置からの到達可能性が実装されるまでは検索に使用できません。"#
         }
         CliHelpTopic::PcScenario => {
@@ -34,13 +34,13 @@ ASCとARSはルールレジストリで確認できますが、出現位置か�
             r#"使い方: clearra percent --queue IOTSZ [--observed|--bag-aligned|--fixed] [--min-len N] [--max-patterns N] [--failed-count N]"#
         }
         CliHelpTopic::FailedQueue => {
-            r#"使い方: clearra failed-queue --lines 4 [--patterns P7P3 | --queue IOTSZJL --fixed|--observed] [--hold|--no-hold] [--queue-knowledge oracle|visible-7] [--rule srs-plus|srs|srs-x|jstris-180] [--backend auto|cpu] [--workers N|--cpu-threads N|--auto-workers N] [--tablebase|--no-tablebase] [--build-dependency-dag|--no-build-dependency-dag] [--failed-count N]
+            r#"使い方: clearra failed-queue --lines 4 [--patterns P7P3 | --queue IOTSZJL --fixed|--observed] [--hold|--no-hold] [--queue-knowledge oracle|visible-7] [--rule srs-plus|srs|srs-x|jstris-180] [--backend auto|cpu] [--workers N|--cpu-threads N|--auto-workers N] [--build-dependency-dag|--no-build-dependency-dag] [--failed-count N]
 指定した逆向き検索のPC目標に到達できないミノ順を、成功集合の正確な補集合として返します。--failed-countを省略すると失敗するミノ順をすべて具体化します。"#
         }
         CliHelpTopic::Setup => {
-            r#"使い方: clearra setup-finder --remaining IOTSZJL [--initial-hold empty|I|O|T|S|Z|J|L] [--mode oracle] [--queue-knowledge oracle|visible-7] [--next-cycle-remaining IOTS] [--rule srs-plus|srs|srs-x|jstris-180] [--priority all|build|pc] [--setup-length auto|longer|shorter] [--max-setup-pieces 1..10] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--tablebase|--no-tablebase] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability] [--allow-post-cycle-borrow]
-  または: clearra setup-finder --remaining TI --mode qb --qb OS [--queue-knowledge oracle|visible-7] [--next-cycle-remaining OOSITZ] [--initial-hold empty|I|O|T|S|Z|J|L] [--rule srs-plus|srs|srs-x|jstris-180] [--priority all|build|pc] [--setup-length auto|longer|shorter] [--max-setup-pieces 1..10] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--tablebase|--no-tablebase] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability]
-PC解法群の途中までの構築を探します。setupは従来の別名です。--remainingは次のバッグ境界までに残るミノの順序なし集合であり、ホールドを分離する前の集合からPC周期を決定します。2個含められるミノの種類は最大1種類です。重複するミノ1個は自動で初期ホールドに入りますが、PC周期の個数には含まれます。--initial-holdはCLI専用の明示指定で、同じ集合から該当ミノを1個取り除きます。--qbには次のバッグの固定プレフィックスまたはキューパターンを指定します。固定のOSは次バッグの先頭がO、次がSで、残り5個はランダムな順序であることを表します。[OS]!はOSとSOの両方を許可します。remainingの個数とQBシーケンス長の合計は最大11です。QB供給は、全未来を既知とするoracleのカバー率か、先読み7個に基づく厳密な行動方針かを選ぶ--queue-knowledgeとは独立しています。--next-cycle-remainingはPC後に残すホールドとバッグ内の残りミノを厳密に制限し、oracleとQBの両モードで使用できます。--tablebaseは明示的な機能であり、選択したプロファイルの4ラインSetupSearchが全解と差分検証を完了するまではfail-closedとなります。失敗時に通常のオフライン探索を自動開始しません。--ruleはセットアップと完成形のすべてのBuildUp検証に使用するキック表を選びます。既定の検索並列数の上限は、プロセスから利用できる論理プロセッサ数から1を引いた値です。--auto-workersは固定並列実行を強制せず、この自動上限を下げます。--use-all-cpu-threadsを指定すると予約していた1個も使用します。--max-setup-piecesの既定値は9です。完成済みのPC解法を含める場合は10を指定します。優先度allは構築とPCの同時カバー率で順位を付けます。セットアップの長さは独立した設定です。autoはall/buildでは長い形、pcでは短い形を優先します。"#
+            r#"使い方: clearra setup-finder --remaining IOTSZJL [--initial-hold empty|I|O|T|S|Z|J|L] [--mode oracle] [--queue-knowledge oracle|visible-7] [--next-cycle-remaining IOTS] [--rule srs-plus|srs|srs-x|jstris-180] [--priority all|build|pc] [--setup-length auto|longer|shorter] [--max-setup-pieces 1..10] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability] [--allow-post-cycle-borrow]
+  または: clearra setup-finder --remaining TI --mode qb --qb OS [--queue-knowledge oracle|visible-7] [--next-cycle-remaining OOSITZ] [--initial-hold empty|I|O|T|S|Z|J|L] [--rule srs-plus|srs|srs-x|jstris-180] [--priority all|build|pc] [--setup-length auto|longer|shorter] [--max-setup-pieces 1..10] [--workers N|--cpu-threads N|--auto-workers N] [--use-all-cpu-threads] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability]
+PC解法群の途中までの構築を探します。setupは従来の別名です。--remainingは次のバッグ境界までに残るミノの順序なし集合であり、ホールドを分離する前の集合からPC周期を決定します。2個含められるミノの種類は最大1種類です。重複するミノ1個は自動で初期ホールドに入りますが、PC周期の個数には含まれます。--initial-holdはCLI専用の明示指定で、同じ集合から該当ミノを1個取り除きます。--qbには次のバッグの固定プレフィックスまたはキューパターンを指定します。固定のOSは次バッグの先頭がO、次がSで、残り5個はランダムな順序であることを表します。[OS]!はOSとSOの両方を許可します。remainingの個数とQBシーケンス長の合計は最大11です。QB供給は、全未来を既知とするoracleのカバー率か、先読み7個に基づく厳密な行動方針かを選ぶ--queue-knowledgeとは独立しています。--next-cycle-remainingはPC後に残すホールドとバッグ内の残りミノを厳密に制限し、oracleとQBの両モードで使用できます。--ruleはセットアップと完成形のすべてのBuildUp検証に使用するキック表を選びます。既定の検索並列数の上限は、プロセスから利用できる論理プロセッサ数から1を引いた値です。--auto-workersは固定並列実行を強制せず、この自動上限を下げます。--use-all-cpu-threadsを指定すると予約していた1個も使用します。--max-setup-piecesの既定値は9です。完成済みのPC解法を含める場合は10を指定します。優先度allは構築とPCの同時カバー率で順位を付けます。セットアップの長さは独立した設定です。autoはall/buildでは長い形、pcでは短い形を優先します。"#
         }
         CliHelpTopic::Cover => {
             r#"使い方: clearra build-coverage [--template name|--template-json json|--template-file path] [--export-template-json]
@@ -61,7 +61,7 @@ Clearraの型付き構築テンプレートを評価します。coverは従来�
   または: clearra spin-structure cover --pieces IOTSZ [--objective min-cover] [--max-patterns 1..4294967295] [共通オプション] [--ties --tie-snapshot PATH]
   または: clearra spin-structure guaranteed --pieces IOTSZ [--final-piece T] [--max-patterns 1..4294967295] [--dependency-report|--no-dependency-report] [共通オプション]
 共通オプション: [--board-mask-v1 HEX | --board-mask HEX] [--height 4..24] [--fill-bottom N --fill-top N] [--lines any|0..4|1+..4+] [--spin-profile t-spins|t-spins-plus|all-mini|all-mini-plus|all-spin|all-spin-plus] [--minimality subset-minimal|minimum-piece-count] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
-すべての経路で、順序のないミノの集合をホールドなしでCPU検索します。バックエンドの代替使用は無効です。ミノ順・パターン、ホールド、GPU、tablebase、明示的なメモリ上限のオプションは利用できません。searchは通常のスピン構造群を返します。coverは正確な最小スピン構造集合を返します。--tiesを省略すると、一定の規則で並べた最初の集合を表示します。--ties --tie-snapshot PATHを明示すると、同じ最小個数を持つすべての最適集合をページ単位で取得できます。guaranteedは最後のミノを固定したうえで、それ以外のミノのすべての異なる順序に対応できる通常の保証付きスピン構造群を返します。通常スピンとミニスピンは別々に扱い、同じミノの文字を複数指定した場合はその個数を維持します。"#
+すべての経路で、順序のないミノの集合をホールドなしでCPU検索します。バックエンドの代替使用は無効です。ミノ順・パターン、ホールド、GPU、明示的なメモリ上限のオプションは利用できません。searchは通常のスピン構造群を返します。coverは正確な最小スピン構造集合を返します。--tiesを省略すると、一定の規則で並べた最初の集合を表示します。--ties --tie-snapshot PATHを明示すると、同じ最小個数を持つすべての最適集合をページ単位で取得できます。guaranteedは最後のミノを固定したうえで、それ以外のミノのすべての異なる順序に対応できる通常の保証付きスピン構造群を返します。通常スピンとミニスピンは別々に扱い、同じミノの文字を複数指定した場合はその個数を維持します。"#
         }
         CliHelpTopic::Product(topic) => product_help_body(topic),
     }
@@ -82,17 +82,17 @@ pub(super) fn product_help_body(topic: ProductHelpTopic) -> &'static str {
         ProductHelpTopic::PcTiling => {
             r#"使い方: clearra pc tiling --lines 2 [--patterns PATTERN | --queue QUEUE] [--no-hold] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
   または: clearra pc tiling --board-mask HEX --height 1..6 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [--hold empty|PIECE|--no-hold] [バックエンド・リソースオプション]
-PC専用の幾何学的配置検索を実行し、供給されるミノと正確に適合する配置群を返します。BuildUp、到達可能性、カバー率、確率、ルール、スピン、B2B、スコア、visible-7、tablebase、依存DAG、実行制約の意味付けは利用できません。実際には組めない配置が含まれる場合があります。"#
+PC専用の幾何学的配置検索を実行し、供給されるミノと正確に適合する配置群を返します。BuildUp、到達可能性、カバー率、確率、ルール、スピン、B2B、スコア、visible-7、依存DAG、実行制約の意味付けは利用できません。実際には組めない配置が含まれる場合があります。"#
         }
         ProductHelpTopic::PcMinimals => {
-            r#"使い方: clearra pc minimals --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--tablebase|--no-tablebase] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N]
+            r#"使い方: clearra pc minimals --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N]
   または: clearra pc minimals --board-mask HEX --height 1..6 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [--hold empty|PIECE|--no-hold] [検索オプション]
-最小解法集合の専用検索を実行します。--pin-key KEYを複数指定すると、完全な元の候補から選んだ解法を必須として条件付き最小集合を再計算します。入力全体のカバー状況を完全にリプレイ検証した後、その検索条件に対する正確な最小カバーを返します。明示的なメモリ上限、スコア、tiling-only、visible-7、依存DAGは利用できません。--tablebaseは正確に適格化された完全候補群だけを使用し、オフライン探索を自動開始しません。"#
+最小解法集合の専用検索を実行します。--pin-key KEYを複数指定すると、完全な元の候補から選んだ解法を必須として条件付き最小集合を再計算します。入力全体のカバー状況を完全にリプレイ検証した後、その検索条件に対する正確な最小カバーを返します。明示的なメモリ上限、スコア、tiling-only、visible-7、依存DAGは利用できません。"#
         }
         ProductHelpTopic::PcPath => {
-            r#"使い方: clearra pc path --lines 2|4|6 (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--rule RULE] [--tablebase|--no-tablebase] [検索オプション]
-  または: clearra pc path --board-mask HEX --height 1..6 --pieces N --lines same-as-height (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--rule RULE] [--tablebase|--no-tablebase] [検索オプション]
-objective all、count allで完全なリプレイ経路を専用検索します。各手順は配置、元のミノ列、ホールドと読み取り位置の遷移、消費ミノ数、ライン消去を保持します。--tablebaseは正確に適格化された完全候補群だけを使用し、オフライン探索を自動開始しません。最適集合の同率候補ではなく、同率集合のメタデータやページ継続カーソルは含みません。"#
+            r#"使い方: clearra pc path --lines 2|4|6 (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--rule RULE] [検索オプション]
+  または: clearra pc path --board-mask HEX --height 1..6 --pieces N --lines same-as-height (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--rule RULE] [検索オプション]
+objective all、count allで完全なリプレイ経路を専用検索します。各手順は配置、元のミノ列、ホールドと読み取り位置の遷移、消費ミノ数、ライン消去を保持します。最適集合の同率候補ではなく、同率集合のメタデータやページ継続カーソルは含みません。"#
         }
         #[cfg(feature = "native-tools")]
         ProductHelpTopic::PcChance => {
@@ -100,9 +100,9 @@ objective all、count allで完全なリプレイ経路を専用検索します�
 PC確率の専用検索を実行し、入力ミノ順全体に対する完全な確率を返します。トップレベルのchanceとpercentは従来互換の汎用結果を返します。"#
         }
         ProductHelpTopic::PcScore => {
-            r#"使い方: clearra pc score --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase]
-  または: clearra pc score --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--tablebase|--no-tablebase]
---tablebaseは適格化された完全候補ソースだけを置換し、このスコアreducerを維持します。オフライン探索は自動開始しません。供給は65,535ミノまでのキュー識別範囲と、因数分解されたパターン式1個を使用します。記号的なパターンは元の全供給集合を保持し、盤面の表現形式とメモリー受付条件に従って実行します。PC盤面ごとの平均スコアを返します。スコアは基本的な近似値であり、プロファイルごとの厳密値ではありません。"#
+            r#"使い方: clearra pc score --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup]
+  または: clearra pc score --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション]
+供給は65,535ミノまでのキュー識別範囲と、因数分解されたパターン式1個を使用します。記号的なパターンは元の全供給集合を保持し、盤面の表現形式とメモリー受付条件に従って実行します。PC盤面ごとの平均スコアを返します。スコアは基本的な近似値であり、プロファイルごとの厳密値ではありません。"#
         }
         ProductHelpTopic::PcScoreFinder => {
             r#"使い方: clearra pc score-finder --lines 2|4|6 --queue QUEUE [--hold|--no-hold] [--initial-b2b 0|1] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--ties]
@@ -110,9 +110,9 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
 専用のjstris-ultraスコアプロファイルとt-spinsスピンプロファイルを使用し、固定ミノ順の最高スコアを検索します。最高スコアの同率判定と順序には整数のスコアだけを使用します。攻撃力は参考値であり、同率の順位決定には使用しません。通常の結果に最適集合の同率メタデータはありません。--tiesを明示すると同じ最高スコアを持つすべての手順を通常の解法群として表示します。--tie-snapshotは使用できません。"#
         }
         ProductHelpTopic::PcScoreMinimals => {
-            r#"使い方: clearra pc score-minimals --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase] [--ties --tie-snapshot PATH]
-  または: clearra pc score-minimals --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--tablebase|--no-tablebase] [--ties --tie-snapshot PATH]
-スコアだけを基準とするB-optionの最高スコア最小集合検索を実行します。--tablebaseは適格化された完全候補ソースだけを置換し、スコアだけのreducerを維持します。オフライン探索は自動開始しません。スコアの同率判定、候補の適格性、並び順、集合の構成、決定的な選択に攻撃力は使わず、参考値としてのみ扱います。--tiesがなければ一定の規則で並べた最初の集合を表示します。--tiesを明示すると、再開可能な正確なスナップショットを作成します。同じ最小個数を持つすべての最適集合を`clearra continue --tie-snapshot PATH --tie-cursor TOKEN`でページ単位で取得できます。"#
+            r#"使い方: clearra pc score-minimals --lines 2 [--patterns PATTERN | --queue IOTSZJL] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--ties --tie-snapshot PATH]
+  または: clearra pc score-minimals --board-mask HEX --height 1..24 --pieces N --lines same-as-height [--patterns PATTERN | --queue QUEUE] [スコアオプション] [CPUワーカーオプション] [--ties --tie-snapshot PATH]
+スコアだけを基準とするB-optionの最高スコア最小集合検索を実行します。スコアの同率判定、候補の適格性、並び順、集合の構成、決定的な選択に攻撃力は使わず、参考値としてのみ扱います。--tiesがなければ一定の規則で並べた最初の集合を表示します。--tiesを明示すると、再開可能な正確なスナップショットを作成します。同じ最小個数を持つすべての最適集合を`clearra continue --tie-snapshot PATH --tie-cursor TOKEN`でページ単位で取得できます。"#
         }
         #[cfg(feature = "native-tools")]
         ProductHelpTopic::PcSaves => {
@@ -134,21 +134,21 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
         ProductHelpTopic::PcAllSpinSolution => {
             r#"使い方: clearra pc allspin-sol --lines 2|4|6 --queue QUEUE --spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus [--no-hold] [検索オプション]
   または: clearra pc allspin-sol --board-mask HEX --height 1..6 --pieces N [--lines same-as-height] --queue QUEUE --spin-profile PROFILE [--no-hold] [検索オプション]
-検索オプション: [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase] [--build-dependency-dag|--no-build-dependency-dag] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
+検索オプション: [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--build-dependency-dag|--no-build-dependency-dag] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
 元の固定ミノ順を正確に1件指定して、固定とライン消去を逆にたどるPC検索を行います。B2Bを維持できる手順が存在する場合は、一定の規則で選んだ手順を返します。分母は具体化された元のミノ順1件であり、ホールドや経路の重複は数えません。任意のboard-mask/height/piecesの組は初期盤面を表します。盤面を空にする目標は暗黙に固定され、目標盤面の入力はありません。この組と--linesを併用する場合は--heightと同じ値が必要です。この形式はoracle-fixed専用であり、FILEやローカルパス、visible-7、スコアや目的の選択、シナリオのホールド枠の上書き、呼び出し側による--preserve-b2b指定は拒否されます。Clearraは明示的に選択された6種類のスピン・リプレイ仕様を使用します。"#
         }
         #[cfg(feature = "native-tools")]
         ProductHelpTopic::PcAllSpinPreservationChance => {
             r#"使い方: clearra pc allspin-pres-chance --lines 2|4|6 --patterns PATTERN --spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus [--no-hold] [検索オプション]
   または: clearra pc allspin-pres-chance --board-mask HEX --height 1..6 --pieces N [--lines same-as-height] --patterns PATTERN --spin-profile PROFILE [--no-hold] [検索オプション]
-検索オプション: [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--tablebase|--no-tablebase] [--build-dependency-dag|--no-build-dependency-dag] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
+検索オプション: [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--backend auto|cpu] [--workers N|--auto-workers N] [--use-all-cpu-threads] [--cpu-warmup] [--build-dependency-dag|--no-build-dependency-dag] [--max-patterns N] [--max-nodes N] [--max-frontier-states N] [--max-candidates N] [--max-memory-mib N] [--allow-backend-fallback|--no-backend-fallback]
 具体化された元のミノ順パターンに対し、固定とライン消去を逆にたどるPC検索を行います。B2Bを維持する手順が存在するミノ順の件数、元のミノ順の総数、入力の確率、計算の完全性を返します。各ミノ順は1回だけ数え、ホールドや経路の重複は数えません。任意のboard-mask/height/piecesの組は初期盤面を表します。盤面を空にする目標は暗黙に固定され、目標盤面の入力はありません。この組と--linesを併用する場合は--heightと同じ値が必要です。この形式はoracle-fixed専用であり、FILEやローカルパス、visible-7、スコアや目的の選択、シナリオのホールド枠の上書き、呼び出し側による--preserve-b2b指定は拒否されます。Clearraは明示的に選択された6種類のスピン・リプレイ仕様を使用します。"#
         }
         ProductHelpTopic::BuildV2 => {
             r#"使い方: clearra build cover --base-mask HEX --target-mask HEX --height N (--queue QUEUE | --patterns PATTERN) [--source-pieces N] [--objective min-cover|max-probability-minimum] [Build実行オプション]
-  または: clearra build <setup|congruent|congruent-cover|setup-cover|setup-cover-percent|setup-cover-score> --target-format ctk3|fumen --target-document DOCUMENT (--queue QUEUE | --patterns PATTERN) [型付きBuildオプション]
+  または: clearra build pinned-minimals --base-mask HEX --target-mask HEX --height N (--queue QUEUE | --patterns PATTERN) --required-format ctk3|fumen --required-document DOCUMENT [Build実行オプション]
   または: clearra build evaluate <cover|minimals|score|b2b-cover|cover-percent> --solution-format ctk3|fumen --solution-document DOCUMENT (--queue QUEUE | --patterns PATTERN) [型付きBuildオプション]
-目標ドキュメントと入力済み解法ドキュメントは異なる型として扱い、相互に代用できません。すべての形式で--queueと--patternsのいずれか一方が必須です。--queue-knowledge oracle|visible-7、--hold PIECE|--no-hold、--rule RULE、--max-patterns N、--max-nodes N、--max-frontier-states N、--max-candidates N、--workers N|--auto-workers N|--use-all-cpu-threads、--cpu-warmup、--legal-board|--no-legal-board、--conditioned-reachability|--no-conditioned-reachabilityを使用できます。--objective all|unique|min-cover|max-probability-minimum|max-score-coverのうち、各形式で許可された目的だけを指定できます。互換の別名はminimum-coverのみです。スコア形式だけが--score-profile tetrio|guideline|jstris-ultraと--initial-b2b 0..65535を受け付けます。正確な最適集合を返す形式（cover、congruent-cover、setup-cover、setup-cover-score、evaluate minimals、evaluate score）で別の同率解を取得するには、--ties --tie-snapshot PATHの明示が必要です。通常の解法群や確率結果では使用しません。スコアの同率判定と順序に攻撃力は使用しません。build evaluate minimalsでは--pin-candidate Nを複数指定するか、--pin-solution-format ctk3|fumenと--pin-solution-document DOCUMENTを組み合わせて必須解法を指定できます。両方式は同時使用できません。型付きBuildはv0.8ではCPU専用です。有限な応答の保証が実装されるまで--max-memory-mibは拒否されます。"#
+すべての形式で--queueと--patternsのいずれか一方が必須です。--queue-knowledge oracle|visible-7、--hold PIECE|--no-hold、--rule RULE、--max-patterns N、--max-nodes N、--max-frontier-states N、--max-candidates N、--workers N|--auto-workers N|--use-all-cpu-threads、--cpu-warmup、--legal-board|--no-legal-board、--conditioned-reachability|--no-conditioned-reachabilityを使用できます。--objective all|unique|min-cover|max-probability-minimum|max-score-coverのうち、各形式で許可された目的だけを指定できます。互換の別名はminimum-coverのみです。スコア形式だけが--score-profile tetrio|guideline|jstris-ultraと--initial-b2b 0..65535を受け付けます。正確な最適集合を返す形式（cover、evaluate minimals、evaluate score）で別の同率解を取得するには、--ties --tie-snapshot PATHの明示が必要です。通常の解法群や確率結果では使用しません。スコアの同率判定と順序に攻撃力は使用しません。build evaluate minimalsでは--pin-candidate Nを複数指定するか、--pin-solution-format ctk3|fumenと--pin-solution-document DOCUMENTを組み合わせて必須解法を指定できます。両方式は同時使用できません。型付きBuildはv0.8ではCPU専用です。有限な応答の保証が実装されるまで--max-memory-mibは拒否されます。"#
         }
         ProductHelpTopic::SetupScore => {
             r#"使い方: clearra setup score --document-format ctk3|fumen --document DOCUMENT (--setup-queue QUEUE | --setup-patterns PATTERN) (--solution-queue QUEUE | --solution-patterns PATTERN) [--clear 1..6] [--hold|--no-hold] [--score-profile tetrio|guideline|jstris-ultra] [--initial-b2b N] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--max-patterns N] [--workers N|--auto-workers N|--use-all-cpu-threads] [--legal-board|--no-legal-board] [--conditioned-reachability|--no-conditioned-reachability]

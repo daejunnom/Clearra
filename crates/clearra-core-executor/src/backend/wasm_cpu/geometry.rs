@@ -1315,7 +1315,6 @@ struct FamilyCompiler {
     hall_pruned_states: usize,
     column_pruned_states: usize,
     component_compositions: usize,
-    tablebase_pruned_states: usize,
     resource_authoritative: bool,
 }
 
@@ -1374,7 +1373,6 @@ impl FamilyCompiler {
             hall_pruned_states: 0,
             column_pruned_states: 0,
             component_compositions: 0,
-            tablebase_pruned_states: 0,
             resource_authoritative: true,
         })
     }
@@ -1411,7 +1409,6 @@ impl FamilyCompiler {
             hall_pruned_states: 0,
             column_pruned_states: 0,
             component_compositions: 0,
-            tablebase_pruned_states: 0,
             resource_authoritative: false,
         }
     }
@@ -1453,7 +1450,6 @@ impl FamilyCompiler {
             hall_pruned_states: 0,
             column_pruned_states: 0,
             component_compositions: 0,
-            tablebase_pruned_states: 0,
             resource_authoritative: false,
         }
     }
@@ -1993,7 +1989,6 @@ pub(super) struct CompiledGeometryFamily {
     pub completion_oracle: GeometryCompletionOracle,
     pub candidate_family_count: Option<u128>,
     pub expanded_nodes: usize,
-    pub tablebase_pruned_states: usize,
 }
 
 impl GeometryFamilyCompileSession {
@@ -2091,7 +2086,6 @@ impl GeometryFamilyCompileSession {
                         catalog.skeleton_count(),
                         candidate_family_count,
                         expanded_nodes,
-                        0,
                     );
                 }
             }
@@ -2121,7 +2115,6 @@ impl GeometryFamilyCompileSession {
                     let targets = Arc::clone(&compiler.targets);
                     let target_depth = compiler.target_depth;
                     let expanded_nodes = compiler.expanded_nodes;
-                    let tablebase_pruned_states = compiler.tablebase_pruned_states;
                     let state = compiler.into_completion_state();
                     return finish_setup_geometry_family(
                         state,
@@ -2131,7 +2124,6 @@ impl GeometryFamilyCompileSession {
                         catalog.skeleton_count(),
                         candidate_family_count,
                         expanded_nodes,
-                        tablebase_pruned_states,
                     );
                 }
             }
@@ -2715,7 +2707,6 @@ fn finish_setup_geometry_family(
     skeleton_count: usize,
     candidate_family_count: Option<u128>,
     expanded_nodes: usize,
-    tablebase_pruned_states: usize,
 ) -> GeometryFamilyCompileAdvance {
     let completion_oracle = match GeometryCompletionOracle::new(
         state,
@@ -2741,7 +2732,6 @@ fn finish_setup_geometry_family(
         completion_oracle,
         candidate_family_count,
         expanded_nodes,
-        tablebase_pruned_states,
     })
 }
 
@@ -4086,7 +4076,6 @@ pub(super) struct GeometrySearch {
     hall_pruned_states: usize,
     column_pruned_states: usize,
     component_compositions: usize,
-    tablebase_pruned_states: usize,
     external_targets: Option<Arc<[TargetGroup]>>,
     retain_terminal_targets: bool,
     resource_authoritative: bool,
@@ -4806,7 +4795,6 @@ impl GeometrySearch {
             hall_pruned_states: 0,
             column_pruned_states: 0,
             component_compositions: 0,
-            tablebase_pruned_states: 0,
             external_targets: None,
             retain_terminal_targets: false,
             resource_authoritative: false,
@@ -5474,7 +5462,6 @@ impl GeometrySearch {
                 hall_pruned_states: usize::from(index == 0) * self.hall_pruned_states,
                 column_pruned_states: usize::from(index == 0) * self.column_pruned_states,
                 component_compositions: usize::from(index == 0) * self.component_compositions,
-                tablebase_pruned_states: usize::from(index == 0) * self.tablebase_pruned_states,
                 external_targets: None,
                 retain_terminal_targets: false,
                 resource_authoritative: false,
@@ -5534,9 +5521,6 @@ impl GeometrySearch {
         self.component_compositions = self
             .component_compositions
             .saturating_add(search.component_compositions);
-        self.tablebase_pruned_states = self
-            .tablebase_pruned_states
-            .saturating_add(search.tablebase_pruned_states);
         self.candidate_family_count = self
             .candidate_family_count
             .and_then(|total| search.candidate_family_count?.checked_add(total));
@@ -5550,7 +5534,6 @@ impl GeometrySearch {
             self.hall_pruned_states = compiler.hall_pruned_states;
             self.column_pruned_states = compiler.column_pruned_states;
             self.component_compositions = compiler.component_compositions;
-            self.tablebase_pruned_states = compiler.tablebase_pruned_states;
         }
     }
 
@@ -5679,10 +5662,6 @@ impl GeometrySearch {
 
     pub const fn component_compositions(&self) -> usize {
         self.component_compositions
-    }
-
-    pub const fn tablebase_pruned_states(&self) -> usize {
-        self.tablebase_pruned_states
     }
 
     pub fn target(&self, target_index: u32) -> Option<&TargetGroup> {

@@ -841,9 +841,6 @@ fn validate_pc_tiling_origin(origin: PcTilingIngressOrigin) -> Result<(), &'stat
 }
 
 fn validate_pc_tiling_execution_policy(policy: &PcExecutionPolicy) -> Result<(), &'static str> {
-    if policy.tablebase_requested() {
-        return Err("pc tiling does not accept a tablebase request");
-    }
     if policy.precompute_build_dependencies() {
         return Err("pc tiling does not accept build-dependency precomputation");
     }
@@ -938,9 +935,6 @@ fn validate_pc_score_scenario_request_contract_with_origin(
         pc_score_max_source_pieces_for_lines(query.initial_board().visible_height());
     validate_pc_score_queue_contract(query.remaining_queue(), max_source_pieces)?;
     if origin.is_some_and(PcScoreIngressOrigin::is_score_finder) {
-        if query.execution_policy().tablebase_requested() {
-            return Err("pc score-finder does not accept a tablebase request");
-        }
         if !matches!(
             query.remaining_queue(),
             PcQueueInput::FixedSequence(sequence) if !sequence.is_empty()

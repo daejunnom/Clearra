@@ -1710,8 +1710,6 @@ mod legacy_form_parser {
         let preserve_b2b = bool_or_default(&value, &["preserve_b2b"], false)?;
         let precompute_build_dependencies =
             bool_or_default(&value, &["precompute_build_dependencies"], false)?;
-        let tablebase_requested =
-            bool_or_default(&value, &["tablebase_requested", "tablebase_enabled"], false)?;
         let finesse = text_or_default(&value, &["finesse"], "off")?;
         let pattern_knowledge = text_or_default(&value, &["pattern_knowledge"], "both")?;
         let score_active = matches!(score_mode, "summary" | "score-finder" | "score-minimals");
@@ -1734,7 +1732,6 @@ mod legacy_form_parser {
                 || preserve_b2b
                 || solution_probabilities
                 || precompute_build_dependencies
-                || tablebase_requested
                 || queue_observation_policy.requires_observation_policy()
                 || finesse != "off"
                 || pattern_knowledge != "both")
@@ -1749,7 +1746,6 @@ mod legacy_form_parser {
                 || preserve_b2b
                 || solution_probabilities
                 || precompute_build_dependencies
-                || tablebase_requested
                 || queue_observation_policy.requires_observation_policy()
                 || finesse != "off"
                 || pattern_knowledge != "both")
@@ -1798,7 +1794,6 @@ mod legacy_form_parser {
                 || preserve_b2b
                 || solution_probabilities
                 || precompute_build_dependencies
-                || tablebase_requested
                 || queue_observation_policy.requires_observation_policy()
                 || finesse != "off"
                 || pattern_knowledge != "both")
@@ -1830,7 +1825,6 @@ mod legacy_form_parser {
         );
         backend_form =
             backend_form.with_precompute_build_dependencies(precompute_build_dependencies);
-        backend_form = backend_form.with_tablebase_requested(tablebase_requested);
         if let Some(device) = optional_text(&value, &["gpu_device"])? {
             backend_form = backend_form.with_gpu_device(device);
         }
@@ -1936,12 +1930,7 @@ mod legacy_form_parser {
             })
             .transpose()?
             .unwrap_or_default();
-        request = request
-            .with_queue_observation_policy(queue_observation)
-            .with_tablebase_requested(
-                optional_bool(value, &["tablebase_requested", "tablebase_enabled"])?
-                    .unwrap_or(false),
-            );
+        request = request.with_queue_observation_policy(queue_observation);
 
         let setup_id =
             optional_nonempty_text(value, &["setup_path_setup_id", "paths_for", "setup_id"])?;
@@ -1974,11 +1963,6 @@ mod legacy_form_parser {
     fn build_probability_app_request(
         value: &Value,
     ) -> Result<AppRequest, DesktopTauriCommandError> {
-        if bool_or_default(value, &["tablebase_requested", "tablebase_enabled"], false)? {
-            return Err(DesktopTauriCommandError::invalid_request(
-                "desktop build-probability does not support tablebase",
-            ));
-        }
         let base_words = parse_board_words(
             optional_value(value, &["base_mask", "existing_mask"])?,
             "base_mask",
@@ -2138,8 +2122,6 @@ mod legacy_form_parser {
         "target_mask",
         "visible_height",
         "source_piece_count",
-        "target_format",
-        "target_document",
         "solution_format",
         "solution_document",
         "queue",
@@ -2215,16 +2197,7 @@ mod legacy_form_parser {
         }
 
         let mut input = if capability == WebBuildV2Capability::Cover {
-            reject_build_v2_fields(
-                value,
-                capability,
-                &[
-                    "target_format",
-                    "target_document",
-                    "solution_format",
-                    "solution_document",
-                ],
-            )?;
+            reject_build_v2_fields(value, capability, &["solution_format", "solution_document"])?;
             let height = required_build_v2_u16(value, "visible_height")?;
             if !(1..=24).contains(&height) {
                 return Err(DesktopTauriCommandError::invalid_request(
@@ -2249,26 +2222,6 @@ mod legacy_form_parser {
                     .map_err(build_v2_web_error)?,
                 None => input,
             }
-        } else if capability.uses_target_document() {
-            reject_build_v2_fields(
-                value,
-                capability,
-                &[
-                    "base_mask",
-                    "target_mask",
-                    "visible_height",
-                    "source_piece_count",
-                    "solution_format",
-                    "solution_document",
-                ],
-            )?;
-            WebBuildV2Input::target_document(
-                capability,
-                parse_build_v2_format(value, "target_format")?,
-                required_nonempty_build_v2_string(value, "target_document")?,
-                objective,
-            )
-            .map_err(build_v2_web_error)?
         } else {
             reject_build_v2_fields(
                 value,
@@ -2278,8 +2231,6 @@ mod legacy_form_parser {
                     "target_mask",
                     "visible_height",
                     "source_piece_count",
-                    "target_format",
-                    "target_document",
                 ],
             )?;
             WebBuildV2Input::solution_document(
@@ -2434,12 +2385,6 @@ mod legacy_form_parser {
     ) -> Result<WebBuildV2Capability, DesktopTauriCommandError> {
         match capability {
             "build.cover" => Ok(WebBuildV2Capability::Cover),
-            "build.setup" => Ok(WebBuildV2Capability::Setup),
-            "build.congruent" => Ok(WebBuildV2Capability::Congruent),
-            "build.congruent-cover" => Ok(WebBuildV2Capability::CongruentCover),
-            "build.setup-cover" => Ok(WebBuildV2Capability::SetupCover),
-            "build.setup-cover-percent" => Ok(WebBuildV2Capability::SetupCoverPercent),
-            "build.setup-cover-score" => Ok(WebBuildV2Capability::SetupCoverScore),
             "build.evaluate.cover" => Ok(WebBuildV2Capability::EvaluateCover),
             "build.evaluate.minimals" => Ok(WebBuildV2Capability::EvaluateMinimals),
             "build.evaluate.score" => Ok(WebBuildV2Capability::EvaluateScore),
@@ -3425,11 +3370,6 @@ mod legacy_form_parser {
             key: "pattern_budget",
             canonical: CanonicalInactiveValue::U64(5040),
             active_commands: PC_AND_BUILD_COMMANDS,
-        },
-        InactiveFieldRule {
-            key: "tablebase_requested",
-            canonical: CanonicalInactiveValue::Bool(false),
-            active_commands: PC_AND_SETUP_COMMANDS,
         },
         InactiveFieldRule {
             key: "cpu_warmup",
@@ -4575,12 +4515,11 @@ mod validate_request {
 
         #[test]
         fn desktop_validate_endpoint_rejects_missing_product_capability_contract() {
-            let attached = CliCommandParser::parse(
-                "clearra pc score --lines 2 --patterns [TIOSZ]!",
-            )
-            .expect("typed PC product request")
-            .to_app_request()
-            .expect("typed PC AppRequest");
+            let attached =
+                CliCommandParser::parse("clearra pc score --lines 2 --patterns [TIOSZ]!")
+                    .expect("typed PC product request")
+                    .to_app_request()
+                    .expect("typed PC AppRequest");
             let missing = AppRequest::new(attached.into_command());
 
             let response: Value = serde_json::from_str(
@@ -4608,7 +4547,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use clearra_app::{
-        encode_ctk3_compact, AppCommand, BuildColoredTargetDocument, BuildV2AppRequest, Ctk3Color,
+        encode_ctk3_compact, AppCommand, BuildSolutionDocument, BuildV2AppRequest, Ctk3Color,
         Ctk3Document, Ctk3Operation, Ctk3Page, Ctk3PageFlags, Ctk3Piece, Ctk3Rotation,
         FieldDocumentFormat, PcMinimalsIngressOrigin, PcPathIngressOrigin, PcResultProjection,
         PcSaveIngressOrigin, PcScoreIngressOrigin, PcScoreMinimalsIngressOrigin,
@@ -4728,12 +4667,6 @@ mod tests {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum ExpectedBuildV2Request {
         Cover,
-        Setup,
-        Congruent,
-        CongruentCover,
-        SetupCover,
-        SetupCoverPercent,
-        SetupCoverScore,
         EvaluateCover,
         EvaluateMinimals,
         EvaluateScore,
@@ -4750,9 +4683,8 @@ mod tests {
 
     fn desktop_build_v2_json(capability_id: &str, document: &str) -> Value {
         let objective = match capability_id {
-            "build.cover" | "build.congruent-cover" | "build.setup-cover" => "min-cover",
-            "build.setup" | "build.congruent" | "build.setup-cover-percent" => "unique",
-            "build.setup-cover-score" | "build.evaluate.score" => "max-score-cover",
+            "build.cover" => "min-cover",
+            "build.evaluate.score" => "max-score-cover",
             "build.evaluate.cover" | "build.evaluate.b2b-cover" => "all",
             "build.evaluate.minimals" => "min-cover",
             "build.evaluate.cover-percent" => "unique",
@@ -4784,14 +4716,8 @@ mod tests {
         } else if capability_id.starts_with("build.evaluate.") {
             object.insert("solution_format".to_owned(), json!("ctk3"));
             object.insert("solution_document".to_owned(), json!(document));
-        } else {
-            object.insert("target_format".to_owned(), json!("ctk3"));
-            object.insert("target_document".to_owned(), json!(document));
         }
-        if matches!(
-            capability_id,
-            "build.setup-cover-score" | "build.evaluate.score"
-        ) {
+        if matches!(capability_id, "build.evaluate.score") {
             object.insert("score_profile".to_owned(), json!("guideline"));
             object.insert("initial_b2b".to_owned(), json!(7));
         }
@@ -4801,14 +4727,6 @@ mod tests {
     fn build_v2_request_kind(request: &BuildV2AppRequest) -> ExpectedBuildV2Request {
         match request {
             BuildV2AppRequest::BuildCover(_) => ExpectedBuildV2Request::Cover,
-            BuildV2AppRequest::BuildSetup(_) => ExpectedBuildV2Request::Setup,
-            BuildV2AppRequest::BuildCongruent(_) => ExpectedBuildV2Request::Congruent,
-            BuildV2AppRequest::BuildCongruentCover(_) => ExpectedBuildV2Request::CongruentCover,
-            BuildV2AppRequest::BuildSetupCover(_) => ExpectedBuildV2Request::SetupCover,
-            BuildV2AppRequest::BuildSetupCoverPercent(_) => {
-                ExpectedBuildV2Request::SetupCoverPercent
-            }
-            BuildV2AppRequest::BuildSetupCoverScore(_) => ExpectedBuildV2Request::SetupCoverScore,
             BuildV2AppRequest::BuildEvaluateCover(_) => ExpectedBuildV2Request::EvaluateCover,
             BuildV2AppRequest::BuildEvaluateMinimals(_) => ExpectedBuildV2Request::EvaluateMinimals,
             BuildV2AppRequest::BuildEvaluateScore(_) => ExpectedBuildV2Request::EvaluateScore,
@@ -4820,25 +4738,10 @@ mod tests {
     }
 
     #[test]
-    fn desktop_build_v2_json_exhaustively_lowers_all_twelve_nominal_capabilities() {
+    fn desktop_build_v2_json_exhaustively_lowers_all_six_nominal_capabilities() {
         let document = build_v2_colored_document();
         let cases = [
             ("build.cover", ExpectedBuildV2Request::Cover),
-            ("build.setup", ExpectedBuildV2Request::Setup),
-            ("build.congruent", ExpectedBuildV2Request::Congruent),
-            (
-                "build.congruent-cover",
-                ExpectedBuildV2Request::CongruentCover,
-            ),
-            ("build.setup-cover", ExpectedBuildV2Request::SetupCover),
-            (
-                "build.setup-cover-percent",
-                ExpectedBuildV2Request::SetupCoverPercent,
-            ),
-            (
-                "build.setup-cover-score",
-                ExpectedBuildV2Request::SetupCoverScore,
-            ),
             (
                 "build.evaluate.cover",
                 ExpectedBuildV2Request::EvaluateCover,
@@ -5021,7 +4924,7 @@ mod tests {
             )],
         ))
         .expect("executable desktop Build v2 target");
-        for capability_id in ["build.cover", "build.setup"] {
+        for capability_id in ["build.cover"] {
             let mut bridge = DesktopTauriCommandBridge::default();
             let request = desktop_build_v2_json(capability_id, &executable_document).to_string();
             let job_id = bridge
@@ -5101,7 +5004,7 @@ mod tests {
     #[test]
     fn desktop_build_v2_preserves_the_colored_supplied_document_identity_and_height() {
         let document = build_v2_colored_document();
-        let decoded = BuildColoredTargetDocument::decode(FieldDocumentFormat::Ctk3, &document)
+        let decoded = BuildSolutionDocument::decode(FieldDocumentFormat::Ctk3, &document)
             .expect("Build v2 colored fixture");
         let request = desktop_request_builds_app_request(
             &desktop_build_v2_json("build.evaluate.minimals", &document).to_string(),
@@ -5174,7 +5077,7 @@ mod tests {
         cross_target["target_document"] = json!(document);
         requests.push(cross_target);
 
-        let mut cross_solution = desktop_build_v2_json("build.setup", &document);
+        let mut cross_solution = desktop_build_v2_json("build.cover", &document);
         cross_solution["solution_format"] = json!("ctk3");
         cross_solution["solution_document"] = json!(document);
         requests.push(cross_solution);
@@ -5197,11 +5100,11 @@ mod tests {
             requests.push(memory);
         }
 
-        let mut score = desktop_build_v2_json("build.setup", &document);
+        let mut score = desktop_build_v2_json("build.evaluate.cover", &document);
         score["score_profile"] = json!("tetrio");
         requests.push(score);
 
-        let mut source_count = desktop_build_v2_json("build.setup", &document);
+        let mut source_count = desktop_build_v2_json("build.evaluate.cover", &document);
         source_count["source_piece_count"] = json!(1);
         requests.push(source_count);
 
@@ -5213,7 +5116,7 @@ mod tests {
         no_source["queue"] = json!("");
         requests.push(no_source);
 
-        let mut objective = desktop_build_v2_json("build.setup", &document);
+        let mut objective = desktop_build_v2_json("build.evaluate.cover", &document);
         objective["objective"] = json!("min-cover");
         requests.push(objective);
 
@@ -5526,7 +5429,6 @@ mod tests {
                 "memory_budget_mb": 0,
                 "candidate_budget": 10000000,
                 "pattern_budget": 5040,
-                "tablebase_requested": false,
                 "setup_mode": "oracle",
                 "setup_remaining": "IOTSZJL",
                 "setup_qb": "",
@@ -6017,31 +5919,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_pc_preserves_explicit_tablebase_policy() {
-        for requested in [false, true] {
-            let request = desktop_request_builds_app_request(&format!(
-                r#"{{
-                    "app_request_model": "clearra-app/AppRequest",
-                    "command": "pc-scenario",
-                    "lines": 2,
-                    "visible_height": 2,
-                    "board_mask": 0,
-                    "piece_window": 5,
-                    "tablebase_requested": {requested}
-                }}"#
-            ))
-            .expect("desktop PC tablebase request");
-            let AppCommand::Scenario(command) = request.command() else {
-                panic!("expected scenario PC command");
-            };
-            assert_eq!(
-                command.query().execution_policy().tablebase_requested(),
-                requested
-            );
-        }
-    }
-
-    #[test]
     fn desktop_tiling_requests_reject_noncanonical_inactive_options() {
         let canonical = desktop_request_builds_app_request(
             r#"{
@@ -6095,7 +5972,6 @@ mod tests {
             r#""preserve_b2b": true"#,
             r#""solution_probabilities": true"#,
             r#""precompute_build_dependencies": true"#,
-            r#""tablebase_requested": true"#,
             r#""queue_knowledge": "visible-7""#,
             r#""finesse": "inputs""#,
             r#""pattern_knowledge": "oracle""#,
@@ -6139,22 +6015,6 @@ mod tests {
             .expect_err(option);
             assert_eq!(error.code(), "desktop-invalid-request", "{option}");
         }
-
-        for tablebase in ["true", "\"yes\""] {
-            let error = desktop_request_builds_app_request(&format!(
-                r#"{{
-                    "app_request_model": "clearra-app/AppRequest",
-                    "command": "build-probability",
-                    "height": 1,
-                    "base_mask": 0,
-                    "target_mask": 15,
-                    "queue": "I",
-                    "tablebase_requested": {tablebase}
-                }}"#
-            ))
-            .expect_err(tablebase);
-            assert!(error.to_string().contains("tablebase"));
-        }
     }
 
     #[test]
@@ -6171,8 +6031,7 @@ mod tests {
                 "hold_enabled": true,
                 "hold_piece": "empty",
                 "count_policy": "all",
-                "score_mode": "minimum-cover",
-                "tablebase_requested": true
+                "score_mode": "minimum-cover"
             }"#,
         )
         .expect("canonical desktop pc minimals request");
@@ -6189,7 +6048,6 @@ mod tests {
         );
         assert_eq!(command.query().count_policy(), PcCountPolicy::CountUnique);
         assert_eq!(command.query().exact_pieces(), Some(1));
-        assert!(command.query().execution_policy().tablebase_requested());
 
         let score = desktop_request_builds_app_request(
             r#"{
@@ -6208,8 +6066,7 @@ mod tests {
                 "spin_profile": "t-spins",
                 "backend": "cpu",
                 "workers": 1,
-                "allow_backend_fallback": false,
-                "tablebase_requested": true
+                "allow_backend_fallback": false
             }"#,
         )
         .expect("canonical desktop pc score request");
@@ -6231,7 +6088,6 @@ mod tests {
         assert_eq!(policy.worker_policy(), WorkerPolicy::Fixed(1));
         assert!(!policy.allow_backend_fallback());
         assert_eq!(policy.max_patterns(), PC_SCORE_MAX_PATTERNS);
-        assert!(policy.tablebase_requested());
 
         let score_minimals = desktop_request_builds_app_request(
             r#"{
@@ -6250,8 +6106,7 @@ mod tests {
                 "spin_profile": "t-spins",
                 "backend": "cpu",
                 "workers": 1,
-                "allow_backend_fallback": false,
-                "tablebase_requested": true
+                "allow_backend_fallback": false
             }"#,
         )
         .expect("canonical desktop pc score-minimals request");
@@ -6280,7 +6135,6 @@ mod tests {
         assert_eq!(policy.worker_policy(), WorkerPolicy::Fixed(1));
         assert!(!policy.allow_backend_fallback());
         assert_eq!(policy.max_patterns(), PC_SCORE_MAX_PATTERNS);
-        assert!(policy.tablebase_requested());
     }
 
     #[test]
@@ -6377,8 +6231,7 @@ mod tests {
                 "hold_enabled": true,
                 "hold_piece": "empty",
                 "count_policy": "all",
-                "score_mode": "path",
-                "tablebase_requested": true
+                "score_mode": "path"
             }"#,
         )
         .expect("canonical desktop pc.path request");
@@ -6395,7 +6248,6 @@ mod tests {
         );
         assert_eq!(command.query().count_policy(), PcCountPolicy::CountAll);
         assert_eq!(command.query().exact_pieces(), Some(1));
-        assert!(command.query().execution_policy().tablebase_requested());
     }
 
     #[cfg(feature = "wasm-cpu-runtime")]

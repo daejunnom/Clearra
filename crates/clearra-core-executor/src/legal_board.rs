@@ -1524,9 +1524,8 @@ fn index_layer(
 }
 
 /// Involutive conversion between Clearra's `y * 10 + x` Board64 layout and
-/// the immutable legal-board storage key. It is deliberately owned here, not
-/// by the separate PC4 Tablebase product.
-pub(crate) fn bundle_key_from_clearra_board(board: u64) -> u64 {
+/// the immutable 40-bit legal-board storage key. Callers validate the input range.
+pub fn bundle_key_from_clearra_board(board: u64) -> u64 {
     // One immutable 2KiB table replaces four separate bit-reversal sequences.
     // This changes only the layout conversion, never a kick/mirror symmetry.
     const MIRROR: [u16; 1024] = {

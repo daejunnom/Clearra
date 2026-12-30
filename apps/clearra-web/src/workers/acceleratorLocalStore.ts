@@ -1,6 +1,6 @@
 // Origin-private accelerator storage. The qualified, source-embedded WASM
 // catalog owns authority; this module owns only an atomic local pointer and
-// cross-tab lifetime. Legal-board, relation pack and PC4 use distinct roots.
+// cross-tab lifetime. Legal-board and relation pack use distinct roots.
 import type { AcceleratorCatalogPlan } from './clearraWasmRuntime';
 
 const ROOT = 'clearra-exact-accelerators-v1';

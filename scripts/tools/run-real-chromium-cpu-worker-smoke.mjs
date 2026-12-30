@@ -26,7 +26,7 @@ const PLAYWRIGHT_VERSION = '1.56.1';
 const CASE_TIMEOUT_MS = 40_000;
 const ACCELERATORS_OFF = '--no-legal-board --no-conditioned-reachability';
 const PC_CPU = '--objective unique --count unique --queue-knowledge oracle --backend cpu ' +
-  '--rule srs-plus --no-hold --no-tablebase ' + ACCELERATORS_OFF;
+  '--rule srs-plus --no-hold ' + ACCELERATORS_OFF;
 
 assert.equal(process.argv.length, 2, 'the Chromium smoke does not accept options');
 assert.ok(process.env.CLEARRA_RUNTIME_SUPERVISED === '1' && process.env.CLEARRA_RUNTIME_PROFILE === 'local-service',
@@ -91,7 +91,7 @@ function pcProductCommand(fixture, product, preserveB2b = false) {
   return 'clearra pc' + (product ? ' ' + product : '') +
     ' --lines ' + fixture.height + ' --height ' + fixture.height +
     ' --board-mask 0x' + fixture.mask + ' --pieces ' + fixture.pieces + ' --queue ' + fixture.queue +
-    ' --no-hold --rule srs-plus --backend cpu --no-tablebase ' + ACCELERATORS_OFF +
+    ' --no-hold --rule srs-plus --backend cpu ' + ACCELERATORS_OFF +
     (preserveB2b ? ' --preserve-b2b --spin-profile t-spins' : '');
 }
 const tests = [
@@ -297,7 +297,7 @@ async function verifyScoreCase(page, name, input, { total, success, fields, aver
     const label = 'score-' + name + '-' + workers;
     const command = 'clearra pc score --lines 4 --height 4 ' + input +
       ' --rule srs-plus --score-profile tetrio --spin-profile t-spins' +
-      ' --initial-b2b 0 --no-tablebase --workers ' + workers;
+      ' --initial-b2b 0 --workers ' + workers;
     const { terminal } = await page.evaluate(runWorker, {
       rootWorker: ROOT_WORKER, command, workers, timeoutMs: CASE_TIMEOUT_MS, label
     });
@@ -698,7 +698,7 @@ async function runWorker({ rootWorker, command, workers, timeoutMs, label, pageK
     const terminal = await waitForMessage(
       data => ['final_response', 'failed', 'cancelled', 'terminated'].includes(data.event),
       () => worker.postMessage({ type: 'run_command_text', commandText: command, prewarmWorkerCount: workers,
-        tablebaseRequested: false, hostCapabilitySnapshot: snapshot,
+        hostCapabilitySnapshot: snapshot,
         workerAuthority: resolveWorkerAuthority(snapshot, workers),
         warmupPolicy: { backend: 'cpu', cpuWarmup: false, gpuWarmup: false, verifierWarmup: false } }));
     if (!pageKind || terminal.event !== 'final_response' || terminal.response.status !== 'success') {

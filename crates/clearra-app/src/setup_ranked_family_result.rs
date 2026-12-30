@@ -324,11 +324,6 @@ fn validate_core_fields(
     )?;
     require_field(
         result,
-        "tablebase_requested",
-        &query.tablebase_requested().to_string(),
-    )?;
-    require_field(
-        result,
         "normalized_solution_key_algorithm",
         "clearra-setup-candidate-key-v2-exact-partial-state",
     )?;

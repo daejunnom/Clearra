@@ -131,7 +131,7 @@ fn installed() -> Value {
 }
 
 fn arguments(input: &[&str], profile: &str, legal: bool, relation: bool) -> Vec<String> {
-    let mut arguments: Vec<String> = ["clearra"]
+    ["clearra"]
         .into_iter()
         .chain(input.iter().copied())
         .chain([
@@ -153,11 +153,7 @@ fn arguments(input: &[&str], profile: &str, legal: bool, relation: bool) -> Vec<
             },
         ])
         .map(str::to_owned)
-        .collect();
-    if input.first() == Some(&"pc") {
-        arguments.push("--no-tablebase".to_owned());
-    }
-    arguments
+        .collect()
 }
 
 fn envelope(arguments: &[String]) -> String {
@@ -432,7 +428,7 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
     let before = installed();
     let mut bridge = DesktopTauriCommandBridge::default();
     // Check the distinct Build presenter/ingress before the longer profile
-    // matrix. Its product has no Tablebase switch; PC explicitly disables TB.
+    // matrix.
     let build_input = [
         "build-probability",
         "--base-mask",

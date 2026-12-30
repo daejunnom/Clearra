@@ -4,8 +4,7 @@ import type { AcceleratorCatalogPlan, ClearraWasmModule } from '../src/workers/c
 import { acceleratorAssetLocation } from '../src/workers/acceleratorAssetLocation.ts';
 
 // Pull the browser-only implementations through TypeScript without executing
-// their Worker/OPFS globals in Node. The catalog and download products must
-// remain independent of PC4's separate browser storage namespace.
+// their Worker/OPFS globals in Node.
 type Store = typeof import('../src/workers/acceleratorLocalStore.ts');
 type WorkerEntry = typeof import('../src/workers/acceleratorDownloadWorker.ts');
 type SearchWorkerEntry = typeof import('../src/workers/clearraWorker.ts');

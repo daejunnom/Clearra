@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     fn catalog() -> GeometryCatalog {
-        GeometryCatalog::compile_build_stage(4, 1 << 4, REMAINING).unwrap()
+        GeometryCatalog::compile_inverse_stage(4, 1 << 4, REMAINING).unwrap()
     }
 
     // Scan the whole catalog, rather than relying on reverse cell incidence
@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     fn minimum_domain_cutoff_preserves_winner_and_skips_real_incidence_rows() {
         let full = 0xfffff;
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, full).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(2, 0, full).unwrap();
         let o_only = 1 << piece_index(PieceKind::O);
         let (full_status, full_pivot, reference) =
             DomainPropagation::compile_minimum_profiled(&catalog, full, o_only, false);
@@ -1328,7 +1328,7 @@ mod tests {
 
     #[test]
     fn minimum_domain_cutoff_still_detects_late_zero_after_positive_pivots() {
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, 0xfffff).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(2, 0, 0xfffff).unwrap();
         let o_only = 1 << piece_index(PieceKind::O);
         // Cells 0 and 1 have a feasible O. Cell 4 (the next cell)
         // cannot participate in any feasible O, despite four extra cells.
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn active_rows_restore_siblings_and_keep_parent_order() {
         let full = (1u64 << 60) - 1;
-        let catalog = GeometryCatalog::compile_build_stage(6, 0, full).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(6, 0, full).unwrap();
         let mut cache = DomainSupportCache::default();
         let (_, active) = cache.minimum(&catalog, full, ALL_STANDARD_PIECES, true, 0);
         assert!(!active);
@@ -1391,7 +1391,7 @@ mod tests {
     #[test]
     fn minimum_domain_cutoff_matches_full_selection_for_all_piece_masks() {
         let full = 0xfffff;
-        let catalog = GeometryCatalog::compile_build_stage(2, 0, full).unwrap();
+        let catalog = GeometryCatalog::compile_inverse_stage(2, 0, full).unwrap();
         let mut cache = DomainSupportCache::default();
         for remaining in [full, full & !LEFT_O, full & !(LEFT_O | RIGHT_O), LEFT_O, 0] {
             for piece_mask in 0..=ALL_STANDARD_PIECES {

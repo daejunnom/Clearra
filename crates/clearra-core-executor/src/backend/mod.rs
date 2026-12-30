@@ -11,6 +11,8 @@ mod buildable_packing_executor;
 pub mod cpu_geometry_exact_cover_backend;
 pub mod cpu_parallel_geometry_exact_cover_backend;
 pub mod gpu_execution_failure;
+mod inverse_search_engine;
+pub use inverse_search_engine::{InverseSearchAdvance, InverseSearchSession};
 mod native_packing_executor_registry;
 #[cfg(test)]
 mod native_packing_executors;
@@ -142,4 +144,4 @@ pub use wasm_setup_search_backend::{
     WasmSetupSearchAdvance, WasmSetupSearchBackend, WasmSetupSearchSession,
 };
 
-pub use wasm_cpu::{BuildStageDomain, BuildStageDomainError};
+pub use wasm_cpu::{InverseStageDomain, InverseStageDomainError};

@@ -91,7 +91,6 @@ pub(crate) fn parse_command(
     match command {
         "legal-board" => Ok(ParsedCliCommand::LegalBoard(command_args.to_vec())),
         "reachability-pack" => Ok(ParsedCliCommand::ReachabilityPack(command_args.to_vec())),
-        "tablebase" => Ok(ParsedCliCommand::Tablebase(command_args.to_vec())),
         "pc" if first == Some("failed_queue")
             || (uses_shared_pc_command_boundary(command_args)
                 && !super::has_help(command_args)) =>

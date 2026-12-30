@@ -393,7 +393,6 @@ function positionalOptionOrder(input) {
     case "build-cover":
       return ["base", "target", "next", "kicktable"];
     case "build-v2-cover":
-    case "build-v2-target":
     case "build-v2-supplied":
       return [];
     case "spin-structure-v2":

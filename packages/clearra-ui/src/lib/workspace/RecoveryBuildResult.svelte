@@ -7,10 +7,9 @@
   import SolutionCopyFormatControl from './SolutionCopyFormatControl.svelte';
   import RecoveryPng from './RecoveryPng.svelte';
   import WorkspaceToggle from './WorkspaceToggle.svelte';
-  import PcPathReplayGif from './PcPathReplayGif.svelte';
   import { PRODUCT_MEMBER_PAGE_SIZE } from './productResultPager';
   import { recoveryBuildMessage } from './recoveryBuildI18n';
-  import { recoveryBuildExamplePages, recoveryBuildExportPages, recoveryBuildWitness, recoveryBuildTerminalMask, validateRecoveryBuildPayload } from './recoveryBuildPresentation';
+  import { recoveryBuildExamplePages, recoveryBuildExportPages, validateRecoveryBuildPayload } from './recoveryBuildPresentation';
   import type { RecoveryBuildPayload } from './recoveryBuildPayloadTypes';
   import type { RecoveryMinimumSelection } from './recoveryBuildModel';
   import type { WorkspaceRuntimeView } from './workspaceRuntime';
@@ -19,7 +18,6 @@
   export let view: WorkspaceRuntimeView;
   export let language: WorkspaceLanguage;
   export let elapsedMs = 0;
-  export let pngRender = false;
   export let showProbabilities = false;
   export let minimumDisabled = true;
   const dispatch = createEventDispatcher<{minimum: RecoveryMinimumSelection}>();
@@ -91,12 +89,7 @@
               <label class="mandatory-choice"><input type="checkbox" checked={pins.includes(entry.key)} disabled={minimumDisabled}
                 on:change={() => togglePin(entry.key)} />{componentMessage(language,'mandatorySolutions')}</label>
             {/if}
-            {#if pngRender}
-              <RecoveryPng page={recoveryBuildExamplePages(payload,entry.example,true)[0]} ariaLabel={label('result')} invalidLabel={label('invalidResult')} />
-            {:else}
-              <PcPathReplayGif witness={recoveryBuildWitness(payload,entry.example)} {language} targetLines={payload.height} showFrameCount={false}
-                expectedTerminalBoardMask={recoveryBuildTerminalMask(entry.example)} ariaLabel={label('result')} invalidLabel={label('invalidResult')} />
-            {/if}
+            <RecoveryPng page={recoveryBuildExamplePages(payload,entry.example,true)[0]} ariaLabel={label('result')} invalidLabel={label('invalidResult')} />
             {#if showProbabilities && payload.solutions_complete}<p class="solution-probability">{standard('solutionProbability')}: {percent(entry.probability)}</p>{/if}
           </li>
         {/each}

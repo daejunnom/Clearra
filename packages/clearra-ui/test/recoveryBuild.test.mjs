@@ -131,7 +131,7 @@ test('ordinary and mandatory minimum use native solver arguments and a stale-sou
  const args=api.recoveryBuildArguments(q,4,selected);
  assert.equal(args[args.indexOf('--minimum-source')+1],selected.sourceIdentity);
  assert.deepEqual(args.flatMap((v,i)=>v==='--required-solution'?[args[i+1]]:[]),selected.keys);
- assert.equal(api.recoveryBuildInputKey(q),api.recoveryBuildInputKey({...q,pngRender:true,solutionProbabilities:true,minimumSolutions:true}));
+ assert.equal(api.recoveryBuildInputKey(q),api.recoveryBuildInputKey({...q,solutionProbabilities:true,minimumSolutions:true}));
  assert.notEqual(api.recoveryBuildInputKey(q),api.recoveryBuildInputKey({...q,maxEarly:0}));
 });
 

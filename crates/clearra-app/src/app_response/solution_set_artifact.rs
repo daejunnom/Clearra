@@ -26,7 +26,6 @@ const NORMALIZED_TILING_SOURCE_CONTRACT: &str = "normalized-tiling-set";
 const PORTFOLIO_MEMBER_KEY_ALGORITHM: &str = "portfolio-member-normalized-tiling-key.v1";
 const PORTFOLIO_COLORED_FIELD_KEY_ALGORITHM: &str = "clearra-colored-field-key-v1";
 const PORTFOLIO_PAGE_IDENTITY_ALGORITHM: &str = "portfolio-page-identity-sha256.v1";
-const BUILD_FAMILY_KEY_SET_HASH_ALGORITHM: &str = "build-family-key-set-sha256.v1";
 
 pub(crate) struct BoundSolutionSetArtifact {
     artifact: SolutionSetArtifact,
@@ -170,47 +169,6 @@ pub(super) fn materialize_response(response: &AppResponse) -> Option<BoundSoluti
                     set.canonical_page(),
                     product.result_kind().as_str(),
                 );
-            }
-            (
-                ProductCapabilityContract::BuildSetup,
-                ProductCapabilityResultKind::BuildSetupFamilyV1,
-            ) => {
-                let report = product.build_setup_v1()?;
-                if !report.completeness().replay_complete()
-                    || report.candidates().len() != report.source_candidate_count()
-                    || report.candidates().is_empty()
-                {
-                    return None;
-                }
-                let mut entries = Vec::new();
-                entries.try_reserve_exact(report.candidates().len()).ok()?;
-                for candidate in report.candidates() {
-                    entries.push(
-                        SolutionArtifactEntry::try_new(
-                            candidate.candidate_key(),
-                            SolutionArtifactAnnotation::new(),
-                        )
-                        .ok()?,
-                    );
-                }
-                entries.sort_unstable_by(|left, right| left.key().cmp(right.key()));
-                let set_hash = canonical_key_set_sha256(&entries);
-                let artifact = SolutionSetArtifact::try_new(
-                    report.contract_id(),
-                    PORTFOLIO_COLORED_FIELD_KEY_ALGORITHM,
-                    BUILD_FAMILY_KEY_SET_HASH_ALGORITHM,
-                    &set_hash,
-                    entries.len(),
-                    entries,
-                )
-                .ok()?;
-                return Some(BoundSolutionSetArtifact {
-                    artifact,
-                    source_result_kind: product.result_kind().as_str().to_owned(),
-                    selection_kind: "solution-family",
-                    selection_id: set_hash,
-                    page_source_identity_sha256: None,
-                });
             }
             _ => {}
         }
@@ -588,19 +546,6 @@ fn portfolio_page_identity_sha256(
             b"candidate-id",
             candidate_id.to_string().as_bytes(),
         );
-    }
-    hex_digest(hasher.finalize())
-}
-
-fn canonical_key_set_sha256(entries: &[SolutionArtifactEntry]) -> String {
-    let mut hasher = Sha256::new();
-    hash_component(
-        &mut hasher,
-        b"contract",
-        BUILD_FAMILY_KEY_SET_HASH_ALGORITHM.as_bytes(),
-    );
-    for entry in entries {
-        hash_component(&mut hasher, b"key", entry.key().as_bytes());
     }
     hex_digest(hasher.finalize())
 }

@@ -42,7 +42,7 @@
     workerCount = automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors).workersEffective;
     if (runtime === 'web') {
       clearWasmTerminalResult();
-      workerController.prewarm(workerCount, false, CPU_ONLY_RUNTIME_WARMUP_POLICY,
+      workerController.prewarm(workerCount, CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors));
     } else {
       clearDesktopTerminalResult();
@@ -82,7 +82,7 @@
     if(active || validation.length || (selection && executedInputKey !== currentInputKey)) return;
     executedInputKey = currentInputKey;
     workerCount = automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors).workersEffective;
-    if (runtime === 'web') workerController.prewarm(workerCount, false, CPU_ONLY_RUNTIME_WARMUP_POLICY,
+    if (runtime === 'web') workerController.prewarm(workerCount, CPU_ONLY_RUNTIME_WARMUP_POLICY,
       automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors));
     stopTimer();elapsedMs=0;startedAt=performance.now();timer=setInterval(()=>elapsedMs=performance.now()-startedAt,100);
     if(runtime==='web') { updateWasmCommandText(recoveryBuildCommand(request, workerCount, selection));workerController.run(); }
@@ -98,7 +98,7 @@
   on:dimension={(event)=>setHeight(event.detail)} on:run={() => run()} on:cancel={cancel}>
   <div slot="editor"><RecoveryBuildFields {request} {language} on:change={(event)=>{if(request.height!==event.detail.height)invalidHeightDraft=false;request=event.detail;}} /></div>
   <div slot="controls"><RecoveryBuildControls {request} {language} on:change={(event)=>request=event.detail} /></div>
-  <div slot="result"><RecoveryBuildResult view={runtimeView} {language} {elapsedMs} pngRender={request.pngRender ?? false} showProbabilities={request.solutionProbabilities ?? false}
+  <div slot="result"><RecoveryBuildResult view={runtimeView} {language} {elapsedMs} showProbabilities={request.solutionProbabilities ?? false}
     minimumDisabled={active || validation.length>0 || executedInputKey !== currentInputKey}
     on:minimum={(event) => run(event.detail)} /></div>
 </WorkspaceShell>

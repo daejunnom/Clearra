@@ -132,7 +132,6 @@
     });
     workerController.prewarm(
       request.workers,
-      false,
       CPU_ONLY_RUNTIME_WARMUP_POLICY,
       automaticWorkerAuthority(
         hostCapabilitySnapshot,
@@ -158,7 +157,6 @@
       scoreMode: 'off',
       backend: 'cpu',
       gpuDevice: 'auto',
-      tablebaseEnabled: false,
       precomputeBuildDependencies: false
     };
   }
@@ -191,13 +189,11 @@
       useAllLogicalProcessors: requestedUseAll,
       backend: 'cpu',
       gpuDevice: 'auto',
-      tablebaseEnabled: false,
       precomputeBuildDependencies: false
     });
     if (useAllChanged || scoreModeChanged) {
       workerController.prewarm(
         request.workers,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,

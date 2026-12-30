@@ -143,8 +143,6 @@ enum SetupSearchStage {
         completed: Vec<CompletedSetupCoverage>,
         geometry_family_count: String,
         geometry_expanded_nodes: usize,
-        tablebase_status: &'static str,
-        tablebase_pruned_states: usize,
     },
     Finished,
 }
@@ -222,8 +220,6 @@ impl WasmSetupSearchSession {
                         coverage_graph,
                         geometry_family_count,
                         geometry_expanded_nodes,
-                        tablebase_status,
-                        tablebase_pruned_states,
                         cached_coverage: _,
                         condition_pattern_word_counts: _,
                         condition_pattern_indices,
@@ -244,8 +240,6 @@ impl WasmSetupSearchSession {
                         completed: Vec::new(),
                         geometry_family_count,
                         geometry_expanded_nodes,
-                        tablebase_status,
-                        tablebase_pruned_states,
                     };
                     Ok(WasmSetupSearchAdvance::Pending)
                 }
@@ -261,8 +255,6 @@ impl WasmSetupSearchSession {
                 mut completed,
                 geometry_family_count,
                 geometry_expanded_nodes,
-                tablebase_status,
-                tablebase_pruned_states,
             } => {
                 if active.is_none() {
                     if next_condition == conditions.len() {
@@ -281,8 +273,6 @@ impl WasmSetupSearchSession {
                             completed,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_status,
-                            tablebase_pruned_states,
                             workers_used,
                             observation_parallel,
                             if observation_parallel {
@@ -334,8 +324,6 @@ impl WasmSetupSearchSession {
                             completed,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_status,
-                            tablebase_pruned_states,
                         };
                         Ok(WasmSetupSearchAdvance::Pending)
                     }
@@ -354,8 +342,6 @@ impl WasmSetupSearchSession {
                             completed,
                             geometry_family_count,
                             geometry_expanded_nodes,
-                            tablebase_status,
-                            tablebase_pruned_states,
                         };
                         Ok(WasmSetupSearchAdvance::Pending)
                     }
@@ -394,8 +380,6 @@ pub(super) fn finish_setup_result(
     completed: Vec<CompletedSetupCoverage>,
     geometry_family_count: String,
     geometry_expanded_nodes: usize,
-    tablebase_status: &'static str,
-    tablebase_pruned_states: usize,
     workers_used: usize,
     parallel: bool,
     parallel_decision_reason: &'static str,
@@ -521,15 +505,6 @@ pub(super) fn finish_setup_result(
                 geometry_expanded_nodes.to_string(),
             ),
             (
-                "tablebase_requested".to_owned(),
-                query.tablebase_requested().to_string(),
-            ),
-            ("tablebase_status".to_owned(), tablebase_status.to_owned()),
-            (
-                "tablebase_pruned_states".to_owned(),
-                tablebase_pruned_states.to_string(),
-            ),
-            (
                 "partial_build_node_count".to_owned(),
                 graph.nodes.len().to_string(),
             ),
@@ -640,8 +615,6 @@ pub(super) fn finish_cached_setup_path_detail(
         completed,
         shared.geometry_family_count.clone(),
         shared.geometry_expanded_nodes,
-        shared.tablebase_status,
-        shared.tablebase_pruned_states,
         1,
         false,
         "setup-path-detail-graph-cache",

@@ -6,15 +6,6 @@ import type {
 
 // SRP rationale: this module has one behavior-level change reason: adapting the validated
 // WASM ABI exports into the browser runtime contract.
-export type Pc4RangeRequest = {
-  lookup_session: number; request_id: number; profile: string; offset: number; length: number;
-  artifact: { path: string; byte_length: number; content_identity: string };
-};
-export type Pc4PendingRange = Pc4RangeRequest & {
-  lookup_frontier?: number[];
-  batch?: Pc4RangeRequest[];
-  can_advance?: boolean;
-};
 export type AcceleratorCatalogPlan = {
   product: 'exact-legal-board' | 'board-conditioned-reachability';
   profile: string;
@@ -56,9 +47,6 @@ export type ClearraWasmModule = {
   accelerator_peer_drain?: (profile: number) => ArrayBuffer;
   accelerator_peer_answer?: (profile: number, wire: ArrayBuffer) => ArrayBuffer;
   accelerator_peer_import?: (profile: number, wire: ArrayBuffer) => void;
-  configure_online_pc4?: (generation: unknown) => void;
-  online_pc4_pending?: (jobId: number) => Pc4PendingRange | null;
-  online_pc4_admit?: (jobId: number, response: unknown) => void;
   compiled_module: () => WebAssembly.Module;
   configure_host: (capabilities: ClearraWasmHostCapabilities) => void;
   start_job: (commandText: string) => number;
@@ -232,9 +220,6 @@ type ClearraRawWasmExports = {
   clearra_wasm_accelerator_peer_answer?: (profile: number) => number;
   clearra_wasm_accelerator_peer_import?: (profile: number) => number;
   clearra_wasm_accelerator_peer_transfer_resize?: (byteLen: number) => number;
-  clearra_wasm_online_pc4_configure?: () => number;
-  clearra_wasm_online_pc4_pending?: (jobId: number) => number;
-  clearra_wasm_online_pc4_admit?: (jobId: number) => number;
   memory: WebAssembly.Memory;
   clearra_wasm_abi_version: () => number;
   clearra_wasm_configure_host: (
@@ -1104,20 +1089,6 @@ function wrapRawModule(
         setPeerTransfer(wire);
         requireOk(raw.clearra_wasm_accelerator_peer_import!(profile));
         outputBytes();
-      }
-    } : {}),
-    ...(raw.clearra_wasm_online_pc4_configure && raw.clearra_wasm_online_pc4_pending && raw.clearra_wasm_online_pc4_admit ? {
-      configure_online_pc4(generation: unknown) {
-        setCommand(JSON.stringify(generation));
-        requireOk(raw.clearra_wasm_online_pc4_configure!());
-      },
-      online_pc4_pending(jobId: number): Pc4PendingRange | null {
-        requireOk(raw.clearra_wasm_online_pc4_pending!(jobId));
-        return JSON.parse(outputText());
-      },
-      online_pc4_admit(jobId: number, response: unknown) {
-        setCommand(JSON.stringify(response));
-        requireOk(raw.clearra_wasm_online_pc4_admit!(jobId));
       }
     } : {}),
     compiled_module() {

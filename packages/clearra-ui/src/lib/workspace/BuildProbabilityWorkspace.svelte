@@ -125,7 +125,6 @@
     if (runtime === 'web') {
       workerController.prewarm(
         workers,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
@@ -219,7 +218,6 @@
     if (runtime === 'web' && useAllChanged) {
       workerController.prewarm(
         request.workers,
-        false,
         CPU_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,

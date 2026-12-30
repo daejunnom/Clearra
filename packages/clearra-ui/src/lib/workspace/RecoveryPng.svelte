@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { renderSolutionBoard, type SolutionExportPage } from './solutionExport';
-  import { rasterizePcPathReplayFrame } from './pcPathReplayGif';
+  import { rasterizePcPathReplayFrame } from './pcPathReplayRaster';
   export let page: SolutionExportPage;
   export let ariaLabel: string;
   export let invalidLabel: string;
@@ -32,5 +32,5 @@
     } catch { if (token === generation) failed = true; }
   }
 </script>
-{#if url}<img src={url} alt={ariaLabel} />{:else if failed}<p class="invalid-replay" role="status">{invalidLabel}</p>{/if}
+{#if url}<img class="recovery-png" src={url} alt={ariaLabel} />{:else if failed}<p class="invalid-replay" role="status">{invalidLabel}</p>{/if}
 <style>img { width: 100%; max-width: 240px; height: auto; image-rendering: pixelated; border: 1px solid #cbd3ce; border-radius: 4px; }</style>

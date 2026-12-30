@@ -19,7 +19,6 @@ const text = {
   firstHelp: ['The first supply. Some pieces may build the result early; the following supply can complete what remains in the middle.', '먼저 나오는 공급입니다. 일부 미노로 결과를 먼저 구축하고, 뒤의 공급으로 중간의 빈 배치를 완성할 수 있습니다.', '先に出るミノです。結果を先行して作り、残った中間の配置を後の供給で完成できます。'],
   secondHelp: ['Continues after the first supply, without resetting hold. Fixed queues and patterns use the same grammar.', '앞의 공급에 이어서 나옵니다. 홀드는 초기화되지 않으며, 고정 큐와 패턴은 같은 문법을 사용합니다.', '前の供給に続き、ホールドはリセットしません。固定キューとパターンは同じ文法です。'],
   fieldsHelp: ['Choose a color to paint Start, Middle or Result. All layers stay visible. Painting a cell replaces its previous layer.', '색상을 선택해 시작·중간·결과를 그리세요. 모든 필드는 항상 함께 표시되며, 같은 칸에 그리면 기존 입력을 덮어씁니다.', '色を選んで開始・中間・結果を描きます。全レイヤーを常に表示し、同じセルへの入力は元のレイヤーを置き換えます。'],
-  pngRender: ['PNG render', 'PNG 렌더', 'PNG描画'],
   resultOnly: ['Result only', '결과만', '結果のみ'],
   resultFrame: ['Result coordinates', '결과 좌표 기준', '結果の座標基準'],
   sharedFrame: ['Same coordinates as Start / Middle', '시작·중간과 같은 좌표', '開始・中間と同じ座標'],

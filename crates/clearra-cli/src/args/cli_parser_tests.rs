@@ -23,7 +23,8 @@ fn top_level_help_lists_search_and_explicit_data_lifecycle_entries() {
     assert!(output
         .stdout()
         .contains("build-probability finesse: add --finesse inputs"));
-    for command in ["tablebase", "legal-board", "reachability-pack"] {
+    assert!(!output.stdout().contains("tablebase"));
+    for command in ["legal-board", "reachability-pack"] {
         assert!(
             output.stdout().contains(command),
             "top-level help omitted {command}"
@@ -98,6 +99,24 @@ fn ordinary_help_never_exposes_versioned_contracts_or_internal_identity_terms() 
     ];
 
     for topic in topics {
+        for language in [LanguageId::En, LanguageId::Ko, LanguageId::Ja] {
+            let output = topic.into_output(language);
+            for retired in [
+                "tablebase",
+                "--tb",
+                "--no-tb",
+                "--solution-fumen",
+                "--target-document",
+                "--target-format",
+                "congruent",
+                "setup-cover",
+            ] {
+                assert!(
+                    !output.stdout().contains(retired),
+                    "{language:?} {topic:?}: {retired}"
+                );
+            }
+        }
         let output = topic.into_output(LanguageId::En);
         let text = output.stdout().to_ascii_lowercase();
         let has_versioned_contract = text
@@ -147,10 +166,11 @@ fn build_v2_routes_to_the_product_boundary_and_owns_closed_help() {
     let parsed = CliParser::parse([
         "clearra",
         "build",
-        "setup",
-        "--target-format",
+        "evaluate",
+        "cover",
+        "--solution-format",
         "ctk3",
-        "--target-document",
+        "--solution-document",
         "ctk3_test",
         "--queue",
         "I",
@@ -160,7 +180,7 @@ fn build_v2_routes_to_the_product_boundary_and_owns_closed_help() {
     let ParsedCliCommand::Product(tokens) = parsed else {
         panic!("Build v2 must route through Product/Web");
     };
-    assert_eq!(tokens[0..3], ["clearra", "build", "setup"]);
+    assert_eq!(tokens[0..4], ["clearra", "build", "evaluate", "cover"]);
 
     assert_eq!(
         CliParser::parse(["clearra", "build", "--help"])
@@ -171,7 +191,6 @@ fn build_v2_routes_to_the_product_boundary_and_owns_closed_help() {
     let help = CliHelpTopic::Product(ProductHelpTopic::BuildV2).into_output(LanguageId::En);
     for marker in [
         "build evaluate",
-        "--target-format ctk3|fumen",
         "--solution-format ctk3|fumen",
         "--objective all|unique|min-cover|max-probability-minimum|max-score-cover",
         "--score-profile tetrio|guideline|jstris-ultra",
@@ -691,45 +710,18 @@ fn search_help_exposes_only_runnable_rule_and_profile_choices() {
 }
 
 #[test]
-fn tablebase_use_is_explicit_for_pc_and_setup() {
-    let ParsedCliCommand::Pc(default_pc) = CliParser::parse(["clearra", "pc", "--lines", "4"])
-        .expect("default PC invocation")
-        .into_command()
-    else {
-        panic!("expected pc command");
-    };
-    assert_eq!(default_pc.tablebase_requested(), None);
-
-    let ParsedCliCommand::Pc(enabled_pc) =
-        CliParser::parse(["clearra", "pc", "--lines", "4", "--tablebase"])
-            .expect("tablebase PC invocation")
-            .into_command()
-    else {
-        panic!("expected pc command");
-    };
-    assert_eq!(enabled_pc.tablebase_requested(), Some(true));
-
-    let ParsedCliCommand::Setup(enabled_setup) =
-        CliParser::parse(["clearra", "setup", "--remaining", "IOTSZJL", "--tb"])
-            .expect("tablebase setup invocation")
-            .into_command()
-    else {
-        panic!("expected setup command");
-    };
-    assert_eq!(enabled_setup.tablebase_requested(), Some(true));
-
-    let ParsedCliCommand::Setup(disabled_setup) = CliParser::parse([
-        "clearra",
-        "setup",
-        "--remaining",
-        "IOTSZJL",
-        "--no-tablebase",
-    ])
-    .expect("disabled tablebase setup invocation")
-    .into_command() else {
-        panic!("expected setup command");
-    };
-    assert_eq!(disabled_setup.tablebase_requested(), Some(false));
+fn retired_management_commands_and_flags_are_rejected() {
+    assert!(CliParser::parse(["clearra", "tablebase", "--help"]).is_err());
+    for flag in ["--tablebase", "--no-tablebase", "--tb", "--no-tb"] {
+        assert!(
+            CliParser::parse(["clearra", "pc", "--lines", "4", flag]).is_err(),
+            "{flag}"
+        );
+        assert!(
+            CliParser::parse(["clearra", "setup", "--remaining", "IOTSZJL", flag]).is_err(),
+            "{flag}"
+        );
+    }
 }
 
 #[test]
@@ -2296,9 +2288,6 @@ fn tie_options_are_explicit_only_complete_and_nonduplicated() {
 fn exact_build_portfolios_alone_accept_explicit_restartable_tie_paging() {
     for command in [
         &["build", "cover"][..],
-        &["build", "congruent-cover"][..],
-        &["build", "setup-cover"][..],
-        &["build", "setup-cover-score"][..],
         &["build", "evaluate", "minimals"][..],
         &["build", "evaluate", "score"][..],
     ] {
@@ -2406,9 +2395,7 @@ fn spin_structure_help_freezes_the_three_closed_route_contracts() {
     assert!(help.contains("spin-structure guaranteed"));
     assert!(help.contains("--ties --tie-snapshot PATH"));
     assert!(help.contains("unordered no-hold inventory"));
-    assert!(help.contains(
-        "Queue/pattern, hold, GPU, tablebase, and explicit memory options are unavailable"
-    ));
+    assert!(help.contains("Queue/pattern, hold, GPU, and explicit memory options are unavailable"));
     assert!(help.contains("every equal-cardinality optimum"));
 }
 

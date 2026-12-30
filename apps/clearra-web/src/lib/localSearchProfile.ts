@@ -33,25 +33,10 @@ function numbers(value: unknown, keys: string[]): Record<string, number | null> 
 
 export function localSearchProfileText(event: unknown): string | null {
   const envelope = record(event);
-  // An offline job must never display the previous online job's counters while
-  // awaiting its own terminal profile. Empty text clears the presenter's panel.
   if (envelope?.event === 'started') return '';
   if (!envelope || !['final_response', 'failed', 'cancelled', 'progress'].includes(String(envelope.event))) return null;
   const profile = record(envelope.search_profile) ?? {};
   const result: Record<string, unknown> = {};
-  const online = record(envelope.pc4_online);
-  if (online?.provider === 'hf-graph' || online?.provider === 'local-graph') {
-    result.pc4_online = {
-      provider: online.provider,
-      ...numbers(online, ['requests', 'transferred_bytes', 'local_bytes', 'local_file_reads', 'logical_reads', 'cache_hits',
-        'joined_requests', 'cache_bytes', 'elapsed_ms']),
-      ...(online.provider === 'local-graph' && typeof online.local_file_access === 'string' && ['sync-access-handle', 'blob-slice',
-        'sync-access-handle+blob-slice', 'blob-slice+sync-access-handle'].includes(online.local_file_access)
-        ? { local_file_access: online.local_file_access } : {}),
-      ...(typeof online.revision === 'string' && /^[a-f0-9]{40}$/.test(online.revision)
-        ? { revision: online.revision } : {})
-    };
-  }
   const host = numbers(profile.host_execution, [
     'product_prepare_ms', 'module_prepare_ms', 'worker_elapsed_to_terminal_ms',
     'run_to_emit_ms', 'source_ms', 'drain_ms', 'verifier_finish_ms', 'finalize_ms',

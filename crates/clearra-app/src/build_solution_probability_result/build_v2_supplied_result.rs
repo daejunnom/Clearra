@@ -9,7 +9,7 @@
 //! supplied field can never become a coverage row or portfolio winner merely
 //! because it appeared in the input document.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use clearra_core_domain::{
     piece::piece_kind::PieceKind,
@@ -26,7 +26,7 @@ use clearra_coverage::{
 };
 use clearra_problem::{
     BuildProbabilityAggregation, BuildProbabilityQuery, BuildSolutionProbabilityPolicy,
-    ProblemCompiler, SearchProblem,
+    SearchProblem,
 };
 use sha2::{Digest, Sha256};
 
@@ -85,6 +85,7 @@ impl BuildSuppliedSolutionSetV1 {
             return Err(BuildSuppliedSolutionSetError::DocumentHashInvalid);
         }
         let mut identities = identities.into_iter().collect::<Vec<_>>();
+        // Replay and score winner lookup share these sorted row indices.
         identities.sort_unstable();
         identities.dedup();
         if identities.is_empty() {
@@ -196,67 +197,6 @@ impl BuildSuppliedSolutionSetV1 {
             bytes = bytes.checked_add(key.capacity() as u128)?;
         }
         Some(bytes)
-    }
-}
-
-/// Product-neutral view of one normalized colored Build source. Target-search
-/// documents and supplied-solution documents remain distinct nominal owners,
-/// but both must pass the same producer allow-list and replay gate before any
-/// coverage, probability, score, or portfolio authority can be minted.
-pub(crate) trait BuildColoredReplaySource {
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn initial_board_mask(&self) -> u64;
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn target_cells_mask(&self) -> u64;
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn visible_height(&self) -> u8;
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn page_count(&self) -> usize;
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn input_identity_sha256(&self) -> &str;
-    // Retained for target/supplied source parity at the replay adapter seam.
-    #[allow(dead_code)]
-    fn candidate_keys(&self) -> &[String];
-    fn identities(&self) -> &[StandardBoard64ColoredTilingIdentity];
-    fn matches_query(&self, query: &BuildProbabilityQuery) -> bool;
-}
-
-impl BuildColoredReplaySource for BuildSuppliedSolutionSetV1 {
-    fn initial_board_mask(&self) -> u64 {
-        self.initial_board_mask()
-    }
-
-    fn target_cells_mask(&self) -> u64 {
-        self.target_cells_mask()
-    }
-
-    fn visible_height(&self) -> u8 {
-        self.visible_height()
-    }
-
-    fn page_count(&self) -> usize {
-        self.page_count()
-    }
-
-    fn input_identity_sha256(&self) -> &str {
-        self.input_identity_sha256()
-    }
-
-    fn candidate_keys(&self) -> &[String] {
-        self.candidate_keys()
-    }
-
-    fn identities(&self) -> &[StandardBoard64ColoredTilingIdentity] {
-        self.identities()
-    }
-
-    fn matches_query(&self, query: &BuildProbabilityQuery) -> bool {
-        self.matches_query(query)
     }
 }
 
@@ -652,7 +592,7 @@ pub(crate) enum BuildSuppliedEvaluationResultError {
     PatternUniverseInvalid,
     CoverageOrdinalAuthorityMismatch(&'static str),
     EmptyReachableCoverage,
-    QueryCompileFailed,
+    ProblemQueryMismatch,
     ProbabilityUnionInvalid,
     // Preserves the exact-cover failure category at this product boundary.
     #[allow(dead_code)]
@@ -746,6 +686,7 @@ pub(crate) fn validate_build_supplied_minimum_cover_v1_result(
     authority: ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     query: &BuildProbabilityQuery,
     supplied: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
     pinned_candidate_keys: &[String],
 ) -> Result<BuildSuppliedMinimumCoverV1Result, BuildSuppliedEvaluationResultError> {
@@ -754,6 +695,7 @@ pub(crate) fn validate_build_supplied_minimum_cover_v1_result(
         BuildSuppliedSolutionEvaluationContract::Minimals,
         query,
         supplied,
+        problem,
         result,
     )?;
     let identity = PortfolioAlternativeSetIdentity::new(
@@ -831,6 +773,7 @@ pub(crate) fn validate_build_supplied_cover_percent_v1_result(
     authority: ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     query: &BuildProbabilityQuery,
     supplied: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
 ) -> Result<BuildSuppliedCoverPercentV1Result, BuildSuppliedEvaluationResultError> {
     let replay = validate_build_supplied_replay(
@@ -838,6 +781,7 @@ pub(crate) fn validate_build_supplied_cover_percent_v1_result(
         BuildSuppliedSolutionEvaluationContract::CoverPercent,
         query,
         supplied,
+        problem,
         result,
     )?;
     let evaluation_identity_sha256 = supplied_evaluation_identity_sha256(
@@ -870,6 +814,7 @@ pub(crate) fn validate_build_supplied_coverage_v1_result(
     authority: ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     query: &BuildProbabilityQuery,
     supplied: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
 ) -> Result<BuildSuppliedCoverageV1Result, BuildSuppliedEvaluationResultError> {
     let contract = authority.contract();
@@ -880,7 +825,8 @@ pub(crate) fn validate_build_supplied_coverage_v1_result(
     ) {
         return Err(BuildSuppliedEvaluationResultError::UnsupportedCapability);
     }
-    let replay = validate_build_supplied_replay(&authority, contract, query, supplied, result)?;
+    let replay =
+        validate_build_supplied_replay(&authority, contract, query, supplied, problem, result)?;
     let b2b_preservation_required = contract == BuildSuppliedSolutionEvaluationContract::B2bCover;
     if b2b_preservation_required
         && (result.unique_field("execution_constraint_materialized") != Some("true")
@@ -931,6 +877,7 @@ pub(crate) fn validate_build_supplied_score_v1_result(
     authority: ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     query: &BuildProbabilityQuery,
     supplied: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
     derivation: &PcScoreDerivation,
 ) -> Result<BuildSuppliedScoreV1Result, BuildSuppliedEvaluationResultError> {
@@ -939,6 +886,7 @@ pub(crate) fn validate_build_supplied_score_v1_result(
         BuildSuppliedSolutionEvaluationContract::Score,
         query,
         supplied,
+        problem,
         result,
     )?;
     let (score_profile_id, initial_b2b, score_accuracy, profile_specific_exact) = {
@@ -1013,13 +961,6 @@ pub(crate) fn validate_build_supplied_score_v1_result(
         }
     }
 
-    let candidate_index = supplied
-        .identities()
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, identity)| (identity, index))
-        .collect::<BTreeMap<_, _>>();
     let mut score_rows = (0..supplied.identities().len())
         .map(|_| PatternBitSet::new(replay.pattern_count))
         .collect::<Vec<_>>();
@@ -1038,11 +979,11 @@ pub(crate) fn validate_build_supplied_score_v1_result(
                     "winner_candidate_not_compact",
                 ))?,
         );
-        let index = *candidate_index.get(&colored).ok_or(
+        let index = supplied.identities().binary_search(&colored).map_err(|_| {
             BuildSuppliedEvaluationResultError::ScoreEvidenceInvalid(
                 "winner_candidate_not_supplied",
-            ),
-        )?;
+            )
+        })?;
         score_rows[index]
             .insert(PatternId::new(winner.pattern_id()))
             .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
@@ -1053,14 +994,7 @@ pub(crate) fn validate_build_supplied_score_v1_result(
             informational_attack: winner.informational_attack(),
         });
     }
-    let score_required =
-        score_rows
-            .iter()
-            .try_fold(PatternBitSet::new(replay.pattern_count), |union, row| {
-                union
-                    .union(row)
-                    .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)
-            })?;
+    let score_required = coverage_union(&score_rows, replay.pattern_count)?;
     if score_required != replay.required {
         return Err(BuildSuppliedEvaluationResultError::ScoreEvidenceInvalid(
             "winner_union_does_not_cover_replay",
@@ -1127,13 +1061,37 @@ pub(crate) fn validate_build_supplied_score_v1_result(
     })
 }
 
+fn coverage_union(
+    rows: &[PatternBitSet],
+    count: usize,
+) -> Result<PatternBitSet, BuildSuppliedEvaluationResultError> {
+    let mut union = PatternBitSet::new(count);
+    for row in rows {
+        union
+            .union_with(row)
+            .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
+    }
+    Ok(union)
+}
+
 fn validate_build_supplied_replay(
     authority: &ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     expected_contract: BuildSuppliedSolutionEvaluationContract,
     query: &BuildProbabilityQuery,
     supplied: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
 ) -> Result<ValidatedBuildColoredReplay, BuildSuppliedEvaluationResultError> {
+    validate_supplied_binding(authority, expected_contract, query, supplied)?;
+    validate_build_colored_replay_internal(query, supplied, problem, result, false)
+}
+
+fn validate_supplied_binding(
+    authority: &ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
+    expected_contract: BuildSuppliedSolutionEvaluationContract,
+    query: &BuildProbabilityQuery,
+    supplied: &BuildSuppliedSolutionSetV1,
+) -> Result<(), BuildSuppliedEvaluationResultError> {
     if authority.contract() != expected_contract {
         return Err(BuildSuppliedEvaluationResultError::UnsupportedCapability);
     }
@@ -1150,47 +1108,46 @@ fn validate_build_supplied_replay(
         return Err(BuildSuppliedEvaluationResultError::InputIdentityMismatch);
     }
 
-    validate_build_colored_replay(query, supplied, result)
+    Ok(())
 }
 
-pub(crate) fn validate_build_colored_replay<S>(
+pub(crate) fn validate_build_colored_replay_for_setup_score(
+    authority: &ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     query: &BuildProbabilityQuery,
-    source: &S,
-    result: &CoreExecutionResult,
-) -> Result<ValidatedBuildColoredReplay, BuildSuppliedEvaluationResultError>
-where
-    S: BuildColoredReplaySource + ?Sized,
-{
-    validate_build_colored_replay_internal(query, source, result, false).map(|(replay, _)| replay)
-}
-
-pub(crate) fn validate_build_colored_replay_for_setup_score<S>(
-    query: &BuildProbabilityQuery,
-    source: &S,
+    source: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
 ) -> Result<(ValidatedBuildColoredReplay, BuildCoverageOrdinals), BuildSuppliedEvaluationResultError>
-where
-    S: BuildColoredReplaySource + ?Sized,
 {
-    let (replay, problem) = validate_build_colored_replay_internal(query, source, result, true)?;
-    let ordinals = BuildCoverageOrdinals::validate(&problem, result, &replay.weights)?;
+    validate_supplied_binding(
+        authority,
+        BuildSuppliedSolutionEvaluationContract::Cover,
+        query,
+        source,
+    )?;
+    let replay = validate_build_colored_replay_internal(query, source, problem, result, true)?;
+    let ordinals = BuildCoverageOrdinals::validate(problem, result, &replay.weights)?;
     Ok((replay, ordinals))
 }
 
-fn validate_build_colored_replay_internal<S>(
+fn validate_build_colored_replay_internal(
     query: &BuildProbabilityQuery,
-    source: &S,
+    source: &BuildSuppliedSolutionSetV1,
+    problem: &SearchProblem,
     result: &CoreExecutionResult,
     allow_empty_required: bool,
-) -> Result<(ValidatedBuildColoredReplay, SearchProblem), BuildSuppliedEvaluationResultError>
-where
-    S: BuildColoredReplaySource + ?Sized,
-{
+) -> Result<ValidatedBuildColoredReplay, BuildSuppliedEvaluationResultError> {
+    // Reuse the producer's compiled scenario only when it is bound to this query.
+    if problem.problem_kind() != clearra_problem::SearchProblemKind::ScenarioPc
+        || !problem
+            .core_query()
+            .eq_after_initial_line_clear(query.core_query())
+    {
+        return Err(BuildSuppliedEvaluationResultError::ProblemQueryMismatch);
+    }
     if query.aggregation() != BuildProbabilityAggregation::Buildability
         || query.finesse_metric().requested()
         || query.solution_probability_policy() != BuildSolutionProbabilityPolicy::Include
-        || !source.matches_query(query)
-        || query.allowed_colored_solution_identities() != Some(source.identities())
     {
         return Err(BuildSuppliedEvaluationResultError::QueryNotCoverageCapable);
     }
@@ -1245,13 +1202,6 @@ where
         return Err(BuildSuppliedEvaluationResultError::ReplayEvidenceInvalid);
     }
 
-    let candidate_index = source
-        .identities()
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, identity)| (identity, index))
-        .collect::<BTreeMap<_, _>>();
     let mut rows = (0..source.identities().len())
         .map(|_| PatternBitSet::new(pattern_count))
         .collect::<Vec<_>>();
@@ -1267,20 +1217,15 @@ where
         }
         let colored =
             StandardBoard64ColoredTilingIdentity::from_standard_board64_identity(*identity);
-        let index = *candidate_index
-            .get(&colored)
-            .ok_or(BuildSuppliedEvaluationResultError::InputIdentityMismatch)?;
-        rows[index] = rows[index]
-            .union(coverage.covered_patterns())
+        let index = source
+            .identities()
+            .binary_search(&colored)
+            .map_err(|_| BuildSuppliedEvaluationResultError::InputIdentityMismatch)?;
+        rows[index]
+            .union_with(coverage.covered_patterns())
             .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
     }
-    let rebuilt_union = rows
-        .iter()
-        .try_fold(PatternBitSet::new(pattern_count), |union, row| {
-            union
-                .union(row)
-                .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)
-        })?;
+    let rebuilt_union = coverage_union(&rows, pattern_count)?;
     if rebuilt_union != required {
         return Err(BuildSuppliedEvaluationResultError::ReplayEvidenceInvalid);
     }
@@ -1290,8 +1235,6 @@ where
         .map_err(|_| BuildSuppliedEvaluationResultError::ProbabilityUnionInvalid)?
         .get()
         .to_string();
-    let problem = ProblemCompiler::compile_scenario_pc(query.core_query())
-        .map_err(|_| BuildSuppliedEvaluationResultError::QueryCompileFailed)?;
     let producer_solution_hash = result
         .unique_field("normalized_solution_set_hash")
         .filter(|hash| !hash.is_empty() && *hash != "not-calculated")
@@ -1313,7 +1256,7 @@ where
         pattern_universe_identity: supplied_pattern_universe_identity(pattern_count, result),
         product_build_identity: product_build_identity_component(),
     };
-    Ok((replay, problem))
+    Ok(replay)
 }
 
 pub(crate) fn target_cells(identity: StandardBoard64ColoredTilingIdentity) -> u64 {
@@ -1462,7 +1405,7 @@ mod tests {
     use super::*;
 
     fn ordinal_problem(board: u64, pieces: Vec<PieceKind>) -> SearchProblem {
-        ProblemCompiler::compile_scenario_pc(
+        clearra_problem::ProblemCompiler::compile_scenario_pc(
             &PcScenarioQuery::new(
                 PcScenarioBoard::standard_10(2, board),
                 PcQueueInput::fixed_sequence(FixedSequence::new(pieces)),

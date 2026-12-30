@@ -6651,7 +6651,7 @@ mod build_probability_partial_ingress_tests {
                 .collect();
         let command = format!(
             "clearra pc failed-queue --lines {} --height {} --board-mask 0x{} \
-            --pieces {} --queue {} --no-hold --rule srs-plus --no-tablebase \
+            --pieces {} --queue {} --no-hold --rule srs-plus \
             --workers {workers} --failed-count 1",
             input[1], input[1], input[2], input[3], input[4]
         );
@@ -6671,7 +6671,7 @@ mod build_probability_partial_ingress_tests {
         for lines in [4, 8] {
             let opening = format!(
                 "clearra pc failed-queue --lines {lines} --queue {} \
-                --rule srs-plus --no-tablebase --workers {workers} --failed-count 1",
+                --rule srs-plus --workers {workers} --failed-count 1",
                 "I".repeat(lines * 5 / 2)
             );
             let request = runtime
@@ -6709,11 +6709,11 @@ mod build_probability_partial_ingress_tests {
         }
         for product in ["", "tiling", "failed-queue"] {
             // Tiling is geometry-only: the closed command intentionally has
-            // no rule, tablebase, or BuildUp dependency options.
+            // no rule or BuildUp dependency options.
             let execution_options = match product {
                 "tiling" => "",
-                "failed-queue" => "--rule srs-plus --no-tablebase --failed-count 1",
-                _ => "--rule srs-plus --no-tablebase",
+                "failed-queue" => "--rule srs-plus --failed-count 1",
+                _ => "--rule srs-plus",
             };
             let command = format!(
                 "clearra pc {product} --lines {} --height {} --board-mask 0x{} \
@@ -6899,7 +6899,7 @@ mod build_probability_partial_ingress_tests {
         let command = format!(
             "clearra pc --lines 4 --height 4 --board-mask 0x30080f67 \
              --pieces 7 --hold empty --patterns P7 --count unique --rule srs-plus \
-             --no-tablebase --workers {workers}"
+             --workers {workers}"
         );
         let reference = runtime
             .run_command_text(&command.replace(&format!("--workers {workers}"), "--workers 1"))

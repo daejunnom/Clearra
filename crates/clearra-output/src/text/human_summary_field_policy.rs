@@ -50,11 +50,6 @@ impl HumanSummaryFieldPolicy {
                 is_build_portfolio_summary_field(key)
             }
             "build-coverage.v2"
-            | "build-congruence-family.v1"
-            | "build-congruence-coverage.v1"
-            | "build-setup-cover.v1"
-            | "build-setup-cover-probability.v1"
-            | "build-setup-cover-score.v1"
             | "build-supplied-coverage.v1"
             | "build-supplied-minimum-cover.v1"
             | "build-supplied-score.v1"
@@ -104,11 +99,6 @@ impl HumanSummaryFieldPolicy {
             "build-fixed-score-witness.v1" => "build fixed-queue maximum score",
             "build-probability-score-minimum.v1" => "highest-score minimum build solutions",
             "build-coverage.v2"
-            | "build-congruence-family.v1"
-            | "build-congruence-coverage.v1"
-            | "build-setup-cover.v1"
-            | "build-setup-cover-probability.v1"
-            | "build-setup-cover-score.v1"
             | "build-supplied-coverage.v1"
             | "build-supplied-minimum-cover.v1"
             | "build-supplied-score.v1"

@@ -252,10 +252,7 @@ mod case_gui_pc_tiling_authority_boundary {
             assert_eq!(error.code(), crate::RequestBuildErrorCode::ValidationFailed);
         }
 
-        for backend in [
-            GuiBackendForm::default().with_tablebase_requested(true),
-            GuiBackendForm::default().with_precompute_build_dependencies(true),
-        ] {
+        for backend in [GuiBackendForm::default().with_precompute_build_dependencies(true)] {
             let error = PcRequestBuilder::build_command(&tiling_form(), &backend)
                 .expect_err("inactive pc tiling backend semantics must fail closed");
             assert_eq!(error.code(), crate::RequestBuildErrorCode::ValidationFailed);
@@ -461,10 +458,7 @@ mod case_gui_pc_portfolio_authority_boundary {
             assert_eq!(error.code(), crate::RequestBuildErrorCode::ValidationFailed);
         }
 
-        for backend in [
-            GuiBackendForm::new(GuiBackendChoice::Gpu),
-            GuiBackendForm::default().with_tablebase_requested(true),
-        ] {
+        for backend in [GuiBackendForm::new(GuiBackendChoice::Gpu)] {
             let error = ScenarioRequestBuilder::build_command(&score_finder_form(), &backend)
                 .expect_err("pc score-finder execution override must fail closed");
             assert_eq!(error.code(), crate::RequestBuildErrorCode::ValidationFailed);
@@ -504,24 +498,6 @@ mod case_gui_pc_portfolio_authority_boundary {
         assert_eq!(policy.worker_policy(), WorkerPolicy::Auto);
         assert!(!policy.allow_backend_fallback());
         assert_eq!(policy.max_patterns(), PC_SCORE_MAX_PATTERNS);
-    }
-
-    #[test]
-    fn canonical_gui_candidate_products_preserve_explicit_tablebase_policy() {
-        for mode in ["minimum-cover", "path", "summary", "score-minimals"] {
-            let command = ScenarioRequestBuilder::build_command(
-                &scenario_form(mode),
-                &GuiBackendForm::default().with_tablebase_requested(true),
-            )
-            .unwrap_or_else(|error| panic!("{mode}: {error}"));
-            let AppCommand::Scenario(command) = command else {
-                panic!("expected scenario PC command for {mode}");
-            };
-            assert!(
-                command.query().execution_policy().tablebase_requested(),
-                "{mode}"
-            );
-        }
     }
 
     #[test]
@@ -664,7 +640,6 @@ mod case_gui_pc_save_authority_boundary {
 
         for backend in [
             GuiBackendForm::default().with_memory_budget_mb(64),
-            GuiBackendForm::default().with_tablebase_requested(true),
             GuiBackendForm::default().with_precompute_build_dependencies(true),
         ] {
             let error = ScenarioRequestBuilder::build_command(&save_form("best-save"), &backend)

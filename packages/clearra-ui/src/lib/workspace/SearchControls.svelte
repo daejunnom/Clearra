@@ -39,10 +39,7 @@
 
   function patch(change: Partial<SolverWorkspaceRequest>) {
     const next = updateWorkspaceDraft(request, change);
-    const targetIdentityChanged = next.rule !== request.rule || next.lines !== request.lines;
-    dispatch('change', targetIdentityChanged
-      ? { ...next, tablebaseEnabled: false }
-      : next);
+    dispatch('change', next);
   }
 
 </script>

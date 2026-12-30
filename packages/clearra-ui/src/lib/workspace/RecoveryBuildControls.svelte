@@ -58,8 +58,6 @@
       on:change={(event) => patch({ minimumSolutions: event.detail })} />
     <WorkspaceToggle label={label('perSolutionProbability')} checked={request.solutionProbabilities ?? false}
       on:change={(event) => patch({ solutionProbabilities: event.detail })} />
-    <WorkspaceToggle label={label('pngRender')} checked={request.pngRender ?? false}
-      on:change={(event) => patch({ pngRender: event.detail })} />
     <div class="workspace-field-grid">
       <RuleProfileSelect value={request.rule} {language} on:change={(event) => patch({ rule: event.detail })} />
       <SpinProfileSelect value={request.spinProfile} {language} on:change={(event) => patch({ spinProfile: event.detail })} />

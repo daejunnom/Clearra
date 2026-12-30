@@ -387,7 +387,7 @@ async function verifyAcceleratorExecutionBackend(binary, env, profile) {
     '--format', 'json', '--lang', 'en', 'pc', '--board-mask', '0x3f',
     '--height', '1', '--pieces', '1', '--lines', '1', '--queue', 'I',
     '--hold', 'empty', '--count', 'unique', '--backend', 'cpu',
-    '--no-tablebase', '--no-legal-board', '--no-conditioned-reachability',
+    '--no-legal-board', '--no-conditioned-reachability',
     '--rule', profile, '--workers', '1',
   ], env, 60_000);
   let selectedBackend = null;

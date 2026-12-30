@@ -331,7 +331,7 @@ mod tests {
         let encoded = document(2, Some(10));
         let pc = PcPinnedSolutionDocument::decode(FieldDocumentFormat::Ctk3, &encoded).unwrap();
         let build =
-            crate::BuildColoredTargetDocument::decode(FieldDocumentFormat::Ctk3, &encoded).unwrap();
+            crate::BuildSolutionDocument::decode(FieldDocumentFormat::Ctk3, &encoded).unwrap();
         assert_eq!(
             pc.drawings()[0].compact_identity(),
             Some(build.target().identities()[0])

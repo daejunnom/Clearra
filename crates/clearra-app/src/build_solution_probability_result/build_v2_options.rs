@@ -139,8 +139,7 @@ impl BuildV2Capability {
             Self::Supplied(BuildSuppliedSolutionEvaluationContract::Minimals) => {
                 Some(BuildObjective::MinCover)
             }
-            Self::Target(BuildTargetSearchContract::SetupCoverScore)
-            | Self::Supplied(BuildSuppliedSolutionEvaluationContract::Score) => {
+            Self::Supplied(BuildSuppliedSolutionEvaluationContract::Score) => {
                 Some(BuildObjective::MaxScoreCover)
             }
             _ => None,
@@ -150,8 +149,7 @@ impl BuildV2Capability {
     pub const fn score_capable(self) -> bool {
         matches!(
             self,
-            Self::Target(BuildTargetSearchContract::SetupCoverScore)
-                | Self::Supplied(BuildSuppliedSolutionEvaluationContract::Score)
+            Self::Supplied(BuildSuppliedSolutionEvaluationContract::Score)
         )
     }
 
@@ -161,8 +159,6 @@ impl BuildV2Capability {
             BuildObjective::MinCover | BuildObjective::MaxProbabilityMinimum => matches!(
                 self,
                 Self::Target(BuildTargetSearchContract::Cover)
-                    | Self::Target(BuildTargetSearchContract::CongruentCover)
-                    | Self::Target(BuildTargetSearchContract::SetupCover)
                     | Self::Supplied(BuildSuppliedSolutionEvaluationContract::Minimals)
             ),
             BuildObjective::MaxScoreCover => self.score_capable(),
@@ -414,30 +410,26 @@ mod tests {
 
     #[test]
     fn portfolio_objectives_are_capability_scoped() {
-        for contract in [
-            BuildTargetSearchContract::Cover,
-            BuildTargetSearchContract::CongruentCover,
-            BuildTargetSearchContract::SetupCover,
+        let capability = BuildV2Capability::Target(BuildTargetSearchContract::Cover);
+        for objective in [
+            BuildObjective::MinCover,
+            BuildObjective::MaxProbabilityMinimum,
         ] {
-            let capability = BuildV2Capability::Target(contract);
-            for objective in [
-                BuildObjective::MinCover,
-                BuildObjective::MaxProbabilityMinimum,
-            ] {
-                assert_eq!(
-                    BuildV2OptionRequest::default()
-                        .with_objective(objective)
-                        .validate(capability)
-                        .expect("coverage portfolio objective")
-                        .objective(),
-                    objective
-                );
-            }
+            assert_eq!(
+                BuildV2OptionRequest::default()
+                    .with_objective(objective)
+                    .validate(capability)
+                    .expect("coverage portfolio objective")
+                    .objective(),
+                objective
+            );
         }
         assert!(matches!(
             BuildV2OptionRequest::default()
                 .with_objective(BuildObjective::MinCover)
-                .validate(BuildV2Capability::Target(BuildTargetSearchContract::Setup)),
+                .validate(BuildV2Capability::Supplied(
+                    BuildSuppliedSolutionEvaluationContract::Cover
+                )),
             Err(BuildV2OptionError::ObjectiveUnavailable { .. })
         ));
     }
@@ -447,8 +439,8 @@ mod tests {
         let score = BuildV2OptionRequest::default()
             .with_score_profile(BuildScoreProfile::Guideline)
             .with_initial_b2b(u16::MAX)
-            .validate(BuildV2Capability::Target(
-                BuildTargetSearchContract::SetupCoverScore,
+            .validate(BuildV2Capability::Supplied(
+                BuildSuppliedSolutionEvaluationContract::Score,
             ))
             .expect("score form");
         assert_eq!(score.objective(), BuildObjective::MaxScoreCover);

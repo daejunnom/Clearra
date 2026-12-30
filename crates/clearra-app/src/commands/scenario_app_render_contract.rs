@@ -76,7 +76,6 @@ impl ScenarioAppRenderContract {
                 .queue_observation_policy()
                 .requires_observation_policy()
             || query.verified_kick_profile().is_some()
-            || policy.tablebase_requested()
             || policy.precompute_build_dependencies()
         {
             return self;

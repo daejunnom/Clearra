@@ -12,8 +12,6 @@ use clearra_host_contract::{
 
 use crate::{
     build_solution_probability_result::build_v2_facade::{
-        BuildColoredTargetCompleteness, BuildCongruentCoverV1, BuildCongruentV1,
-        BuildSetupCoverPercentV1, BuildSetupCoverScoreV1, BuildSetupCoverV1,
         BuildSuppliedCoverPercentV1, BuildSuppliedCoverageV1, BuildSuppliedMinimumCoverV1,
         BuildSuppliedProbabilityCompleteness, BuildSuppliedReplayCompleteness,
         BuildSuppliedScoreV1,
@@ -67,145 +65,6 @@ impl ProjectedBuildV2Product {
     pub fn into_parts(self) -> (ProductResultPayload, Option<ProductPageSourceOwner>) {
         (self.payload, self.page_source_owner)
     }
-}
-
-pub fn project_build_congruent_v1(
-    report: &BuildCongruentV1,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    let candidates = colored_candidate_rows(report.candidates())?;
-    let completeness = colored_completeness(report.completeness());
-    let content = BuildV2ProductPayload::try_candidate_family(
-        "build.congruent",
-        report.contract_id(),
-        report.input_identity_sha256(),
-        report.evaluation_identity_sha256(),
-        report.objective().as_str(),
-        report.source_candidate_count().to_string(),
-        report.reachable_candidate_count().to_string(),
-        report.pattern_count().to_string(),
-        report.covered_pattern_count().to_string(),
-        report.union_probability(),
-        None,
-        candidates,
-        completeness,
-    )?;
-    Ok(ProjectedBuildV2Product::new(
-        "build.congruent",
-        report.contract_id(),
-        content,
-        None,
-    ))
-}
-
-pub fn project_build_congruent_cover_v1(
-    report: &BuildCongruentCoverV1,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    project_colored_portfolio(
-        "build.congruent-cover",
-        report.contract_id(),
-        report.input_identity_sha256(),
-        report.objective().as_str(),
-        report.source_candidate_count(),
-        report.reachable_candidate_count(),
-        report.selected_candidate_count(),
-        report.pattern_count(),
-        report.required_pattern_count(),
-        report.union_probability(),
-        report.canonical_candidate_keys(),
-        report.completeness(),
-        report.portfolio_alternative_owner(),
-    )
-}
-
-pub fn project_build_setup_cover_v1(
-    report: &BuildSetupCoverV1,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    project_colored_portfolio(
-        "build.setup-cover",
-        report.contract_id(),
-        report.input_identity_sha256(),
-        report.objective().as_str(),
-        report.source_candidate_count(),
-        report.reachable_candidate_count(),
-        report.selected_candidate_count(),
-        report.pattern_count(),
-        report.required_pattern_count(),
-        report.union_probability(),
-        report.canonical_candidate_keys(),
-        report.completeness(),
-        report.portfolio_alternative_owner(),
-    )
-}
-
-pub fn project_build_setup_cover_percent_v1(
-    report: &BuildSetupCoverPercentV1,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    let content = BuildV2ProductPayload::try_probability(
-        "build.setup-cover-percent",
-        report.contract_id(),
-        report.input_identity_sha256(),
-        report.evaluation_identity_sha256(),
-        None,
-        report.objective().as_str(),
-        report.source_candidate_count().to_string(),
-        report.reachable_candidate_count().to_string(),
-        report.pattern_count().to_string(),
-        report.covered_pattern_count().to_string(),
-        report.union_probability(),
-        colored_completeness(report.completeness()),
-    )?;
-    Ok(ProjectedBuildV2Product::new(
-        "build.setup-cover-percent",
-        report.contract_id(),
-        content,
-        None,
-    ))
-}
-
-pub fn project_build_setup_cover_score_v1(
-    report: &BuildSetupCoverScoreV1,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    let owner = report
-        .portfolio_alternative_owner()
-        .ok_or(BuildV2ProductProjectionError::PageSourceMissing)?;
-    let winners = report
-        .winners()
-        .iter()
-        .map(|winner| {
-            BuildV2ScoreWinnerPayload::try_new(
-                winner.pattern_id().to_string(),
-                winner.candidate_key(),
-                winner.score().to_string(),
-                winner.informational_attack().to_string(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let content = BuildV2ProductPayload::try_score_portfolio(
-        "build.setup-cover-score",
-        report.contract_id(),
-        report.input_identity_sha256(),
-        report.score_profile(),
-        report.initial_b2b().to_string(),
-        report.score_accuracy(),
-        report.profile_specific_exact(),
-        report.score_equality_basis(),
-        report.informational_attack_basis(),
-        report.source_candidate_count().to_string(),
-        report.reachable_candidate_count().to_string(),
-        report.selected_candidate_count().to_string(),
-        report.pattern_count().to_string(),
-        report.required_pattern_count().to_string(),
-        report.canonical_candidate_keys().to_vec(),
-        winners,
-        colored_completeness(report.completeness()),
-        owner.set_identity_sha256(),
-    )?;
-    Ok(ProjectedBuildV2Product::new(
-        "build.setup-cover-score",
-        report.contract_id(),
-        content,
-        Some(ProductPageSourceOwner::CoveragePortfolio(owner.clone())),
-    ))
 }
 
 pub fn project_build_supplied_cover_percent_v1(
@@ -352,75 +211,6 @@ pub fn project_build_supplied_score_v1(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn project_colored_portfolio(
-    capability_id: &'static str,
-    result_contract: &'static str,
-    input_identity_sha256: &str,
-    objective: &str,
-    source_candidate_count: usize,
-    reachable_candidate_count: usize,
-    selected_candidate_count: usize,
-    pattern_count: usize,
-    required_pattern_count: usize,
-    union_probability: &str,
-    canonical_candidate_keys: &[String],
-    completeness: BuildColoredTargetCompleteness,
-    owner: Option<&std::sync::Arc<crate::CoveragePortfolioAlternativeSet>>,
-) -> Result<ProjectedBuildV2Product, BuildV2ProductProjectionError> {
-    let owner = owner.ok_or(BuildV2ProductProjectionError::PageSourceMissing)?;
-    let content = BuildV2ProductPayload::try_portfolio(
-        capability_id,
-        result_contract,
-        input_identity_sha256,
-        None,
-        objective,
-        source_candidate_count.to_string(),
-        reachable_candidate_count.to_string(),
-        selected_candidate_count.to_string(),
-        pattern_count.to_string(),
-        required_pattern_count.to_string(),
-        union_probability,
-        canonical_candidate_keys.to_vec(),
-        colored_completeness(completeness),
-        owner.set_identity_sha256(),
-    )?;
-    Ok(ProjectedBuildV2Product::new(
-        capability_id,
-        result_contract,
-        content,
-        Some(ProductPageSourceOwner::CoveragePortfolio(owner.clone())),
-    ))
-}
-
-fn colored_candidate_rows(
-    rows: &[crate::build_solution_probability_result::build_v2_facade::BuildColoredTargetCandidateCoverageV1],
-) -> Result<Vec<BuildV2CandidateCoveragePayload>, BuildV2ProductPayloadError> {
-    let mut candidates = rows
-        .iter()
-        .map(|candidate| {
-            BuildV2CandidateCoveragePayload::try_new(
-                candidate.candidate_key(),
-                candidate.covered_pattern_count().to_string(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    candidates.sort_by(|left, right| left.candidate_key().cmp(right.candidate_key()));
-    Ok(candidates)
-}
-
-fn colored_completeness(value: BuildColoredTargetCompleteness) -> BuildV2CompletenessPayload {
-    BuildV2CompletenessPayload::new(
-        value.input_identity_bound(),
-        value.producer_filter_bound(),
-        value.buildability_replay_complete(),
-        value.coverage_rows_complete(),
-        value.probability_weights_complete(),
-        value.exact_minimum_proven(),
-        value.score_evidence_complete(),
-    )
-}
-
 fn supplied_probability_completeness(
     value: BuildSuppliedProbabilityCompleteness,
 ) -> BuildV2CompletenessPayload {
@@ -456,11 +246,6 @@ mod tests {
 
     #[test]
     fn every_validated_build_report_has_a_nominal_projection_function() {
-        let _: fn(&BuildCongruentV1) -> Result<_, _> = project_build_congruent_v1;
-        let _: fn(&BuildCongruentCoverV1) -> Result<_, _> = project_build_congruent_cover_v1;
-        let _: fn(&BuildSetupCoverV1) -> Result<_, _> = project_build_setup_cover_v1;
-        let _: fn(&BuildSetupCoverPercentV1) -> Result<_, _> = project_build_setup_cover_percent_v1;
-        let _: fn(&BuildSetupCoverScoreV1) -> Result<_, _> = project_build_setup_cover_score_v1;
         let _: fn(&BuildSuppliedCoverPercentV1) -> Result<_, _> =
             project_build_supplied_cover_percent_v1;
         let _: fn(&BuildSuppliedCoverageV1) -> Result<_, _> = project_build_supplied_coverage_v1;

@@ -61,7 +61,6 @@ mod policy {
         use_all_logical_processors: bool,
         cpu_warmup: bool,
         gpu_warmup: bool,
-        tablebase_requested: bool,
         exact_legal_board_enabled: bool,
         conditioned_reachability_enabled: bool,
         precompute_build_dependencies: bool,
@@ -144,11 +143,6 @@ mod policy {
     impl PcExecutionPolicy {
         pub fn gpu_warmup(&self) -> bool {
             self.gpu_warmup
-        }
-    }
-    impl PcExecutionPolicy {
-        pub fn tablebase_requested(&self) -> bool {
-            self.tablebase_requested
         }
     }
     impl PcExecutionPolicy {
@@ -295,12 +289,6 @@ mod policy {
         }
     }
     impl PcExecutionPolicy {
-        pub fn with_tablebase_requested(mut self, value: bool) -> Self {
-            self.tablebase_requested = value;
-            self
-        }
-    }
-    impl PcExecutionPolicy {
         pub fn with_exact_legal_board_enabled(mut self, value: bool) -> Self {
             self.exact_legal_board_enabled = value;
             self
@@ -388,7 +376,6 @@ mod policy {
                 use_all_logical_processors: false,
                 cpu_warmup: false,
                 gpu_warmup: false,
-                tablebase_requested: false,
                 exact_legal_board_enabled: true,
                 conditioned_reachability_enabled: true,
                 precompute_build_dependencies: false,

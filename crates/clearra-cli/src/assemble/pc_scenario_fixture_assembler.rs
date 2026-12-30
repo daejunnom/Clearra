@@ -46,7 +46,6 @@ pub(super) fn query_from_fixture(fixture: &PcScenarioFixture) -> Result<PcScenar
             use_all_logical_processors: None,
             cpu_warmup: None,
             gpu_warmup: None,
-            tablebase_requested: None,
             precompute_build_dependencies: None,
             exact_legal_board_enabled: None,
             conditioned_reachability_enabled: None,

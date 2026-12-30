@@ -9,9 +9,9 @@ use crate::{
 };
 use clearra_accelerator_product_host::ProductCatalogKind;
 use clearra_i18n::LanguageId;
-use clearra_pc4_qualifier::{
-    generate_legal_board, validate_legal_board_candidate_catalog, LegalBoardGenerationOptions,
-};
+use clearra_pc4_qualifier::validate_legal_board_candidate_catalog;
+#[cfg(feature = "native-tools")]
+use clearra_pc4_qualifier::{generate_legal_board, LegalBoardGenerationOptions};
 use clearra_rules::kicks::KickTableProfileId;
 use serde_json::{json, Value};
 use std::{fs, io::Read, path::PathBuf, sync::atomic::AtomicBool, sync::Arc};
@@ -62,6 +62,12 @@ pub(crate) fn run(args: &[String], language: LanguageId, json_output: bool) -> C
     }
 }
 
+#[cfg(not(feature = "native-tools"))]
+fn help(_language: LanguageId) -> String {
+    "clearra legal-board <check|download|status|remove> --profile srs|srs-plus|srs-x|jstris-180|no-kick [--directory DIRECTORY]".to_owned()
+}
+
+#[cfg(feature = "native-tools")]
 fn help(language: LanguageId) -> String {
     let body = match language {
         LanguageId::Ko => "profile별 exact legal-board를 확인·다운로드·생성·삭제합니다. check는 내장 catalog만 읽고, download는 서명되고 자격을 통과한 Release 자산만 허용합니다. generate는 명시 요청에서 로컬 후보를 재개 생성하지만 자동 활성화하지 않습니다.",
@@ -73,11 +79,16 @@ fn help(language: LanguageId) -> String {
     )
 }
 
-fn execute(args: &[String]) -> Result<Value, &'static str> {
+pub(crate) fn execute(args: &[String]) -> Result<Value, &'static str> {
     let action = args
         .first()
         .map(String::as_str)
         .ok_or("legal-board: an action is required")?;
+    #[cfg(not(feature = "native-tools"))]
+    if !matches!(action, "check" | "download" | "status" | "remove") {
+        return Err("legal-board: use check, download, status, or remove");
+    }
+    #[cfg(feature = "native-tools")]
     if !matches!(
         action,
         "check" | "download" | "status" | "remove" | "generate"
@@ -86,7 +97,9 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
     }
     let mut profile = None;
     let mut directory = None;
+    #[cfg(feature = "native-tools")]
     let mut workers = None;
+    #[cfg(feature = "native-tools")]
     let mut max_new_steps = None;
     let mut index = 1;
     while index < args.len() {
@@ -96,6 +109,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
         match args[index].as_str() {
             "--profile" if profile.is_none() => profile = Some(value.as_str()),
             "--directory" if directory.is_none() => directory = Some(PathBuf::from(value)),
+            #[cfg(feature = "native-tools")]
             "--workers" if workers.is_none() => {
                 workers = Some(
                     value
@@ -103,6 +117,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
                         .map_err(|_| "legal-board: --workers must be an integer")?,
                 )
             }
+            #[cfg(feature = "native-tools")]
             "--max-new-steps" if max_new_steps.is_none() => {
                 max_new_steps = Some(
                     value
@@ -118,6 +133,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
     if !PROFILES.contains(&profile) {
         return Err("legal-board: unknown profile");
     }
+    #[cfg(feature = "native-tools")]
     if action != "generate" && (workers.is_some() || max_new_steps.is_some()) {
         return Err("legal-board: worker and step options belong only to generate");
     }
@@ -145,6 +161,7 @@ fn execute(args: &[String]) -> Result<Value, &'static str> {
         ),
         "status" => status(profile, &root),
         "remove" => remove(profile, &root),
+        #[cfg(feature = "native-tools")]
         "generate" => generate(
             profile,
             &root,
@@ -294,6 +311,7 @@ fn remove(profile: &str, root: &std::path::Path) -> Result<Value, &'static str> 
     Ok(json!({ "action": "remove", "profile": profile, "removed": true, "installed": false }))
 }
 
+#[cfg(feature = "native-tools")]
 fn generate(
     profile: &str,
     root: &std::path::Path,
@@ -389,6 +407,7 @@ fn read_candidate_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+#[cfg(feature = "native-tools")]
 fn default_workers() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -449,6 +468,15 @@ fn render_text(value: &Value, language: LanguageId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "native-tools"))]
+    #[test]
+    fn product_assets_reject_generation_before_io() {
+        for action in ["generate", "generate-local-candidate"] {
+            assert!(execute(&[action.into(), "--profile".into(), "srs".into()]).is_err());
+        }
+        assert!(!help(LanguageId::En).contains("generate"));
+    }
 
     #[test]
     fn all_profiles_are_explicit_and_catalog_check_never_downloads() {

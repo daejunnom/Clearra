@@ -33,12 +33,6 @@ import {
 
 const BUILD_V2_CASES = Object.freeze([
   ["build.cover", "cover", ["build", "cover"], "build-v2-cover", "min-cover", "build-coverage-portfolio.v2", "portfolio"],
-  ["build.setup", "setup", ["build", "setup"], "build-v2-target", "unique", "build-target-family.v2", "candidate-family"],
-  ["build.congruent", "congruent", ["build", "congruent"], "build-v2-target", "unique", "build-congruence-family.v1", "candidate-family"],
-  ["build.congruent-cover", "congruent-cover", ["build", "congruent-cover"], "build-v2-target", "min-cover", "build-congruence-coverage.v1", "portfolio"],
-  ["build.setup-cover", "setup-cover", ["build", "setup-cover"], "build-v2-target", "min-cover", "build-setup-cover.v1", "portfolio"],
-  ["build.setup-cover-percent", "setup-cover-percent", ["build", "setup-cover-percent"], "build-v2-target", "unique", "build-setup-cover-probability.v1", "probability"],
-  ["build.setup-cover-score", "setup-cover-score", ["build", "setup-cover-score"], "build-v2-target", "max-score-cover", "build-setup-cover-score.v1", "score-portfolio"],
   ["build.evaluate.cover", "evaluate-cover", ["build", "evaluate", "cover"], "build-v2-supplied", "all", "build-supplied-coverage.v1", "candidate-family"],
   ["build.evaluate.minimals", "evaluate-minimals", ["build", "evaluate", "minimals"], "build-v2-supplied", "min-cover", "build-supplied-minimum-cover.v1", "portfolio"],
   ["build.evaluate.score", "evaluate-score", ["build", "evaluate", "score"], "build-v2-supplied", "max-score-cover", "build-supplied-score.v1", "score-portfolio"],
@@ -61,7 +55,7 @@ const GRAY_DOCUMENT = encodeCtk3({
   }],
 });
 
-test("all twelve Build v2 capabilities have an active product-authorized Discord surface", () => {
+test("all six Build v2 capabilities have an active product-authorized Discord surface", () => {
   const build = findSlashCommand("build");
   assert.ok(build?.subcommands);
   assert.deepEqual(
@@ -74,7 +68,7 @@ test("all twelve Build v2 capabilities have an active product-authorized Discord
     productCapabilityRegistry.filter(({ id }) =>
       BUILD_V2_CASES.some(([capabilityId]) => capabilityId === id)
     ).length,
-    12,
+    BUILD_V2_CASES.length,
   );
 
   for (const [capabilityId, subcommand, argvPrefix, input] of BUILD_V2_CASES) {
@@ -100,7 +94,7 @@ test("all twelve Build v2 capabilities have an active product-authorized Discord
     assert.equal(optionNames.includes("objective"), true, capabilityId);
     assert.equal(
       optionNames.includes("score-profile"),
-      ["build.setup-cover-score", "build.evaluate.score"].includes(capabilityId),
+      capabilityId === "build.evaluate.score",
       capabilityId,
     );
     assert.equal(
@@ -111,7 +105,7 @@ test("all twelve Build v2 capabilities have an active product-authorized Discord
   }
 
   const registeredBuild = globalCommands.find(({ name }) => name === "build");
-  assert.equal(registeredBuild.options.length, 13);
+  assert.equal(registeredBuild.options.length, BUILD_V2_CASES.length + 1);
   assert.ok(registeredBuild.options.every(({ options }) => options.length <= 25));
 });
 
@@ -154,7 +148,7 @@ test("Build probability is a separate seven-mode capability distinct from Build 
   assert.equal(findSlashCommand("cover"), null);
 });
 
-test("all twelve slash forms lower to the frozen Web grammar and capability-closed defaults", () => {
+test("all six slash forms lower to the frozen Web grammar and capability-closed defaults", () => {
   const build = findSlashCommand("build");
   for (const [capabilityId, subcommand, argvPrefix, input, objective] of BUILD_V2_CASES) {
     const command = build.subcommands[subcommand];
@@ -173,11 +167,7 @@ test("all twelve slash forms lower to the frozen Web grammar and capability-clos
     assert.equal(arguments_.some((token) => token.includes("max-memory")), false, capabilityId);
     assert.equal(arguments_.some((token) => token.includes("tie")), false, capabilityId);
 
-    if (input === "build-v2-target") {
-      assertOption(arguments_, "--target-format", "ctk3", capabilityId);
-      assertOption(arguments_, "--target-document", COLORED_DOCUMENT, capabilityId);
-      assert.equal(arguments_.includes("--solution-document"), false, capabilityId);
-    } else if (input === "build-v2-supplied") {
+    if (input === "build-v2-supplied") {
       assertOption(arguments_, "--solution-format", "ctk3", capabilityId);
       assertOption(arguments_, "--solution-document", COLORED_DOCUMENT, capabilityId);
       assert.equal(arguments_.includes("--target-document"), false, capabilityId);
@@ -186,8 +176,7 @@ test("all twelve slash forms lower to the frozen Web grammar and capability-clos
       assertOption(arguments_, "--target-mask", "0xf", capabilityId);
     }
 
-    const scoreCapable = ["build.setup-cover-score", "build.evaluate.score"]
-      .includes(capabilityId);
+    const scoreCapable = capabilityId === "build.evaluate.score";
     assert.equal(arguments_.includes("--score-profile"), scoreCapable, capabilityId);
     assert.equal(arguments_.includes("--initial-b2b"), scoreCapable, capabilityId);
   }
@@ -197,40 +186,40 @@ test("Build v2 source roles, colors, supply, objective, and score options fail c
   const build = findSlashCommand("build").subcommands;
   assert.throws(
     () => normalizeBuildV2ColoredDocument("grid:IIII______", {
-      name: "target-document",
+      name: "solution-document",
       format: "ctk3",
     }),
     /canonical CTK3 or v115 Fumen/u,
   );
   assert.throws(
     () => normalizeBuildV2ColoredDocument(GRAY_DOCUMENT, {
-      name: "target-document",
+      name: "solution-document",
       format: "ctk3",
     }),
     /lost its piece colors|gray or occupancy-only/u,
   );
   assert.throws(
     () => normalizeBuildV2ColoredDocument(COLORED_DOCUMENT, {
-      name: "target-document",
+      name: "solution-document",
       format: "fumen",
     }),
     /does not match/u,
   );
   assert.throws(
-    () => buildSlashCommandArguments(build.setup, [
-      ...sourceOptions("build-v2-target"),
-      { name: "solution-document", value: COLORED_DOCUMENT },
+    () => buildSlashCommandArguments(build["evaluate-cover"], [
+      ...sourceOptions("build-v2-supplied"),
+      { name: "target-document", value: COLORED_DOCUMENT },
       { name: "queue", value: "I" },
     ]),
-    /unsupported option 'solution-document'/u,
+    /unsupported option 'target-document'/u,
   );
   assert.throws(
-    () => buildSlashCommandArguments(build.setup, sourceOptions("build-v2-target")),
+    () => buildSlashCommandArguments(build["evaluate-cover"], sourceOptions("build-v2-supplied")),
     /exactly one of queue or patterns/u,
   );
   assert.throws(
-    () => buildSlashCommandArguments(build.setup, [
-      ...sourceOptions("build-v2-target"),
+    () => buildSlashCommandArguments(build["evaluate-cover"], [
+      ...sourceOptions("build-v2-supplied"),
       { name: "queue", value: "I" },
       { name: "patterns", value: "*!" },
     ]),
@@ -245,8 +234,8 @@ test("Build v2 source roles, colors, supply, objective, and score options fail c
     /accepts only objective all/u,
   );
   assert.throws(
-    () => buildSlashCommandArguments(build.setup, [
-      ...sourceOptions("build-v2-target"),
+    () => buildSlashCommandArguments(build["evaluate-cover"], [
+      ...sourceOptions("build-v2-supplied"),
       { name: "queue", value: "I" },
       { name: "score-profile", value: "tetrio" },
     ]),
@@ -254,7 +243,7 @@ test("Build v2 source roles, colors, supply, objective, and score options fail c
   );
 });
 
-test("all twelve text forms use canonical named inputs and nested evaluate paths", () => {
+test("all six text forms use canonical named inputs and nested evaluate paths", () => {
   for (const [capabilityId, subcommand, argvPrefix, input] of BUILD_V2_CASES) {
     const path = capabilityId.startsWith("build.evaluate.")
       ? `build evaluate ${capabilityId.slice("build.evaluate.".length)}`
@@ -282,14 +271,18 @@ test("all twelve text forms use canonical named inputs and nested evaluate paths
   );
   assert.throws(
     () => parseClearraTextRequest(
-      `$build setup ${textSourceOptions("build-v2-target")} --queue I --objective max-score-cover`,
+      `$build evaluate-cover ${textSourceOptions("build-v2-supplied")} --queue I --objective max-score-cover`,
       "$",
     ),
-    /accepts only objective unique or all/u,
+    /accepts only objective all/u,
   );
 });
 
 test("command client accepts only registered CPU Build v2 execution paths", () => {
+  for (const name of ["setup", "congruent", "congruent-cover", "setup-cover", "setup-cover-percent", "setup-cover-score"]) {
+    assert.equal(findSlashCommand("build").subcommands[name], undefined);
+    assert.throws(() => prepareClearraArguments(["build", name, "--queue", "I"]));
+  }
   assert.equal(searchTimeoutClass(["build", "cover"]), "build_long");
   assert.equal(
     canonicalClearraOperationalCommand(["build", "evaluate", "score", "--queue", "I"]),
@@ -476,12 +469,6 @@ function sourceOptions(input) {
       { name: "height", value: 1 },
     ];
   }
-  if (input === "build-v2-target") {
-    return [
-      { name: "target-format", value: "ctk3" },
-      { name: "target-document", value: COLORED_DOCUMENT },
-    ];
-  }
   return [
     { name: "solution-format", value: "ctk3" },
     { name: "solution-document", value: COLORED_DOCUMENT },
@@ -491,9 +478,6 @@ function sourceOptions(input) {
 function textSourceOptions(input) {
   if (input === "build-v2-cover") {
     return "--base-mask 0 --target-mask 15 --height 1";
-  }
-  if (input === "build-v2-target") {
-    return `--target-format ctk3 --target-document ${COLORED_DOCUMENT}`;
   }
   return `--solution-format ctk3 --solution-document ${COLORED_DOCUMENT}`;
 }

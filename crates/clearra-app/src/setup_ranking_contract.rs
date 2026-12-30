@@ -250,7 +250,8 @@ fn canonical_query_sha256(query: &SetupSearchQuery) -> String {
         }
         None => hasher.update([0]),
     }
-    hasher.update([u8::from(query.tablebase_requested())]);
+    // Keep the reserved v1 byte stable for existing setup identities.
+    hasher.update([0]);
     hex_sha256(hasher.finalize())
 }
 

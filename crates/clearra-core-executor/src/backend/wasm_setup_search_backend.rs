@@ -13,14 +13,7 @@ use super::{
     WasmCpuSearchError,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-// Completed setup results move directly across the public backend boundary.
-#[allow(clippy::large_enum_variant)]
-pub enum WasmSetupSearchAdvance {
-    Pending,
-    Completed(CoreExecutionResult),
-    Cancelled,
-}
+pub use super::InverseSearchAdvance as WasmSetupSearchAdvance;
 
 pub struct WasmSetupSearchSession {
     inner: InnerSession,

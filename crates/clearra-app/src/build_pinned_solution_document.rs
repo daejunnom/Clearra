@@ -5,8 +5,7 @@
 use clearra_core_domain::solution::StandardBoard64ColoredTilingIdentity;
 
 use crate::{
-    build_colored_target_document::decode_colored_pages, BuildColoredTargetDocumentError,
-    FieldDocumentFormat,
+    build_solution_document::decode_colored_pages, BuildSolutionDocumentError, FieldDocumentFormat,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,22 +17,22 @@ impl BuildPinnedSolutionDocument {
     pub fn decode(
         format: FieldDocumentFormat,
         source: &str,
-    ) -> Result<Self, BuildColoredTargetDocumentError> {
+    ) -> Result<Self, BuildSolutionDocumentError> {
         let (_, _, _, mut identities) = decode_colored_pages(format, source)?;
         let first = identities
             .first()
-            .ok_or(BuildColoredTargetDocumentError::EmptyDocument)?;
+            .ok_or(BuildSolutionDocumentError::EmptyDocument)?;
         let initial = first.initial_board_mask();
         let pieces = first.placement_count();
         if pieces == 0 {
-            return Err(BuildColoredTargetDocumentError::TargetEmpty);
+            return Err(BuildSolutionDocumentError::TargetEmpty);
         }
         for identity in &identities {
             if identity.initial_board_mask() != initial {
-                return Err(BuildColoredTargetDocumentError::InitialBoardDiffers);
+                return Err(BuildSolutionDocumentError::InitialBoardDiffers);
             }
             if identity.placement_count() != pieces {
-                return Err(BuildColoredTargetDocumentError::TargetAreaDiffers);
+                return Err(BuildSolutionDocumentError::TargetAreaDiffers);
             }
         }
         // Decoder construction checked width, height, garbage, colored area and
@@ -52,7 +51,7 @@ impl BuildPinnedSolutionDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BuildColoredTargetDocument;
+    use crate::BuildSolutionDocument;
     use clearra_ctk3::{encode_ctk3, Ctk3Color, Ctk3Document, Ctk3Page, Ctk3Piece};
     use fumen::{CellColor, Fumen, Page};
 
@@ -89,8 +88,8 @@ mod tests {
         assert_eq!(identities[1].piece_masks()[0], 0x3c0);
         // Normal target-search semantics are not relaxed to admit these pages.
         assert_eq!(
-            BuildColoredTargetDocument::decode(FieldDocumentFormat::Ctk3, &source),
-            Err(BuildColoredTargetDocumentError::TargetMaskDiffers)
+            BuildSolutionDocument::decode(FieldDocumentFormat::Ctk3, &source),
+            Err(BuildSolutionDocumentError::TargetMaskDiffers)
         );
         let mut left = Page::default();
         left.field[0][0..4].fill(CellColor::I);
@@ -114,23 +113,17 @@ mod tests {
         for (pages, error) in [
             (
                 vec![page(0xf, 0), page(0x3c0, 0x10)],
-                BuildColoredTargetDocumentError::InitialBoardDiffers,
+                BuildSolutionDocumentError::InitialBoardDiffers,
             ),
             (
                 vec![page(0xf, 0), page(0xff, 0)],
-                BuildColoredTargetDocumentError::TargetAreaDiffers,
+                BuildSolutionDocumentError::TargetAreaDiffers,
             ),
-            (
-                vec![page(0, 0x10)],
-                BuildColoredTargetDocumentError::TargetEmpty,
-            ),
-            (
-                vec![page(0, 0)],
-                BuildColoredTargetDocumentError::HeightInvalid,
-            ),
+            (vec![page(0, 0x10)], BuildSolutionDocumentError::TargetEmpty),
+            (vec![page(0, 0)], BuildSolutionDocumentError::HeightInvalid),
             (
                 vec![page(0x7, 0)],
-                BuildColoredTargetDocumentError::ColoredAreaInvalid,
+                BuildSolutionDocumentError::ColoredAreaInvalid,
             ),
         ] {
             let source = encode_ctk3(&Ctk3Document::new(10, pages)).unwrap();

@@ -35,11 +35,9 @@ import {
   isCurrentWasmArtifactGeneration
 } from './wasmArtifactGeneration';
 import {
-  applyTablebaseWarmupEvent,
   applyWasmWorkerEvent,
   cancelWasmCommand,
-  runWasmCommand,
-  type TablebaseWarmupWorkerEvent
+  runWasmCommand
 } from './wasmWorkerStore';
 
 const COOPERATIVE_CANCEL_GRACE_MS = 100;
@@ -73,7 +71,6 @@ export class WasmTerminalWorkerController {
   private hostCapabilitySnapshot: HostCapabilitySnapshot;
   private workerAuthority: WorkerAuthorityReport;
   private warmupPolicy: RuntimeWarmupPolicy = DEFAULT_RUNTIME_WARMUP_POLICY;
-  private tablebaseRequested = false;
   private runInFlight = false;
   private prewarmDeferred = false;
   private cancelFallback: ReturnType<typeof setTimeout> | null = null;
@@ -206,7 +203,6 @@ export class WasmTerminalWorkerController {
       runWasmCommand(
         worker,
         this.prewarmWorkerCount,
-        this.tablebaseRequested,
         ensureWasmWorkerOwnerId(worker),
         this.runtimeAuthority()
       );
@@ -220,7 +216,6 @@ export class WasmTerminalWorkerController {
 
   prewarm(
     workerCount: number,
-    tablebaseRequested = false,
     warmupPolicy: RuntimeWarmupPolicy = DEFAULT_RUNTIME_WARMUP_POLICY,
     authority?: WorkerAuthorityReport
   ) {
@@ -231,47 +226,11 @@ export class WasmTerminalWorkerController {
     );
     this.prewarmWorkerCount = this.workerAuthority.workersEffective;
     this.warmupPolicy = normalizeRuntimeWarmupPolicy(warmupPolicy);
-    const tablebaseChanged = this.tablebaseRequested !== tablebaseRequested;
-    if (tablebaseChanged) {
-      applyTablebaseWarmupEvent({
-        type: 'tablebase_warmup',
-        phase: tablebaseRequested ? 'loading' : 'disabled',
-        artifactSha256: '',
-        byteLength: 0
-      });
-    }
-    this.tablebaseRequested = tablebaseRequested;
     if (this.runInFlight) {
       this.prewarmDeferred = true;
-      if (tablebaseChanged && tablebaseRequested && this.worker) {
-        // Transport preparation is independent of the active search state.
-        // Let the worker begin DNS/TCP/TLS/ALPN immediately, while keeping the
-        // full runtime reconfiguration deferred until the current job ends.
-        // Do not claim `prewarmingWorker`: an active worker deliberately emits
-        // no runtime-prewarm started/finished pair for this transport-only hint.
-        try {
-          postPrewarmRuntime(
-            this.worker,
-            this.prewarmWorkerCount,
-            true,
-            ensureWasmWorkerOwnerId(this.worker),
-            this.runtimeAuthority()
-          );
-        } catch (error) {
-          this.failClosedWorker(
-            this.worker,
-            'E_WASM_WORKER_PREWARM_FAILED',
-            errorMessage(error)
-          );
-        }
-      }
       return;
     }
     this.prewarmDeferred = false;
-    // A TB toggle is not a worker-generation boundary. Reuse the same owner so
-    // an in-flight or completed immutable generation preparation survives TB
-    // off/on. The worker itself releases only WASM table memory on off; artifact
-    // rotation, owner disposal and fail-closed shutdown remain lifecycle exits.
     const worker = this.ensureWorker();
     if (worker) this.prewarmWorker(worker, this.prewarmWorkerCount);
   }
@@ -525,7 +484,6 @@ export class WasmTerminalWorkerController {
         message: MessageEvent<
           | ClearraWasmWorkerEvent
           | RuntimePrewarmWorkerEvent
-          | TablebaseWarmupWorkerEvent
           | ClearraSolutionPageWorkerEvent
           | ClearraProductPageWorkerEvent
         >
@@ -544,10 +502,6 @@ export class WasmTerminalWorkerController {
           if (message.data.phase === 'finished') {
             this.observeWorkerMemory(message.data.runtimeMemoryBytes);
           }
-          return;
-        }
-        if (isTablebaseWarmupWorkerEvent(message.data)) {
-          applyTablebaseWarmupEvent(message.data);
           return;
         }
         if (!this.acceptCurrentJobEvent(message.data)) return;
@@ -773,7 +727,6 @@ export class WasmTerminalWorkerController {
       postPrewarmRuntime(
         worker,
         workerCount,
-        this.tablebaseRequested,
         ensureWasmWorkerOwnerId(worker),
         this.runtimeAuthority()
       );
@@ -954,15 +907,9 @@ function isTerminalWorkerEvent(event: ClearraWasmWorkerEvent): boolean {
 }
 
 function isRuntimePrewarmWorkerEvent(
-  event: ClearraWasmWorkerEvent | RuntimePrewarmWorkerEvent | TablebaseWarmupWorkerEvent
+  event: ClearraWasmWorkerEvent | RuntimePrewarmWorkerEvent
 ): event is RuntimePrewarmWorkerEvent {
   return 'type' in event && event.type === 'runtime_prewarm';
-}
-
-function isTablebaseWarmupWorkerEvent(
-  event: ClearraWasmWorkerEvent | RuntimePrewarmWorkerEvent | TablebaseWarmupWorkerEvent
-): event is TablebaseWarmupWorkerEvent {
-  return 'type' in event && event.type === 'tablebase_warmup';
 }
 
 function errorMessage(error: unknown): string {

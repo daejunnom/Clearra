@@ -65,7 +65,6 @@ export type SolverWorkspaceRequest = {
   gpuDevice: string;
   workers: number;
   useAllLogicalProcessors: boolean;
-  tablebaseEnabled: boolean;
   /** Saved-draft compatibility; the retired beta prepass is always disabled. */
   precomputeBuildDependencies: boolean;
   legalBoardEnabled: boolean;
@@ -108,7 +107,6 @@ export function createDefaultWorkspaceRequest(): SolverWorkspaceRequest {
     gpuDevice: 'auto',
     workers: defaultWorkerCount(),
     useAllLogicalProcessors: false,
-    tablebaseEnabled: false,
     precomputeBuildDependencies: false,
     legalBoardEnabled: true,
     conditionedReachabilityEnabled: true
@@ -145,7 +143,6 @@ export function normalizeWorkspaceRequest(
       preserveB2B: false,
       initialB2B: 0,
       solutionProbabilities: false,
-      tablebaseEnabled: false,
       legalBoardEnabled: false,
       conditionedReachabilityEnabled: false
     };
@@ -172,7 +169,6 @@ export function normalizeWorkspaceRequest(
       initialB2B: request.scoreMode === 'score-finder' ? Math.min(1, Math.max(0, Math.trunc(request.initialB2B))) : request.initialB2B,
       preserveB2B: false,
       solutionProbabilities: false,
-      tablebaseEnabled: request.scoreMode === 'score-finder' ? false : request.tablebaseEnabled,
       maxPatterns: undefined
     };
   }
@@ -529,8 +525,7 @@ export function workspaceValidationCodes(
     // Full-height CPU producer/verifier/merger capabilities preserve requested
     // workers on both surfaces. Only ordinary all/unique enumeration has an
     // observation-policy owner; typed reducers still require the supplied queue.
-    if (execution.tablebaseEnabled ||
-        (execution.queueKnowledge !== 'oracle' && execution.scoreMode !== 'off')) {
+    if (execution.queueKnowledge !== 'oracle' && execution.scoreMode !== 'off') {
       errors.push('pc_extended_options_unavailable');
     }
   }
@@ -623,9 +618,6 @@ export function buildWorkspaceCommandArguments(request: SolverWorkspaceRequest):
         tokens.push('--score-profile', request.scoreProfile, '--spin-profile', request.spinProfile);
       }
       tokens.push('--initial-b2b', String(request.initialB2B));
-    }
-    if (request.scoreMode !== 'score-finder') {
-      tokens.push(request.tablebaseEnabled ? '--tablebase' : '--no-tablebase');
     }
     if (request.solutionProbabilities) tokens.push('--solution-probabilities');
     if (ordinary) tokens.push('--queue-knowledge', request.queueKnowledge);

@@ -28,7 +28,7 @@ const compiled = (await transform([
 
 function fixture() {
   const created = [];
-  const calls = { pools: [], loads: 0, tablebase: 0, retiredSourcePools: 0 };
+  const calls = { pools: [], loads: 0, retiredSourcePools: 0 };
   const wasm = { compiled_module: () => ({}) };
   class ManagerWorker {
     terminated = 0;
@@ -49,17 +49,15 @@ function fixture() {
     active: null, failClosed: false, dedicatedManagerWorker: null,
     lastExecutionUsedDedicatedManager: false, lifecycleOwnerId: 'test-owner',
     completedPrewarmWorkerCount: 0, completedRootOnlyPrewarm: false,
-    requestedPrewarmWorkerCount: 1, deferredTablebaseRequested: false,
+    requestedPrewarmWorkerCount: 1,
     runtimePrewarm: null, pendingRuntimePrewarm: null, runtimePrewarmGeneration: 0,
-    loadedWasm: null, tablebaseRequested: false,
+    loadedWasm: null,
     MAX_EAGER_PREWARM_TOTAL_WORKERS: 9, RUNTIME_PREWARM_TIMEOUT_MS: 15_000,
     disposeDistributedWorkers: () => { calls.retiredSourcePools += 1; },
     loadClearraWasmModule: async () => { calls.loads += 1; return wasm; },
     wasmHostCapabilities: () => ({}),
     prewarmDistributedWorkers: async count => { calls.pools.push(count); },
-    startTablebaseWarmupAfterWasm: async () => { calls.tablebase += 1; },
     postRuntimePrewarmPhase: () => {}, withTimeout: promise => promise,
-    setTablebaseRequested: requested => { context.tablebaseRequested = requested; }
   });
   vm.runInContext(compiled, context);
   return { api: context, calls, created };
@@ -67,11 +65,10 @@ function fixture() {
 
 test('legacy GPU-only warmup leaves the CPU runtime idle', () => {
   const { api, calls } = fixture();
-  api.startRuntimePrewarm(6, false, { backend: 'gpu', cpuWarmup: false, gpuWarmup: true });
+  api.startRuntimePrewarm(6, { backend: 'gpu', cpuWarmup: false, gpuWarmup: true });
   assert.equal(api.runtimePrewarm, null);
   assert.equal(calls.loads, 0);
   assert.deepEqual(calls.pools, []);
-  assert.equal(calls.tablebase, 0);
 });
 
 test('idle manager cache suppresses duplicate verifier warmup without reducing the requested workers', async () => {
@@ -80,22 +77,20 @@ test('idle manager cache suppresses duplicate verifier warmup without reducing t
   const worker = manager.acquire();
   manager.release(worker, true);
   const policy = { cpuWarmup: true, gpuWarmup: true, verifierWarmup: true };
-  api.startRuntimePrewarm(6, true, policy);
+  api.startRuntimePrewarm(6, policy);
   await api.runtimePrewarm;
   assert.deepEqual(calls.pools, [], 'the retained manager already owns the verifier cache');
   assert.equal(api.dedicatedManagerWorker, worker);
   assert.equal(api.requestedPrewarmWorkerCount, 6);
   assert.equal(api.completedRootOnlyPrewarm, true);
-  assert.equal(api.tablebaseRequested, true, 'online preparation remains available');
   assert.equal(calls.loads, 1);
-  assert.equal(calls.tablebase, 1);
 
-  api.startRuntimePrewarm(6, true, policy);
+  api.startRuntimePrewarm(6, policy);
   await api.runtimePrewarm;
   assert.deepEqual(calls.pools, [], 'a repeated UI prewarm cannot create a second pool');
   api.releaseSourceManager();
   assert.equal(worker.messages[0].type, 'dispose');
-  api.startRuntimePrewarm(6, false, policy);
+  api.startRuntimePrewarm(6, policy);
   await api.runtimePrewarm;
   assert.deepEqual(calls.pools, [6], 'source warmup resumes after manager ownership ends');
   assert.equal(api.requestedPrewarmWorkerCount, 6);

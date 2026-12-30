@@ -22,13 +22,11 @@ use clearra_rules::kicks::KickTableProfileId;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::conditioned_local_candidate_validation::{COVER_SCHEMA, SOLVER_COVER_SCHEMA};
 use crate::conditioned_local_coverage_proof::parse_hex;
 use crate::conditioned_reachability_generation::{hex, publish_immutable, read_bounded_query_file};
 
 const QUERY_SCHEMA: &str = "clearra.conditioned-local-relation.query-set.v1";
-pub(crate) const COVER_SCHEMA: &str = "clearra.conditioned-local-relation.cover-set.v1";
-pub(crate) const SOLVER_COVER_SCHEMA: &str =
-    "clearra.conditioned-local-relation.solver-cover-set.v1";
 const CANDIDATE_SCHEMA: &str = "clearra.conditioned-local-relation.candidate-catalog.v1";
 const MAX_QUERIES: usize = 65_536;
 const MAX_ENTRIES: usize = 640;

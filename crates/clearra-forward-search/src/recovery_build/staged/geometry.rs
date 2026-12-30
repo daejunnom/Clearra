@@ -1,4 +1,4 @@
-//! Two independently compiled Build domains, with an exact combined-board
+//! Two stages of the inverse search engine, with an exact combined-board
 //! verifier only at the moving boundary. Geometry cache keys never contain a
 //! queue. Conversely, no isolated reachability or spin failure removes repair.
 use super::super::{
@@ -14,7 +14,7 @@ use crate::{
 use clearra_core_domain::{
     board::standard_pc_board::Board256Mask as Mask, execution_cancellation::ExecutionControl,
 };
-use clearra_core_executor::backend::{BuildStageDomain, BuildStageDomainError};
+use clearra_core_executor::backend::{InverseStageDomain, InverseStageDomainError};
 use clearra_problem::BuildProbabilityField;
 use clearra_replay::ScoringExecutionEdge;
 use clearra_scoring::{
@@ -26,8 +26,8 @@ pub(in crate::recovery_build) struct Stage {
     pub fields: RecoveryBuildFields,
     pub chain_targets: Vec<Mask>,
     pub prepared: PreparedFields,
-    pub middle_domain: BuildStageDomain,
-    pub result_domain: BuildStageDomain,
+    pub middle_domain: InverseStageDomain,
+    pub result_domain: InverseStageDomain,
     pub result_to_logical: Vec<u8>,
     logical_to_result: Vec<Option<u8>>,
 }
@@ -35,11 +35,11 @@ fn field(height: u8, base: Mask, target: Mask) -> Result<BuildProbabilityField, 
     BuildProbabilityField::from_words_preserving_height(height, base.words(), target.words())
         .map_err(|_| Error::BoardOutsideField)
 }
-fn domain_error(error: BuildStageDomainError) -> Error {
+fn domain_error(error: InverseStageDomainError) -> Error {
     match error {
-        BuildStageDomainError::Cancelled => Error::Cancelled,
-        BuildStageDomainError::Allocation => Error::MemoryUnavailable,
-        BuildStageDomainError::InvalidField => Error::PatternDomainUnavailable,
+        InverseStageDomainError::Cancelled => Error::Cancelled,
+        InverseStageDomainError::Allocation => Error::MemoryUnavailable,
+        InverseStageDomainError::InvalidField => Error::PatternDomainUnavailable,
     }
 }
 fn occupied_height(mask: Mask) -> u8 {
@@ -89,15 +89,16 @@ impl Stage {
         context = Mask::from_words(core::array::from_fn(|w| {
             context.words()[w] & clip1.words()[w]
         }));
-        let middle_domain = BuildStageDomain::compile(field(h1, context, fields.middle)?, control)
-            .map_err(domain_error)?;
+        let middle_domain =
+            InverseStageDomain::compile(field(h1, context, fields.middle)?, control)
+                .map_err(domain_error)?;
         let (base2, _, _) = place_and_clear(10, fields.height, first);
         let h2 = occupied_height(fields.result);
         let clip2 = Mask::all_cells(u16::from(h2) * 10).map_err(|_| Error::BoardOutsideField)?;
         let base2 = Mask::from_words(core::array::from_fn(|w| {
             base2.words()[w] & clip2.words()[w]
         }));
-        let result_domain = BuildStageDomain::compile(field(h2, base2, fields.result)?, control)
+        let result_domain = InverseStageDomain::compile(field(h2, base2, fields.result)?, control)
             .map_err(domain_error)?;
         Ok(Self {
             chain_targets: Vec::new(),
@@ -261,7 +262,7 @@ impl Geometry {
             if let Some(&value) = self.coupled.get(&key) {
                 return Ok(value);
             }
-            let value = BuildStageDomain::can_complete_pair(
+            let value = InverseStageDomain::can_complete_pair(
                 &mut stage.middle_domain,
                 middle,
                 &mut stage.result_domain,

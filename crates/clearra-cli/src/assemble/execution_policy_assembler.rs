@@ -59,7 +59,6 @@ impl ExecutionPolicyAssembler {
             use_all_logical_processors: args.use_all_logical_processors(),
             cpu_warmup: args.cpu_warmup(),
             gpu_warmup: args.gpu_warmup(),
-            tablebase_requested: args.tablebase_requested(),
             precompute_build_dependencies: args.precompute_build_dependencies(),
             exact_legal_board_enabled: args.exact_legal_board_enabled(),
             conditioned_reachability_enabled: args.conditioned_reachability_enabled(),
@@ -84,7 +83,6 @@ impl ExecutionPolicyAssembler {
             use_all_logical_processors: args.use_all_logical_processors(),
             cpu_warmup: args.cpu_warmup(),
             gpu_warmup: args.gpu_warmup(),
-            tablebase_requested: None,
             precompute_build_dependencies: None,
             exact_legal_board_enabled: None,
             conditioned_reachability_enabled: None,
@@ -111,7 +109,6 @@ impl ExecutionPolicyAssembler {
                 use_all_logical_processors: args.use_all_logical_processors(),
                 cpu_warmup: args.cpu_warmup(),
                 gpu_warmup: args.gpu_warmup(),
-                tablebase_requested: None,
                 precompute_build_dependencies: None,
                 exact_legal_board_enabled: None,
                 conditioned_reachability_enabled: None,
@@ -135,7 +132,6 @@ pub struct ExecutionPolicyInput<'a> {
     pub use_all_logical_processors: Option<bool>,
     pub cpu_warmup: Option<bool>,
     pub gpu_warmup: Option<bool>,
-    pub tablebase_requested: Option<bool>,
     pub precompute_build_dependencies: Option<bool>,
     pub exact_legal_board_enabled: Option<bool>,
     pub conditioned_reachability_enabled: Option<bool>,
@@ -233,9 +229,6 @@ fn assemble_policy_on(
     }
     if let Some(gpu_warmup) = input.gpu_warmup {
         policy = policy.with_gpu_warmup(gpu_warmup);
-    }
-    if let Some(tablebase_requested) = input.tablebase_requested {
-        policy = policy.with_tablebase_requested(tablebase_requested);
     }
     if let Some(precompute_build_dependencies) = input.precompute_build_dependencies {
         policy = policy.with_precompute_build_dependencies(precompute_build_dependencies);

@@ -16,7 +16,7 @@ use clearra_host_contract::{
 
 use crate::{
     app_response::{AppResponse, AppStatus},
-    build_solution_probability_result::build_v2_facade::{BuildCoveragePortfolioV2, BuildSetupV1},
+    build_solution_probability_result::build_v2_facade::BuildCoveragePortfolioV2,
     pc_allspin_result::PcAllSpinResultReport,
     pc_chance_probability_result::PcProbabilityV2Result,
     pc_failed_queue_result::PcFailedQueueV2Result,
@@ -58,7 +58,6 @@ pub enum ProductCapabilityResultKind {
     PcB2bPreservationProbabilityV1,
     BuildCoveragePortfolioV2,
     BuildPinnedMinimumCoverV1,
-    BuildSetupFamilyV1,
 }
 
 impl ProductCapabilityResultKind {
@@ -79,7 +78,6 @@ impl ProductCapabilityResultKind {
             Self::PcB2bPreservationProbabilityV1 => "pc-b2b-preservation-probability.v1",
             Self::BuildCoveragePortfolioV2 => "build-coverage-portfolio.v2",
             Self::BuildPinnedMinimumCoverV1 => "build-pinned-minimum-cover.v1",
-            Self::BuildSetupFamilyV1 => "build-target-family.v2",
         }
     }
 }
@@ -133,7 +131,6 @@ pub struct ProductCapabilityResult {
     pc_save_groups_v2: Option<PcSaveGroupsV2Result>,
     pc_best_save_v2: Option<PcBestSaveV2Result>,
     build_coverage_portfolio_v2: Option<Arc<BuildCoveragePortfolioV2>>,
-    build_setup_v1: Option<BuildSetupV1>,
     resource_evidence: ProductCapabilityResourceEvidence,
     validation_count: u8,
 }
@@ -354,10 +351,6 @@ impl ProductCapabilityResult {
         self.build_coverage_portfolio_v2.as_deref()
     }
 
-    pub fn build_setup_v1(&self) -> Option<&BuildSetupV1> {
-        self.build_setup_v1.as_ref()
-    }
-
     pub fn from_build_coverage_portfolio_v2(
         report: BuildCoveragePortfolioV2,
     ) -> Result<Self, ProductCapabilityContractError> {
@@ -414,43 +407,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: Some(Arc::new(report)),
-            build_setup_v1: None,
-            resource_evidence: ProductCapabilityResourceEvidence {
-                solver_executed: true,
-                availability: ExecutionAvailabilityState::Available,
-                completeness: ExecutionCompletenessState::Complete,
-                truncated: false,
-                probability_complete: true,
-            },
-            validation_count: 1,
-        })
-    }
-
-    pub fn from_build_setup_v1(
-        report: BuildSetupV1,
-    ) -> Result<Self, ProductCapabilityContractError> {
-        if report.contract_id() != ProductCapabilityResultKind::BuildSetupFamilyV1.as_str()
-            || !report.completeness().replay_complete()
-            || crate::project_build_setup_v1(&report).is_err()
-        {
-            return Err(ProductCapabilityContractError::ResponseResultContractMismatch);
-        }
-        Ok(Self {
-            contract: ProductCapabilityContract::BuildSetup,
-            result_kind: ProductCapabilityResultKind::BuildSetupFamilyV1,
-            command_kind: AppCommandKind::BuildProbability,
-            query: QueryEnvelope::BuildCoverage,
-            pc_probability_v2: None,
-            pc_failed_queue_v2: None,
-            pc_score_summary_v2: None,
-            pc_score_portfolio_v2: None,
-            pc_tiling_family_v1: None,
-            pc_minimum_cover_v2: None,
-            pc_path_family_v2: None,
-            pc_save_groups_v2: None,
-            pc_best_save_v2: None,
-            build_coverage_portfolio_v2: None,
-            build_setup_v1: Some(report),
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -468,18 +424,6 @@ impl ProductCapabilityResult {
     /// first alternative and a fixed 100-member page only.
     pub fn public_result_payload(&self) -> Option<ProductResultPayload> {
         match (self.contract, self.result_kind) {
-            (
-                ProductCapabilityContract::BuildSetup,
-                ProductCapabilityResultKind::BuildSetupFamilyV1,
-            ) => {
-                let report = self.build_setup_v1.as_ref()?;
-                let payload = crate::project_build_setup_v1(report).ok()?;
-                Some(ProductResultPayload::new(
-                    self.contract.as_str(),
-                    self.result_kind.as_str(),
-                    ProductResultPayloadContent::BuildSetupFamilyV1(payload),
-                ))
-            }
             (
                 ProductCapabilityContract::BuildCover,
                 ProductCapabilityResultKind::BuildCoveragePortfolioV2,
@@ -1088,9 +1032,6 @@ impl ProductCapabilityResult {
             ProductCapabilityContract::BuildPinnedMinimals => {
                 unreachable!("pinned build uses the direct validated facade constructor")
             }
-            ProductCapabilityContract::BuildSetup => {
-                unreachable!("build setup uses the direct validated facade constructor")
-            }
         };
         let projection = validated
             .pc_allspin_projection()
@@ -1195,7 +1136,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1266,7 +1206,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1372,7 +1311,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2,
             pc_best_save_v2,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1482,7 +1420,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1581,7 +1518,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1653,7 +1589,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1750,7 +1685,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1829,7 +1763,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,
@@ -1907,7 +1840,6 @@ impl ProductCapabilityResult {
             pc_save_groups_v2: None,
             pc_best_save_v2: None,
             build_coverage_portfolio_v2: None,
-            build_setup_v1: None,
             resource_evidence: ProductCapabilityResourceEvidence {
                 solver_executed: true,
                 availability: ExecutionAvailabilityState::Available,

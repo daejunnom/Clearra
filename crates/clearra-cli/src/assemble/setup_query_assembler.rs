@@ -42,7 +42,6 @@ impl SetupQueryAssembler {
             .with_rule(rule)
             .with_queue_observation_policy(args.queue_observation_policy())
             .with_remaining_pieces(pieces)
-            .with_tablebase_requested(args.tablebase_requested() == Some(true))
             .with_exact_legal_board_enabled(args.exact_legal_board_enabled().unwrap_or(true))
             .with_conditioned_reachability_enabled(
                 args.conditioned_reachability_enabled().unwrap_or(true),

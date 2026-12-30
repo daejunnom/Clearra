@@ -543,21 +543,6 @@ function registrationOptions(input, capabilityId = null) {
           4_294_967_295,
         ),
       ]);
-    case "build-v2-target":
-      return Object.freeze([
-        buildV2DocumentFormatOption("target-format", "Format of the nominal colored target document"),
-        buildV2DocumentOption(
-          "target-document",
-          "Canonical colored target CTK3 or v115 Fumen; plain grids and gray targets are rejected",
-        ),
-        buildV2SupplyOption("queue", "One exact IOTSZJL queue; mutually exclusive with patterns"),
-        buildV2SupplyOption("patterns", "One queue-pattern language; mutually exclusive with queue"),
-        buildHoldOption(),
-        pcQueueKnowledgeOption(),
-        buildV2ObjectiveOption(capabilityId),
-        kicktableOption(true),
-        ...buildV2ScoreOptions(capabilityId),
-      ]);
     case "build-v2-supplied":
       return Object.freeze([
         buildV2DocumentFormatOption("solution-format", "Format of the supplied solution document"),
@@ -1353,8 +1338,6 @@ function syntax(entry, locale = "en") {
         return `/${path} next:<패턴> base:<기존 필드> target:<추가할 칸> [result-mode:<7개 결과 집계>] [kicktable:<내장 프로필>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<프로필>] [initial-b2b:0..65535] [failed-count:<개수>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
       case "build-v2-cover":
         return `/${path} base-mask:<10진수|0x16진수> target-mask:<10진수|0x16진수> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>] [source-pieces:<개수>]`;
-      case "build-v2-target":
-        return `/${path} target-format:<ctk3|fumen> target-document:<색상 target 문서> (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>]${entry.capabilityId === "build.setup-cover-score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
       case "build-v2-supplied":
         return `/${path} solution-format:<ctk3|fumen> solution-document:<색상 supplied-solution 문서> (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
       case "forward-spin-v2":
@@ -1406,8 +1389,6 @@ function syntax(entry, locale = "en") {
       return `/${path} next:<pattern> base:<field> target:<delta> [result-mode:<7 result aggregations>] [kicktable:<built-in>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<profile>] [initial-b2b:0..65535] [failed-count:<count>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
     case "build-v2-cover":
       return `/${path} base-mask:<decimal|0x-hex> target-mask:<decimal|0x-hex> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>] [source-pieces:<count>]`;
-    case "build-v2-target":
-      return `/${path} target-format:<ctk3|fumen> target-document:<colored target document> (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>]${entry.capabilityId === "build.setup-cover-score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
     case "build-v2-supplied":
       return `/${path} solution-format:<ctk3|fumen> solution-document:<colored supplied-solution document> (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
     case "forward-spin-v2":
@@ -1466,7 +1447,7 @@ function inputHelp(entry, locale = "en") {
     case "pc-path-v2":
       return [
         `\`field\` is a 1–${discordPcMaxRows(entry.input)}-row initial PC board or one static document; \`next\` is one exact queue or one supported pattern source.`,
-        "This path route fixes objective and count to `all` with full-oracle queue knowledge. It accepts only hold, spin profile, B2B preservation, and the rule profile; score, tiling, probability, queue-knowledge, dependency, tablebase, and max-memory controls are closed.",
+        "This path route fixes objective and count to `all` with full-oracle queue knowledge. It accepts only hold, spin profile, B2B preservation, and the rule profile; score, tiling, probability, queue-knowledge, dependency, and max-memory controls are closed.",
         "The typed engine result is the complete finite path family. Discord projects only its numeric-smallest canonical candidate as the single published witness.",
         nativeKickHelp,
       ];
@@ -1520,13 +1501,6 @@ function inputHelp(entry, locale = "en") {
       return [
         "Enter `base-mask`, `target-mask`, and `height`; plain grids and target documents are not accepted.",
         "Supply exactly one of `queue` or `patterns`. `source-pieces` is available for this command.",
-        nativeKickHelp,
-      ];
-    case "build-v2-target":
-      return [
-        "`target-document` is a nominal colored target in exactly the declared CTK3 or v115 Fumen format. Plain grids, URLs, gray-only targets, and supplied-solution substitution are rejected.",
-        "Supply exactly one of `queue` or `patterns`. Hold, queue knowledge, and objective are closed per capability; score options exist only on setup-cover-score.",
-        "Execution is CPU-only with no backend fallback or max-memory option. Ordinary candidate families remain families; exact portfolios have no Discord alternative paging.",
         nativeKickHelp,
       ];
     case "build-v2-supplied":
@@ -1588,14 +1562,14 @@ function inputHelp(entry, locale = "en") {
       return [
         "`pieces` is an unordered inventory, never a queue or hold source. Field and structural controls use the same closed grammar as structure search.",
         "The objective is fixed to exact minimum cover. Discord keeps only the first canonical portfolio, preserves that portfolio's member role, and exposes no alternative count, cursor, page, or live handle.",
-        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, tablebases, GPU controls, queue, pattern, and hold inputs are rejected.",
+        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
         "Only `srs-plus` and `srs` are accepted by this authoritative structural product.",
       ];
     case "spin-structure-guaranteed-v1":
       return [
         "`pieces` is an unordered inventory. `final-piece` defaults to T, must occur in that inventory, and is checked against the selected spin profile.",
         "`dependency-report` is off by default and remains an explicit calculation option. The result is an ordinary bounded family, never a tie portfolio.",
-        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, tablebases, GPU controls, queue, pattern, and hold inputs are rejected.",
+        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
         "Only `srs-plus` and `srs` are accepted by this authoritative structural product.",
       ];
     case "operation-document-v1":
@@ -1653,7 +1627,7 @@ function koreanInputHelp(entry) {
     case "pc-path-v2":
       return [
         `\`field\`는 1–${discordPcMaxRows(entry.input)}줄 PC 초기 필드 또는 정적 문서이며 \`next\`는 정확한 큐 하나 또는 지원되는 패턴 공급원 하나입니다.`,
-        "이 path 경로는 objective와 count를 `all`, 큐 공개 범위를 full-oracle로 고정합니다. 홀드, 스핀 프로필, B2B 보존, 규칙 프로필만 받으며 점수·타일링·확률·queue-knowledge·의존성·테이블베이스·최대 메모리 설정은 닫혀 있습니다.",
+        "이 path 경로는 objective와 count를 `all`, 큐 공개 범위를 full-oracle로 고정합니다. 홀드, 스핀 프로필, B2B 보존, 규칙 프로필만 받으며 점수·타일링·확률·queue-knowledge·의존성·최대 메모리 설정은 닫혀 있습니다.",
         "타입 엔진 결과는 완전한 유한 path family입니다. Discord는 그중 숫자로 가장 작은 canonical candidate 하나만 게시 증거로 투영합니다.",
         nativeKickHelp,
       ];
@@ -1707,13 +1681,6 @@ function koreanInputHelp(entry) {
       return [
         "`base-mask`, `target-mask`, `height`를 입력합니다. 일반 격자와 target 문서는 사용할 수 없습니다.",
         "`queue`와 `patterns` 중 정확히 하나를 입력합니다. 이 명령에서는 `source-pieces`도 사용할 수 있습니다.",
-        nativeKickHelp,
-      ];
-    case "build-v2-target":
-      return [
-        "`target-document`는 선언한 CTK3 또는 v115 Fumen 형식의 명목상 색상 target입니다. 일반 격자, URL, 회색 전용 target, supplied-solution 대체를 거부합니다.",
-        "`queue`와 `patterns` 중 정확히 하나를 입력합니다. 홀드·큐 공개 범위·objective는 capability별로 닫혀 있고 점수 옵션은 setup-cover-score에만 있습니다.",
-        "CPU 전용이며 backend fallback과 max-memory 옵션은 없습니다. 일반 후보 family는 family로 유지하고 exact portfolio 대안 paging은 공개하지 않습니다.",
         nativeKickHelp,
       ];
     case "build-v2-supplied":
@@ -1775,14 +1742,14 @@ function koreanInputHelp(entry) {
       return [
         "`pieces`는 순서 없는 목록이며 큐나 홀드 공급원으로 해석하지 않습니다. 필드와 구조 제어는 structure search와 같은 닫힌 문법을 사용합니다.",
         "objective는 정확한 minimum cover로 고정됩니다. Discord는 첫 canonical portfolio만 유지하며 alternative 개수, cursor, page, live handle을 노출하지 않습니다.",
-        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, tablebase, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
+        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
         "이 authoritative 구조 계산은 `srs-plus`와 `srs`만 허용합니다.",
       ];
     case "spin-structure-guaranteed-v1":
       return [
         "`pieces`는 순서 없는 목록입니다. `final-piece` 기본값은 T이며 목록 안에 있어야 하고 선택한 스핀 프로필과도 일치해야 합니다.",
         "`dependency-report` 기본값은 off이며 명시적인 계산 옵션입니다. 결과는 tie portfolio가 아닌 일반 bounded family입니다.",
-        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, tablebase, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
+        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
         "이 authoritative 구조 계산은 `srs-plus`와 `srs`만 허용합니다.",
       ];
     case "operation-document-v1":
@@ -2182,12 +2149,6 @@ function userFacingCommandDescription(entry, locale) {
   const value = localizedCommandDescription(entry, locale);
   const path = commandPath(entry);
   const englishOverrides = {
-    "build setup": "Find ways to build a target setup",
-    "build congruent": "Find builds that match the target document",
-    "build congruent-cover": "Find a covering set of builds that match the target document",
-    "build setup-cover": "Find a minimum set of setup builds",
-    "build setup-cover-percent": "Calculate setup-build coverage",
-    "build setup-cover-score": "Score setup-cover results",
     "build evaluate-cover-percent": "Calculate how often supplied solutions cover the input queues",
     "build evaluate-cover": "Check which input queues the supplied solutions cover",
     "build evaluate-minimals": "Find a minimum subset of the supplied solutions",
@@ -2197,12 +2158,6 @@ function userFacingCommandDescription(entry, locale) {
     "score": "Score perfect-clear paths",
   };
   const koreanOverrides = {
-    "build setup": "목표 셋업을 만드는 방법을 찾습니다",
-    "build congruent": "목표 문서와 일치하는 구축 결과를 찾습니다",
-    "build congruent-cover": "목표 문서와 일치하는 구축 결과의 커버 집합을 찾습니다",
-    "build setup-cover": "셋업 구축의 최소 집합을 찾습니다",
-    "build setup-cover-percent": "셋업 구축 커버리지를 계산합니다",
-    "build setup-cover-score": "셋업 커버 결과의 점수를 계산합니다",
     "build evaluate-cover-percent": "제공한 해법이 입력 큐를 커버하는 비율을 계산합니다",
     "build evaluate-cover": "제공한 해법이 커버하는 입력 큐를 확인합니다",
     "build evaluate-minimals": "제공한 해법의 최소 부분집합을 찾습니다",
@@ -2307,7 +2262,7 @@ function koreanChoiceName(name, value, path = "") {
       "max-score-cover": "최대 점수 커버",
     })[value] ?? name;
   }
-  if (path.endsWith(".target-format") || path.endsWith(".solution-format")) {
+  if (path.endsWith(".solution-format")) {
     return ({
       ctk3: "CTK3 문서",
       fumen: "v115 Fumen 문서",
@@ -2438,11 +2393,6 @@ const KOREAN_COMMAND_NAMES = Object.freeze({
   cover: "커버",
   probability: "확률",
   setup: "셋업",
-  congruent: "합동",
-  "congruent-cover": "합동-커버",
-  "setup-cover": "셋업-커버",
-  "setup-cover-percent": "셋업-커버-퍼센트",
-  "setup-cover-score": "셋업-커버-점수",
   "evaluate-cover": "평가-커버",
   "evaluate-minimals": "평가-최소집합",
   "evaluate-score": "평가-점수",
@@ -2504,8 +2454,6 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   target: "목표필드",
   "base-mask": "기존-마스크",
   "target-mask": "목표-마스크",
-  "target-format": "목표-형식",
-  "target-document": "목표-문서",
   "solution-format": "해법-형식",
   "solution-document": "해법-문서",
   queue: "정확한-큐",
@@ -2548,12 +2496,6 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   "pc.score-finder": "점수-탐색",
   "build.cover": "커버",
   "build.probability": "확률",
-  "build.setup": "셋업",
-  "build.congruent": "합동",
-  "build.congruent-cover": "합동-커버",
-  "build.setup-cover": "셋업-커버",
-  "build.setup-cover-percent": "셋업-커버-퍼센트",
-  "build.setup-cover-score": "셋업-커버-점수",
   "build.evaluate-cover": "평가-커버",
   "build.evaluate-minimals": "평가-최소집합",
   "build.evaluate-score": "평가-점수",
@@ -2609,11 +2551,6 @@ const KOREAN_COMMAND_DESCRIPTIONS = Object.freeze({
   cover: "기존 필드에서 목표 칸까지의 구축 확률을 계산합니다",
   probability: "구축 확률과 정확한 결과 집계를 탐색합니다",
   setup: "명시한 관측 정책으로 셋업 후보의 순위를 계산합니다",
-  congruent: "목표 모양의 구축 확률을 계산합니다",
-  "congruent-cover": "목표 모양의 구축 확률을 계산합니다",
-  "setup-cover": "목표 점유 필드의 구축 확률을 계산합니다",
-  "setup-cover-percent": "색상 target 셋업의 정확한 커버 확률을 계산합니다",
-  "setup-cover-score": "색상 target 셋업의 score-only 커버 포트폴리오를 찾습니다",
   "evaluate-cover": "제공한 해법 문서의 일반 커버 family를 평가합니다",
   "evaluate-minimals": "제공한 해법 문서의 정확한 최소 커버 포트폴리오를 찾습니다",
   "evaluate-score": "제공한 해법 문서의 score-only 포트폴리오를 찾습니다",
@@ -2636,9 +2573,6 @@ const KOREAN_COMMAND_NOTES = Object.freeze({
   path: "Discord는 canonical candidate ID가 가장 작은 첫 결과 하나만 결정적으로 게시하며 동률·대안 페이지·커서 제어를 노출하지 않습니다.",
   "forward.spin": "순서 없는 조각은 /spin-structure search로 탐색합니다.",
   "build.probability": "결과 모드 호환성 표는 CLI가 소유한 구축 확률 계약에서 강제합니다.",
-  congruent: "/setup과 같은 기능입니다.",
-  "congruent-cover": "/setup과 같은 목표 모양 계산을 사용합니다.",
-  "setup-cover": "필드는 목표 점유 마스크를 나타냅니다.",
 });
 
 const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
@@ -2653,12 +2587,6 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "pc.score-finder": "정확한 넥스트에서 Jstris 최고 점수 퍼펙트 클리어를 찾습니다",
   "build.cover": "기존 필드에서 목표 칸까지의 빌드 확률을 계산합니다",
   "build.probability": "구축 확률과 정확한 결과 집계를 탐색합니다",
-  "build.setup": "색상 target의 unique 빌드 family를 찾습니다",
-  "build.congruent": "색상 target의 합동 빌드 family를 찾습니다",
-  "build.congruent-cover": "색상 합동 target의 정확한 커버 포트폴리오를 찾습니다",
-  "build.setup-cover": "색상 target 셋업의 정확한 커버 포트폴리오를 찾습니다",
-  "build.setup-cover-percent": "색상 target 셋업의 정확한 커버 확률을 계산합니다",
-  "build.setup-cover-score": "색상 target 셋업의 score-only 커버 포트폴리오를 찾습니다",
   "build.evaluate-cover": "제공한 해법 문서의 일반 커버 family를 평가합니다",
   "build.evaluate-minimals": "제공한 해법 문서의 정확한 최소 커버 포트폴리오를 찾습니다",
   "build.evaluate-score": "제공한 해법 문서의 score-only 포트폴리오를 찾습니다",
@@ -2725,8 +2653,6 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "source-pieces": "패턴에서 구체화할 최대 소스 미노 수입니다",
   "base-mask": "기존 보드를 나타내는 정규 10진수 또는 0x 접두 16진수 마스크입니다",
   "target-mask": "추가할 목표 칸을 나타내는 정규 10진수 또는 0x 접두 16진수 마스크입니다",
-  "target-format": "명목 색상 target 문서의 형식이며 ctk3 또는 fumen입니다",
-  "target-document": "미노 색상을 보존한 명목 target CTK3 또는 v115 Fumen 문서입니다",
   "solution-format": "제공한 색상 해법 문서의 형식이며 ctk3 또는 fumen입니다",
   "solution-document": "평가할 미노 색상 보존 CTK3 또는 v115 Fumen 해법 문서입니다",
   "document-format": "입력 문서와 정확히 일치하는 ctk3 또는 fumen 형식입니다",

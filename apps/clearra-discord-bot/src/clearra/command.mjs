@@ -35,14 +35,6 @@ const DEFAULT_SEARCH_TIMEOUT_MS = 14 * 60_000;
 const DEFAULT_PC_SEARCH_TIMEOUT_MS = DEFAULT_SEARCH_TIMEOUT_MS;
 const DEFAULT_LONG_SEARCH_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_UTILITY_SEARCH_TIMEOUT_MS = 15 * 60_000;
-const BUILD_V2_TARGET_SUBCOMMANDS = new Set([
-  "setup",
-  "congruent",
-  "congruent-cover",
-  "setup-cover",
-  "setup-cover-percent",
-  "setup-cover-score",
-]);
 const BUILD_V2_EVALUATE_SUBCOMMANDS = new Set([
   "cover",
   "minimals",
@@ -253,10 +245,6 @@ const FILE_OPTIONS = new Set([
   "-o",
 ]);
 const CONTROLLED_OPTIONS = new Map([
-  ["--tablebase", 0],
-  ["--no-tablebase", 0],
-  ["--tb", 0],
-  ["--no-tb", 0],
   ["--build-dependency-dag", 0],
   ["--no-build-dependency-dag", 0],
   ["--workers", 1],
@@ -411,9 +399,6 @@ export function prepareClearraArguments(tokens, execution = {}) {
   if (canonicalClearraOperationalCommand(output) !== path) {
     throw new Error("Discord command path changed during option normalization.");
   }
-  if (path === "pc" || (command === "setup" && path !== "setup.score")) {
-    output.push("--no-tablebase");
-  }
   const parallelSearch = capability.kind === "search";
   if (parallelSearch) {
     if (execution.workers !== undefined) {
@@ -458,10 +443,6 @@ function validateBuildV2Command(tokens) {
     capabilityId = "build.cover";
     optionStart = 2;
     sourceOptions = ["--base-mask", "--target-mask", "--height", "--source-pieces"];
-  } else if (BUILD_V2_TARGET_SUBCOMMANDS.has(subcommand)) {
-    capabilityId = `build.${subcommand}`;
-    optionStart = 2;
-    sourceOptions = ["--target-format", "--target-document"];
   } else if (
     subcommand === "evaluate" &&
     BUILD_V2_EVALUATE_SUBCOMMANDS.has(normalizedSearchCommand(tokens[2]))

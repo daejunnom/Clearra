@@ -75,7 +75,7 @@ async function main(argv) {
     shared_component_scope: SHARED_WORKER_MEMORY_SCOPE,
     nested_component_scope: 'memo-payload-is-included-in-private-standard-bag-owner',
     orchestrator_profile: 'local-service', outer_lease_ms: 7_200_000,
-    accelerators: 'both-disabled', tablebase: 'disabled', release_gate: 'not-evaluated',
+    accelerators: 'both-disabled', release_gate: 'not-evaluated',
   };
   write('manifest.json', manifest);
   // An old binary can silently ignore local-only environment selectors. Check
@@ -84,7 +84,7 @@ async function main(argv) {
     const selected = productMemoAbbaSelection(candidate, arm);
     const args = ['--format', 'json', '--lang', 'en', 'pc', '--board-mask', '0x3c0f03c0f',
       '--height', '4', '--pieces', '6', '--lines', '4', '--patterns', 'P7',
-      '--count', 'unique', '--backend', 'cpu', '--no-tablebase', '--rule', 'srs-plus',
+      '--count', 'unique', '--backend', 'cpu', '--rule', 'srs-plus',
       '--workers', '2', '--no-legal-board', '--no-conditioned-reachability'];
     const checked = await invoke(manager, ['runtime', 'run', '--producer', 'benchmark', '--profile', 'benchmark-search',
       '--timeout', '60', '--', binary, ...args], owner, productMemoAbbaEnvironment(process.env, selected));

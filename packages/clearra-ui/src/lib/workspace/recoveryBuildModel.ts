@@ -13,12 +13,11 @@ export type RecoveryBuildRequest = {
   preserveB2B: boolean; rule: RuleProfile; spinProfile: SpinProfile;
   useAllLogicalProcessors: boolean;
   resultFrame?: RecoveryResultFrame;
-  pngRender?: boolean;
   minimumSolutions?: boolean;
   solutionProbabilities?: boolean;
 };
 export function createRecoveryBuildRequest(): RecoveryBuildRequest {
-  return { startMask: 0n, middleMask: 0n, resultMask: 0n, height: DEFAULT_FIELD_HEIGHT, resultFrame: 'shared', pngRender: false,
+  return { startMask: 0n, middleMask: 0n, resultMask: 0n, height: DEFAULT_FIELD_HEIGHT, resultFrame: 'shared',
     firstSupply: '', secondSupply: '', maxEarly: 'auto', allowPieceExchange: false,
     holdEnabled: true, preserveB2B: false, useAllLogicalProcessors: false, rule: 'srs-plus', spinProfile: 'all-spin-plus' };
 }

@@ -139,7 +139,7 @@
     language = readWorkspaceLanguage();
     if (runtime === 'web') {
       clearWasmTerminalResult();
-      workerController.prewarm(1, false, CPU_ONLY_RUNTIME_WARMUP_POLICY);
+      workerController.prewarm(1, CPU_ONLY_RUNTIME_WARMUP_POLICY);
     } else {
       clearDesktopTerminalResult();
       resumeDesktopJobPolling();

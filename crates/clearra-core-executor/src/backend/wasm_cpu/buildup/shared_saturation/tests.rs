@@ -370,8 +370,7 @@ fn shared_saturation_scope_rejects_capture_rows_countall_observation_and_constra
     .with_execution_policy(
         PcExecutionPolicy::mvp_default()
             .with_requested_backend(RequestedSearchBackend::Cpu)
-            .with_workers(1)
-            .with_tablebase_requested(false),
+            .with_workers(1),
     );
     for query in [
         query.clone().with_count_policy(PcCountPolicy::CountAll),

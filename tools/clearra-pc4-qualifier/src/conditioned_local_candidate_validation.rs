@@ -7,21 +7,28 @@
 //! release authority.
 
 use clearra_core_executor::{
-    accelerator_profile_name, audited_local_relation_candidate_pack,
-    built_in_local_relation_binding, load_local_relation_candidate_pack,
-    LocalRelationCoverageDomain, LocalRelationCoverageResult,
+    accelerator_profile_name, built_in_local_relation_binding, load_local_relation_candidate_pack,
+};
+#[cfg(feature = "legal-board-assets")]
+use clearra_core_executor::{
+    audited_local_relation_candidate_pack, LocalRelationCoverageDomain, LocalRelationCoverageResult,
 };
 use clearra_rules::kicks::KickTableProfileId;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "legal-board-assets")]
 use crate::conditioned_local_relation_generation::{
-    canonical_cover_identity, parse_cover_domains, parse_solver_cover_domains, COVER_SCHEMA,
-    SOLVER_COVER_SCHEMA,
+    canonical_cover_identity, parse_cover_domains, parse_solver_cover_domains,
 };
 
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
+pub(crate) const COVER_SCHEMA: &str = "clearra.conditioned-local-relation.cover-set.v1";
+pub(crate) const SOLVER_COVER_SCHEMA: &str =
+    "clearra.conditioned-local-relation.solver-cover-set.v1";
+#[cfg(feature = "legal-board-assets")]
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "legal-board-assets")]
 const MAX_PACK_BYTES: usize = 16 * 1024 * 1024;
 const CATALOG_FIELDS: usize = 18;
 const MAX_COVER_DOMAINS: u64 = 64;
@@ -34,6 +41,7 @@ pub struct ConditionedLocalCandidateSummary {
     pub record_count: usize,
 }
 
+#[cfg(feature = "legal-board-assets")]
 /// Source-bound proof of only the declared occupancy subdomains. A complete
 /// local cover is not a profile-wide qualification or release authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +51,7 @@ pub struct VerifiedBoundedLocalCover {
     pub visited_proof_nodes: u64,
 }
 
+#[cfg(feature = "legal-board-assets")]
 pub fn verify_conditioned_local_cover_source(
     profile: KickTableProfileId,
     pack_bytes: &[u8],
@@ -337,6 +346,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(feature = "legal-board-assets")]
     #[test]
     fn structural_cover_claim_needs_the_original_source_and_symbolic_proof() {
         let profile = KickTableProfileId::NoKick;

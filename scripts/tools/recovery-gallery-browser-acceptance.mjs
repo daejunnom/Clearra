@@ -22,7 +22,6 @@ const fixture = `<script>
   import payload from './tests/fixtures/recovery-build/browser-example.json';
   import { decodeCtk3 } from './packages/clearra-ui/src/lib/workspace/ctk3Codec';
   let language = 'en';
-  let pngRender = true;
   let showProbabilities = false;
   let locked = false;
   let content = {...payload,solutions_complete:true,
@@ -38,11 +37,10 @@ const fixture = `<script>
   function provenFixture() {content={...content,minimum_proven:true,selected_solution_keys:['gallery-000','gallery-202'],required_solution_keys:['gallery-000','gallery-202']};}
 </script>
 <p data-fixture-notice>UI-only 203 rows; this is not solver or minimum proof evidence.</p>
-<button data-fixture-png on:click={() => pngRender=!pngRender}>PNG</button>
 <button data-fixture-probability on:click={() => showProbabilities=!showProbabilities}>Probability</button>
 <button data-fixture-lock on:click={() => locked=!locked}>Input changed</button>
 <button data-fixture-proven on:click={provenFixture}>Load proven-minimum UI fixture</button>
-<Result {view} {language} elapsedMs={0} {pngRender} {showProbabilities} minimumDisabled={locked}
+<Result {view} {language} elapsedMs={0} {showProbabilities} minimumDisabled={locked}
  on:minimum={event=>window.minimumSelections=[...window.minimumSelections,event.detail]}/>`;
 async function component(source, path) {
   const processed = await preprocess(source, preprocessor, { filename: path });
@@ -141,11 +139,10 @@ try {
       assert.equal(await exportedPages('minimum-results-only'),2);
       await page.getByRole('checkbox',{name:'Result only',exact:true}).uncheck();
       assert.equal(await exportedPages('minimum-two-checkpoints'),4);
-      await page.locator('[data-fixture-png]').click();
-      await gallery.locator('.pc-path-replay-gif img').first().waitFor();
+      await page.waitForFunction(()=>document.querySelectorAll('.recovery-path-gallery img.recovery-png').length===2);
       for(const image of await gallery.locator('img').all()) {
         await image.evaluate(node=>node.decode());
-        assert.equal(await image.evaluate(async node=>(await fetch(node.src)).headers.get('content-type')),'image/gif');
+        assert.equal(await image.evaluate(async node=>(await fetch(node.src)).headers.get('content-type')),'image/png');
       }
       assert.deepEqual(errors,[]);
       await page.screenshot({path:resolve(reportRoot,'paged-minimum-gallery.png'),fullPage:true});

@@ -2777,12 +2777,7 @@ impl CompactBuildProbabilitySession {
             aggregation,
             board_height: field.height(),
             target_cells,
-            final_board: super::buildup::place_and_clear(
-                catalog.width(),
-                catalog.height(),
-                catalog.initial_board() | target_cells,
-            )
-            .0,
+            final_board: catalog.terminal_board(),
             shared_supply_catalog,
             catalog,
             geometry,

@@ -2,7 +2,7 @@
 //! queue-independent; the exact verifier owns hold, kicks, timing and B2B.
 use super::*;
 use clearra_core_domain::board::standard_pc_board::Board256Mask as Mask;
-use clearra_core_executor::backend::{BuildStageDomain, BuildStageDomainError};
+use clearra_core_executor::backend::{InverseStageDomain, InverseStageDomainError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(in crate::recovery_build) struct Tile {
@@ -123,11 +123,11 @@ impl Plan {
         Ok(())
     }
 }
-fn domain_error(error: BuildStageDomainError) -> Error {
+fn domain_error(error: InverseStageDomainError) -> Error {
     match error {
-        BuildStageDomainError::Cancelled => Error::Cancelled,
-        BuildStageDomainError::Allocation => Error::MemoryUnavailable,
-        BuildStageDomainError::InvalidField => Error::PatternDomainUnavailable,
+        InverseStageDomainError::Cancelled => Error::Cancelled,
+        InverseStageDomainError::Allocation => Error::MemoryUnavailable,
+        InverseStageDomainError::InvalidField => Error::PatternDomainUnavailable,
     }
 }
 struct TileFrame {
@@ -155,7 +155,7 @@ impl Tiles {
     }
     fn advance(
         &mut self,
-        domain: &mut BuildStageDomain,
+        domain: &mut InverseStageDomain,
         owners: &[Mask],
         control: &ExecutionControl,
     ) -> Result<TileAdvance, Error> {

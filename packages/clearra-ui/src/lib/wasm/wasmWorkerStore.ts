@@ -47,31 +47,7 @@ export type WasmWorkerState = {
   resultCompleteness: ExecutionCompletenessState | null;
   searchReport: ClearraWasmSearchReport | null;
   webgpuBackend: ClearraWebGpuBackendReport | null;
-  tablebaseWarmup: WasmTablebaseWarmupState;
   error: string | null;
-};
-
-export type WasmTablebaseWarmupState = {
-  profiles?: Array<{
-    profile: string;
-    status: 'ready' | 'unavailable';
-    reason?: string;
-    pcSearchTargetLines?: number[];
-    setupSearchTargetLines?: number[];
-  }>;
-  status: 'disabled' | 'loading' | 'ready' | 'unavailable';
-  artifactSha256: string;
-  byteLength: number;
-  message: string | null;
-};
-
-export type TablebaseWarmupWorkerEvent = {
-  profiles?: WasmTablebaseWarmupState['profiles'];
-  type: 'tablebase_warmup';
-  phase: WasmTablebaseWarmupState['status'];
-  artifactSha256: string;
-  byteLength: number;
-  message?: string;
 };
 
 const wasmWorkerInitialState: WasmWorkerState = {
@@ -93,12 +69,6 @@ const wasmWorkerInitialState: WasmWorkerState = {
   resultCompleteness: null,
   searchReport: null,
   webgpuBackend: null,
-  tablebaseWarmup: {
-    status: 'disabled',
-    artifactSha256: '',
-    byteLength: 0,
-    message: null
-  },
   error: null
 };
 
@@ -141,7 +111,6 @@ export function updateWasmCommandText(commandText: string) {
 export function runWasmCommand(
   worker: Worker,
   prewarmWorkerCount = 1,
-  tablebaseRequested = false,
   lifecycleOwnerId?: string,
   runtimeAuthority?: ClearraWasmRuntimeAuthority
 ) {
@@ -171,7 +140,6 @@ export function runWasmCommand(
     worker,
     request,
     prewarmWorkerCount,
-    tablebaseRequested,
     lifecycleOwnerId,
     runtimeAuthority
   );
@@ -194,19 +162,6 @@ export function cancelWasmCommand(worker: Worker): number | null | undefined {
 
 export function applyWasmWorkerEvent(event: ClearraWasmWorkerEvent) {
   wasmWorkerState.update((state) => reduceWasmWorkerEvent(state, event));
-}
-
-export function applyTablebaseWarmupEvent(event: TablebaseWarmupWorkerEvent) {
-  wasmWorkerState.update((state) => ({
-    ...state,
-    tablebaseWarmup: {
-      status: event.phase,
-      profiles: event.profiles ?? [],
-      artifactSha256: event.artifactSha256,
-      byteLength: event.byteLength,
-      message: event.message ?? null
-    }
-  }));
 }
 
 function reduceWasmWorkerEvent(
