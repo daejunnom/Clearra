@@ -772,13 +772,15 @@ impl GeometryCompilerState {
     }
 }
 
-// Only the permutation-closed prefix table is common to both clear frames.
-// Their residual memos and families stay separate. A failed mask allocation
-// leaves an empty vector so later residuals use the exact lookup without retrying.
+// Both clear frames use one immutable PC catalog. Their residual memos and
+// families stay separate. ActiveRows rechecks remaining-cell and allowed-kind
+// containment before reusing any level, including across independent roots.
+// A failed mask allocation leaves the exact lookup available without retrying.
 #[derive(Default)]
 struct SetupGeometryPrefixes {
     counts: Vec<u32>,
     next_piece_masks: Option<Vec<u8>>,
+    domain_support_cache: DomainSupportCache,
 }
 
 pub(super) struct GeometryCompletionOracle {
@@ -790,11 +792,9 @@ pub(super) struct GeometryCompletionOracle {
     execution_next_piece_masks: Option<Vec<u8>>,
     target_depth: u8,
     traversal_marks: Vec<u32>,
-    row_marks: Vec<u32>,
+    row_words: Vec<u64>,
     traversal_generation: u32,
-    row_generation: u32,
     traversal_stack: Vec<u32>,
-    candidate_rows: Vec<u32>,
     available_row_cache: ExactHashMap<AvailableRowKey, AvailableRowSlice>,
     available_row_arena: Vec<u32>,
     available_row_cache_enabled: bool,
@@ -818,11 +818,12 @@ impl GeometryCompletionOracle {
                 )
             })?;
         traversal_marks.resize(family_value_count, 0);
-        let mut row_marks = Vec::new();
-        row_marks.try_reserve_exact(skeleton_count).map_err(|_| {
+        let words = skeleton_count.div_ceil(64);
+        let mut row_words = Vec::new();
+        row_words.try_reserve_exact(words).map_err(|_| {
             WasmExactSearchError::InvalidProblem("setup_completion_row_storage_unavailable")
         })?;
-        row_marks.resize(skeleton_count, 0);
+        row_words.resize(words, 0);
         let post_clear_state =
             GeometryCompilerState::empty_post_clear_permutation_closed(target_depth);
         Ok(Self {
@@ -834,15 +835,22 @@ impl GeometryCompletionOracle {
             execution_next_piece_masks: None,
             target_depth,
             traversal_marks,
-            row_marks,
+            row_words,
             traversal_generation: 0,
-            row_generation: 0,
             traversal_stack: Vec::new(),
-            candidate_rows: Vec::new(),
             available_row_cache: ExactHashMap::default(),
             available_row_arena: Vec::new(),
             available_row_cache_enabled: true,
         })
+    }
+
+    // The suffix interns each physical residual once per depth and no
+    // prefix row token crosses this ownership transfer. Keep the PC solver's
+    // residual memo and catalog incidence; discard only the row-list copies.
+    pub(super) fn release_prefix_row_cache(&mut self) {
+        self.available_row_cache_enabled = false;
+        self.available_row_cache = ExactHashMap::default();
+        self.available_row_arena = Vec::new();
     }
 
     pub(super) fn collect_available_rows(
@@ -884,36 +892,19 @@ impl GeometryCompletionOracle {
         if remaining == 0 {
             return Ok(None);
         }
-        let Ok(prefix_index) = self.execution_prefixes.binary_search(&packed_counts) else {
-            return Ok(None);
-        };
         let cache_key = AvailableRowKey {
             remaining,
             packed_counts,
             after_line_clear,
         };
-        if let Some(cached) = self.available_row_cache.get(&cache_key).copied() {
-            return Ok(Some(cached));
+        if !self.available_row_cache.is_empty() {
+            if let Some(cached) = self.available_row_cache.get(&cache_key).copied() {
+                return Ok(Some(cached));
+            }
         }
-        let compile_domain = if after_line_clear {
-            FamilyCompileDomain::PermutationClosedPostClearResidual
-        } else {
-            FamilyCompileDomain::PermutationClosedGeometry
-        };
-        let (root, _) = self.ensure_family_root(
-            ResidualKey {
-                remaining,
-                packed_counts,
-            },
-            compile_domain,
-            catalog,
-            control,
-        )?;
-        if root == FAMILY_INVALID || root == FAMILY_EMPTY {
+        let Ok(prefix_index) = self.execution_prefixes.binary_search(&packed_counts) else {
             return Ok(None);
-        }
-        self.ensure_traversal_capacity(compile_domain)?;
-        self.collect_family_rows(root, compile_domain)?;
+        };
 
         // Spend at most the old post-clear u32 prefix copy: one byte per
         // geometry mask, the rest for the independent supply domain.
@@ -933,30 +924,62 @@ impl GeometryCompletionOracle {
             })
             .get(prefix_index)
             .copied();
-        let mut candidates = std::mem::take(&mut self.candidate_rows);
-        candidates.sort_unstable();
-        candidates.dedup();
-        output.try_reserve(candidates.len()).map_err(|_| {
+        // A geometric continuation is useless if no execution prefix
+        // extends the exact multiset by even one piece.
+        if execution_mask == Some(0) {
+            return Ok(None);
+        }
+        let compile_domain = if after_line_clear {
+            FamilyCompileDomain::PermutationClosedPostClearResidual
+        } else {
+            FamilyCompileDomain::PermutationClosedGeometry
+        };
+        let (root, _) = self.ensure_family_root(
+            ResidualKey {
+                remaining,
+                packed_counts,
+            },
+            compile_domain,
+            catalog,
+            control,
+        )?;
+        if root == FAMILY_INVALID || root == FAMILY_EMPTY {
+            return Ok(None);
+        }
+        self.ensure_traversal_capacity(compile_domain)?;
+        let count = self.collect_family_rows(root, compile_domain)?;
+        output.try_reserve(count).map_err(|_| {
             WasmExactSearchError::InvalidProblem("setup_completion_output_storage_unavailable")
         })?;
-        for row_id in candidates.iter().copied() {
-            let row = catalog.skeleton(row_id);
-            if row.cells & remaining != row.cells {
-                continue;
-            }
-            let piece = piece_index(row.piece);
-            let allowed = match execution_mask {
-                Some(mask) => mask & (1 << piece) != 0,
-                None => add_packed_piece(packed_counts, piece)
-                    .is_some_and(|next| self.execution_prefixes.binary_search(&next).is_ok()),
-            };
-            if allowed {
-                output.push(row_id);
+        // Each append contributes one bit regardless of the number of PC
+        // completions containing it. Increasing word and bit order preserves
+        // the old sorted row order, including across products and unions.
+        for (index, &word) in self.row_words.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let row_id = (index as u32) * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                let row =
+                    catalog
+                        .try_skeleton(row_id)
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "setup_completion_family_row_invalid",
+                        ))?;
+                if row.cells & remaining != row.cells {
+                    continue;
+                }
+                let piece = piece_index(row.piece);
+                let allowed = match execution_mask {
+                    Some(mask) => mask & (1 << piece) != 0,
+                    None => add_packed_piece(packed_counts, piece)
+                        .is_some_and(|next| self.execution_prefixes.binary_search(&next).is_ok()),
+                };
+                if allowed {
+                    output.push(row_id);
+                }
             }
         }
         self.cache_available_rows(cache_key, output);
-        candidates.clear();
-        self.candidate_rows = candidates;
         Ok(None)
     }
 
@@ -1003,10 +1026,10 @@ impl GeometryCompletionOracle {
         &mut self,
         root: u32,
         compile_domain: FamilyCompileDomain,
-    ) -> Result<(), WasmExactSearchError> {
-        self.candidate_rows.clear();
+    ) -> Result<usize, WasmExactSearchError> {
+        self.row_words.fill(0);
+        let mut count = 0;
         self.advance_traversal_generation();
-        self.advance_row_generation();
         self.traversal_stack.clear();
         self.traversal_stack.try_reserve(64).map_err(|_| {
             WasmExactSearchError::InvalidProblem("setup_completion_stack_storage_unavailable")
@@ -1036,14 +1059,12 @@ impl GeometryCompletionOracle {
                 ))?;
             match node.kind {
                 FamilyNodeKind::Append => {
-                    let row_index = node.row_id as usize;
-                    let row_mark = self.row_marks.get_mut(row_index).ok_or(
+                    let word = self.row_words.get_mut(node.row_id as usize / 64).ok_or(
                         WasmExactSearchError::InvalidProblem("setup_completion_family_row_invalid"),
                     )?;
-                    if *row_mark != self.row_generation {
-                        *row_mark = self.row_generation;
-                        self.candidate_rows.push(node.row_id);
-                    }
+                    let bit = 1_u64 << (node.row_id % 64);
+                    count += usize::from(*word & bit == 0);
+                    *word |= bit;
                     self.traversal_stack.push(node.left);
                 }
                 FamilyNodeKind::Union | FamilyNodeKind::Product => {
@@ -1052,7 +1073,7 @@ impl GeometryCompletionOracle {
                 }
             }
         }
-        Ok(())
+        Ok(count)
     }
 
     fn ensure_family_root(
@@ -1144,14 +1165,6 @@ impl GeometryCompletionOracle {
         if self.traversal_generation == 0 {
             self.traversal_marks.fill(0);
             self.traversal_generation = 1;
-        }
-    }
-
-    fn advance_row_generation(&mut self) {
-        self.row_generation = self.row_generation.wrapping_add(1);
-        if self.row_generation == 0 {
-            self.row_marks.fill(0);
-            self.row_generation = 1;
         }
     }
 
@@ -1423,7 +1436,7 @@ impl FamilyCompiler {
             used_counts,
             stack: vec![CompileFrame::child(remaining, depth, NO_ROW, 0)],
             residual_memo: state.residual_memo,
-            domain_support_cache: DomainSupportCache::default(),
+            domain_support_cache: prefixes.domain_support_cache,
             same_tile_parents: SameTileParentMode::from_experiment(),
             #[cfg(any(feature = "local-search-ab", test))]
             incremental_domain: incremental_domain_enabled(),
@@ -1456,6 +1469,7 @@ impl FamilyCompiler {
             SetupGeometryPrefixes {
                 counts: self.admissible_prefixes,
                 next_piece_masks: Some(self.next_piece_masks),
+                domain_support_cache: self.domain_support_cache,
             },
         )
     }
@@ -2299,6 +2313,18 @@ mod precomputed_geometry_tests {
             .iter()
             .all(|&id| catalog.skeleton(id).piece == PieceKind::O));
         assert_eq!(oracle.execution_next_piece_masks.as_ref().unwrap()[0], 0b10);
+        let support_bytes = oracle
+            .geometry_prefixes
+            .domain_support_cache
+            .retained_bytes();
+        #[cfg(not(feature = "local-search-ab"))]
+        if minimum_domain_modes() == (false, false) {
+            assert!(support_bytes > 0);
+        }
+        assert!(!oracle.available_row_cache.is_empty());
+        oracle.release_prefix_row_cache();
+        assert_eq!(oracle.available_row_arena.capacity(), 0);
+        assert_eq!(oracle.available_row_cache.capacity(), 0);
 
         // Query the same residual in the second memo, forcing a fresh
         // compilation. Simulate the allocation-free supply fallback.
@@ -2315,6 +2341,15 @@ mod precomputed_geometry_tests {
             )
             .unwrap();
         assert_eq!(fallback, rows);
+        assert_eq!(oracle.available_row_arena.capacity(), 0);
+        assert_eq!(oracle.available_row_cache.capacity(), 0);
+        assert_eq!(
+            oracle
+                .geometry_prefixes
+                .domain_support_cache
+                .retained_bytes(),
+            support_bytes
+        );
         assert_eq!(
             oracle
                 .geometry_prefixes
@@ -2376,7 +2411,7 @@ mod precomputed_geometry_tests {
         assert!(!candidates.is_empty());
 
         let control = ExecutionControl::new(ExecutionCancellationToken::new());
-        let exact = compile_session(
+        let mut exact = compile_session(
             GeometryFamilyCompileSession::new(
                 catalog.required_cells(),
                 target_keys.clone(),
@@ -2402,11 +2437,96 @@ mod precomputed_geometry_tests {
             Some(candidates.len() as u128)
         );
 
-        let mut exact_rows = root_rows(exact, &catalog, &control);
-        let mut injected_rows = root_rows(injected, &catalog, &control);
-        exact_rows.sort_unstable();
-        injected_rows.sort_unstable();
-        assert_eq!(injected_rows, exact_rows);
+        // Independent projection of the PC leaves. A raw comparison also
+        // checks exact order and uniqueness, not just set equality.
+        let mut expected = BTreeSet::new();
+        let mut after_first = std::collections::BTreeMap::<u32, BTreeSet<u32>>::new();
+        for candidate in candidates {
+            let mut ids = Vec::new();
+            for i in 0..candidate.placement_count() {
+                let p = candidate.placement(i).unwrap();
+                ids.push(catalog.skeleton_id(p.piece(), p.cells_mask()).unwrap());
+            }
+            for &id in &ids {
+                expected.insert(id);
+                after_first
+                    .entry(id)
+                    .or_default()
+                    .extend(ids.iter().copied().filter(|&other| other != id));
+            }
+        }
+        // Alternate unrelated starts in the same catalog. The compiler may
+        // reuse its incidence, but never the previous sibling's active rows
+        // unless the catalog's cell and kind containment checks hold.
+        exact.completion_oracle.release_prefix_row_cache();
+        let mut rows = Vec::new();
+        for (id, children) in after_first {
+            let first = catalog.skeleton(id);
+            let remaining = catalog.required_cells() ^ first.cells;
+            let used = add_packed_piece(0, piece_index(first.piece)).unwrap();
+            let children = children.into_iter().collect::<Vec<_>>();
+            for cleared in [false, true] {
+                let cached = exact
+                    .completion_oracle
+                    .collect_available_rows_storage(
+                        remaining, used, cleared, &catalog, &mut rows, &control,
+                    )
+                    .unwrap();
+                assert!(cached.is_none());
+                assert_eq!(rows, children);
+            }
+        }
+        let expected = expected.into_iter().collect::<Vec<_>>();
+        assert_eq!(root_rows(exact, &catalog, &control), expected);
+        assert_eq!(root_rows(injected, &catalog, &control), expected);
+    }
+
+    #[test]
+    fn setup_unextendable_supply_skips_even_a_nonempty_pc_family() {
+        let problem =
+            ProblemCompiler::compile_opening_pc(&OpeningPcSearchQuery::new(PcTarget::two_lines()))
+                .unwrap();
+        let catalog = GeometryCatalog::compile(&problem).unwrap();
+        let control = ExecutionControl::default();
+        let counts = [0, 5, 0, 0, 0, 0, 0];
+        let session = GeometryFamilyCompileSession::new(
+            catalog.required_cells(),
+            vec![PieceMultisetKey::from_counts(counts)],
+            vec![0, pack_piece_counts(counts)],
+        )
+        .unwrap();
+        let compiled = compile_session(session, &catalog, &control);
+        assert!(compiled.candidate_family_count.unwrap() > 0);
+        let mut oracle = compiled.completion_oracle;
+        let mut rows = vec![0];
+        for cleared in [false, true] {
+            oracle
+                .collect_available_rows(
+                    catalog.required_cells(),
+                    0,
+                    cleared,
+                    &catalog,
+                    &mut rows,
+                    &control,
+                )
+                .unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(oracle.traversal_generation, 0);
+        }
+        // The binary-search fallback must produce exactly the same result.
+        oracle.execution_next_piece_masks = Some(Vec::new());
+        oracle
+            .collect_available_rows(
+                catalog.required_cells(),
+                0,
+                false,
+                &catalog,
+                &mut rows,
+                &control,
+            )
+            .unwrap();
+        assert!(rows.is_empty());
+        assert_ne!(oracle.traversal_generation, 0);
     }
 
     fn compile_session(
@@ -2578,6 +2698,7 @@ impl CompleteCandidateFamilyCompiler {
             SetupGeometryPrefixes {
                 counts: self.geometry_prefixes,
                 next_piece_masks: None,
+                domain_support_cache: DomainSupportCache::default(),
             },
         )
     }

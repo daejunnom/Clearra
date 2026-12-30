@@ -15,11 +15,29 @@ use super::{
 
 const SETUP_JOINT_SHARED_MEMO_MIN_DEPTH: u8 = 7;
 
+// A complete observed class can be materialized without replay only
+// when its reported depth is unambiguous. Compute this from the actual
+// graph, independently for target hits and for PC acceptance.
+#[derive(Default)]
+struct AcceptingDepth {
+    first: Option<u8>,
+    mixed: bool,
+}
+impl AcceptingDepth {
+    fn include(&mut self, depth: u8) {
+        self.mixed |= *self.first.get_or_insert(depth) != depth;
+    }
+    fn unique(self) -> Option<u8> {
+        self.first.filter(|_| !self.mixed)
+    }
+}
+
 pub(super) struct SetupTargetBuildLanguage<'a> {
     graph: &'a SetupCoverageGraph,
     target_shape: u32,
     reachability: &'a SetupTargetLanguageReachability,
     memo_classes: Vec<u32>,
+    fixed_depth: Option<u8>,
 }
 
 impl<'a> SetupTargetBuildLanguage<'a> {
@@ -31,18 +49,28 @@ impl<'a> SetupTargetBuildLanguage<'a> {
     ) -> Result<Self, WasmExactSearchError> {
         let mut interner = SetupCoverageInterner::new();
         let mut classes = target_language_class_storage(graph.nodes.len())?;
+        let mut depths = AcceptingDepth::default();
         let mut edge_scratch = Vec::new();
-        let max_depth = graph.nodes.iter().map(|node| node.depth).max().unwrap_or(0);
         let mut work = 0_usize;
-        for depth in (0..=max_depth).rev() {
+        for depth in (0..=reachability.max_depth).rev() {
+            let mut dead_class = None;
             for (node_index, node) in graph.nodes.iter().copied().enumerate() {
                 if node.depth != depth {
                     continue;
                 }
                 poll_target_reachability_cancellation(control, &mut work)?;
                 edge_scratch.clear();
+                // The reverse pass proved that no edge can lead to the
+                // target here. All such nodes at a depth project to the
+                // same rejecting, childless language (including the root).
+                if !reachability.can_build_from(node_index) {
+                    classes[node_index] = rejecting_class(&mut interner, depth, &mut dead_class)?;
+                    continue;
+                }
                 let is_target = node.shape_index() == Some(target_shape);
-                if !is_target {
+                if is_target {
+                    depths.include(node.depth);
+                } else {
                     for edge in graph.edges_for_node(node).iter().copied() {
                         poll_target_reachability_cancellation(control, &mut work)?;
                         let child = edge.child() as usize;
@@ -63,6 +91,7 @@ impl<'a> SetupTargetBuildLanguage<'a> {
             target_shape,
             reachability,
             memo_classes: classes,
+            fixed_depth: depths.unique(),
         })
     }
 
@@ -72,6 +101,10 @@ impl<'a> SetupTargetBuildLanguage<'a> {
 }
 
 impl ObservationPieceLanguage for SetupTargetBuildLanguage<'_> {
+    fn fixed_accepting_depth(&self) -> Option<u8> {
+        self.fixed_depth
+    }
+
     fn root(&self) -> u32 {
         self.graph.root
     }
@@ -87,32 +120,31 @@ impl ObservationPieceLanguage for SetupTargetBuildLanguage<'_> {
             })
     }
 
-    fn edge_count(&self, node: u32) -> Option<usize> {
-        let node = self.graph.nodes.get(node as usize).copied()?;
-        Some(if self.is_target(node) {
-            0
-        } else {
-            self.graph
-                .edges_for_node(node)
-                .iter()
-                .filter(|edge| self.reachability.can_build_from(edge.child() as usize))
-                .count()
-        })
-    }
-
-    fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
-        let node = self.graph.nodes.get(node as usize).copied()?;
+    fn visit_choices(
+        &self,
+        node: u32,
+        choices: u8,
+        control: &ExecutionControl,
+        mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+    ) -> Result<(), WasmExactSearchError> {
+        let node = self.graph.nodes.get(node as usize).copied().ok_or(
+            WasmExactSearchError::InvalidProblem("wasm_observation_language_node_out_of_range"),
+        )?;
         if self.is_target(node) {
-            return None;
+            return Ok(());
         }
-        let edge = self
-            .graph
-            .edges_for_node(node)
-            .iter()
-            .copied()
-            .filter(|edge| self.reachability.can_build_from(edge.child() as usize))
-            .nth(index)?;
-        Some((edge.piece_code(), edge.child()))
+        visit_setup_choices(
+            self.graph.edges_for_node(node),
+            choices,
+            control,
+            |piece, child| {
+                if self.reachability.can_build_from(child as usize) {
+                    visit(piece, child)
+                } else {
+                    Ok(false)
+                }
+            },
+        )
     }
 
     fn memo_class(&self, node: u32) -> Option<u32> {
@@ -125,6 +157,30 @@ const CAN_ACCEPT_FROM: u8 = 1 << 1;
 const CAN_JOINT_FROM: u8 = 1 << 2;
 const TARGET_REACHABILITY_CANCEL_MASK: usize = 0xfff;
 
+/// A setup node may have many children for the same piece. Never collapse
+/// those edges or replace a child with its memo class during policy replay.
+/// Scan the original slice once, before doing target-specific lookups.
+#[inline]
+fn visit_setup_choices(
+    edges: &[SetupCoverageEdge],
+    choices: u8,
+    control: &ExecutionControl,
+    mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+) -> Result<(), WasmExactSearchError> {
+    for (i, edge) in edges.iter().copied().enumerate() {
+        if i & TARGET_REACHABILITY_CANCEL_MASK == TARGET_REACHABILITY_CANCEL_MASK
+            && control.is_cancelled()
+        {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        let piece = edge.piece_code();
+        if choices & (1 << piece) != 0 && visit(piece, edge.child())? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Exact target-specific liveness for the two observation languages.
 ///
 /// The coverage graph is a depth-increasing DAG. A branch which cannot reach
@@ -133,6 +189,7 @@ const TARGET_REACHABILITY_CANCEL_MASK: usize = 0xfff;
 /// product with the observation trie.
 pub(super) struct SetupTargetLanguageReachability {
     flags: Vec<u8>,
+    max_depth: u8,
 }
 
 impl SetupTargetLanguageReachability {
@@ -192,7 +249,7 @@ impl SetupTargetLanguageReachability {
                 flags[node_index] = node_flags;
             }
         }
-        Ok(Self { flags })
+        Ok(Self { flags, max_depth })
     }
 
     fn has(&self, node: usize, flag: u8) -> bool {
@@ -228,6 +285,7 @@ fn poll_target_reachability_cancellation(
 pub(super) struct SetupJointSeenLanguageClasses {
     can_accept_from: Vec<bool>,
     memo_classes: Vec<u32>,
+    fixed_depth: Option<u8>,
     class_count: u32,
 }
 
@@ -238,6 +296,7 @@ impl SetupJointSeenLanguageClasses {
     ) -> Result<Self, WasmExactSearchError> {
         let mut interner = SetupCoverageInterner::new();
         let mut classes = target_language_class_storage(graph.nodes.len())?;
+        let mut depths = AcceptingDepth::default();
         let mut can_accept_from = Vec::new();
         can_accept_from
             .try_reserve_exact(graph.nodes.len())
@@ -258,6 +317,9 @@ impl SetupJointSeenLanguageClasses {
                 poll_target_reachability_cancellation(control, &mut work)?;
                 edge_scratch.clear();
                 let mut can_accept = node.accepting();
+                if can_accept {
+                    depths.include(node.depth);
+                }
                 for edge in graph.edges_for_node(node).iter().copied() {
                     poll_target_reachability_cancellation(control, &mut work)?;
                     let child = edge.child() as usize;
@@ -299,6 +361,7 @@ impl SetupJointSeenLanguageClasses {
         Ok(Self {
             can_accept_from,
             memo_classes: classes,
+            fixed_depth: depths.unique(),
             class_count,
         })
     }
@@ -342,9 +405,9 @@ impl<'a> SetupTargetJointLanguage<'a> {
         let mut interner = SetupCoverageInterner::new();
         let mut unseen_classes = target_language_class_storage(graph.nodes.len())?;
         let mut edge_scratch = Vec::new();
-        let max_depth = graph.nodes.iter().map(|node| node.depth).max().unwrap_or(0);
         let mut work = 0_usize;
-        for depth in (0..=max_depth).rev() {
+        for depth in (0..=reachability.max_depth).rev() {
+            let mut dead_class = None;
             for (node_index, node) in graph.nodes.iter().copied().enumerate() {
                 if node.depth != depth {
                     continue;
@@ -352,6 +415,11 @@ impl<'a> SetupTargetJointLanguage<'a> {
                 poll_target_reachability_cancellation(control, &mut work)?;
 
                 edge_scratch.clear();
+                if !reachability.can_joint_from(node_index) {
+                    let local = rejecting_class(&mut interner, depth, &mut dead_class)?;
+                    unseen_classes[node_index] = seen.unseen_class(local)?;
+                    continue;
+                }
                 for edge in graph.edges_for_node(node).iter().copied() {
                     poll_target_reachability_cancellation(control, &mut work)?;
                     let child = edge.child() as usize;
@@ -403,6 +471,10 @@ impl<'a> SetupTargetJointLanguage<'a> {
 }
 
 impl ObservationPieceLanguage for SetupTargetJointLanguage<'_> {
+    fn fixed_accepting_depth(&self) -> Option<u8> {
+        self.seen.fixed_depth
+    }
+
     fn root(&self) -> u32 {
         let root = self.graph.root;
         let seen = self.graph.nodes[root as usize].shape_index() == Some(self.target_shape);
@@ -419,32 +491,37 @@ impl ObservationPieceLanguage for SetupTargetJointLanguage<'_> {
         })
     }
 
-    fn edge_count(&self, state: u32) -> Option<usize> {
-        let (node_index, seen_target) = self.decode(state)?;
+    fn visit_choices(
+        &self,
+        state: u32,
+        choices: u8,
+        control: &ExecutionControl,
+        mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+    ) -> Result<(), WasmExactSearchError> {
+        let (node_index, seen_target) =
+            self.decode(state)
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_observation_language_node_out_of_range",
+                ))?;
         let node = self.graph.nodes[node_index as usize];
-        Some(
-            self.graph
-                .edges_for_node(node)
-                .iter()
-                .filter(|edge| self.keeps_child(edge.child(), seen_target))
-                .count(),
+        visit_setup_choices(
+            self.graph.edges_for_node(node),
+            choices,
+            control,
+            |piece, child| {
+                if !self.keeps_child(child, seen_target) {
+                    return Ok(false);
+                }
+                let child_seen = seen_target
+                    || self.graph.nodes[child as usize].shape_index() == Some(self.target_shape);
+                let encoded =
+                    self.encode(child, child_seen)
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "wasm_observation_language_edge_out_of_range",
+                        ))?;
+                visit(piece, encoded)
+            },
         )
-    }
-
-    fn edge(&self, state: u32, index: usize) -> Option<(u8, u32)> {
-        let (node_index, seen_target) = self.decode(state)?;
-        let node = self.graph.nodes[node_index as usize];
-        let edge = self
-            .graph
-            .edges_for_node(node)
-            .iter()
-            .copied()
-            .filter(|edge| self.keeps_child(edge.child(), seen_target))
-            .nth(index)?;
-        let child = edge.child();
-        let child_seen = seen_target
-            || self.graph.nodes[child as usize].shape_index() == Some(self.target_shape);
-        Some((edge.piece_code(), self.encode(child, child_seen)?))
     }
 
     fn memo_class(&self, state: u32) -> Option<u32> {
@@ -466,6 +543,19 @@ impl ObservationPieceLanguage for SetupTargetJointLanguage<'_> {
     fn reusable_memo_domain(&self) -> Option<u64> {
         Some(self.memo_domain)
     }
+}
+
+fn rejecting_class(
+    interner: &mut SetupCoverageInterner,
+    depth: u8,
+    cached: &mut Option<u32>,
+) -> Result<u32, WasmExactSearchError> {
+    if let Some(class) = *cached {
+        return Ok(class);
+    }
+    let class = interner.intern_language_node(depth, false, &mut Vec::new())?;
+    *cached = Some(class);
+    Ok(class)
 }
 
 fn target_language_class_storage(node_count: usize) -> Result<Vec<u32>, WasmExactSearchError> {
@@ -525,6 +615,108 @@ mod tests {
             SetupCoverageNode::from_wire(6, 0, 8, 2, 0).expect("dead target"),
         ];
         SetupCoverageGraph::from_wire_parts(nodes, edges, 0).expect("coverage graph")
+    }
+
+    #[test]
+    fn action_masks_keep_all_live_children_and_replay_the_raw_tie() {
+        // Two I branches accept the same fully visible word. The higher
+        // raw node comes first but the lower one wins replay at depth two.
+        let graph = SetupCoverageGraph::from_wire_parts(
+            vec![
+                SetupCoverageNode::from_wire(0, 5, NO_SHAPE_INDEX, 0, 0).unwrap(),
+                SetupCoverageNode::from_wire(5, 1, 7, 1, 0).unwrap(),
+                SetupCoverageNode::from_wire(6, 0, 7, 1, NODE_ACCEPTING).unwrap(),
+                SetupCoverageNode::from_wire(6, 0, 8, 1, 0).unwrap(),
+                SetupCoverageNode::from_wire(6, 0, 7, 1, 0).unwrap(),
+                SetupCoverageNode::from_wire(6, 0, 7, 1, NODE_ACCEPTING).unwrap(),
+                SetupCoverageNode::from_wire(6, 0, 9, 2, NODE_ACCEPTING).unwrap(),
+            ],
+            vec![
+                SetupCoverageEdge::new(2, PieceKind::I).unwrap(),
+                SetupCoverageEdge::new(4, PieceKind::T).unwrap(),
+                SetupCoverageEdge::new(3, PieceKind::I).unwrap(),
+                SetupCoverageEdge::new(5, PieceKind::O).unwrap(),
+                SetupCoverageEdge::new(1, PieceKind::I).unwrap(),
+                SetupCoverageEdge::new(6, PieceKind::O).unwrap(),
+            ],
+            0,
+        )
+        .unwrap();
+        let control = ExecutionControl::default();
+        let reach = SetupTargetLanguageReachability::compile(&graph, 7, &control).unwrap();
+        let seen = SetupJointSeenLanguageClasses::compile(&graph, &control).unwrap();
+        let build = SetupTargetBuildLanguage::compile(&graph, 7, &reach, &control).unwrap();
+        let universe = MaterializedPatternUniverse::from_sequences(
+            PatternUniverseId::new(91),
+            PatternWeightModelId::new(92),
+            vec![vec![PieceKind::I, PieceKind::O]; 2],
+            vec![
+                ProbabilityValue::new(1.0).unwrap(),
+                ProbabilityValue::new(0.0).unwrap(),
+            ],
+            2,
+            true,
+            None,
+        )
+        .unwrap();
+        let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+        let mut evaluator = QueueObservationPolicyEvaluator::new(
+            &universe,
+            &index,
+            QueueObservationPolicy::VisibleSeven,
+            0,
+            None,
+            false,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let domain = evaluator.begin_reusable_memo_domain();
+        let joint =
+            SetupTargetJointLanguage::compile(&graph, 7, &reach, &seen, domain, &control).unwrap();
+        for mask in (0..=254_u8).step_by(2) {
+            let mut actual = Vec::new();
+            build
+                .visit_choices(build.root(), mask, &control, |p, child| {
+                    actual.push((p, child));
+                    Ok(false)
+                })
+                .unwrap();
+            let mut expected = vec![(1, 2), (3, 4), (2, 5), (1, 1)];
+            expected.retain(|&(p, _)| mask & (1 << p) != 0);
+            assert_eq!(actual, expected);
+            actual.clear();
+            joint
+                .visit_choices(joint.root(), mask, &control, |p, child| {
+                    let (raw, hit) = joint.decode(child).unwrap();
+                    assert!(hit);
+                    actual.push((p, raw));
+                    Ok(false)
+                })
+                .unwrap();
+            expected.retain(|&(_, child)| child != 4);
+            assert_eq!(actual, expected);
+        }
+        let coverage = evaluator.evaluate(&joint, &control).unwrap();
+        assert_eq!(coverage.covered_pattern_count, 2);
+        assert_eq!(coverage.covered_weight, 1.0);
+        assert_eq!(coverage.min_accepted_depth, Some(2));
+        assert_eq!(coverage.max_accepted_depth, Some(2));
+    }
+
+    #[test]
+    fn an_unavailable_piece_still_polls_cancellation_in_wide_setup_nodes() {
+        let edges = vec![
+            SetupCoverageEdge::new(1, PieceKind::I).unwrap();
+            TARGET_REACHABILITY_CANCEL_MASK + 1
+        ];
+        let control = ExecutionControl::default();
+        control.cancellation.handle().cancel();
+        assert!(matches!(
+            visit_setup_choices(&edges, 1 << 2, &control, |_, _| unreachable!()),
+            Err(WasmExactSearchError::Cancelled)
+        ));
     }
 
     #[test]

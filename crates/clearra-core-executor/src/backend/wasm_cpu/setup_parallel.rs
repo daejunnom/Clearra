@@ -15,7 +15,6 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
 #[cfg(not(target_family = "wasm"))]
 use clearra_core_domain::solution::normalized_tiling_solution::StandardBoard64TilingIdentity;
-use clearra_coverage::pattern::weighted_pattern_set::WeightedPatternSet;
 use clearra_problem::{
     compile_setup_search_condition, setup_search_condition_count, SetupSearchCondition,
     SetupSearchQuery, SetupTerminalSupplyTarget,
@@ -29,11 +28,11 @@ use super::{
     setup_all_paths::{enumerate_setup_completion_paths, SetupSolutionPath},
     setup_coverage_graph::SetupCoverageGraph,
     setup_finder::{
-        compare_setup_candidates, covered_word_weight, finish_cached_setup_path_detail,
-        finish_setup_result, include_setup_depth_range, probability_string,
-        retain_best_setup_state_per_board, terminal_supply_target_word, CompletedSetupCoverage,
-        SetupPatternIndexCompileAdvance, SetupPatternIndexCompileSession, SetupSupplyStateLayout,
-        SetupSupplyTransitionCatalog, COVERAGE_WORD_LANES,
+        compare_setup_candidates, finish_cached_setup_path_detail, finish_setup_result,
+        include_setup_depth_range, retain_best_setup_state_per_board, setup_probability,
+        terminal_supply_target_word, CompletedSetupCoverage, SetupPatternIndexCompileAdvance,
+        SetupPatternIndexCompileSession, SetupSupplyStateLayout, SetupSupplyTransitionCatalog,
+        COVERAGE_WORD_LANES,
     },
     setup_graph_builder::{SetupGraphBuildAdvance, SetupGraphBuildSession, SetupSharedGraph},
     setup_parallel_segmented::{SegmentedArray, SegmentedGenerationArray},
@@ -287,6 +286,7 @@ impl WasmSetupParallelCoordinator {
                             "setup_parallel_pattern_count_overflow",
                         )
                     })?,
+                    condition.probability_pattern_count(),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -466,6 +466,15 @@ impl WasmSetupParallelCoordinator {
                 path_target_shape_index,
                 control,
             )?;
+            // Task IDs and wire validation use the original universe. The
+            // user-facing denominator is the compatible queue subset, before
+            // applying any terminal inventory requirement.
+            let denominator = condition.probability_pattern_count();
+            if denominator > result.global_pattern_count as usize {
+                return Err(WasmExactSearchError::InvalidProblem(
+                    "setup_parallel_global_pattern_count_mismatch",
+                ));
+            }
             let resolver = SetupRepresentativeResolver::new(
                 condition,
                 &shared.graph,
@@ -495,11 +504,8 @@ impl WasmSetupParallelCoordinator {
                 check_cancel(control, &mut cancellation_work)?;
                 let shape_index = coverage.shape_index as usize;
                 let shape = &shared.graph.shapes[shape_index];
-                let conditional = if coverage.build_weight == 0.0 {
-                    0.0
-                } else {
-                    coverage.joint_weight / coverage.build_weight
-                };
+                let build = coverage.build_covered_patterns as usize;
+                let joint = coverage.joint_covered_patterns as usize;
                 let setup_id = shared.graph.setup_id_for_shape(shape_index).ok_or(
                     WasmExactSearchError::InvalidProblem("setup_candidate_identity_missing"),
                 )?;
@@ -508,11 +514,11 @@ impl WasmSetupParallelCoordinator {
                     shape.board,
                     coverage.min_covered_locks,
                     coverage.max_covered_locks,
-                    coverage.build_covered_patterns as usize,
-                    coverage.joint_covered_patterns as usize,
-                    probability_string(coverage.build_weight),
-                    probability_string(coverage.joint_weight),
-                    probability_string(conditional),
+                    build,
+                    joint,
+                    setup_probability(build, denominator),
+                    setup_probability(joint, denominator),
+                    setup_probability(joint, build),
                     representative_path,
                 );
                 candidates.push(if path_target_shape_index == Some(shape_index) {
@@ -526,7 +532,7 @@ impl WasmSetupParallelCoordinator {
                     condition.condition_id().to_owned(),
                     condition.initial_hold(),
                     condition.pattern_expression().to_owned(),
-                    result.global_pattern_count as usize,
+                    denominator,
                     result.candidate_count,
                     false,
                     true,
@@ -899,6 +905,7 @@ struct SetupConditionMerge {
     expected_tasks: usize,
     received_tasks: usize,
     global_pattern_count: u32,
+    probability_pattern_count: usize,
     accumulators: SegmentedArray<ShapeAccumulator>,
     covered_shapes: Vec<usize>,
     peak_segment_pages: u32,
@@ -909,8 +916,17 @@ impl SetupConditionMerge {
         shape_count: usize,
         expected_tasks: usize,
         global_pattern_count: u32,
+        probability_pattern_count: usize,
     ) -> Result<Self, WasmExactSearchError> {
+        if probability_pattern_count == 0
+            || probability_pattern_count > global_pattern_count as usize
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "setup_parallel_global_pattern_count_mismatch",
+            ));
+        }
         Ok(Self {
+            probability_pattern_count,
             expected_tasks,
             received_tasks: 0,
             global_pattern_count,
@@ -953,7 +969,7 @@ impl SetupConditionMerge {
                 .ok_or(WasmExactSearchError::InvalidProblem(
                     "setup_parallel_joint_coverage_count_overflow",
                 ))?;
-            if accumulator.build_covered_patterns > result.global_pattern_count
+            if accumulator.build_covered_patterns as usize > self.probability_pattern_count
                 || accumulator.joint_covered_patterns > accumulator.build_covered_patterns
             {
                 return Err(WasmExactSearchError::InvalidProblem(
@@ -1043,13 +1059,13 @@ impl SetupConditionMerge {
             compare_setup_candidates(
                 candidate_priority,
                 length_preference,
-                left_coverage.build_weight,
-                left_coverage.joint_weight,
+                left_coverage.build_covered_patterns as usize,
+                left_coverage.joint_covered_patterns as usize,
                 left_coverage.min_covered_locks,
                 left_coverage.max_covered_locks,
                 left_shape.board,
-                right_coverage.build_weight,
-                right_coverage.joint_weight,
+                right_coverage.build_covered_patterns as usize,
+                right_coverage.joint_covered_patterns as usize,
                 right_coverage.min_covered_locks,
                 right_coverage.max_covered_locks,
                 right_shape.board,
@@ -1211,8 +1227,13 @@ impl WasmSetupParallelWorker {
         })?;
         let runtimes = (0..condition_count).map(|_| None).collect();
         let runtime_compilers = (0..condition_count).map(|_| None).collect();
-        let workspace =
-            SegmentedCoverageWorkspace::new(graph, shape_count, SetupSupplyStateLayout::new())?;
+        // All conditions inherit the query's Hold policy. The initial piece
+        // affects the cursor offset but not the number of slots.
+        let workspace = SegmentedCoverageWorkspace::new(
+            graph,
+            shape_count,
+            SetupSupplyStateLayout::new(query.hold_policy().is_enabled(), 0),
+        )?;
         Ok(Self {
             query,
             runtimes,
@@ -1492,7 +1513,7 @@ struct SetupParallelConditionRuntime {
     condition_index: u32,
     initial_hold_code: u8,
     pattern_index: Arc<PatternPiecePositionIndex>,
-    weights: WeightedPatternSet,
+    probability_pattern_count: usize,
     hold_enabled: bool,
     projects_unplaced_lookahead: bool,
     projects_standard_bag_lookahead: bool,
@@ -1522,9 +1543,6 @@ impl SetupParallelConditionRuntime {
         pattern_index: Arc<PatternPiecePositionIndex>,
     ) -> Result<Self, WasmExactSearchError> {
         let problem = condition.problem();
-        let universe = problem.piece_source().materialized_universe().ok_or(
-            WasmExactSearchError::InvalidProblem("setup_pattern_universe_not_materialized"),
-        )?;
         Ok(Self {
             condition_index: u32::try_from(condition_index).map_err(|_| {
                 WasmExactSearchError::InvalidProblem("setup_parallel_condition_index_overflow")
@@ -1533,14 +1551,14 @@ impl SetupParallelConditionRuntime {
                 .initial_hold()
                 .map_or(0, |piece| piece_index(piece) as u8 + 1),
             pattern_index,
-            weights: universe.weights().clone(),
+            probability_pattern_count: condition.probability_pattern_count(),
             hold_enabled: problem.supply().hold_enabled(),
             projects_unplaced_lookahead: problem.supply().projects_unplaced_lookahead(),
             projects_standard_bag_lookahead: problem.supply().projects_standard_bag_lookahead(),
             initial_cursor: problem.initial_hold().cursor(),
             terminal_supply_target: condition.terminal_supply_target(),
             max_setup_pieces,
-            state_layout: SetupSupplyStateLayout::new(),
+            state_layout: SetupSupplyStateLayout::for_condition(condition),
         })
     }
 }
@@ -1646,6 +1664,12 @@ impl SegmentedCoverageWorkspace {
                 "setup_parallel_task_word_range_invalid",
             ));
         }
+        if runtime.state_layout.slots() != self.state_layout.slots() {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "setup_parallel_condition_hold_policy_mismatch",
+            ));
+        }
+        self.state_layout = runtime.state_layout;
         self.accumulators.begin_generation();
         self.covered_shapes.clear();
         self.peak_segment_pages = 0;
@@ -1721,6 +1745,9 @@ impl SegmentedCoverageWorkspace {
                     let target_node = edge.child() as usize;
                     let terminal = self.graph.nodes[target_node].accepting();
                     for (lane, active_word) in active[..lane_count].iter().copied().enumerate() {
+                        if active_word == 0 {
+                            continue;
+                        }
                         for transition in transition_catalog.get(
                             node.depth,
                             edge.piece_code(),
@@ -1786,40 +1813,17 @@ impl SegmentedCoverageWorkspace {
                     .state_values
                     .get(state_index)
                     .map_or(EMPTY_WORDS, |state| state.words);
-                let (node_index, extra_draw, hold_code) = runtime.state_layout.decode(state_index);
-                let node = self.graph.nodes[node_index];
-                if node.accepting() {
+                let Some(successful) = transition_catalog.backward_words(
+                    &self.graph,
+                    runtime.state_layout,
+                    state_index,
+                    active,
+                    |target, lane| self.state_values.get(target).map_or(0, |s| s.words[lane]),
+                    || check_cancel(control, &mut cancellation_work),
+                )?
+                else {
                     continue;
-                }
-                let edge_start = node.edge_start as usize;
-                let edge_end = edge_start + node.edge_count as usize;
-                let mut successful = EMPTY_WORDS;
-                for edge_index in edge_start..edge_end {
-                    let edge = self.graph.edges[edge_index];
-                    let target_node = edge.child() as usize;
-                    let terminal = self.graph.nodes[target_node].accepting();
-                    for lane in 0..lane_count {
-                        for transition in transition_catalog.get(
-                            node.depth,
-                            edge.piece_code(),
-                            extra_draw,
-                            hold_code,
-                            terminal,
-                            lane,
-                        ) {
-                            let target = runtime.state_layout.encode(
-                                target_node,
-                                transition.extra_draw,
-                                transition.hold_code,
-                            );
-                            let backward = self
-                                .state_values
-                                .get(target)
-                                .map_or(0, |state| state.words[lane]);
-                            successful[lane] |= active[lane] & transition.mask & backward;
-                        }
-                    }
-                }
+                };
                 self.accumulate_shape_state(
                     state_index,
                     active,
@@ -1866,18 +1870,7 @@ impl SegmentedCoverageWorkspace {
                     .ok_or(WasmExactSearchError::InvalidProblem(
                         "setup_parallel_joint_coverage_count_overflow",
                     ))?;
-                accumulator.build_weight += covered_word_weight(
-                    &runtime.pattern_index,
-                    &runtime.weights,
-                    word_start + lane,
-                    words.build[lane],
-                );
-                accumulator.joint_weight += covered_word_weight(
-                    &runtime.pattern_index,
-                    &runtime.weights,
-                    word_start + lane,
-                    words.joint[lane],
-                );
+
                 if words.joint[lane] != 0 && accumulator.witness_pattern_id == NO_WITNESS {
                     let local = words.joint[lane].trailing_zeros() as usize;
                     accumulator.witness_pattern_id =
@@ -2009,8 +2002,11 @@ impl SegmentedCoverageWorkspace {
                     })?,
                     build_covered_patterns: coverage.build_covered_patterns,
                     joint_covered_patterns: coverage.joint_covered_patterns,
-                    build_weight: coverage.build_weight,
-                    joint_weight: coverage.joint_weight,
+                    // Preserve the task wire format. Ranking and reporting use the exact counts.
+                    build_weight: f64::from(coverage.build_covered_patterns)
+                        / runtime.probability_pattern_count as f64,
+                    joint_weight: f64::from(coverage.joint_covered_patterns)
+                        / runtime.probability_pattern_count as f64,
                     min_covered_locks: coverage.min_covered_locks,
                     max_covered_locks: coverage.max_covered_locks,
                     witness_pattern_id: coverage.witness_pattern_id,

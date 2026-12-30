@@ -461,20 +461,27 @@ fn validate_candidate(
     {
         return Err("lock_range");
     }
-    if candidate.joint_covered_patterns() > candidate.build_covered_patterns()
-        || candidate.build_covered_patterns() > pattern_count
-    {
+    let build = candidate.build_covered_patterns();
+    let joint = candidate.joint_covered_patterns();
+    if pattern_count == 0 || joint > build || build > pattern_count {
         return Err("coverage_counts");
     }
-    let build = canonical_probability(candidate.build_probability()).ok_or("build_probability")?;
-    let joint = canonical_probability(candidate.joint_probability()).ok_or("joint_probability")?;
-    let conditional = canonical_probability(candidate.conditional_pc_probability())
-        .ok_or("conditional_pc_probability")?;
-    if joint > build + 1.0e-12 {
-        return Err("joint_probability_exceeds_build");
+    // Setup ordinals are equiprobable. Round each ratio from its counts.
+    // Dividing rounded probabilities magnifies the error for rare builds.
+    if candidate.build_probability() != probability_string(build as f64 / pattern_count as f64) {
+        return Err("build_probability");
     }
-    let expected_conditional = if build == 0.0 { 0.0 } else { joint / build };
-    if (conditional - expected_conditional).abs() > 2.0e-9 {
+    if candidate.joint_probability() != probability_string(joint as f64 / pattern_count as f64) {
+        return Err("joint_probability");
+    }
+    let conditional = if build == 0 {
+        0.0
+    } else {
+        joint as f64 / build as f64
+    };
+    if candidate.conditional_pc_probability() != probability_string(conditional) {
+        canonical_probability(candidate.conditional_pc_probability())
+            .ok_or("conditional_pc_probability")?;
         return Err("conditional_pc_probability_relation");
     }
     let representative_len = candidate.representative_path().len();

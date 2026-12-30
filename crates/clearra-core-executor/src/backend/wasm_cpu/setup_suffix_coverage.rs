@@ -12,7 +12,7 @@ use clearra_core_domain::execution_cancellation::ExecutionControl;
 use super::{
     catalog::GeometryCatalog,
     exact_collections::ExactHashMap,
-    geometry::{add_packed_piece, AvailableRowSlice, GeometryCompletionOracle},
+    geometry::{add_packed_piece, GeometryCompletionOracle},
     reachability::ReachabilityWorkspace,
     setup_coverage_graph::{
         SetupCoverageEdge, SetupCoverageGraph, SetupCoverageInterner, EMPTY_COVERAGE_REFERENCE,
@@ -23,7 +23,6 @@ use super::{
 
 const MAX_PC_LOCKS: u8 = 10;
 const CANCELLATION_INTERVAL_MASK: usize = 4095;
-const LINEAR_EDGE_DEDUPE_LIMIT: usize = 24;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SuffixState {
@@ -80,7 +79,7 @@ pub(super) enum SetupSuffixCoverageAdvance {
 pub(super) struct SetupSuffixCoverageSession {
     prefix: Option<SetupPartialBuildPrefix>,
     catalog: Arc<GeometryCatalog>,
-    completion_oracle: GeometryCompletionOracle,
+    completion_oracle: Option<GeometryCompletionOracle>,
     reachability: ReachabilityWorkspace,
     interner: SetupCoverageInterner,
 
@@ -97,11 +96,9 @@ pub(super) struct SetupSuffixCoverageSession {
 
     current_state_cursor: usize,
     source_active: bool,
-    cached_rows: Option<AvailableRowSlice>,
     available_rows: Vec<u32>,
     available_row_cursor: usize,
-    source_edges: Vec<SetupCoverageEdge>,
-    source_edges_need_sort: bool,
+    source_edge_start: usize,
     building_nodes: Vec<SuffixLayerNode>,
     building_edges: Vec<SetupCoverageEdge>,
 
@@ -127,13 +124,19 @@ impl SetupSuffixCoverageSession {
                 "setup_suffix_prefix_residual_count_mismatch",
             ));
         }
-        let completion_oracle =
+        let mut completion_oracle =
             prefix
                 .completion_oracle
                 .take()
                 .ok_or(WasmExactSearchError::InvalidProblem(
                     "setup_suffix_completion_oracle_missing",
                 ))?;
+        // The missing original cells determine every cleared row (no
+        // missing bit) and the board after compacting those rows. A given
+        // (remaining, inventory) can therefore occur only once after layer
+        // interning. It cannot recur at a different depth, either, since
+        // each step removes four cells. No prefix row-list cache is needed.
+        completion_oracle.release_prefix_row_cache();
         let candidate_depth = prefix.candidate_depth();
         let mut terminal_nodes = Vec::new();
         let mut terminal_state_indices = Vec::new();
@@ -194,7 +197,7 @@ impl SetupSuffixCoverageSession {
         Ok(Self {
             prefix: Some(prefix),
             catalog,
-            completion_oracle,
+            completion_oracle: Some(completion_oracle),
             reachability,
             interner: SetupCoverageInterner::new(),
             terminal_nodes,
@@ -208,11 +211,9 @@ impl SetupSuffixCoverageSession {
             layers,
             current_state_cursor: 0,
             source_active: false,
-            cached_rows: None,
             available_rows: Vec::new(),
             available_row_cursor: 0,
-            source_edges: Vec::new(),
-            source_edges_need_sort: false,
+            source_edge_start: 0,
             building_nodes,
             building_edges: Vec::new(),
             compile_layer_count: 0,
@@ -323,10 +324,7 @@ impl SetupSuffixCoverageSession {
         if !self.source_active {
             return self.start_source(control);
         }
-        let row_count = self
-            .cached_rows
-            .map_or(self.available_rows.len(), AvailableRowSlice::len);
-        if self.available_row_cursor < row_count {
+        if self.available_row_cursor < self.available_rows.len() {
             return self.expand_source_row();
         }
         self.finish_source()
@@ -335,25 +333,28 @@ impl SetupSuffixCoverageSession {
     fn start_source(&mut self, control: &ExecutionControl) -> Result<(), WasmExactSearchError> {
         let state = self.current_states[self.current_state_cursor];
         self.expanded_states = self.expanded_states.saturating_add(1);
-        let cached_rows = self.completion_oracle.collect_available_rows_storage(
-            state.remaining,
-            state.packed_counts,
-            state.deleted_rows != 0,
-            &self.catalog,
-            &mut self.available_rows,
-            control,
-        )?;
-        self.cached_rows = cached_rows;
+        self.completion_oracle
+            .as_mut()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "setup_suffix_completion_oracle_missing",
+            ))?
+            .collect_available_rows(
+                state.remaining,
+                state.packed_counts,
+                state.deleted_rows != 0,
+                &self.catalog,
+                &mut self.available_rows,
+                control,
+            )?;
         self.available_row_cursor = 0;
-        self.source_edges.clear();
-        self.source_edges_need_sort = false;
+        self.source_edge_start = self.building_edges.len();
         self.source_active = true;
         Ok(())
     }
 
     fn expand_source_row(&mut self) -> Result<(), WasmExactSearchError> {
         let state = self.current_states[self.current_state_cursor];
-        let row_id = self.source_row_id(self.available_row_cursor)?;
+        let row_id = self.available_rows[self.available_row_cursor];
         self.available_row_cursor += 1;
         let row = self.catalog.skeleton(row_id);
         let packed_counts = add_packed_piece(state.packed_counts, super::piece_index(row.piece))
@@ -375,9 +376,9 @@ impl SetupSuffixCoverageSession {
             return Ok(());
         };
         ensure_vec_additional_capacity(
-            &mut self.source_edges,
+            &mut self.building_edges,
             1,
-            "setup_suffix_source_edge_storage_unavailable",
+            "setup_suffix_edge_storage_unavailable",
         )?;
         let child = SuffixState {
             board,
@@ -387,38 +388,30 @@ impl SetupSuffixCoverageSession {
         };
         let (child_index, _) =
             intern_next_state(&mut self.next_layer, &mut self.next_states, child)?;
-        push_source_edge(
-            &mut self.source_edges,
-            &mut self.source_edges_need_sort,
-            SetupCoverageEdge::new(child_index, row.piece)?,
-        );
+        // For a single parent, the child residual XOR the parent residual
+        // is the row's cell mask. Together with the piece it identifies a
+        // unique row, emitted once even for multiple poses. Distinct child
+        // states can still coalesce later; intern_language_node canonicalizes
+        // those remapped edges after reverse liveness propagation.
+        self.building_edges
+            .push(SetupCoverageEdge::new(child_index, row.piece)?);
         Ok(())
     }
 
     fn finish_source(&mut self) -> Result<(), WasmExactSearchError> {
-        if self.source_edges_need_sort {
-            self.source_edges.sort_unstable();
-            self.source_edges.dedup();
-        }
-        let edge_start = u32::try_from(self.building_edges.len()).map_err(|_| {
+        let edge_start = u32::try_from(self.source_edge_start).map_err(|_| {
             WasmExactSearchError::InvalidProblem("setup_suffix_edge_index_overflow")
         })?;
-        let edge_count = u32::try_from(self.source_edges.len()).map_err(|_| {
-            WasmExactSearchError::InvalidProblem("setup_suffix_edge_count_overflow")
-        })?;
-        ensure_vec_additional_capacity(
-            &mut self.building_edges,
-            self.source_edges.len(),
-            "setup_suffix_edge_storage_unavailable",
-        )?;
-        self.building_edges.extend_from_slice(&self.source_edges);
+        let edge_count = u32::try_from(self.building_edges.len() - self.source_edge_start)
+            .map_err(|_| {
+                WasmExactSearchError::InvalidProblem("setup_suffix_edge_count_overflow")
+            })?;
         self.building_nodes.push(SuffixLayerNode {
             edge_start,
             edge_count,
         });
         self.current_state_cursor += 1;
         self.source_active = false;
-        self.cached_rows = None;
         self.available_rows.clear();
         self.available_row_cursor = 0;
         Ok(())
@@ -444,11 +437,12 @@ impl SetupSuffixCoverageSession {
         self.next_layer.clear();
         self.current_state_cursor = 0;
         self.source_active = false;
-        self.building_nodes
-            .try_reserve_exact(self.current_states.len())
-            .map_err(|_| storage_error("setup_suffix_layer_node_storage_unavailable"))?;
         if self.current_depth >= MAX_PC_LOCKS {
             self.begin_compile()?;
+        } else {
+            self.building_nodes
+                .try_reserve_exact(self.current_states.len())
+                .map_err(|_| storage_error("setup_suffix_layer_node_storage_unavailable"))?;
         }
         Ok(())
     }
@@ -457,6 +451,11 @@ impl SetupSuffixCoverageSession {
         if self.phase == SuffixPhase::Compile {
             return Ok(());
         }
+        // The reverse pass reads only the completed layers and terminal
+        // states. Free both geometry memos before growing the class tables.
+        self.completion_oracle = None;
+        self.next_states = Vec::new();
+        self.next_layer = ExactHashMap::default();
         self.compile_next_classes.clear();
         self.compile_next_classes
             .try_reserve_exact(self.current_states.len())
@@ -475,9 +474,7 @@ impl SetupSuffixCoverageSession {
         }
         self.compile_layer_count = self.layers.len();
         self.compile_node_cursor = 0;
-        self.current_states.clear();
-        self.next_states.clear();
-        self.next_layer.clear();
+        self.current_states = Vec::new();
         self.phase = SuffixPhase::Compile;
         Ok(())
     }
@@ -559,25 +556,6 @@ impl SetupSuffixCoverageSession {
         Ok(())
     }
 
-    fn source_row_id(&self, index: usize) -> Result<u32, WasmExactSearchError> {
-        if let Some(cached) = self.cached_rows {
-            return self
-                .completion_oracle
-                .available_rows(cached)?
-                .get(index)
-                .copied()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "setup_suffix_cached_row_out_of_range",
-                ));
-        }
-        self.available_rows
-            .get(index)
-            .copied()
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "setup_suffix_owned_row_out_of_range",
-            ))
-    }
-
     fn check_cancel(&mut self, control: &ExecutionControl) -> Result<(), WasmExactSearchError> {
         self.cancellation_work = self.cancellation_work.wrapping_add(1);
         if self.cancellation_work & CANCELLATION_INTERVAL_MASK == 0 && control.is_cancelled() {
@@ -640,21 +618,96 @@ fn ensure_vec_additional_capacity<T>(
         .map_err(|_| storage_error(error))
 }
 
-fn push_source_edge(
-    edges: &mut Vec<SetupCoverageEdge>,
-    needs_sort: &mut bool,
-    edge: SetupCoverageEdge,
-) {
-    if edges.len() < LINEAR_EDGE_DEDUPE_LIMIT {
-        if !edges.contains(&edge) {
-            edges.push(edge);
-        }
-        return;
-    }
-    *needs_sort = true;
-    edges.push(edge);
-}
-
 const fn storage_error(reason: &'static str) -> WasmExactSearchError {
     WasmExactSearchError::InvalidProblem(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        geometry::{pack_piece_counts, GeometryFamilyCompileAdvance, GeometryFamilyCompileSession},
+        setup_partial_build::{PartialBuildAdvance, PartialBuildGraphBuilder},
+    };
+    use super::*;
+    use clearra_core_domain::pc::pc_target::PcTarget;
+    use clearra_pc_graph::request::OpeningPcSearchQuery;
+    use clearra_problem::ProblemCompiler;
+    use clearra_supply::pattern_universe::PieceMultisetKey;
+
+    #[test]
+    fn raw_edges_are_distinct_before_class_merging_and_survive_one_step_yields() {
+        let control = ExecutionControl::default();
+        let problem =
+            ProblemCompiler::compile_opening_pc(&OpeningPcSearchQuery::new(PcTarget::four_lines()))
+                .unwrap();
+        let catalog = Arc::new(GeometryCatalog::compile(&problem).unwrap());
+        let counts = |n| [0, n, 0, 0, 0, 0, 0];
+        let mut geometry = GeometryFamilyCompileSession::new(
+            catalog.required_cells(),
+            vec![PieceMultisetKey::from_counts(counts(10))],
+            (0..=10).map(|n| pack_piece_counts(counts(n))).collect(),
+        )
+        .unwrap();
+        let family = loop {
+            match geometry.advance(&catalog, 128, &control) {
+                GeometryFamilyCompileAdvance::Pending => {}
+                GeometryFamilyCompileAdvance::Complete(value) => break value,
+                _ => panic!("missing ten-O geometry"),
+            }
+        };
+        let mut builder =
+            PartialBuildGraphBuilder::new_candidate_prefix(family, &catalog, &problem, 2).unwrap();
+        let prefix = loop {
+            match builder.advance(&catalog, 128, &control).unwrap() {
+                PartialBuildAdvance::Pending => {}
+                PartialBuildAdvance::PrefixComplete { prefix, .. } => break prefix,
+                _ => panic!("missing prefix"),
+            }
+        };
+        let mut session =
+            SetupSuffixCoverageSession::new(prefix, catalog, builder.into_reachability()).unwrap();
+        while session.phase == SuffixPhase::Build {
+            assert!(matches!(
+                session.advance(1, &control).unwrap(),
+                SetupSuffixCoverageAdvance::Pending
+            ));
+        }
+        assert!(session.completion_oracle.is_none());
+        assert_eq!(session.next_layer.capacity(), 0);
+        let mut branches = 0;
+        for layer in &session.layers {
+            let mut cursor = 0;
+            for node in &layer.nodes {
+                assert_eq!(node.edge_start as usize, cursor);
+                let end = cursor + node.edge_count as usize;
+                let mut rows = layer.edges[cursor..end].to_vec();
+                rows.sort_unstable();
+                rows.dedup();
+                assert_eq!(rows.len(), end - cursor);
+                branches += usize::from(rows.len() > 1);
+                cursor = end;
+            }
+            assert_eq!(cursor, layer.edges.len());
+        }
+        assert!(branches > 0);
+        // Several legal O placements yield the same future O-only
+        // language. The final interner must still collapse their edges.
+        let coverage = loop {
+            match session.advance(1, &control).unwrap() {
+                SetupSuffixCoverageAdvance::Pending => {}
+                SetupSuffixCoverageAdvance::Complete { coverage_graph, .. } => {
+                    break coverage_graph
+                }
+                SetupSuffixCoverageAdvance::Cancelled => panic!("cancelled"),
+            }
+        };
+        let mut checked = 0;
+        for &node in &coverage.nodes {
+            if node.depth >= 2 && !node.accepting() {
+                assert_eq!(coverage.edges_for_node(node).len(), 1);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
 }

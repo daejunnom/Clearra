@@ -203,6 +203,63 @@ fn unordered_os_qb_pattern_requires_the_explicit_group_expression() {
     assert!(saw_os && saw_so);
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn setup_parallel_qb_uses_the_serial_conditioned_denominator() {
+    use std::sync::Arc;
+
+    use super::super::{
+        setup_graph_builder::{
+            clear_setup_graph_cache_for_test, install_setup_graph_cache_for_test,
+        },
+        setup_parallel::execute_setup_parallel_native,
+    };
+
+    // Cache only a one-node accepting graph. Both solvers must compute
+    // coverage from scratch. Every OS-compatible pattern should succeed.
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::T, PieceKind::I])
+        .with_queue_based_pieces(vec![PieceKind::O, PieceKind::S]);
+    let condition = compile_setup_search_conditions(&query).unwrap().remove(0);
+    let universe = condition
+        .problem()
+        .piece_source()
+        .materialized_universe()
+        .unwrap();
+    assert_eq!(universe.pattern_count(), 423_360);
+    assert_eq!(condition.probability_pattern_count(), 10_080);
+    let detail = SetupPathDetail::new(1, 0, 1, condition.condition_id()).unwrap();
+    let graph = Arc::new(super::PartialBuildGraph::cached_path_detail_fixture(
+        &detail,
+    ));
+    let coverage = Arc::new(super::SetupCoverageGraph::compile(&graph).unwrap());
+    install_setup_graph_cache_for_test(&query, graph, coverage, Vec::new());
+
+    let query = query.with_path_detail(detail);
+    let control = ExecutionControl::default();
+    let mut session = WasmSetupSearchSession::new(&query).unwrap();
+    let serial = loop {
+        match session.advance(8192, &control).unwrap() {
+            WasmSetupSearchAdvance::Pending => {}
+            WasmSetupSearchAdvance::Completed(result) => break result,
+            WasmSetupSearchAdvance::Cancelled => panic!("unexpected cancellation"),
+        }
+    };
+    let parallel = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    clear_setup_graph_cache_for_test();
+    let reports = parallel.setup_finder_report().unwrap().hold_conditions();
+    assert_eq!(
+        reports,
+        serial.setup_finder_report().unwrap().hold_conditions()
+    );
+    assert_eq!(reports[0].pattern_count(), 10_080);
+    let candidate = &reports[0].candidates()[0];
+    assert_eq!(candidate.build_covered_patterns(), 10_080);
+    assert_eq!(candidate.joint_covered_patterns(), 10_080);
+    assert_eq!(candidate.build_probability(), "1.0");
+    assert_eq!(candidate.joint_probability(), "1.0");
+}
+
 #[test]
 fn serial_setup_progress_maps_graph_passes_to_stable_ui_phases() {
     assert_eq!(setup_build_progress_phase(0), ("setup-geometry", 1));
@@ -231,6 +288,29 @@ fn visible_policy_target_workers_preserve_the_exact_setup_report() {
     let query = fixed_visible_policy_parallel_query();
     let serial = run(&query, 1);
     let parallel = run(&query, 4);
+    // QB changes the denominator from all bag permutations to the
+    // selected conditional sample space. Verify it independently of parity.
+    for report in [&serial, &parallel] {
+        for condition in report.setup_finder_report().unwrap().hold_conditions() {
+            let denominator = condition.pattern_count() as f64;
+            for candidate in condition.candidates() {
+                for (value, count) in [
+                    (
+                        candidate.build_probability(),
+                        candidate.build_covered_patterns(),
+                    ),
+                    (
+                        candidate.joint_probability(),
+                        candidate.joint_covered_patterns(),
+                    ),
+                ] {
+                    assert!(
+                        (value.parse::<f64>().unwrap() - count as f64 / denominator).abs() < 1e-11
+                    );
+                }
+            }
+        }
+    }
 
     assert_eq!(serial.field("workers_used"), Some("1"));
     assert_eq!(serial.field("cpu_parallel_execution"), Some("false"));
@@ -534,14 +614,75 @@ fn guaranteed_leading_residue_piece_covers_the_entire_pattern_word() {
 
 #[test]
 fn queue_based_supply_layout_has_no_observed_piece_consumption_dimension() {
-    let layout = SetupSupplyStateLayout::new();
+    let layout = SetupSupplyStateLayout::new(true, 0);
     let state = layout.encode(7, 1, 3);
 
     assert_eq!(layout.decode(state), (7, 1, 3));
-    assert_eq!(
-        layout.state_capacity(2),
-        Some(2 * super::EXTRA_DRAW_STATE_COUNT * super::HOLD_STATE_COUNT)
-    );
+    assert_eq!(layout.state_capacity(2), Some(2 * super::HOLD_STATE_COUNT));
+    assert_eq!(layout.state_capacity(usize::MAX), None);
+    let disabled = SetupSupplyStateLayout::new(false, 0);
+    assert_eq!(disabled.state_capacity(2), Some(2));
+    assert_eq!(disabled.encode(7, 0, 0), 7);
+    assert_eq!(disabled.decode(7), (7, 0, 0));
+}
+
+#[test]
+fn setup_compact_supply_preserves_raw_order_and_terminal_offsets() {
+    let universe = clearra_supply::PatternUniverseMaterializer::standard_7_bag(3, 210, 0x56)
+        .expect("complete three-piece supply");
+    let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+    for (enabled, initial) in [(false, 0), (true, 0), (true, 2)] {
+        let layout = SetupSupplyStateLayout::new(enabled, initial);
+        let mut previous = None;
+        let mut released = false;
+        // Enumerate old, uncompressed IDs in numeric order. The active
+        // source coordinates are specified independently from the layout.
+        for node in 0..=3 {
+            for extra in 0..=1 {
+                for hold in 0..=super::TERMINAL_USED_HELD_CODE {
+                    if !enabled && (extra != 0 || hold != 0)
+                        || enabled && initial == 0 && (extra != 0) != (hold != 0)
+                        || enabled && initial != 0 && (extra != 0 || hold == 0)
+                    {
+                        continue;
+                    }
+                    let id = layout.encode(node, extra, hold);
+                    assert_eq!(layout.decode(id), (node, extra, hold));
+                    assert!(previous.is_none_or(|p| p < id));
+                    previous = Some(id);
+                    for piece in 1..=7 {
+                        for word in 0..index.word_count() {
+                            for step in setup_supply_transitions(
+                                &index,
+                                0,
+                                enabled,
+                                true,
+                                false,
+                                node as u8,
+                                piece,
+                                extra,
+                                hold,
+                                index.active_word(word),
+                                word,
+                                true,
+                            )
+                            .iter()
+                            {
+                                released |= step.hold_code == super::TERMINAL_USED_HELD_CODE;
+                                let target =
+                                    layout.encode(node + 1, step.extra_draw, step.hold_code);
+                                assert_eq!(
+                                    layout.decode(target),
+                                    (node + 1, step.extra_draw, step.hold_code)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(released, enabled);
+    }
 }
 
 #[test]
@@ -655,13 +796,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::All,
             SetupLengthPreference::Auto,
-            0.8,
-            0.4,
+            80,
+            40,
             3,
             3,
             1,
-            0.7,
-            0.5,
+            70,
+            50,
             3,
             3,
             2,
@@ -672,13 +813,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::BuildProbabilityFirst,
             SetupLengthPreference::Auto,
-            0.8,
-            0.4,
+            80,
+            40,
             3,
             3,
             2,
-            0.7,
-            0.63,
+            70,
+            63,
             3,
             8,
             1,
@@ -689,13 +830,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::BuildProbabilityFirst,
             SetupLengthPreference::Auto,
-            0.8,
-            0.4,
+            80,
+            40,
             3,
             6,
             1,
-            0.8,
-            0.72,
+            80,
+            72,
             3,
             4,
             2,
@@ -706,13 +847,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::All,
             SetupLengthPreference::Auto,
-            0.8,
-            0.4,
+            80,
+            40,
             3,
             6,
             1,
-            0.8,
-            0.4,
+            80,
+            40,
             3,
             4,
             2,
@@ -723,13 +864,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::All,
             SetupLengthPreference::Shorter,
-            0.8,
-            0.4,
+            80,
+            40,
             2,
             6,
             1,
-            0.8,
-            0.4,
+            80,
+            40,
             4,
             4,
             2,
@@ -740,13 +881,13 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::PcProbabilityFirst,
             SetupLengthPreference::Auto,
-            0.7,
-            0.63,
+            70,
+            63,
             3,
             8,
             2,
-            0.8,
-            0.64,
+            80,
+            64,
             3,
             3,
             1,
@@ -757,15 +898,34 @@ fn setup_candidate_priority_uses_the_requested_lexicographic_tie_break() {
         compare_setup_candidates(
             SetupCandidatePriority::PcProbabilityFirst,
             SetupLengthPreference::Auto,
-            0.9,
-            0.45,
+            90,
+            45,
             2,
             8,
             1,
-            0.8,
-            0.4,
+            80,
+            40,
             4,
             4,
+            2,
+        ),
+        Ordering::Less
+    );
+    // Same rational probability, different totals. Length precedes the
+    // larger build count even if worker partitioning differed.
+    assert_eq!(
+        compare_setup_candidates(
+            SetupCandidatePriority::PcProbabilityFirst,
+            SetupLengthPreference::Shorter,
+            9,
+            6,
+            1,
+            1,
+            1,
+            21,
+            14,
+            2,
+            2,
             2,
         ),
         Ordering::Less
@@ -989,4 +1149,273 @@ fn selected_one_lock_detail_enumerates_complete_pc_suffixes() {
 
     assert!(candidate.solution_paths_complete());
     assert!(candidate.solution_path_count() > 1);
+}
+
+fn backward_fixture(depth: u8) -> super::SetupCoverageGraph {
+    use super::super::setup_coverage_graph::{SetupCoverageEdge, SetupCoverageNode};
+
+    let mut edges = Vec::new();
+    for piece in PieceKind::STANDARD_TETROMINOES {
+        for child in 1..=2 {
+            edges.push(SetupCoverageEdge::new(child, piece).unwrap());
+        }
+    }
+    let nodes = vec![
+        SetupCoverageNode::from_wire(0, edges.len() as u16, u32::MAX, depth, 0).unwrap(),
+        SetupCoverageNode::from_wire(0, 0, u32::MAX, depth + 1, 0).unwrap(),
+        SetupCoverageNode::from_wire(0, 0, u32::MAX, depth + 1, 1).unwrap(),
+    ];
+    super::SetupCoverageGraph::from_wire_parts(nodes, edges, 0).unwrap()
+}
+
+#[test]
+fn setup_backward_words_match_all_direct_supply_transitions() {
+    let universe = clearra_supply::PatternUniverseMaterializer::standard_7_bag(3, 150, 0x55)
+        .expect("three pattern words");
+    let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+    for (start, lanes) in [(0, 2), (2, 1)] {
+        let mut root = [0; 2];
+        for (lane, word) in root[..lanes].iter_mut().enumerate() {
+            *word = index.active_word(start + lane);
+        }
+        // Current, first Store, Swap with a prefilled hold and finite release.
+        for (enabled, initial, hold, extra, depth) in [
+            (false, 0, 0, 0, 0),
+            (true, 0, 0, 0, 0),
+            (true, 2, 2, 0, 1),
+            (true, 0, 3, 1, 1),
+            (true, 0, 3, 1, 2),
+        ] {
+            let graph = backward_fixture(depth);
+            let layout = SetupSupplyStateLayout::new(enabled, initial);
+            let catalog = super::SetupSupplyTransitionCatalog::compile(
+                &index, 0, enabled, true, false, start, root, lanes, initial,
+            )
+            .unwrap();
+            let state = layout.encode(0, extra, hold);
+            for active in [root, [root[0] & 0x5555, 0], [0, root[1]], [0, 0]] {
+                for mask in [0, 0x75c2_20af_4711_b65d_u64, u64::MAX] {
+                    let child_word =
+                        |target: usize, lane: usize| mask.rotate_left((target * 5 + lane) as u32);
+                    // Independent exhaustive OR, without the transition catalog or
+                    // the shrinking mask used by the optimized traversal.
+                    let mut expected = [0; 2];
+                    for edge in &graph.edges {
+                        let child = edge.child() as usize;
+                        for lane in 0..lanes {
+                            let transitions = setup_supply_transitions(
+                                &index,
+                                0,
+                                enabled,
+                                true,
+                                false,
+                                depth,
+                                edge.piece_code(),
+                                extra,
+                                hold,
+                                active[lane],
+                                start + lane,
+                                graph.nodes[child].accepting(),
+                            );
+                            for step in transitions.iter() {
+                                let target = layout.encode(child, step.extra_draw, step.hold_code);
+                                expected[lane] |= step.mask & child_word(target, lane);
+                            }
+                        }
+                    }
+                    let actual = catalog
+                        .backward_words(&graph, layout, state, active, child_word, || Ok(()))
+                        .unwrap();
+                    assert_eq!(actual, Some(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn setup_backward_words_stop_at_saturation_and_respect_cancellation() {
+    let universe = clearra_supply::PatternUniverseMaterializer::standard_7_bag(3, 128, 0x55)
+        .expect("two pattern words");
+    let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+    let layout = SetupSupplyStateLayout::new(false, 0);
+    let graph = backward_fixture(0);
+    let root = [index.active_word(0), index.active_word(1)];
+    let catalog =
+        super::SetupSupplyTransitionCatalog::compile(&index, 0, false, false, false, 0, root, 2, 0)
+            .unwrap();
+    let state = layout.encode(0, 0, 0);
+    let active = [index.piece_word(0, graph.edges[0].piece_code(), 0), 0];
+    assert_ne!(active[0], 0);
+    let mut reads = 0;
+    let mut polls = 0;
+    let result = catalog
+        .backward_words(
+            &graph,
+            layout,
+            state,
+            active,
+            |_, lane| {
+                assert_eq!(lane, 0);
+                reads += 1;
+                u64::MAX
+            },
+            || {
+                polls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(result, Some(active));
+    assert_eq!((reads, polls), (1, 1));
+    let terminal = layout.encode(2, 0, 0);
+    assert_eq!(
+        catalog
+            .backward_words(
+                &graph,
+                layout,
+                terminal,
+                active,
+                |_, _| panic!(),
+                || panic!(),
+            )
+            .unwrap(),
+        None
+    );
+    let token = ExecutionCancellationToken::new();
+    let handle = token.handle();
+    let control = ExecutionControl::new(token);
+    handle.cancel();
+    let mut work = 4095;
+    let cancelled = catalog.backward_words(
+        &graph,
+        layout,
+        state,
+        active,
+        |_, _| panic!(),
+        || super::check_setup_coverage_cancel(&control, &mut work),
+    );
+    assert!(matches!(
+        cancelled,
+        Err(super::WasmExactSearchError::Cancelled)
+    ));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "supervised A/B of setup phases from uncached product sessions"]
+fn setup_product_probe() {
+    use std::time::Instant;
+    use PieceKind::{I, J, L, O, S, T, Z};
+    assert_eq!(
+        std::env::var("CLEARRA_RUNTIME_SUPERVISED").as_deref(),
+        Ok("1")
+    );
+    let case = std::env::var("SETUP_CASE").unwrap_or_else(|_| "visible".into());
+    let workers: usize = std::env::var("SETUP_WORKERS")
+        .unwrap_or("1".into())
+        .parse()
+        .unwrap();
+    let mut query = SetupSearchQuery::default()
+        .with_tablebase_requested(false)
+        .with_remaining_pieces(if case.contains("iots") {
+            vec![I, O, T, S]
+        } else {
+            vec![I, O, T]
+        })
+        .with_max_setup_pieces(if case.contains("two") { 2 } else { 1 });
+    if case.contains("visible") {
+        query = query.with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
+    }
+    if !case.contains("open") {
+        query = query.with_queue_based_pieces(if case.contains("short") {
+            vec![S, Z]
+        } else {
+            vec![S, Z, J, L]
+        });
+    }
+    let control = ExecutionControl::default().with_parallelism(workers);
+    if case.contains("prefix") {
+        let conditions = compile_setup_search_conditions(&query).unwrap();
+        let t = Instant::now();
+        let (counts, words) =
+            super::compile_setup_admissible_prefixes_with_word_counts(&conditions).unwrap();
+        let elapsed = t.elapsed();
+        assert_eq!(
+            (counts.clone(), words.clone()),
+            compile_setup_admissible_prefixes_with_word_counts_legacy(&conditions).unwrap()
+        );
+        eprintln!(
+            "PREFIX {case} total_us={} counts={} words={words:?}",
+            elapsed.as_micros(),
+            counts.len()
+        );
+        return;
+    }
+    let start = Instant::now();
+    let mut session =
+        WasmSetupSearchSession::new_with_observation_workers(&query, workers).unwrap();
+    let mut stages = [0u128; 5];
+    let result = loop {
+        let (_, phase) = session.coarse_progress();
+        let step = Instant::now();
+        let result = session.advance(8192, &control).unwrap();
+        stages[phase as usize] += step.elapsed().as_nanos();
+        match result {
+            WasmSetupSearchAdvance::Pending => {}
+            WasmSetupSearchAdvance::Completed(report) => break report,
+            _ => panic!("cancelled"),
+        }
+    };
+    let elapsed = start.elapsed();
+    let report = result.setup_finder_report().unwrap();
+    assert!(report.complete());
+    let c = &report.hold_conditions()[0];
+    assert!(!c.candidates().is_empty());
+    eprintln!("BENCH {case} total_us={} stages_us={:?} workers={:?} patterns={} count={} first={:?} hash={:?}",elapsed.as_micros(),stages.map(|n| n/1000),result.field("workers_used"),c.pattern_count(),c.candidate_count(),(c.candidates()[0].build_probability(),c.candidates()[0].joint_probability()),result.field("normalized_solution_set_hash"));
+    eprintln!("REPORT {report:?}");
+}
+
+#[test]
+fn inventory_projection_matches_every_lock_prefix_including_terminal_supply() {
+    use clearra_problem::SetupHoldPolicy;
+    use PieceKind::{I, J, L, O, S, T, Z};
+    let base = SetupSearchQuery::default().with_remaining_pieces(vec![I, O, T, S]);
+    for query in [
+        base.clone().with_hold_policy(SetupHoldPolicy::Disabled),
+        base.clone().with_next_cycle_remaining_pieces(vec![Z]),
+        base.with_queue_based_pieces(vec![Z, J, L]),
+        SetupSearchQuery::default()
+            .with_remaining_pieces(vec![I, I, O, T])
+            .with_hold_policy(SetupHoldPolicy::EnabledWithPiece(I))
+            .with_queue_based_pieces(vec![S]),
+        SetupSearchQuery::default()
+            .with_remaining_pieces(vec![T, I])
+            .with_queue_based_pattern_expression(
+                QueuePatternExpression::parse("[OS]!", 2).unwrap(),
+            ),
+        SetupSearchQuery::default()
+            .with_remaining_pieces(vec![T, I])
+            .with_queue_based_pieces(vec![O, S])
+            .with_next_cycle_remaining_pieces(vec![O, O, S, I, T, Z]),
+    ] {
+        let conditions = compile_setup_search_conditions(&query).unwrap();
+        for condition in &conditions {
+            let universe = condition
+                .problem()
+                .piece_source()
+                .materialized_universe()
+                .unwrap();
+            let weight = 1.0 / universe.pattern_count() as f64;
+            for ordinal in 0..universe.pattern_count() {
+                let id = clearra_coverage::pattern::pattern_id::PatternId::new(ordinal);
+                assert_eq!(universe.weights().weight(id).unwrap().get(), weight);
+            }
+        }
+        let reference =
+            compile_setup_admissible_prefixes_with_word_counts_legacy(&conditions).unwrap();
+        let current =
+            super::compile_setup_admissible_prefixes_with_word_counts(&conditions).unwrap();
+        assert_eq!(current, reference);
+    }
 }

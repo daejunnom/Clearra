@@ -258,7 +258,7 @@ impl<'a> SetupRepresentativeResolver<'a> {
             projects_standard_bag_lookahead: problem.supply().projects_standard_bag_lookahead(),
             initial_cursor: problem.initial_hold().cursor(),
             terminal_supply_target: condition.terminal_supply_target(),
-            state_layout: SetupSupplyStateLayout::new(),
+            state_layout: SetupSupplyStateLayout::for_condition(condition),
             candidate_priority,
             length_preference,
             max_setup_pieces,

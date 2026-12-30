@@ -13,9 +13,7 @@ use clearra_core_domain::{
     execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind,
     solution::normalized_tiling_solution::StandardBoard64TilingIdentity,
 };
-use clearra_coverage::pattern::{
-    pattern_bitset::PatternBitSet, weighted_pattern_set::WeightedPatternSet,
-};
+use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
 use clearra_problem::{
     SetupCandidatePriority, SetupCycleResetBorrowPolicy, SetupLengthPreference,
     SetupSearchCondition, SetupSearchQuery, SetupTerminalSupplyTarget,
@@ -40,8 +38,7 @@ use crate::{
 
 use super::{
     coverage_product::SupplyLayout,
-    exact_collections::ExactHashMap,
-    geometry::add_packed_piece,
+    exact_collections::{ExactHashMap, ExactHashSet},
     piece_index,
     queue_observation_policy::QueueObservationPolicyEvaluator,
     setup_all_paths::{enumerate_setup_completion_paths, SetupSolutionPath},
@@ -62,6 +59,9 @@ use super::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::queue_observation_policy::QueueObservationCoverage;
+
+#[cfg(test)]
+use super::geometry::add_packed_piece;
 
 pub(super) const HOLD_STATE_COUNT: usize = 9;
 pub(super) const EXTRA_DRAW_STATE_COUNT: usize = 2;
@@ -652,8 +652,6 @@ pub(super) fn finish_cached_setup_path_detail(
 struct ShapeCoverageAccumulator {
     build_covered_patterns: usize,
     joint_covered_patterns: usize,
-    build_weight: f64,
-    joint_weight: f64,
     min_covered_locks: u8,
     max_covered_locks: u8,
     witness: Option<SetupWitness>,
@@ -664,8 +662,6 @@ impl Default for ShapeCoverageAccumulator {
         Self {
             build_covered_patterns: 0,
             joint_covered_patterns: 0,
-            build_weight: 0.0,
-            joint_weight: 0.0,
             min_covered_locks: u8::MAX,
             max_covered_locks: 0,
             witness: None,
@@ -713,34 +709,50 @@ impl SetupHoldAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct SetupSupplyStateLayout;
+/// Store is the only way to consume one extra draw. It is possible once,
+/// only from an initially empty Hold. Swap never empties it. Release keeps
+/// that offset and uses the separate nonzero terminal code. Thus (node,
+/// hold_code) uniquely determines the old (node, extra_draw, hold_code).
+/// The only zero-offset code before a Store is zero itself, so compact
+/// indices also preserve the order of every reachable pair of states.
+#[derive(Clone, Copy)]
+pub(super) struct SetupSupplyStateLayout(SupplyLayout<HOLD_STATE_COUNT>);
 
 impl SetupSupplyStateLayout {
-    pub(super) const fn new() -> Self {
-        Self
+    pub(super) fn new(hold_enabled: bool, initial_hold: u8) -> Self {
+        Self(SupplyLayout::new(hold_enabled, initial_hold))
+    }
+
+    pub(super) fn for_condition(condition: &SetupSearchCondition) -> Self {
+        Self::new(
+            condition.problem().supply().hold_enabled(),
+            condition
+                .initial_hold()
+                .map_or(0, |p| piece_index(p) as u8 + 1),
+        )
+    }
+
+    pub(super) fn slots(self) -> usize {
+        self.0.slots()
     }
 
     pub(super) fn state_capacity(self, node_count: usize) -> Option<usize> {
-        node_count.checked_mul(EXTRA_DRAW_STATE_COUNT * HOLD_STATE_COUNT)
+        node_count.checked_mul(self.slots())
     }
 
     pub(super) fn encode(self, node: usize, extra_draw: u8, hold_code: u8) -> usize {
-        (node * EXTRA_DRAW_STATE_COUNT + usize::from(extra_draw)) * HOLD_STATE_COUNT
-            + usize::from(hold_code)
+        let index = self.0.index(node, hold_code);
+        debug_assert_eq!(self.decode(index), (node, extra_draw, hold_code));
+        index
     }
 
     pub(super) fn decode(self, index: usize) -> (usize, u8, u8) {
-        let hold_code = (index % HOLD_STATE_COUNT) as u8;
-        let node_and_extra = index / HOLD_STATE_COUNT;
-        (
-            node_and_extra / EXTRA_DRAW_STATE_COUNT,
-            (node_and_extra % EXTRA_DRAW_STATE_COUNT) as u8,
-            hold_code,
-        )
+        let (node, extra, hold_code) = self.0.decode(index);
+        (node, extra as u8, hold_code)
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct SetupSupplyPrefixState {
     packed_counts: u32,
@@ -811,7 +823,7 @@ impl SetupSupplyTransitionCatalog {
         lane_count: usize,
         initial_hold: u8,
     ) -> Result<Self, WasmExactSearchError> {
-        let supply = SupplyLayout::new(hold_enabled, initial_hold);
+        let supply: SupplyLayout = SupplyLayout::new(hold_enabled, initial_hold);
         let states = Self::DEPTH_COUNT * Self::PIECE_COUNT * supply.slots();
         let mut sets = Vec::new();
         sets.try_reserve_exact(states * lane_count).map_err(|_| {
@@ -872,6 +884,60 @@ impl SetupSupplyTransitionCatalog {
             && set.len != 0
             && set.entries[0].hold_action == SetupHoldAction::UseHeldTerminal;
         &set.entries[usize::from(skip)..set.len as usize]
+    }
+
+    /// Terminal states already contain the inventory-filtered result. For
+    /// other states beta is a union, so only still-uncovered alpha bits can
+    /// change it. This does not apply to the forward pass: each child must
+    /// receive its own complete build coverage, even when siblings overlap.
+    #[inline]
+    pub(super) fn backward_words(
+        &self,
+        graph: &SetupCoverageGraph,
+        layout: SetupSupplyStateLayout,
+        state: usize,
+        active: [u64; COVERAGE_WORD_LANES],
+        mut child_word: impl FnMut(usize, usize) -> u64,
+        mut poll: impl FnMut() -> Result<(), WasmExactSearchError>,
+    ) -> Result<Option<[u64; COVERAGE_WORD_LANES]>, WasmExactSearchError> {
+        let (node_index, extra_draw, hold_code) = layout.decode(state);
+        let node = graph.nodes[node_index];
+        if node.accepting() {
+            return Ok(None);
+        }
+        let mut remaining = active;
+        for edge in graph.edges_for_node(node) {
+            poll()?;
+            let child = edge.child() as usize;
+            let terminal = graph.nodes[child].accepting();
+            for (lane, pending) in remaining[..self.lanes].iter_mut().enumerate() {
+                if *pending == 0 {
+                    continue;
+                }
+                for transition in self.get(
+                    node.depth,
+                    edge.piece_code(),
+                    extra_draw,
+                    hold_code,
+                    terminal,
+                    lane,
+                ) {
+                    let possible = *pending & transition.mask;
+                    if possible == 0 {
+                        continue;
+                    }
+                    let target = layout.encode(child, transition.extra_draw, transition.hold_code);
+                    *pending &= !(possible & child_word(target, lane));
+                    if *pending == 0 {
+                        break;
+                    }
+                }
+            }
+            if remaining == EMPTY_COVERAGE_WORDS {
+                break;
+            }
+        }
+        Ok(Some(std::array::from_fn(|i| active[i] ^ remaining[i])))
     }
 }
 
@@ -1816,7 +1882,7 @@ impl SetupAdmissiblePrefixCompileSession {
                                 condition,
                                 pattern_index,
                                 std::mem::take(&mut self.prefixes),
-                            ),
+                            )?,
                         );
                         Ok(SetupAdmissiblePrefixCompileAdvance::Pending)
                     }
@@ -1848,8 +1914,6 @@ impl SetupAdmissiblePrefixCompileSession {
                             );
                             Ok(SetupAdmissiblePrefixCompileAdvance::Pending)
                         } else {
-                            self.prefixes.sort_unstable();
-                            self.prefixes.dedup();
                             Ok(SetupAdmissiblePrefixCompileAdvance::Complete {
                                 prefixes: std::mem::take(&mut self.prefixes),
                                 word_counts: std::mem::take(&mut self.word_counts),
@@ -1877,6 +1941,8 @@ enum SetupConditionPrefixAdvance {
     Cancelled,
 }
 
+// Setup geometry needs counts, not a particular lock order. Split a word
+// by the inventory drawn so far. Only the choice of a spare piece is left.
 struct SetupConditionPrefixSession {
     pattern_index: PatternPiecePositionIndex,
     terminal_supply_target: Option<SetupTerminalSupplyTarget>,
@@ -1885,176 +1951,222 @@ struct SetupConditionPrefixSession {
     projects_standard_bag_lookahead: bool,
     initial_cursor: u16,
     initial_hold_code: u8,
-    prefixes: Vec<u32>,
+    prefixes: ExactHashSet<u32>,
     word_index: usize,
-    depth: u8,
-    states: Vec<(SetupSupplyPrefixState, u64)>,
-    next: ExactHashMap<SetupSupplyPrefixState, u64>,
-    next_state: usize,
+    drawn: u8,
+    groups: Vec<(u32, u64)>,
+    next: ExactHashMap<u32, u64>,
+    next_group: usize,
+    pieces: [u64; 7],
 }
 
 impl SetupConditionPrefixSession {
+    const LOCKS: u8 = 10;
     fn new(
         condition: &SetupSearchCondition,
         pattern_index: PatternPiecePositionIndex,
         prefixes: Vec<u32>,
-    ) -> Self {
+    ) -> Result<Self, WasmExactSearchError> {
         let problem = condition.problem();
-        let initial_hold_code = condition
-            .initial_hold()
-            .map_or(0, |piece| piece_index(piece) as u8 + 1);
-        let states = if pattern_index.word_count() != 0 {
-            {
-                vec![(
-                    SetupSupplyPrefixState {
-                        packed_counts: 0,
-                        hold_code: initial_hold_code,
-                        extra_draw: 0,
-                    },
-                    pattern_index.active_word(0),
-                )]
-            }
-        } else {
-            Default::default()
-        };
-        Self {
+        let mut unique = ExactHashSet::default();
+        unique
+            .try_reserve(prefixes.len())
+            .map_err(|_| Self::storage_error())?;
+        unique.extend(prefixes);
+        let mut session = Self {
             pattern_index,
             terminal_supply_target: condition.terminal_supply_target(),
             hold_enabled: problem.supply().hold_enabled(),
             projects_unplaced_lookahead: problem.supply().projects_unplaced_lookahead(),
             projects_standard_bag_lookahead: problem.supply().projects_standard_bag_lookahead(),
             initial_cursor: problem.initial_hold().cursor(),
-            initial_hold_code,
-            prefixes,
+            initial_hold_code: condition
+                .initial_hold()
+                .map_or(0, |piece| piece_index(piece) as u8 + 1),
+            prefixes: unique,
             word_index: 0,
-            depth: 0,
-            states,
+            drawn: 0,
+            groups: Vec::new(),
             next: ExactHashMap::default(),
-            next_state: 0,
-        }
+            next_group: 0,
+            pieces: [0; 7],
+        };
+        session.start_word()?;
+        Ok(session)
     }
-
+    fn storage_error() -> WasmExactSearchError {
+        WasmExactSearchError::InvalidProblem("setup_supply_prefix_storage_unavailable")
+    }
+    fn start_word(&mut self) -> Result<(), WasmExactSearchError> {
+        self.drawn = 0;
+        self.next_group = 0;
+        self.groups.clear();
+        if self.word_index < self.pattern_index.word_count() {
+            self.groups
+                .try_reserve(1)
+                .map_err(|_| Self::storage_error())?;
+            self.groups
+                .push((0, self.pattern_index.active_word(self.word_index)));
+        }
+        Ok(())
+    }
+    fn draw_limit(&self) -> u8 {
+        Self::LOCKS + u8::from(self.hold_enabled && self.initial_hold_code == 0)
+    }
     fn progress(&self) -> (usize, usize) {
+        let limit = usize::from(self.draw_limit());
         (
             self.word_index
-                .saturating_mul(10)
-                .saturating_add(usize::from(self.depth)),
-            self.pattern_index.word_count().saturating_mul(10),
+                .saturating_mul(limit)
+                .saturating_add(usize::from(self.drawn)),
+            self.pattern_index.word_count().saturating_mul(limit),
         )
     }
-
     fn into_pattern_index(self) -> PatternPiecePositionIndex {
         self.pattern_index
     }
-
+    fn emit(
+        &mut self,
+        counts: u32,
+        depth: u8,
+        extra: u8,
+        held: u8,
+        active: u64,
+    ) -> Result<(), WasmExactSearchError> {
+        if depth == Self::LOCKS {
+            if let Some(target) = self.terminal_supply_target {
+                if terminal_supply_target_word(
+                    &self.pattern_index,
+                    target,
+                    self.initial_cursor,
+                    depth,
+                    extra,
+                    held,
+                    self.word_index,
+                    active,
+                ) == 0
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.prefixes
+            .try_reserve(1)
+            .map_err(|_| Self::storage_error())?;
+        self.prefixes.insert(counts);
+        Ok(())
+    }
+    fn project(&mut self, draws: u32, active: u64) -> Result<(), WasmExactSearchError> {
+        let n = self.drawn;
+        let empty = self.initial_hold_code == 0;
+        if empty && n <= Self::LOCKS {
+            self.emit(draws, n, 0, 0, active)?;
+        }
+        if !self.hold_enabled {
+            return Ok(());
+        }
+        let extra = u8::from(empty);
+        let depth = n - extra;
+        if depth == 0 {
+            return Ok(());
+        }
+        // At most eleven pieces per inventory, so four-bit counters cannot carry.
+        let inventory = if empty {
+            draws
+        } else {
+            draws + (1u32 << (4 * (self.initial_hold_code - 1)))
+        };
+        // Keep any earlier draw by storing it and using current thereafter.
+        // The last draw can be kept by swapping on the last lock. With
+        // empty hold and just one lock, omitting draw two yields exactly
+        // the no-store prefix already emitted above, with no terminal filter.
+        for j in 0..7 {
+            let unit = 1u32 << (4 * j);
+            if inventory & (unit * 15) != 0 {
+                self.emit(inventory - unit, depth, extra, j + 1, active)?;
+            }
+        }
+        // A final release plays the whole inventory without drawing.
+        if self.projects_unplaced_lookahead && depth + 1 == Self::LOCKS {
+            let mask = terminal_release_pattern_word(
+                &self.pattern_index,
+                usize::from(self.initial_cursor) + usize::from(n),
+                self.word_index,
+                active,
+                self.projects_standard_bag_lookahead,
+            );
+            if mask != 0 {
+                self.emit(inventory, Self::LOCKS, extra, TERMINAL_USED_HELD_CODE, mask)?;
+            }
+        }
+        Ok(())
+    }
     fn advance(
         &mut self,
         work_budget: usize,
         control: &ExecutionControl,
     ) -> Result<SetupConditionPrefixAdvance, WasmExactSearchError> {
-        let mut remaining = work_budget.max(1);
-        while remaining != 0 {
+        for _ in 0..work_budget.max(1) {
             if control.is_cancelled() {
                 return Ok(SetupConditionPrefixAdvance::Cancelled);
             }
             if self.word_index == self.pattern_index.word_count() {
-                self.prefixes.sort_unstable();
-                self.prefixes.dedup();
+                let mut prefixes = Vec::new();
+                prefixes
+                    .try_reserve_exact(self.prefixes.len())
+                    .map_err(|_| Self::storage_error())?;
+                prefixes.extend(self.prefixes.drain());
+                prefixes.sort_unstable();
                 return Ok(SetupConditionPrefixAdvance::Complete {
-                    prefixes: std::mem::take(&mut self.prefixes),
+                    prefixes,
                     word_count: self.pattern_index.word_count(),
                 });
             }
-            if self.next_state < self.states.len() {
-                let (state, active) = self.states[self.next_state];
-                for desired_piece in 1..=7_u8 {
-                    let Some(packed_counts) =
-                        add_packed_piece(state.packed_counts, usize::from(desired_piece - 1))
-                    else {
-                        return Err(WasmExactSearchError::InvalidProblem(
-                            "setup_supply_prefix_piece_count_overflow",
-                        ));
-                    };
-                    let transitions = setup_supply_transitions(
-                        &self.pattern_index,
-                        self.initial_cursor,
-                        self.hold_enabled,
-                        self.projects_unplaced_lookahead,
-                        self.projects_standard_bag_lookahead,
-                        self.depth,
-                        desired_piece,
-                        state.extra_draw,
-                        state.hold_code,
-                        active,
-                        self.word_index,
-                        self.depth + 1 == 10,
-                    );
-                    self.next
-                        .try_reserve(usize::from(transitions.len))
-                        .map_err(|_| {
-                            WasmExactSearchError::InvalidProblem(
-                                "setup_supply_prefix_storage_unavailable",
-                            )
-                        })?;
-                    for transition in transitions.iter() {
-                        let target = SetupSupplyPrefixState {
-                            packed_counts,
-                            hold_code: transition.hold_code,
-                            extra_draw: transition.extra_draw,
-                        };
-                        *self.next.entry(target).or_default() |= transition.mask;
-                    }
-                }
-                self.next_state += 1;
-                remaining -= 1;
-                continue;
-            }
-
-            if self.depth + 1 == 10 {
-                if let Some(target) = self.terminal_supply_target {
-                    self.prefixes
-                        .extend(self.next.iter().filter_map(|(state, active)| {
-                            (terminal_supply_target_word(
-                                &self.pattern_index,
-                                target,
-                                self.initial_cursor,
-                                10,
-                                state.extra_draw,
-                                state.hold_code,
+            if self.next_group == 0 {
+                let pos = usize::from(self.initial_cursor) + usize::from(self.drawn);
+                self.pieces = std::array::from_fn(|i| {
+                    if pos >= usize::from(u16::MAX)
+                        || (!self.hold_enabled && self.initial_hold_code != 0)
+                    {
+                        0
+                    } else {
+                        self.pattern_index
+                            .piece_word_with_projected_standard_bag_lookahead(
+                                pos,
+                                i as u8 + 1,
                                 self.word_index,
-                                *active,
-                            ) != 0)
-                                .then_some(state.packed_counts)
-                        }));
-                } else {
-                    self.prefixes
-                        .extend(self.next.keys().map(|state| state.packed_counts));
-                }
-            } else {
-                self.prefixes
-                    .extend(self.next.keys().map(|state| state.packed_counts));
+                                self.projects_standard_bag_lookahead,
+                            )
+                    }
+                });
             }
-
-            if self.depth + 1 == 10 || self.next.is_empty() {
-                self.word_index += 1;
-                self.depth = 0;
-                self.next.clear();
-                self.next_state = 0;
-                self.states.clear();
-                if self.word_index < self.pattern_index.word_count() {
-                    self.states.push((
-                        SetupSupplyPrefixState {
-                            packed_counts: 0,
-                            hold_code: self.initial_hold_code,
-                            extra_draw: 0,
-                        },
-                        self.pattern_index.active_word(self.word_index),
-                    ));
+            let (counts, active) = self.groups[self.next_group];
+            for (j, &available) in self.pieces.iter().enumerate() {
+                let mask = active & available;
+                if mask != 0 {
+                    self.next
+                        .try_reserve(1)
+                        .map_err(|_| Self::storage_error())?;
+                    *self.next.entry(counts + (1 << (4 * j))).or_default() |= mask;
                 }
-            } else {
-                self.states = self.next.drain().collect();
-                self.depth += 1;
-                self.next_state = 0;
+            }
+            self.next_group += 1;
+            if self.next_group == self.groups.len() {
+                self.drawn += 1;
+                self.next_group = 0;
+                self.groups.clear();
+                self.groups
+                    .try_reserve(self.next.len())
+                    .map_err(|_| Self::storage_error())?;
+                self.groups.extend(self.next.drain());
+                for i in 0..self.groups.len() {
+                    let (counts, mask) = self.groups[i];
+                    self.project(counts, mask)?;
+                }
+                if self.drawn == self.draw_limit() || self.groups.is_empty() {
+                    self.word_index += 1;
+                    self.start_word()?;
+                }
             }
         }
         Ok(SetupConditionPrefixAdvance::Pending)
@@ -2204,8 +2316,6 @@ struct SetupCoverageSession {
     graph: Arc<PartialBuildGraph>,
     coverage_graph: Arc<SetupCoverageGraph>,
     pattern_index: Arc<PatternPiecePositionIndex>,
-    weights: WeightedPatternSet,
-    probability_scale: f64,
     hold_enabled: bool,
     projects_unplaced_lookahead: bool,
     projects_standard_bag_lookahead: bool,
@@ -2254,7 +2364,7 @@ impl SetupCoverageSession {
         let universe = problem.piece_source().materialized_universe().ok_or(
             WasmExactSearchError::InvalidProblem("setup_pattern_universe_not_materialized"),
         )?;
-        let state_layout = SetupSupplyStateLayout::new();
+        let state_layout = SetupSupplyStateLayout::for_condition(condition);
         let state_capacity = state_layout
             .state_capacity(coverage_graph.nodes.len())
             .ok_or(WasmExactSearchError::InvalidProblem(
@@ -2297,12 +2407,6 @@ impl SetupCoverageSession {
             graph,
             coverage_graph,
             pattern_index,
-            weights: universe.weights().clone(),
-            probability_scale: if condition.queue_based_expression().is_some() {
-                universe.pattern_count() as f64 / condition.probability_pattern_count() as f64
-            } else {
-                1.0
-            },
             hold_enabled: problem.supply().hold_enabled(),
             projects_unplaced_lookahead: problem.supply().projects_unplaced_lookahead(),
             projects_standard_bag_lookahead: problem.supply().projects_standard_bag_lookahead(),
@@ -2412,6 +2516,9 @@ impl SetupCoverageSession {
                     let target_node = edge.child() as usize;
                     let terminal = self.coverage_graph.nodes[target_node].accepting();
                     for (lane, active_word) in active[..lane_count].iter().copied().enumerate() {
+                        if active_word == 0 {
+                            continue;
+                        }
                         let transitions = transition_catalog.get(
                             node.depth,
                             edge.piece_code(),
@@ -2463,40 +2570,16 @@ impl SetupCoverageSession {
                 check_setup_coverage_cancel(control, &mut cancellation_work)?;
                 let state_index = self.depth_states[depth][cursor];
                 let active = self.alpha[state_index];
-                let (node_index, extra_draw, hold_code) = self.state_layout.decode(state_index);
-                let node = self.coverage_graph.nodes[node_index];
-                if node.accepting() {
-                    continue;
+                if let Some(successful) = transition_catalog.backward_words(
+                    &self.coverage_graph,
+                    self.state_layout,
+                    state_index,
+                    active,
+                    |target, lane| self.beta[target][lane],
+                    || check_setup_coverage_cancel(control, &mut cancellation_work),
+                )? {
+                    self.activate_beta(state_index, successful);
                 }
-                let edge_start = node.edge_start as usize;
-                let edge_end = edge_start + node.edge_count as usize;
-                let mut successful = EMPTY_COVERAGE_WORDS;
-                for edge_index in edge_start..edge_end {
-                    check_setup_coverage_cancel(control, &mut cancellation_work)?;
-                    let edge = self.coverage_graph.edges[edge_index];
-                    let target_node = edge.child() as usize;
-                    let terminal = self.coverage_graph.nodes[target_node].accepting();
-                    for lane in 0..lane_count {
-                        let transitions = transition_catalog.get(
-                            node.depth,
-                            edge.piece_code(),
-                            extra_draw,
-                            hold_code,
-                            terminal,
-                            lane,
-                        );
-                        for transition in transitions {
-                            let target = self.state_layout.encode(
-                                target_node,
-                                transition.extra_draw,
-                                transition.hold_code,
-                            );
-                            successful[lane] |=
-                                active[lane] & transition.mask & self.beta[target][lane];
-                        }
-                    }
-                }
-                self.activate_beta(state_index, successful);
             }
         }
 
@@ -2545,20 +2628,6 @@ impl SetupCoverageSession {
             for lane in 0..lane_count {
                 accumulator.build_covered_patterns += build[lane].count_ones() as usize;
                 accumulator.joint_covered_patterns += joint[lane].count_ones() as usize;
-                accumulator.build_weight += self.probability_scale
-                    * covered_word_weight(
-                        &self.pattern_index,
-                        &self.weights,
-                        word_start + lane,
-                        build[lane],
-                    );
-                accumulator.joint_weight += self.probability_scale
-                    * covered_word_weight(
-                        &self.pattern_index,
-                        &self.weights,
-                        word_start + lane,
-                        joint[lane],
-                    );
             }
             self.shape_build_words[shape_index] = EMPTY_COVERAGE_WORDS;
             self.shape_joint_words[shape_index] = EMPTY_COVERAGE_WORDS;
@@ -2659,6 +2728,14 @@ impl SetupCoverageSession {
         let parallel_build = false;
         #[cfg(not(target_family = "wasm"))]
         if parallel_build {
+            // fork_empty shares a prepared, immutable observation trie.
+            // In serial runs evaluate() prepares it at the first target.
+            self.observation_evaluator
+                .as_mut()
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "setup_observation_evaluator_missing",
+                ))?
+                .prepare_trie(control)?;
             self.apply_build_observation_policy_parallel(&shape_indexes, diagnostics, control)?;
         }
         if !parallel_build {
@@ -2704,11 +2781,9 @@ impl SetupCoverageSession {
                 }
                 let accumulator = &mut self.accumulators[shape_index];
                 accumulator.build_covered_patterns = build.covered_pattern_count;
-                accumulator.build_weight = build.covered_weight;
                 accumulator.min_covered_locks = build.min_accepted_depth.unwrap_or(u8::MAX);
                 accumulator.max_covered_locks = build.max_accepted_depth.unwrap_or(0);
                 accumulator.joint_covered_patterns = 0;
-                accumulator.joint_weight = 0.0;
                 accumulator.witness = None;
             }
         }
@@ -2789,7 +2864,6 @@ impl SetupCoverageSession {
             let witness = setup_witness_for_coverage(&self.pattern_index, &joint.covered_patterns);
             let accumulator = &mut self.accumulators[shape_index];
             accumulator.joint_covered_patterns = joint.covered_pattern_count;
-            accumulator.joint_weight = joint.covered_weight;
             accumulator.witness = witness;
         }
         Ok(())
@@ -2854,17 +2928,21 @@ impl SetupCoverageSession {
                         &coverage,
                     );
                 }
-                Ok((shape_index, coverage))
+                // Release each target's pattern bitset before claiming the next job.
+                Ok((
+                    shape_index,
+                    coverage.covered_pattern_count,
+                    coverage.min_accepted_depth,
+                    coverage.max_accepted_depth,
+                ))
             },
         )?;
-        for (_, (shape_index, build)) in completed {
+        for (_, (shape_index, count, min_depth, max_depth)) in completed {
             let accumulator = &mut self.accumulators[shape_index];
-            accumulator.build_covered_patterns = build.covered_pattern_count;
-            accumulator.build_weight = build.covered_weight;
-            accumulator.min_covered_locks = build.min_accepted_depth.unwrap_or(u8::MAX);
-            accumulator.max_covered_locks = build.max_accepted_depth.unwrap_or(0);
+            accumulator.build_covered_patterns = count;
+            accumulator.min_covered_locks = min_depth.unwrap_or(u8::MAX);
+            accumulator.max_covered_locks = max_depth.unwrap_or(0);
             accumulator.joint_covered_patterns = 0;
-            accumulator.joint_weight = 0.0;
             accumulator.witness = None;
         }
         Ok(())
@@ -2899,6 +2977,7 @@ impl SetupCoverageSession {
 
         let target_count = shape_indexes.len();
         let graph = self.coverage_graph.as_ref();
+        let pattern_index = &self.pattern_index;
         let completed = run_setup_observation_worker_jobs(
             worker_count,
             target_count,
@@ -2939,14 +3018,13 @@ impl SetupCoverageSession {
                         &coverage,
                     );
                 }
-                Ok((shape_index, coverage))
+                let witness = setup_witness_for_coverage(pattern_index, &coverage.covered_patterns);
+                Ok((shape_index, coverage.covered_pattern_count, witness))
             },
         )?;
-        for (_, (shape_index, joint)) in completed {
-            let witness = setup_witness_for_coverage(&self.pattern_index, &joint.covered_patterns);
+        for (_, (shape_index, count, witness)) in completed {
             let accumulator = &mut self.accumulators[shape_index];
-            accumulator.joint_covered_patterns = joint.covered_pattern_count;
-            accumulator.joint_weight = joint.covered_weight;
+            accumulator.joint_covered_patterns = count;
             accumulator.witness = witness;
         }
         Ok(())
@@ -2991,13 +3069,13 @@ impl SetupCoverageSession {
             compare_setup_candidates(
                 self.candidate_priority,
                 self.length_preference,
-                left_coverage.build_weight,
-                left_coverage.joint_weight,
+                left_coverage.build_covered_patterns,
+                left_coverage.joint_covered_patterns,
                 left_coverage.min_covered_locks,
                 left_coverage.max_covered_locks,
                 left_shape.board,
-                right_coverage.build_weight,
-                right_coverage.joint_weight,
+                right_coverage.build_covered_patterns,
+                right_coverage.joint_covered_patterns,
                 right_coverage.min_covered_locks,
                 right_coverage.max_covered_locks,
                 right_shape.board,
@@ -3040,11 +3118,9 @@ impl SetupCoverageSession {
             check_setup_coverage_cancel(control, &mut cancellation_work)?;
             let shape = &self.graph.shapes[shape_index];
             let coverage = &self.accumulators[shape_index];
-            let conditional = if coverage.build_weight == 0.0 {
-                0.0
-            } else {
-                coverage.joint_weight / coverage.build_weight
-            };
+            let build = coverage.build_covered_patterns;
+            let joint = coverage.joint_covered_patterns;
+            let denominator = self.condition.probability_pattern_count();
             let setup_id = self.graph.setup_id_for_shape(shape_index).ok_or(
                 WasmExactSearchError::InvalidProblem("setup_candidate_identity_missing"),
             )?;
@@ -3053,11 +3129,11 @@ impl SetupCoverageSession {
                 shape.board,
                 coverage.min_covered_locks,
                 coverage.max_covered_locks,
-                coverage.build_covered_patterns,
-                coverage.joint_covered_patterns,
-                probability_string(coverage.build_weight),
-                probability_string(coverage.joint_weight),
-                probability_string(conditional),
+                build,
+                joint,
+                setup_probability(build, denominator),
+                setup_probability(joint, denominator),
+                setup_probability(joint, build),
                 representative_path,
             );
             candidates.push(if detail_requested {
@@ -3292,12 +3368,13 @@ fn report_setup_policy_diagnostics(
 ) {
     let metrics = coverage.metrics;
     eprintln!(
-        "SETUP_POLICY phase={phase} target={}/{} shape={} elapsed_ms={} covered={} actions={} shared_hits={} local_values={}/{} local_zero={}/{} shared_values={}/{} shared_zero={}/{} retained_bytes={}",
+        "SETUP_POLICY phase={phase} target={}/{} shape={} elapsed_ms={} covered={} original_weight={} actions={} shared_hits={} local_values={}/{} local_zero={}/{} shared_values={}/{} shared_zero={}/{} retained_bytes={}",
         ordinal + 1,
         total,
         shape_index,
         started.elapsed().as_millis(),
         coverage.covered_pattern_count,
+        coverage.covered_weight,
         metrics.action_checks,
         metrics.shared_hits,
         metrics.local_values,
@@ -3354,31 +3431,13 @@ fn check_setup_coverage_cancel(
     }
 }
 
-pub(super) fn covered_word_weight(
-    pattern_index: &PatternPiecePositionIndex,
-    weights: &WeightedPatternSet,
-    word_index: usize,
-    mut word: u64,
-) -> f64 {
-    let mut total = 0.0;
-    while word != 0 {
-        let bit = word.trailing_zeros() as usize;
-        word &= word - 1;
-        let local_pattern = word_index * u64::BITS as usize + bit;
-        let Some(global_pattern) = pattern_index.global_pattern_index(local_pattern) else {
-            continue;
-        };
-        let Some(weight) = weights.weight(clearra_coverage::pattern::pattern_id::PatternId::new(
-            global_pattern,
-        )) else {
-            continue;
-        };
-        total += weight.get();
-    }
-    total
-}
-
-pub(super) fn probability_string(value: f64) -> String {
+/// SetupSearchCondition is compiled from an equiprobable bag expression.
+/// Each original ordinal contributes one unit, even when queue words repeat.
+/// QB restricts the denominator, while terminal inventory restricts only
+/// the numerator. Round once for display, after merging all worker counts.
+pub(super) fn setup_probability(hits: usize, denominator: usize) -> String {
+    debug_assert!(hits <= denominator && denominator > 0);
+    let value = hits as f64 / denominator as f64;
     let mut output = format!("{:.12}", value.clamp(0.0, 1.0));
     while output.ends_with('0') {
         output.pop();
@@ -3400,13 +3459,13 @@ pub(super) fn include_setup_depth_range(min_depth: &mut u8, max_depth: &mut u8, 
 pub(super) fn compare_setup_candidates(
     priority: SetupCandidatePriority,
     length_preference: SetupLengthPreference,
-    left_build: f64,
-    left_joint: f64,
+    left_build: usize,
+    left_joint: usize,
     left_min_locks: u8,
     left_max_locks: u8,
     left_board: u64,
-    right_build: f64,
-    right_joint: f64,
+    right_build: usize,
+    right_joint: usize,
     right_min_locks: u8,
     right_max_locks: u8,
     right_board: u64,
@@ -3417,24 +3476,23 @@ pub(super) fn compare_setup_candidates(
         SetupLengthPreference::Shorter => left_min_locks.cmp(&right_min_locks),
         SetupLengthPreference::Auto => unreachable!("setup length preference is resolved"),
     };
+    // Only candidates with positive joint coverage are ranked. Compare
+    // joint/build without rounding. Two usize factors fit in a u128.
+    let conditional_order = || {
+        (right_joint as u128 * left_build as u128).cmp(&(left_joint as u128 * right_build as u128))
+    };
     let candidate_order = match priority {
         SetupCandidatePriority::All => right_joint
-            .total_cmp(&left_joint)
+            .cmp(&left_joint)
             .then_with(length_order)
-            .then_with(|| right_build.total_cmp(&left_build)),
+            .then_with(|| right_build.cmp(&left_build)),
         SetupCandidatePriority::BuildProbabilityFirst => right_build
-            .total_cmp(&left_build)
+            .cmp(&left_build)
             .then_with(length_order)
-            .then_with(|| {
-                conditional_pc_probability(right_build, right_joint)
-                    .total_cmp(&conditional_pc_probability(left_build, left_joint))
-            }),
-        SetupCandidatePriority::PcProbabilityFirst => {
-            conditional_pc_probability(right_build, right_joint)
-                .total_cmp(&conditional_pc_probability(left_build, left_joint))
-                .then_with(length_order)
-                .then_with(|| right_build.total_cmp(&left_build))
-        }
+            .then_with(conditional_order),
+        SetupCandidatePriority::PcProbabilityFirst => conditional_order()
+            .then_with(length_order)
+            .then_with(|| right_build.cmp(&left_build)),
     };
     candidate_order.then_with(|| left_board.cmp(&right_board))
 }
@@ -3449,14 +3507,6 @@ pub(super) const fn prefers_setup_representative_depth(
         SetupLengthPreference::Longer => candidate_depth > selected_depth,
         SetupLengthPreference::Shorter => candidate_depth < selected_depth,
         SetupLengthPreference::Auto => false,
-    }
-}
-
-fn conditional_pc_probability(build: f64, joint: f64) -> f64 {
-    if build == 0.0 {
-        0.0
-    } else {
-        joint / build
     }
 }
 

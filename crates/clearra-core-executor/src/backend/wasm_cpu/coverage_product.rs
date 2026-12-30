@@ -22,11 +22,7 @@ pub(super) const HOLD_STATE_COUNT: usize = 8;
 /// does not have a successor decision. Thus the cursor offset follows from
 /// initial/current Hold occupancy alone. A disabled Hold never changes.
 pub(super) const fn supply_slots(hold_enabled: bool) -> usize {
-    if hold_enabled {
-        HOLD_STATE_COUNT
-    } else {
-        1
-    }
+    SupplyLayout::<HOLD_STATE_COUNT>::new(hold_enabled, 0).slots()
 }
 
 pub(super) const fn counter_stride(patterns: usize, count_paths: bool) -> usize {
@@ -39,25 +35,32 @@ pub(super) const fn counter_stride(patterns: usize, count_paths: bool) -> usize 
     }
 }
 
+/// PC has eight live Hold codes. A consumer that retains the terminal
+/// release may append one sentinel without adding a cursor dimension.
 #[derive(Clone, Copy, Default)]
-pub(super) struct SupplyLayout {
+pub(super) struct SupplyLayout<const SLOTS: usize = HOLD_STATE_COUNT> {
     hold_enabled: bool,
     initial_hold: u8,
 }
 
-impl SupplyLayout {
-    pub(super) fn new(hold_enabled: bool, initial_hold: u8) -> Self {
+impl<const SLOTS: usize> SupplyLayout<SLOTS> {
+    pub(super) const fn new(hold_enabled: bool, initial_hold: u8) -> Self {
         Self {
             hold_enabled,
             initial_hold,
         }
     }
-    pub(super) fn slots(self) -> usize {
-        supply_slots(self.hold_enabled)
+    pub(super) const fn slots(self) -> usize {
+        if self.hold_enabled {
+            SLOTS
+        } else {
+            1
+        }
     }
     pub(super) fn index(self, node: usize, held: u8) -> usize {
         if self.hold_enabled {
-            node * HOLD_STATE_COUNT + usize::from(held)
+            debug_assert!(usize::from(held) < SLOTS);
+            node * SLOTS + usize::from(held)
         } else {
             debug_assert_eq!(held, self.initial_hold);
             node
@@ -67,9 +70,9 @@ impl SupplyLayout {
         if !self.hold_enabled {
             return (index, 0, self.initial_hold);
         }
-        let held = (index % HOLD_STATE_COUNT) as u8;
+        let held = (index % SLOTS) as u8;
         let extra = usize::from(self.initial_hold == 0 && held != 0);
-        (index / HOLD_STATE_COUNT, extra, held)
+        (index / SLOTS, extra, held)
     }
 }
 const PATTERNS_PER_WORD: usize = u64::BITS as usize;

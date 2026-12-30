@@ -120,6 +120,55 @@ fn setup_facade_promotes_only_complete_identity_bound_ranked_family() {
 }
 
 #[test]
+fn setup_facade_checks_rare_build_probabilities_against_exact_counts() {
+    let query = SetupSearchQuery::default().with_remaining_pieces(vec![PieceKind::T, PieceKind::I]);
+    let contract = SetupRankingContract::bind(SetupRankingKind::Joint, &query).expect("contract");
+    let denominator = compile_setup_search_conditions(&query).expect("TI setup condition")[0]
+        .probability_pattern_count();
+    assert_eq!(denominator, 423_360);
+    let promote = |build: &str, joint: &str, conditional: &str| {
+        let candidate = SetupCandidateReport::new(
+            SetupPathDetail::setup_id_for(1, 0, 1).expect("setup id"),
+            1,
+            1,
+            1,
+            12,
+            6,
+            build.to_owned(),
+            joint.to_owned(),
+            conditional.to_owned(),
+            vec![CorePathStep::new(PieceKind::I, 0, 0, 0, "none", 0)],
+        );
+        let report = single_setup_report(&query, false, false, denominator, candidate);
+        let core = setup_core_result(&query, report, &[], None);
+        SetupRankingFacade::promote(contract.clone(), &query, core)
+    };
+
+    // Dividing the rounded display values gives 0.50000001764, but exactly
+    // six of the twelve buildable queues also achieve a PC.
+    let build = "0.000028344671";
+    let joint = "0.000014172336";
+    promote(build, joint, "0.5").expect("exact conditional probability");
+    for (result, field) in [
+        (
+            promote(build, joint, "0.50000001764"),
+            "conditional_pc_probability_relation",
+        ),
+        (promote("0.000028344672", joint, "0.5"), "build_probability"),
+        (promote(build, "0.000014172335", "0.5"), "joint_probability"),
+    ] {
+        assert_eq!(
+            result,
+            Err(SetupRankedFamilyResultError::InvalidCandidate {
+                condition_index: 0,
+                candidate_index: 0,
+                field,
+            })
+        );
+    }
+}
+
+#[test]
 fn setup_facade_validates_solution_set_hash_independent_of_ranked_presentation_order() {
     let query = SetupSearchQuery::default();
     let condition = compile_setup_search_conditions(&query)
@@ -363,9 +412,6 @@ fn complete_setup_report(
     incomplete: bool,
     truncated: bool,
 ) -> SetupFinderReport {
-    let condition = compile_setup_search_conditions(query)
-        .expect("compile fixture condition")
-        .remove(0);
     let setup_id = SetupPathDetail::setup_id_for(1, 0, 1).expect("canonical setup id");
     let candidate = SetupCandidateReport::new(
         setup_id,
@@ -379,6 +425,19 @@ fn complete_setup_report(
         "1.0".to_owned(),
         vec![CorePathStep::new(PieceKind::I, 0, 0, 0, "none", 0)],
     );
+    single_setup_report(query, incomplete, truncated, 1, candidate)
+}
+
+fn single_setup_report(
+    query: &SetupSearchQuery,
+    incomplete: bool,
+    truncated: bool,
+    pattern_count: usize,
+    candidate: SetupCandidateReport,
+) -> SetupFinderReport {
+    let condition = compile_setup_search_conditions(query)
+        .expect("compile fixture condition")
+        .remove(0);
     SetupFinderReport::new(
         query.search_mode(),
         query.queue_observation_policy(),
@@ -394,7 +453,7 @@ fn complete_setup_report(
             condition.condition_id().to_owned(),
             condition.initial_hold(),
             condition.pattern_expression().to_owned(),
-            1,
+            pattern_count,
             1,
             truncated,
             true,

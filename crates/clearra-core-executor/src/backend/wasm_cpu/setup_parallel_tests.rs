@@ -607,7 +607,7 @@ fn completed_condition_keeps_more_than_the_legacy_result_page() {
             witness_pattern_id: 0,
         })
         .collect();
-    let mut merge = SetupConditionMerge::new(SHAPE_COUNT, 1, 1).expect("condition merge");
+    let mut merge = SetupConditionMerge::new(SHAPE_COUNT, 1, 1, 1).expect("condition merge");
     merge
         .absorb(
             SetupParallelTaskResult {
@@ -640,7 +640,7 @@ fn completed_condition_keeps_more_than_the_legacy_result_page() {
 
 #[test]
 fn zero_word_condition_finishes_as_complete_empty_result() {
-    let completed = SetupConditionMerge::new(0, 0, 37)
+    let completed = SetupConditionMerge::new(0, 0, 37, 37)
         .expect("zero-task condition merge")
         .finish(
             &[],
@@ -661,7 +661,7 @@ fn zero_word_condition_finishes_as_complete_empty_result() {
 #[test]
 fn completed_condition_honors_cancellation_during_finalize() {
     let shapes = vec![SetupShape::new(1, 0, 0)];
-    let mut merge = SetupConditionMerge::new(1, 1, 1).expect("condition merge");
+    let mut merge = SetupConditionMerge::new(1, 1, 1, 1).expect("condition merge");
     merge
         .absorb(
             SetupParallelTaskResult {
@@ -701,6 +701,35 @@ fn completed_condition_honors_cancellation_during_finalize() {
 }
 
 #[test]
+fn merge_rejects_coverage_larger_than_the_conditioned_universe() {
+    let mut merge = SetupConditionMerge::new(1, 1, 100, 2).unwrap();
+    let result = SetupParallelTaskResult {
+        task_index: 0,
+        condition_index: 0,
+        global_pattern_count: 100,
+        word_start: 0,
+        word_end: 2,
+        peak_segment_pages: 0,
+        covered_shapes: vec![SetupParallelShapeResult {
+            shape_index: 0,
+            build_covered_patterns: 3,
+            joint_covered_patterns: 1,
+            build_weight: 0.03,
+            joint_weight: 0.01,
+            min_covered_locks: 1,
+            max_covered_locks: 1,
+            witness_pattern_id: 0,
+        }],
+    };
+    assert!(matches!(
+        merge.absorb(result, 1),
+        Err(WasmExactSearchError::InvalidProblem(
+            "setup_parallel_merged_coverage_invalid"
+        ))
+    ));
+}
+
+#[test]
 fn completed_condition_uses_shape_index_to_break_equal_board_ties() {
     let shapes = vec![SetupShape::new(1, 0, 0), SetupShape::new(1, 1, 0)];
     let equal_coverage = |shape_index| SetupParallelShapeResult {
@@ -713,7 +742,7 @@ fn completed_condition_uses_shape_index_to_break_equal_board_ties() {
         max_covered_locks: 1,
         witness_pattern_id: 0,
     };
-    let mut merge = SetupConditionMerge::new(2, 1, 1).expect("condition merge");
+    let mut merge = SetupConditionMerge::new(2, 1, 1, 1).expect("condition merge");
     merge
         .absorb(
             SetupParallelTaskResult {

@@ -11,7 +11,9 @@ use super::{
     buildup::{merge_deleted_rows, place_and_clear, placement_is_grounded},
     catalog::{GeometryCatalog, InstantiatedRealization, InstantiatedRealizationIter},
     exact_collections::ExactHashMap,
-    geometry::{add_packed_piece, CompiledGeometryFamily, GeometryCompletionOracle},
+    geometry::{
+        add_packed_piece, AvailableRowSlice, CompiledGeometryFamily, GeometryCompletionOracle,
+    },
     reachability::ReachabilityWorkspace,
     WasmExactSearchError,
 };
@@ -578,6 +580,7 @@ pub(super) struct PartialBuildGraphBuilder {
     edge_source: Option<ActivePartialState>,
     source_edges: Vec<PendingPartialBuildEdge>,
     available_rows: Vec<u32>,
+    cached_rows: Option<AvailableRowSlice>,
     next_layer: ExactHashMap<PartialStateKey, u32>,
     placement_sets: PlacementSetStorage,
     next_placement_sets: PlacementSetIndex,
@@ -690,6 +693,7 @@ impl PartialBuildGraphBuilder {
             edge_source: None,
             source_edges: Vec::new(),
             available_rows: Vec::new(),
+            cached_rows: None,
             next_layer: ExactHashMap::default(),
             placement_sets: PlacementSetStorage::new(placement_identity_depth),
             next_placement_sets: PlacementSetIndex::new(placement_identity_depth),
@@ -821,27 +825,44 @@ impl PartialBuildGraphBuilder {
             return Ok(None);
         }
         let residual = self.residuals[source.node as usize];
-        self.completion_oracle
-            .as_mut()
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "setup_partial_build_completion_oracle_missing",
-            ))?
-            .collect_available_rows(
-                residual.remaining,
-                residual.packed_counts,
-                self.nodes[source.node as usize].deleted_rows != 0,
-                catalog,
-                &mut self.available_rows,
-                control,
-            )?;
+        let oracle =
+            self.completion_oracle
+                .as_mut()
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "setup_partial_build_completion_oracle_missing",
+                ))?;
+        self.cached_rows = oracle.collect_available_rows_storage(
+            residual.remaining,
+            residual.packed_counts,
+            self.nodes[source.node as usize].deleted_rows != 0,
+            catalog,
+            &mut self.available_rows,
+            control,
+        )?;
         if let Some(detail) = self.selected_detail {
             if self.nodes[source.node as usize].depth < detail.depth {
                 let selected_rows = &detail.rows[..usize::from(detail.depth)];
-                self.available_rows.retain(|row_id| {
+                let selected = |row_id: &u32| {
                     u16::try_from(*row_id)
                         .ok()
                         .is_some_and(|row_id| selected_rows.binary_search(&row_id).is_ok())
-                });
+                };
+                // A selected detail is private to this traversal. Leave the
+                // cached PC family unchanged and copy only the intersection.
+                if let Some(cached) = self.cached_rows.take() {
+                    let rows = oracle.available_rows(cached)?;
+                    self.available_rows
+                        .try_reserve(rows.len().min(selected_rows.len()))
+                        .map_err(|_| {
+                            WasmExactSearchError::InvalidProblem(
+                                "setup_completion_output_storage_unavailable",
+                            )
+                        })?;
+                    self.available_rows
+                        .extend(rows.iter().copied().filter(selected));
+                } else {
+                    self.available_rows.retain(selected);
+                }
             }
         }
         self.available_row_cursor = 0;
@@ -856,10 +877,22 @@ impl PartialBuildGraphBuilder {
         catalog: &GeometryCatalog,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        if self.available_row_cursor == self.available_rows.len() {
+        // The cache token is an arena offset, never a pointer across yields.
+        let rows = if let Some(cached) = self.cached_rows {
+            self.completion_oracle
+                .as_ref()
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "setup_partial_build_completion_oracle_missing",
+                ))?
+                .available_rows(cached)?
+        } else {
+            &self.available_rows
+        };
+        if self.available_row_cursor == rows.len() {
             self.flush_source_edges()?;
             self.edge_source = None;
             self.available_rows.clear();
+            self.cached_rows = None;
             self.available_row_cursor = 0;
             self.phase = PartialBuildPhase::CollectRows;
             return Ok(());
@@ -873,7 +906,7 @@ impl PartialBuildGraphBuilder {
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "setup_partial_build_source_missing",
             ))?;
-        let row_id = self.available_rows[self.available_row_cursor];
+        let row_id = rows[self.available_row_cursor];
         self.available_row_cursor += 1;
         let source = self.nodes[source_state.node as usize];
         let source_residual = self.residuals[source_state.node as usize];
@@ -1514,6 +1547,81 @@ mod tests {
         builder.edge_source = Some(ActivePartialState { node: 0 });
         builder.phase = PartialBuildPhase::EmitEdges;
         (catalog, builder, control)
+    }
+
+    #[test]
+    fn cached_prefix_rows_survive_yields_and_detail_filters_leave_the_cache_intact() {
+        use clearra_core_domain::pc::pc_target::PcTarget;
+        use clearra_pc_graph::request::OpeningPcSearchQuery;
+        use clearra_problem::ProblemCompiler;
+
+        let problem =
+            ProblemCompiler::compile_opening_pc(&OpeningPcSearchQuery::new(PcTarget::two_lines()))
+                .unwrap();
+        let catalog = GeometryCatalog::compile(&problem).unwrap();
+        let control = ExecutionControl::default();
+        let counts = |n| [0, n, 0, 0, 0, 0, 0];
+        let mut geometry = GeometryFamilyCompileSession::new(
+            catalog.required_cells(),
+            vec![PieceMultisetKey::from_counts(counts(5))],
+            (0..=5).map(|n| pack_piece_counts(counts(n))).collect(),
+        )
+        .unwrap();
+        let family = loop {
+            match geometry.advance(&catalog, 128, &control) {
+                GeometryFamilyCompileAdvance::Pending => {}
+                GeometryFamilyCompileAdvance::Complete(value) => break value,
+                _ => panic!("missing five-O geometry"),
+            }
+        };
+        let mut builder = PartialBuildGraphBuilder::new(family, &catalog, &problem, 2).unwrap();
+        let mut all = Vec::new();
+        builder
+            .completion_oracle
+            .as_mut()
+            .unwrap()
+            .collect_available_rows(
+                catalog.required_cells(),
+                0,
+                false,
+                &catalog,
+                &mut all,
+                &control,
+            )
+            .unwrap();
+        assert_eq!(all.len(), 5);
+        builder.collect_rows(&catalog, &control).unwrap();
+        let cached = builder.cached_rows.unwrap();
+        assert!(builder.available_rows.is_empty());
+        let mut detail = detail_fixture(0xc03, 0, 1);
+        detail.rows[0] = catalog.skeleton_id(PieceKind::O, detail.board).unwrap() as u16;
+        // Revisit the same residual under a private detail restriction.
+        builder.current_cursor = 0;
+        builder.selected_detail = Some(detail);
+        builder.collect_rows(&catalog, &control).unwrap();
+        assert!(builder.cached_rows.is_none());
+        assert_eq!(builder.available_rows, [u32::from(detail.rows[0])]);
+        assert_eq!(
+            builder
+                .completion_oracle
+                .as_ref()
+                .unwrap()
+                .available_rows(cached)
+                .unwrap(),
+            all
+        );
+        builder.current_cursor = 0;
+        builder.selected_detail = None;
+        builder.collect_rows(&catalog, &control).unwrap();
+        for _ in 0..=all.len() {
+            assert!(matches!(
+                builder.advance(&catalog, 1, &control).unwrap(),
+                PartialBuildAdvance::Pending
+            ));
+        }
+        assert!(builder.cached_rows.is_none());
+        assert_eq!(builder.edges.len(), all.len());
+        assert_eq!(builder.nodes.len(), 1 + all.len());
     }
 
     #[test]

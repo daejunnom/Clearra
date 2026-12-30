@@ -45,8 +45,17 @@ pub(super) struct ObservationLanguageNode {
 pub(super) trait ObservationPieceLanguage {
     fn root(&self) -> u32;
     fn node(&self, node: u32) -> Option<ObservationLanguageNode>;
-    fn edge_count(&self, node: u32) -> Option<usize>;
-    fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)>;
+    /// Visit each legal successor for the requested piece codes, in raw
+    /// edge order. Non-deterministic languages can have multiple successors
+    /// per code. A choice of piece never commits to a particular hold action.
+    /// The visitor returns true only when the current value is conclusive.
+    fn visit_choices(
+        &self,
+        node: u32,
+        choices: u8,
+        control: &ExecutionControl,
+        visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+    ) -> Result<(), WasmExactSearchError>;
 
     /// Set only when every accepting path has this same depth. A setup
     /// path can stop at different depths and must replay the chosen actions.
@@ -54,10 +63,35 @@ pub(super) trait ObservationPieceLanguage {
         None
     }
 
-    /// A determinized union has at most one successor for each piece.
-    /// Setup languages may have several, so their edge iteration is retained.
-    fn by_piece(&self, _node: u32) -> Option<&[u32; 7]> {
-        None
+    #[cfg(test)]
+    fn edge_count(&self, node: u32) -> Option<usize> {
+        let mut count = 0;
+        self.visit_choices(node, u8::MAX, &ExecutionControl::default(), |_, _| {
+            count += 1;
+            Ok(false)
+        })
+        .ok()?;
+        Some(count)
+    }
+
+    #[cfg(test)]
+    fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
+        let mut ordinal = 0;
+        let mut hit = None;
+        self.visit_choices(
+            node,
+            u8::MAX,
+            &ExecutionControl::default(),
+            |piece, child| {
+                if ordinal == index {
+                    hit = Some((piece, child));
+                }
+                ordinal += 1;
+                Ok(hit.is_some())
+            },
+        )
+        .ok()?;
+        hit
     }
 
     fn memo_class(&self, node: u32) -> Option<u32> {
@@ -226,8 +260,31 @@ impl ObservationPieceLanguage for RootedPieceLanguageUnion {
         Some(self.total_depth)
     }
 
-    fn by_piece(&self, node: u32) -> Option<&[u32; 7]> {
-        self.nodes.get(node as usize).map(|node| &node.children)
+    fn visit_choices(
+        &self,
+        node: u32,
+        mut choices: u8,
+        _control: &ExecutionControl,
+        mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+    ) -> Result<(), WasmExactSearchError> {
+        let branches = &self
+            .nodes
+            .get(node as usize)
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_observation_language_node_out_of_range",
+            ))?
+            .children;
+        // Bit zero is reserved for the empty hold, never a piece.
+        choices &= !1;
+        while choices != 0 {
+            let piece = choices.trailing_zeros() as u8;
+            choices &= choices - 1;
+            let child = branches[usize::from(piece - 1)];
+            if child != NO_NODE && visit(piece, child)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn node(&self, node: u32) -> Option<ObservationLanguageNode> {
@@ -237,27 +294,6 @@ impl ObservationPieceLanguage for RootedPieceLanguageUnion {
                 accepting: node.accepting,
                 depth: node.depth,
             })
-    }
-
-    fn edge_count(&self, node: u32) -> Option<usize> {
-        self.nodes.get(node as usize).map(|node| {
-            node.children
-                .iter()
-                .filter(|child| **child != NO_NODE)
-                .count()
-        })
-    }
-
-    fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
-        self.nodes
-            .get(node as usize)?
-            .children
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, child)| *child != NO_NODE)
-            .nth(index)
-            .map(|(piece_index, child)| (piece_index as u8 + 1, child))
     }
 }
 
@@ -292,6 +328,9 @@ pub(super) struct QueueObservationMetrics {
 pub(super) struct QueueObservationCoverage {
     pub covered_patterns: PatternBitSet,
     pub covered_pattern_count: usize,
+    // The policy always optimizes weight. Only diagnostics and tests need
+    // the final sum across initial observations alongside the ordinal mask.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub covered_weight: f64,
     pub min_accepted_depth: Option<u8>,
     pub max_accepted_depth: Option<u8>,
@@ -905,7 +944,88 @@ impl PolicyValue {
     };
 }
 
+// Fully revealed queues without terminal filters yield all or none of
+// a leaf's ordinals. Cache feasibility, never a weight or a winning action.
+// Eviction affects work only. Every hit compares the full key.
+#[derive(Default)]
+struct KnownSuffixes {
+    slots: Vec<u64>,
+    used: usize,
+}
+impl KnownSuffixes {
+    const VALID: u64 = 1 << 63;
+    const ACCEPT: u64 = 1 << 62;
+    const COLLISION_GROWTH_LIMIT: usize = 1 << 12;
+    const LIMIT: usize = 1 << 20; // 8 MiB per scope, allocated on demand.
+    fn clear(&mut self) {
+        if self.used != 0 {
+            self.slots.fill(0);
+            self.used = 0;
+        }
+    }
+    #[inline]
+    fn index(key: u64, len: usize) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.trailing_zeros())) as usize
+    }
+    #[inline]
+    fn get(&self, key: u64) -> Option<bool> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let entry = self.slots[Self::index(key, self.slots.len())];
+        ((entry & !Self::ACCEPT) == (key | Self::VALID)).then_some(entry & Self::ACCEPT != 0)
+    }
+    #[cold]
+    fn grow(&mut self) {
+        let old = self.slots.len();
+        let len = (old * 2).max(64);
+        if self.slots.try_reserve_exact(len - old).is_err() {
+            return;
+        }
+        self.slots.resize(len, 0);
+        // Each old bucket i splits into 2i and 2i+1. Backwards growth
+        // never overwrites an unread key, even for bucket zero.
+        for i in (0..old).rev() {
+            let entry = std::mem::take(&mut self.slots[i]);
+            if entry != 0 {
+                let key = entry & !(Self::ACCEPT | Self::VALID);
+                let j = Self::index(key, len);
+                debug_assert_eq!(j / 2, i);
+                self.slots[j] = entry;
+            }
+        }
+    }
+    #[inline]
+    fn insert(&mut self, key: u64, accepted: bool) {
+        let len = self.slots.len();
+        if len < Self::LIMIT && self.used * 2 >= len {
+            self.grow();
+        }
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut i = Self::index(key, self.slots.len());
+        // Keep small reusable domains hot even when the first few keys
+        // collide. Beyond 32 KiB, grow by load factor only.
+        while self.slots.len() < Self::COLLISION_GROWTH_LIMIT
+            && self.slots[i] != 0
+            && self.slots[i] & !Self::ACCEPT != (key | Self::VALID)
+        {
+            let old = self.slots.len();
+            self.grow();
+            if self.slots.len() == old {
+                break;
+            }
+            i = Self::index(key, self.slots.len());
+        }
+        self.used += usize::from(self.slots[i] == 0);
+        self.slots[i] = key | Self::VALID | if accepted { Self::ACCEPT } else { 0 };
+    }
+}
+
 pub(super) struct QueueObservationPolicyEvaluator {
+    known: KnownSuffixes,
+    shared_known: KnownSuffixes,
     trie: Arc<ObservationTrie>,
     policy: QueueObservationPolicy,
     initial_cursor: usize,
@@ -972,6 +1092,11 @@ impl QueueObservationPolicyEvaluator {
             .checked_add(trie_bytes)?
             .checked_add(terminal_bytes)?
             .checked_add(recursion_bytes)?
+            // Collision-driven growth is independent of live state count.
+            // Credit both scopes and their old buffers during resize.
+            .checked_add(
+                (3 * KnownSuffixes::COLLISION_GROWTH_LIMIT * core::mem::size_of::<u64>()) as u128,
+            )?
             .checked_add(32 * 1024)
     }
 
@@ -1026,6 +1151,8 @@ impl QueueObservationPolicyEvaluator {
                 SupplyProvenanceId(supply_identity),
             ),
             terminal_supply_target,
+            known: KnownSuffixes::default(),
+            shared_known: KnownSuffixes::default(),
             memo: ExactHashMap::default(),
             zero_scores: ExactHashSet::default(),
             shared_memo: ExactHashMap::default(),
@@ -1050,6 +1177,7 @@ impl QueueObservationPolicyEvaluator {
         language: &G,
         control: &ExecutionControl,
     ) -> Result<QueueObservationCoverage, WasmExactSearchError> {
+        self.ensure_active(control)?;
         self.prepare_trie(control)?;
         if let Some(domain) = language.reusable_memo_domain() {
             if self.shared_memo_domain != Some(domain)
@@ -1060,6 +1188,7 @@ impl QueueObservationPolicyEvaluator {
                 ));
             }
         }
+        self.known.clear();
         self.memo.clear();
         self.zero_scores.clear();
         self.selected_patterns.clear();
@@ -1069,37 +1198,30 @@ impl QueueObservationPolicyEvaluator {
         self.action_checks = 0;
         self.shared_hits = 0;
         let root = language.root();
-        let initial_observations = self.trie.initial_observations.clone();
+        // Initial observations are disjoint. Replay each optimum while
+        // its subtree is still hot and before advancing to the next root.
+        #[cfg(any(test, not(target_arch = "wasm32")))]
         let mut total_weight = 0.0;
         let mut total_count = 0usize;
-        for observation_node in initial_observations.iter().copied() {
+        let source_cursor = u16::try_from(self.initial_cursor).map_err(|_| {
+            WasmExactSearchError::InvalidProblem("wasm_observation_initial_cursor_overflow")
+        })?;
+        for i in 0..self.trie.initial_observations.len() {
             let state = PolicyState {
                 language_node: root,
-                observation_node,
-                source_cursor: u16::try_from(self.initial_cursor).map_err(|_| {
-                    WasmExactSearchError::InvalidProblem("wasm_observation_initial_cursor_overflow")
-                })?,
+                observation_node: self.trie.initial_observations[i],
+                source_cursor,
                 hold_code: self.initial_hold_code,
             };
             let value = self.solve(language, state, control)?;
-            total_weight += value.weight;
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            {
+                total_weight += value.weight;
+            }
             total_count = total_count.saturating_add(value.pattern_count as usize);
-        }
-        for observation_node in initial_observations {
-            self.collect_selected(
-                language,
-                PolicyState {
-                    language_node: root,
-                    observation_node,
-                    source_cursor: u16::try_from(self.initial_cursor).map_err(|_| {
-                        WasmExactSearchError::InvalidProblem(
-                            "wasm_observation_initial_cursor_overflow",
-                        )
-                    })?,
-                    hold_code: self.initial_hold_code,
-                },
-                control,
-            )?;
+            if value.pattern_count != 0 {
+                self.collect_selected(language, state, control)?;
+            }
         }
         let covered_patterns = PatternBitSet::from_pattern_indices(
             self.trie.global_pattern_count,
@@ -1108,9 +1230,11 @@ impl QueueObservationPolicyEvaluator {
         .map_err(|_| {
             WasmExactSearchError::InvalidProblem("wasm_observation_coverage_materialization_failed")
         })?;
+        self.ensure_active(control)?;
         Ok(QueueObservationCoverage {
             covered_patterns,
             covered_pattern_count: total_count,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
             covered_weight: total_weight,
             min_accepted_depth: (self.selected_min_depth != u8::MAX)
                 .then_some(self.selected_min_depth),
@@ -1122,7 +1246,9 @@ impl QueueObservationPolicyEvaluator {
                     .len()
                     .saturating_add(self.zero_scores.len())
                     .saturating_add(self.shared_memo.len())
-                    .saturating_add(self.shared_zero_scores.len()),
+                    .saturating_add(self.shared_zero_scores.len())
+                    .saturating_add(self.known.used)
+                    .saturating_add(self.shared_known.used),
                 action_checks: self.action_checks,
                 observation_nodes: self.trie.nodes.len(),
                 retained_bytes: self.retained_bytes(),
@@ -1150,6 +1276,7 @@ impl QueueObservationPolicyEvaluator {
 
     pub fn set_terminal_supply_target(&mut self, target: Option<SetupTerminalSupplyTarget>) {
         if self.terminal_supply_target != target && self.shared_memo_domain.is_some() {
+            self.shared_known.clear();
             self.shared_memo.clear();
             self.shared_zero_scores.clear();
             self.shared_memo_domain = None;
@@ -1175,6 +1302,8 @@ impl QueueObservationPolicyEvaluator {
             projects_unplaced_lookahead: self.projects_unplaced_lookahead,
             supply_identity: self.supply_identity,
             terminal_supply_target: self.terminal_supply_target,
+            known: KnownSuffixes::default(),
+            shared_known: KnownSuffixes::default(),
             memo: ExactHashMap::default(),
             zero_scores: ExactHashSet::default(),
             shared_memo: ExactHashMap::default(),
@@ -1194,7 +1323,10 @@ impl QueueObservationPolicyEvaluator {
         })
     }
 
-    fn prepare_trie(&mut self, control: &ExecutionControl) -> Result<(), WasmExactSearchError> {
+    pub(super) fn prepare_trie(
+        &mut self,
+        control: &ExecutionControl,
+    ) -> Result<(), WasmExactSearchError> {
         if self.trie.future_classes.len() == self.trie.nodes.len() {
             return Ok(());
         }
@@ -1206,6 +1338,7 @@ impl QueueObservationPolicyEvaluator {
     }
 
     pub fn begin_reusable_memo_domain(&mut self) -> u64 {
+        self.shared_known.clear();
         self.shared_memo.clear();
         self.shared_zero_scores.clear();
         let domain = self.next_shared_memo_domain;
@@ -1224,6 +1357,8 @@ impl QueueObservationPolicyEvaluator {
 
     pub fn retained_bytes(&self) -> usize {
         self.trie.retained_bytes()
+            + (self.known.slots.capacity() + self.shared_known.slots.capacity())
+                * core::mem::size_of::<u64>()
             + self.memo.capacity()
                 * (core::mem::size_of::<PolicyMemoState>() + core::mem::size_of::<PolicyValue>())
             + self.zero_scores.capacity() * core::mem::size_of::<PolicyMemoState>()
@@ -1233,6 +1368,44 @@ impl QueueObservationPolicyEvaluator {
             + self.selected_patterns.capacity() * core::mem::size_of::<u32>()
     }
 
+    #[inline]
+    fn known_suffix_key<G: ObservationPieceLanguage>(
+        &self,
+        language: &G,
+        state: PolicyState,
+        observation: &ObservationTrieNode,
+    ) -> Result<u64, WasmExactSearchError> {
+        let class = language.memo_class(state.language_node).ok_or(
+            WasmExactSearchError::InvalidProblem("wasm_observation_language_memo_class_missing"),
+        )?;
+        let len = observation.depth.checked_sub(state.source_cursor).ok_or(
+            WasmExactSearchError::InvalidProblem("wasm_observation_cursor_beyond_observation"),
+        )?;
+        if len > 7 || state.hold_code >= 16 {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_observation_memo_state_out_of_range",
+            ));
+        }
+        // Nonzero three-bit piece codes determine the remaining length
+        // and hence the cursor, since the trie has uniform leaf depth.
+        let mut queue = observation.visible_tail >> (3 * (7 - len));
+        let mut held = u32::from(state.hold_code);
+        let current = queue & 7;
+        // With a populated Hold, current and held form an unordered pair:
+        // using either advances once, retaining the other. This is value
+        // equivalence only. Never canonicalize raw actions during replay.
+        if self.hold_enabled
+            && (1..=7).contains(&held)
+            && current != 0
+            && held < current
+            && usize::from(state.source_cursor) < self.trie.materialized_sequence_len
+        {
+            queue = (queue & !7) | held;
+            held = current;
+        }
+        Ok((u64::from(class) << 25) | (u64::from(queue) << 4) | u64::from(held))
+    }
+
     fn solve<G: ObservationPieceLanguage>(
         &mut self,
         language: &G,
@@ -1240,8 +1413,52 @@ impl QueueObservationPolicyEvaluator {
         control: &ExecutionControl,
     ) -> Result<PolicyValue, WasmExactSearchError> {
         self.poll_cancellation(control)?;
-        let memo_state = self.memo_state(language, state)?;
         let reusable = language.memo_reusable(state.language_node);
+        let observation = self.trie.nodes.get(state.observation_node as usize).ok_or(
+            WasmExactSearchError::InvalidProblem("wasm_observation_trie_node_out_of_range"),
+        )?;
+        let fully_visible = self.terminal_supply_target.is_none()
+            && usize::from(observation.depth) == self.trie.sequence_len;
+        #[cfg(test)]
+        let fully_visible = fully_visible && !self.raw_memo_keys;
+        if fully_visible {
+            let key = self.known_suffix_key(language, state, observation)?;
+            let all = PolicyValue {
+                weight: observation.subtree_weight,
+                pattern_count: observation.subtree_count,
+            };
+            let cache = if reusable {
+                &self.shared_known
+            } else {
+                &self.known
+            };
+            if let Some(accepted) = cache.get(key) {
+                if reusable {
+                    self.shared_hits = self.shared_hits.saturating_add(1);
+                }
+                return Ok(if accepted { all } else { PolicyValue::REJECT });
+            }
+            let node =
+                language
+                    .node(state.language_node)
+                    .ok_or(WasmExactSearchError::InvalidProblem(
+                        "wasm_observation_language_node_out_of_range",
+                    ))?;
+            let accepted = node.accepting
+                || self
+                    .best_transition(language, state, control, true)?
+                    .0
+                    .pattern_count
+                    != 0;
+            let cache = if reusable {
+                &mut self.shared_known
+            } else {
+                &mut self.known
+            };
+            cache.insert(key, accepted);
+            return Ok(if accepted { all } else { PolicyValue::REJECT });
+        }
+        let memo_state = self.memo_state(language, state)?;
         if reusable {
             if let Some(value) = self.shared_memo.get(&memo_state).copied() {
                 self.shared_hits = self.shared_hits.saturating_add(1);
@@ -1303,68 +1520,36 @@ impl QueueObservationPolicyEvaluator {
         // An action can use only the current piece, the held piece, or
         // (when hold is empty) the next visible piece. Group equal piece
         // codes for lookup only: all matching actions are still compared.
-        let indexed = language.by_piece(state.language_node);
-        let mut desired = 0_u8;
-        let edge_count = if indexed.is_some() {
-            desired |= current_piece.map_or(0, |code| 1 << code);
-            if self.hold_enabled {
-                match state.hold_code {
-                    0 => desired |= next_piece.map_or(0, |code| 1 << code),
-                    1..=7 => desired |= 1 << state.hold_code,
-                    _ => {}
-                }
+        let mut desired = current_piece.map_or(0, |code| 1_u8 << code);
+        if self.hold_enabled {
+            match state.hold_code {
+                0 => desired |= next_piece.map_or(0, |code| 1 << code),
+                1..=7 => desired |= 1 << state.hold_code,
+                _ => {}
             }
-            desired.count_ones() as usize
-        } else {
-            language
-                .edge_count(state.language_node)
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_observation_language_node_out_of_range",
-                ))?
-        };
+        }
         let mut best = PolicyValue::REJECT;
         let mut best_transition = None;
-        for edge_index in 0..edge_count {
-            let (desired_piece, child) = if let Some(children) = indexed {
-                let piece = desired.trailing_zeros() as u8;
-                desired &= desired - 1;
-                let child = children[usize::from(piece - 1)];
-                if child == NO_NODE {
-                    continue;
-                }
-                (piece, child)
-            } else {
-                language.edge(state.language_node, edge_index).ok_or(
-                    WasmExactSearchError::InvalidProblem(
-                        "wasm_observation_language_edge_out_of_range",
-                    ),
-                )?
-            };
-            if current_piece == Some(desired_piece) {
-                let transition = self.supply_transition(
-                    state,
-                    child,
-                    SupplyBranchKind::Current,
-                    desired_piece,
-                    None,
-                )?;
-                self.consider(
-                    language,
-                    state,
-                    transition,
-                    &mut best,
-                    &mut best_transition,
-                    control,
-                    record_action_checks,
-                )?;
-            }
-            if self.hold_enabled && state.hold_code != 0 && state.hold_code == desired_piece {
-                if let Some(current_piece) = current_piece {
+        // With nothing hidden and no terminal supply filter, success covers
+        // the whole leaf, including every duplicate and zero-weight ordinal.
+        // Only the value may stop here. Replay still compares all raw ties.
+        let stop_on_success = record_action_checks
+            && self.terminal_supply_target.is_none()
+            && usize::from(self.trie.nodes[state.observation_node as usize].depth)
+                == self.trie.sequence_len;
+        #[cfg(test)]
+        let stop_on_success = stop_on_success && !self.raw_memo_keys;
+        language.visit_choices(
+            state.language_node,
+            desired,
+            control,
+            |desired_piece, child| {
+                if current_piece == Some(desired_piece) {
                     let transition = self.supply_transition(
                         state,
                         child,
-                        SupplyBranchKind::SwapHeld,
-                        current_piece,
+                        SupplyBranchKind::Current,
+                        desired_piece,
                         None,
                     )?;
                     self.consider(
@@ -1377,16 +1562,60 @@ impl QueueObservationPolicyEvaluator {
                         record_action_checks,
                     )?;
                 }
-            } else if self.hold_enabled && state.hold_code == 0 && next_piece == Some(desired_piece)
-            {
-                if let Some(current_piece) = current_piece {
-                    let transition = self.supply_transition(
-                        state,
+                if self.hold_enabled && state.hold_code != 0 && state.hold_code == desired_piece {
+                    if let Some(current_piece) = current_piece {
+                        let transition = self.supply_transition(
+                            state,
+                            child,
+                            SupplyBranchKind::SwapHeld,
+                            current_piece,
+                            None,
+                        )?;
+                        self.consider(
+                            language,
+                            state,
+                            transition,
+                            &mut best,
+                            &mut best_transition,
+                            control,
+                            record_action_checks,
+                        )?;
+                    }
+                } else if self.hold_enabled
+                    && state.hold_code == 0
+                    && next_piece == Some(desired_piece)
+                {
+                    if let Some(current_piece) = current_piece {
+                        let transition = self.supply_transition(
+                            state,
+                            child,
+                            SupplyBranchKind::StoreCurrent,
+                            current_piece,
+                            Some(desired_piece),
+                        )?;
+                        self.consider(
+                            language,
+                            state,
+                            transition,
+                            &mut best,
+                            &mut best_transition,
+                            control,
+                            record_action_checks,
+                        )?;
+                    }
+                }
+                if self.projects_unplaced_lookahead
+                    && self.hold_enabled
+                    && state.hold_code == desired_piece
+                    && cursor == self.trie.materialized_sequence_len
+                    && language.node(child).is_some_and(|child| child.accepting)
+                {
+                    let transition = PolicyTransition {
                         child,
-                        SupplyBranchKind::StoreCurrent,
-                        current_piece,
-                        Some(desired_piece),
-                    )?;
+                        source_cursor: state.source_cursor,
+                        hold_code: TERMINAL_USED_HELD_CODE,
+                        action: SupplyAction::ReleaseHeldAtTerminal,
+                    };
                     self.consider(
                         language,
                         state,
@@ -1397,30 +1626,9 @@ impl QueueObservationPolicyEvaluator {
                         record_action_checks,
                     )?;
                 }
-            }
-            if self.projects_unplaced_lookahead
-                && self.hold_enabled
-                && state.hold_code == desired_piece
-                && cursor == self.trie.materialized_sequence_len
-                && language.node(child).is_some_and(|child| child.accepting)
-            {
-                let transition = PolicyTransition {
-                    child,
-                    source_cursor: state.source_cursor,
-                    hold_code: TERMINAL_USED_HELD_CODE,
-                    action: SupplyAction::ReleaseHeldAtTerminal,
-                };
-                self.consider(
-                    language,
-                    state,
-                    transition,
-                    &mut best,
-                    &mut best_transition,
-                    control,
-                    record_action_checks,
-                )?;
-            }
-        }
+                Ok(stop_on_success && best.pattern_count != 0)
+            },
+        )?;
         Ok((best, best_transition))
     }
 
@@ -1691,23 +1899,12 @@ impl QueueObservationPolicyEvaluator {
         state: PolicyState,
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
-        self.poll_cancellation(control)?;
-        let memo_state = self.memo_state(language, state)?;
-        let reusable = language.memo_reusable(state.language_node);
-        let memo = if reusable {
-            &self.shared_memo
-        } else {
-            &self.memo
-        };
-        let zero_scores = if reusable {
-            &self.shared_zero_scores
-        } else {
-            &self.zero_scores
-        };
-        let value = memo.get(&memo_state).copied().unwrap_or_else(|| {
-            debug_assert!(zero_scores.contains(&memo_state));
-            PolicyValue::REJECT
-        });
+        // Compact feasibility entries can be evicted. Recompute a miss
+        // using the same policy, never treat a missing entry as rejection.
+        let value = self.solve(language, state, control)?;
+        if value.pattern_count == 0 {
+            return Ok(());
+        }
         // The optimal policy has already counted original ordinals in
         // disjoint reveal branches. At a fixed accepting depth, an empty
         // or full class determines the exact answer without another walk
@@ -1715,9 +1912,6 @@ impl QueueObservationPolicyEvaluator {
         // and duplicate input sequences, even with zero-weight ordinals.
         // A partial class must still follow the raw tie-selected actions.
         if let Some(depth) = language.fixed_accepting_depth() {
-            if value.pattern_count == 0 {
-                return Ok(());
-            }
             if value.pattern_count == self.trie.nodes[state.observation_node as usize].subtree_count
             {
                 self.selected_min_depth = self.selected_min_depth.min(depth);
@@ -1805,12 +1999,18 @@ impl QueueObservationPolicyEvaluator {
         control: &ExecutionControl,
     ) -> Result<(), WasmExactSearchError> {
         self.cancellation_poll_counter = self.cancellation_poll_counter.wrapping_add(1);
-        if self.cancellation_poll_counter & CANCELLATION_POLL_MASK == 0
-            && (control.is_cancelled()
-                || self
-                    .peer_abort
-                    .as_ref()
-                    .is_some_and(|abort| abort.load(AtomicOrdering::Acquire)))
+        if self.cancellation_poll_counter & CANCELLATION_POLL_MASK == 0 {
+            self.ensure_active(control)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_active(&self, control: &ExecutionControl) -> Result<(), WasmExactSearchError> {
+        if control.is_cancelled()
+            || self
+                .peer_abort
+                .as_ref()
+                .is_some_and(|abort| abort.load(AtomicOrdering::Acquire))
         {
             return Err(WasmExactSearchError::Cancelled);
         }
@@ -1944,12 +2144,26 @@ mod tests {
                 })
         }
 
-        fn edge_count(&self, node: u32) -> Option<usize> {
-            self.nodes.get(node as usize).map(|node| node.edges.len())
-        }
-
-        fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
-            self.nodes.get(node as usize)?.edges.get(index).copied()
+        fn visit_choices(
+            &self,
+            node: u32,
+            _choices: u8,
+            _control: &ExecutionControl,
+            mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+        ) -> Result<(), WasmExactSearchError> {
+            // The reference enumerates every edge without consulting the action mask.
+            let node =
+                self.nodes
+                    .get(node as usize)
+                    .ok_or(WasmExactSearchError::InvalidProblem(
+                        "wasm_observation_language_node_out_of_range",
+                    ))?;
+            for &(piece, child) in &node.edges {
+                if visit(piece, child)? {
+                    break;
+                }
+            }
+            Ok(())
         }
     }
 
@@ -2015,12 +2229,26 @@ mod tests {
                 })
         }
 
-        fn edge_count(&self, node: u32) -> Option<usize> {
-            self.nodes.get(node as usize).map(|node| node.edges.len())
-        }
-
-        fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
-            self.nodes.get(node as usize)?.edges.get(index).copied()
+        fn visit_choices(
+            &self,
+            node: u32,
+            _choices: u8,
+            _control: &ExecutionControl,
+            mut visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+        ) -> Result<(), WasmExactSearchError> {
+            // The reference enumerates every edge without consulting the action mask.
+            let node =
+                self.nodes
+                    .get(node as usize)
+                    .ok_or(WasmExactSearchError::InvalidProblem(
+                        "wasm_observation_language_node_out_of_range",
+                    ))?;
+            for &(piece, child) in &node.edges {
+                if visit(piece, child)? {
+                    break;
+                }
+            }
+            Ok(())
         }
 
         fn memo_class(&self, node: u32) -> Option<u32> {
@@ -2042,12 +2270,14 @@ mod tests {
             self.inner.node(node)
         }
 
-        fn edge_count(&self, node: u32) -> Option<usize> {
-            self.inner.edge_count(node)
-        }
-
-        fn edge(&self, node: u32, index: usize) -> Option<(u8, u32)> {
-            self.inner.edge(node, index)
+        fn visit_choices(
+            &self,
+            node: u32,
+            choices: u8,
+            control: &ExecutionControl,
+            visit: impl FnMut(u8, u32) -> Result<bool, WasmExactSearchError>,
+        ) -> Result<(), WasmExactSearchError> {
+            self.inner.visit_choices(node, choices, control, visit)
         }
 
         fn memo_class(&self, node: u32) -> Option<u32> {
@@ -2214,7 +2444,10 @@ mod tests {
             )
             .unwrap();
             let index = PatternPiecePositionIndex::compile(&universe).unwrap();
-            let reference = TestLanguage::from_sequences(&accepted);
+            let mut reference = TestLanguage::from_sequences(&accepted);
+            for node in &mut reference.nodes {
+                node.edges.sort_unstable();
+            }
             let indexed = RootedPieceLanguageUnion {
                 root: 0,
                 total_depth: accepted[0].len() as u8,
@@ -2256,8 +2489,20 @@ mod tests {
                 assert_eq!(actual.covered_weight, expected.covered_weight);
                 assert_eq!(actual.min_accepted_depth, expected.min_accepted_depth);
                 assert_eq!(actual.max_accepted_depth, expected.max_accepted_depth);
-                assert_eq!(actual.metrics.policy_states, expected.metrics.policy_states);
-                assert_eq!(actual.metrics.action_checks, expected.metrics.action_checks);
+                // The fixed-depth implementation can now skip replay of
+                // complete classes. Keep the original unpruned comparison.
+                let mut raw = new();
+                raw.raw_memo_keys = true;
+                let baseline = raw.evaluate(&reference, &control).unwrap();
+                assert_eq!(actual.covered_patterns, baseline.covered_patterns);
+                assert_eq!(
+                    actual.covered_weight.to_bits(),
+                    baseline.covered_weight.to_bits()
+                );
+                assert_eq!(actual.min_accepted_depth, baseline.min_accepted_depth);
+                assert_eq!(actual.max_accepted_depth, baseline.max_accepted_depth);
+                assert!(actual.metrics.policy_states <= baseline.metrics.policy_states);
+                assert!(actual.metrics.action_checks <= baseline.metrics.action_checks);
             }
         }
     }
@@ -2310,6 +2555,111 @@ mod tests {
         let result = evaluator(&universe, &index).evaluate(&language, &control);
 
         assert!(matches!(result, Err(WasmExactSearchError::Cancelled)));
+    }
+
+    #[test]
+    fn cancellation_on_reused_trie_precedes_a_short_rejection() {
+        let (universe, index) = two_hidden_suffix_universe();
+        let language = TestLanguage::from_sequences(&[]);
+        let mut evaluator = evaluator(&universe, &index);
+        let control = ExecutionControl::default();
+        let first = evaluator.evaluate(&language, &control).unwrap();
+        assert_eq!(first.covered_pattern_count, 0);
+        control.cancellation.handle().cancel();
+        assert!(matches!(
+            evaluator.evaluate(&language, &control),
+            Err(WasmExactSearchError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn known_suffixes_preserve_mixed_depth_and_nonuniform_duplicate_mass() {
+        use PieceKind::{I, J, L, O, S, T, Z};
+        let mut words = vec![
+            vec![I, O, T, S, Z, J, L, I],
+            vec![O, I, T, S, Z, J, L, O],
+            vec![I, O, T, S, Z, J, L, O],
+            vec![O, I, T, S, Z, J, L, I],
+        ];
+        words.push(words[0].clone());
+        words.push(words[2].clone());
+        let universe = MaterializedPatternUniverse::from_sequences(
+            PatternUniverseId::new(5),
+            PatternWeightModelId::new(5),
+            words,
+            [0.0, 0.125, 0.25, 0.0, 0.5, 0.125]
+                .into_iter()
+                .map(|p| ProbabilityValue::new(p).unwrap())
+                .collect(),
+            6,
+            true,
+            None,
+        )
+        .unwrap();
+        let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+        let languages = [
+            vec![vec![I, O, T, S, Z, J, L, I], vec![O, I, T, S, Z, J]],
+            vec![vec![O, T, S, Z, J, L, O], vec![I, T, S, Z, J, L, I, O]],
+            vec![vec![T, I, O], vec![I, O, T, S, Z, J, L, I]],
+        ];
+        for (enabled, initial) in [(false, None), (true, None), (true, Some(T))] {
+            let make = || {
+                QueueObservationPolicyEvaluator::new(
+                    &universe,
+                    &index,
+                    QueueObservationPolicy::VisibleSeven,
+                    0,
+                    initial,
+                    enabled,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap()
+            };
+            let mut fast = make();
+            let mut reference = make();
+            reference.raw_memo_keys = true;
+            for accepted in &languages {
+                let language = TestLanguage::from_sequences(accepted);
+                let control = ExecutionControl::default();
+                let actual = fast.evaluate(&language, &control).unwrap();
+                let expected = reference.evaluate(&language, &control).unwrap();
+                assert_eq!(
+                    actual.covered_weight.to_bits(),
+                    expected.covered_weight.to_bits()
+                );
+                assert_eq!(actual.covered_pattern_count, expected.covered_pattern_count);
+                assert_eq!(actual.covered_patterns, expected.covered_patterns);
+                assert_eq!(
+                    (actual.min_accepted_depth, actual.max_accepted_depth),
+                    (expected.min_accepted_depth, expected.max_accepted_depth)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn known_suffix_cache_never_substitutes_a_colliding_key() {
+        let mut cache = super::KnownSuffixes::default();
+        let key = |i: u64| ((i * 97) << 25) | ((i * 31) & 0x01ff_ffff);
+        for i in 0..16384 {
+            cache.insert(key(i), i % 3 == 0);
+            assert_eq!(cache.get(key(i)), Some(i % 3 == 0));
+        }
+        let mut hits = 0;
+        for i in 0..32768 {
+            if let Some(value) = cache.get(key(i)) {
+                assert!(i < 16384);
+                assert_eq!(value, i % 3 == 0);
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, cache.used);
+        assert!(hits > 0);
+        cache.clear();
+        assert_eq!(cache.used, 0);
+        assert!((0..16384).all(|i| cache.get(key(i)).is_none()));
     }
 
     #[test]
@@ -2452,7 +2802,8 @@ mod tests {
 
         assert_eq!(coverage.covered_pattern_count, 0);
         assert_eq!(coverage.covered_weight, 0.0);
-        assert!(evaluator.zero_scores.len() >= 2);
+        assert!(!evaluator.zero_scores.is_empty());
+        assert!(evaluator.known.used > 0);
     }
 
     #[test]
