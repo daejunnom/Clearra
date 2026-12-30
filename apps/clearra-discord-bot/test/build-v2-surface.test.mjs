@@ -243,10 +243,10 @@ test("Build v2 source roles, colors, supply, objective, and score options fail c
   );
 });
 
-test("all six text forms use canonical named inputs and nested evaluate paths", () => {
+test("all six text forms use canonical named inputs and registered evaluate paths", () => {
   for (const [capabilityId, subcommand, argvPrefix, input] of BUILD_V2_CASES) {
     const path = capabilityId.startsWith("build.evaluate.")
-      ? `build evaluate ${capabilityId.slice("build.evaluate.".length)}`
+      ? `build evaluate-${capabilityId.slice("build.evaluate.".length)}`
       : `build ${subcommand}`;
     const source = `$${path} ${textSourceOptions(input)} --patterns "*!"`;
     const request = parseClearraTextRequest(source, "$", {
@@ -345,9 +345,9 @@ test("all registered result contracts preserve ordinary families and narrow exac
   assert.deepEqual(
     discordBuildV2ResultAuthority().map(({ capabilityId }) => capabilityId),
     [
-      ...BUILD_V2_CASES.slice(0, 10).map(([capabilityId]) => capabilityId),
+      ...BUILD_V2_CASES.slice(0, 4).map(([capabilityId]) => capabilityId),
       "build.highest-score-minimum-set",
-      ...BUILD_V2_CASES.slice(10).map(([capabilityId]) => capabilityId),
+      ...BUILD_V2_CASES.slice(4).map(([capabilityId]) => capabilityId),
     ],
   );
   for (const [capabilityId, , , , , resultContract, payloadKind] of BUILD_V2_CASES) {

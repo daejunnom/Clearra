@@ -57,25 +57,9 @@ test("every live v2 named option is a typed slash field on every declared route"
     );
   }
 
-  const archivedBuildRows = contractRows().filter(({ family }) => family === "build");
-  assert.equal(archivedBuildRows.length, 17);
-  assert.equal(archivedBuildRows.find(({ option }) => option === "mirror")?.disposition, "excluded");
-  const retiredTypedBuildRows = archivedBuildRows.filter(
-    ({ disposition }) => disposition === "named",
-  );
-  assert.equal(retiredTypedBuildRows.length, 11);
-  assert.ok(retiredTypedBuildRows.every(
-    ({ discordPath }) => discordPath === "/build cover",
-  ));
-  const buildV2Names = new Set(
-    commandAt("/build cover").registration.options.map(({ name }) => name),
-  );
-  for (const archived of retiredTypedBuildRows.flatMap(
-    ({ exposure }) => exposure.split("|"),
-  )) {
-    if (["height", "hold", "source-pieces", "kicktable"].includes(archived)) continue;
-    assert.equal(buildV2Names.has(archived), false, archived);
-  }
+  const build = contractRows().filter(({ family, disposition }) => family === "build" && disposition === "named");
+  assert.equal(build.length, 15);
+  assert.ok(build.every(({ discordPath }) => discordPath === "/build probability"));
 });
 
 test("every named or preset v2 ledger row reaches a production lowering token", () => {
@@ -96,8 +80,8 @@ test("native PC routes preserve objective ownership with retired chance disabled
   assert.deepEqual(path.slice(0, 2), ["pc", "path"]);
   assert.equal(path.includes("--objective"), false);
   assert.equal(path.includes("--queue-knowledge"), false);
-  assert.equal(row("pc", "objective").nativeDefault, "all");
-  assert.equal(row("pc", "objective").discordDefault, "all");
+  assert.equal(row("pc", "objective").nativeDefault, "unique");
+  assert.equal(row("pc", "objective").discordDefault, "unique");
 
   assert.ok(!commandAt("/pc chance"));
   assertValue(path, "--queue", "IOTSZJL");
@@ -120,11 +104,9 @@ test("native PC routes preserve objective ownership with retired chance disabled
   assert.equal(tiling.includes("--objective"), false);
   assert.equal(tiling.includes("--rule"), false);
 
-  const failed = slashArguments("/pc failed-queue", pcBase([
-    { name: "failed-count", value: 17 },
-  ]));
+  const failed = slashArguments("/pc failed-queue", pcBase());
   assert.deepEqual(failed.slice(0, 2), ["pc", "failed-queue"]);
-  assertValue(failed, "--failed-count", "17");
+  assert.equal(failed.includes("--failed-count"), false);
   for (const [name, value] of [
     ["queue-knowledge", "visible-7"], ["spin-profile", "all-spin-plus"], ["preserve-b2b", "on"],
   ]) {
@@ -138,13 +120,13 @@ test("native PC routes preserve objective ownership with retired chance disabled
     () => slashArguments("/pc minimals", pcBase([
       { name: "queue-knowledge", value: "visible-7" },
     ])),
-    /visible-7.*unavailable.*minimum-cover/i,
+    /unsupported option/i,
   );
   assert.throws(
     () => slashArguments("/pc path", pcBase([
       { name: "spin-profile", value: "all-mini" },
     ])),
-    /requires preserve-b2b=on/i,
+    /unsupported option/i,
   );
 });
 
@@ -264,12 +246,12 @@ test("forward and structural families lower independent named controls", () => {
     { name: "next", value: "IOT" },
     { name: "height", value: 10 },
     { name: "hold", value: "off" },
-    { name: "kicktable", value: "no-kick" },
+    { name: "kicktable", value: "srs-x" },
   ]);
   assert.deepEqual(ren.slice(0, 1), ["ren"]);
   assertValue(ren, "--queue", "IOT");
   assertValue(ren, "--height", "10");
-  assertValue(ren, "--rule", "no-kick");
+  assertValue(ren, "--rule", "srs-x");
   assert.equal(ren.includes("--no-hold"), true);
   assert.equal(ren.includes("--spin-profile"), false);
   assert.doesNotThrow(
@@ -291,9 +273,11 @@ test("forward and structural families lower independent named controls", () => {
 });
 
 function loweringSamples() {
-  const pcPath = slashArguments("/pc path", pcBase([
-    { name: "hold", value: "I" },
-    { name: "kicktable", value: "no-kick" },
+  const pcPath = slashArguments("/pc solutions", pcBase([
+    { name: "hold", value: "empty" },
+    { name: "kicktable", value: "srs-x" },
+    { name: "queue-knowledge", value: "visible-7" },
+    { name: "solution-probabilities", value: "on" },
     { name: "spin-profile", value: "all-spin-plus" },
     { name: "preserve-b2b", value: "on" },
   ]));
@@ -303,10 +287,17 @@ function loweringSamples() {
   ]));
   const pcScoreMinimals = slashArguments("/pc score-minimals", pcBase());
   const pcTiling = slashArguments("/pc tiling", pcBase());
-  const pcFailed = slashArguments("/pc failed-queue", pcBase([
-    { name: "failed-count", value: 17 },
-  ]));
-
+  const pcFailed = slashArguments("/pc failed-queue", pcBase());
+  const probability = options => slashArguments("/build probability", [
+    { name: "base", value: EMPTY_FIELD }, { name: "target", value: FOUR_CELL_TARGET },
+    { name: "next", value: "I" }, ...Object.entries(options).map(([name, value]) => ({ name, value })),
+  ]);
+  const build = [
+    probability({ "source-pieces": 1, aggregation: "spin", "preserve-b2b": "on",
+      "solution-probabilities": "on", finesse: "inputs", kicktable: "srs" }),
+    probability({ "result-mode": "field-average-score", "score-profile": "tetrio", "initial-b2b": 1 }),
+    probability({ "result-mode": "failed-queues", "failed-count": 17 }),
+  ];
   const setup = slashArguments("/setup joint", setupOptions());
   const setupBuild = slashArguments("/setup build", [
     { name: "remaining", value: "IOT" },
@@ -318,13 +309,19 @@ function loweringSamples() {
   return new Map([
     ["pc", [pcPath, pcScore, pcScoreMinimals, pcTiling, pcFailed]],
     ["setup", [setup, setupBuild, setupPc]],
+    ["build", build],
+    ["forward-build-100", [slashArguments("/forward build-100", [
+      { name: "field", value: EMPTY_FIELD }, { name: "next", value: "P7" },
+      { name: "preserve-b2b", value: "on" },
+    ])]],
+    ["forward-ren", [slashArguments("/forward ren", [
+      { name: "field", value: EMPTY_FIELD }, { name: "next", value: "P7" },
+    ])]],
     ["forward-damage", [
       slashArguments("/forward damage", forwardDamageOptions([{ name: "next", value: "P7" }])),
-      slashArguments("/forward damage", forwardDamageOptions([{ name: "guarantee", value: "damage" }])),
     ]],
     ["forward-spin", [
       slashArguments("/forward spin", forwardSpinOptions([{ name: "next", value: "P7" }])),
-      slashArguments("/forward spin", forwardSpinOptions([{ name: "guarantee", value: "spin" }])),
     ]],
     ["spin-structure", [slashArguments("/spin-structure search", spinStructureOptions())]],
     ["sequence-dependencies", [
@@ -364,7 +361,7 @@ function forwardDamageOptions(additional = []) {
     { name: "next", value: "IOTS" },
     { name: "height", value: 10 },
     { name: "hold", value: "off" },
-    { name: "kicktable", value: "no-kick" },
+    { name: "kicktable", value: "srs-x" },
     { name: "spin-profile", value: "all-mini-plus" },
     { name: "damage-mode", value: "at-least" },
     { name: "minimum-damage", value: 4 },
@@ -380,12 +377,10 @@ function forwardSpinOptions(additional = []) {
     { name: "next", value: "[I]!" },
     { name: "height", value: 9 },
     { name: "hold", value: "off" },
-    { name: "kicktable", value: "no-kick" },
+    { name: "kicktable", value: "srs-x" },
     { name: "spin-profile", value: "all-spin-plus" },
     { name: "lines", value: "2+" },
     { name: "spin-category", value: "other" },
-    { name: "initial-combo", value: 2 },
-    { name: "initial-b2b", value: 3 },
     { name: "preserve-b2b", value: "on" },
   ], additional);
 }
@@ -485,19 +480,7 @@ function contractRows() {
 }
 
 function liveContractRows() {
-  // The frozen Build rows describe the retired fieldwise /build cover preset.
-  // They remain immutable evidence, while live /build is governed by the
-  // exhaustive Build v2 surface tests. The promoted pc.path v2 authority also
-  // fixes objective=all and full-oracle knowledge internally, so the old
-  // fieldwise score/B2B/probability knobs are historical evidence only.
-  const retiredPcPathOptions = new Set([
-    "queue-knowledge",
-    "objective",
-    "solution-probabilities",
-  ]);
-  return contractRows().filter(({ family, option }) =>
-    family !== "build" && family !== "finesse-score" && !(family === "pc" && retiredPcPathOptions.has(option))
-  );
+  return contractRows();
 }
 
 const EMPTY_FIELD = "__________";

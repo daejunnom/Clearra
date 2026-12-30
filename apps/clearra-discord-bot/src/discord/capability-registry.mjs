@@ -35,14 +35,26 @@ const CURRENT_CAPABILITY_ROWS = [
   { id: "pc.tiling", kind: "search", status: "active", path: ["pc", "tiling"], ingress: { slash: true, text: true }, problemContractId: "pc-clear-to-empty.v2", inputSchemaId: "pc-pattern.v2", modalSchemaId: "pc-pattern.v2", resultContractId: "pc-tiling-family.v1", algorithmFamily: "pc_inverse_lock_clear", timeoutClass: "pc_reverse", effectClasses: ["search_space", "supply_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["pc-tiling-family.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "pc-tiling-v2", argvPrefix: ["pc", "tiling"] } },
   { id: "pc.failed-queue", kind: "search", status: "active", path: ["pc", "failed-queue"], ingress: { slash: true, text: true }, problemContractId: "pc-clear-to-empty.v2", inputSchemaId: "pc-pattern.v2", modalSchemaId: "pc-pattern.v2", resultContractId: "pc-failed-queue.v2", algorithmFamily: "pc_inverse_lock_clear", timeoutClass: "pc_reverse", effectClasses: ["search_space", "probability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["pc-failed-queue.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "pc-failed-v2", argvPrefix: ["pc", "failed-queue"] } },
   { id: "pc.score-finder", kind: "search", status: "active", path: ["pc", "score-finder"], ingress: { slash: true, text: true }, problemContractId: "pc-fixed-queue-score.v2", inputSchemaId: "pc-fixed-score.v2", modalSchemaId: "pc-fixed-score.v2", resultContractId: "pc-fixed-score-witness.v2", algorithmFamily: "pc_inverse_lock_clear", timeoutClass: "pc_reverse", effectClasses: ["search_space", "supply_semantics", "score_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["pc-fixed-score-witness.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "pc-score-finder-v2", argvPrefix: ["pc", "score-finder"], fixedSemantics: { scoreProfile: "jstris-ultra", spinProfile: "t-spins", scoreEquality: "score-only", attackRole: "informational-only", discordTieSelection: "smallest-canonical-candidate-id" } } },
-  { id: "build.cover", kind: "search", status: "active", path: ["build", "cover"], ingress: { slash: true, text: true }, problemContractId: "build-base-target", inputSchemaId: "build-base-target", modalSchemaId: "build-base-target", resultContractId: "build-probability", algorithmFamily: "build_inverse_lock_clear", timeoutClass: "build_long", effectClasses: ["search_space", "reachability_semantics", "score_semantics", "probability_semantics", "objective_selection", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["build-probability", "build-path-family.v1", "build-field-average-score.v1", "build-fixed-score-witness.v1", "build-coverage-portfolio.v2", "build-probability-score-minimum.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "build-cover", argvPrefix: ["build-probability"], fixedSemantics: { resultAggregationCompatibility: "non-all-requires-buildability", scoreEquality: "score-only", attackRole: "informational-only", discordTieSelection: "smallest-canonical-candidate-id" } } },
+  {
+    id: "build.cover", kind: "search", status: "active", path: ["build", "cover"],
+    ingress: { slash: true, text: true }, problemContractId: "build-base-target-search.v2",
+    inputSchemaId: "build-base-target.v2", modalSchemaId: "build-base-target.v2",
+    resultContractId: "build-coverage-portfolio.v2", algorithmFamily: "build_inverse_lock_clear",
+    timeoutClass: "build_long",
+    effectClasses: ["search_space", "supply_semantics", "reachability_semantics", "probability_semantics"],
+    helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["build-coverage-portfolio.v2"],
+    loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY,
+    engine: { input: "build-v2-cover", argvPrefix: ["build", "cover"] },
+    discordSurfaceStatus: "ready", productActivationReady: true,
+  },
   { id: "build.probability", kind: "search", status: "active", path: ["build", "probability"], ingress: { slash: true, text: true }, problemContractId: "build-base-target-probability.v1", inputSchemaId: "build-base-target-probability.v1", modalSchemaId: "build-base-target-probability.v1", resultContractId: "build-probability", algorithmFamily: "build_inverse_lock_clear", timeoutClass: "build_long", effectClasses: ["search_space", "reachability_semantics", "score_semantics", "probability_semantics", "objective_selection", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["build-probability", "build-path-family.v1", "build-field-average-score.v1", "build-fixed-score-witness.v1", "build-coverage-portfolio.v2", "build-probability-score-minimum.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "build-cover", argvPrefix: ["build-probability"], fixedSemantics: { resultAggregationCompatibility: "non-all-requires-buildability", scoreEquality: "score-only", attackRole: "informational-only", discordTieSelection: "smallest-canonical-candidate-id" } } },
   { id: "setup.joint", kind: "search", status: "active", path: ["setup", "joint"], ingress: { slash: true, text: true }, problemContractId: "setup-ranking.v2", inputSchemaId: "setup-ranking.v2", modalSchemaId: "setup-ranking.v2", resultContractId: "setup-joint-ranking.v2", algorithmFamily: "setup_inverse_plus_bidirectional_coverage", timeoutClass: "setup_long", effectClasses: ["search_space", "supply_semantics", "probability_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["setup-joint-ranking.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "setup-v2", argvPrefix: ["setup", "joint"], setupPriority: "all", fixedSemantics: { discordFamilyLimit: 24 } } },
   { id: "setup.build", kind: "search", status: "active", path: ["setup", "build"], ingress: { slash: true, text: true }, problemContractId: "setup-ranking.v2", inputSchemaId: "setup-ranking.v2", modalSchemaId: "setup-ranking.v2", resultContractId: "setup-build-ranking.v2", algorithmFamily: "setup_inverse_plus_bidirectional_coverage", timeoutClass: "setup_long", effectClasses: ["search_space", "supply_semantics", "probability_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["setup-build-ranking.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "setup-v2", argvPrefix: ["setup", "build"], setupPriority: "build", fixedSemantics: { discordFamilyLimit: 24 } } },
   { id: "setup.pc", kind: "search", status: "active", path: ["setup", "pc"], ingress: { slash: true, text: true }, problemContractId: "setup-ranking.v2", inputSchemaId: "setup-ranking.v2", modalSchemaId: "setup-ranking.v2", resultContractId: "setup-pc-ranking.v2", algorithmFamily: "setup_inverse_plus_bidirectional_coverage", timeoutClass: "setup_long", effectClasses: ["search_space", "supply_semantics", "probability_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["setup-pc-ranking.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "setup-v2", argvPrefix: ["setup", "pc"], setupPriority: "pc", fixedSemantics: { discordFamilyLimit: 24 } } },
   { id: "setup.score", kind: "search", status: "active", path: ["setup", "score"], ingress: { slash: true, text: true }, problemContractId: "setup-document-score.v1", inputSchemaId: "setup-score-document.v1", modalSchemaId: "setup-score-document.v1", resultContractId: "setup-score-ranking.v1", algorithmFamily: "setup_inverse_plus_bidirectional_coverage", timeoutClass: "setup_long", effectClasses: ["supply_semantics", "probability_semantics", "score_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["setup-score-ranking.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "setup-score-v1", argvPrefix: ["setup", "score"], fixedSemantics: { backend: "cpu", backendFallback: false, discordFamilyLimit: 24 } } },
-  { id: "forward.spin", kind: "search", status: "active", path: ["forward", "spin"], ingress: { slash: true, text: true }, problemContractId: "ordered-forward-spin-search", inputSchemaId: "forward-spin", modalSchemaId: "forward-spin", resultContractId: "forward-spin", algorithmFamily: "forward_state_expansion", timeoutClass: "forward_long", effectClasses: ["search_space", "reachability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["spin-finder"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "spin", argvPrefix: ["spin-finder"] } },
+  { id: "forward.spin", kind: "search", status: "active", path: ["forward", "spin"], ingress: { slash: true, text: true }, problemContractId: "ordered-forward-spin-search", inputSchemaId: "forward-spin", modalSchemaId: "forward-spin", resultContractId: "forward-spin", algorithmFamily: "forward_state_expansion", timeoutClass: "forward_long", effectClasses: ["search_space", "reachability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["spin-finder"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "forward-spin-v2", argvPrefix: ["spin-finder"] } },
   { id: "forward.damage", kind: "search", status: "active", path: ["forward", "damage"], ingress: { slash: true, text: true }, problemContractId: "ordered-forward-damage-search", inputSchemaId: "forward-damage", modalSchemaId: "forward-damage", resultContractId: "forward-damage", algorithmFamily: "forward_state_expansion", timeoutClass: "forward_long", effectClasses: ["search_space", "reachability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["damage"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "forward-damage-v2", argvPrefix: ["damage"] } },
+  { id: "forward.build-100", kind: "search", status: "active", path: ["forward", "build-100"], ingress: { slash: true, text: true }, problemContractId: "ordered-forward-build-100-search", inputSchemaId: "forward-build-100", modalSchemaId: "forward-build-100", resultContractId: "forward-build-100", algorithmFamily: "forward_state_expansion", timeoutClass: "forward_long", effectClasses: ["search_space", "reachability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["damage"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "forward-build-100-v1", argvPrefix: ["build-100"] } },
   { id: "forward.ren", kind: "search", status: "active", path: ["forward", "ren"], ingress: { slash: true, text: true }, problemContractId: "ordered-forward-ren-search", inputSchemaId: "forward-ren", modalSchemaId: "forward-ren", resultContractId: "forward-ren", algorithmFamily: "forward_state_expansion", timeoutClass: "forward_long", effectClasses: ["search_space", "reachability_semantics", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["ren"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "forward-ren-v1", argvPrefix: ["ren"] } },
   { id: "spin-structure.search", kind: "search", status: "active", path: ["spin-structure", "search"], ingress: { slash: true, text: true }, problemContractId: "unordered-spin-structure.v2", inputSchemaId: "spin-structure-inventory.v2", modalSchemaId: "spin-structure-inventory.v2", resultContractId: "spin-structure-family.v2", algorithmFamily: "structural_exact", timeoutClass: "structure_long", effectClasses: ["search_space", "reachability_semantics", "score_semantics", "objective_selection", "result_materialization"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["spin-structure-family.v2"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "spin-structure-v2", argvPrefix: ["spin-structure", "search"], fixedSemantics: { discordFamilyLimit: 24 } } },
   { id: "spin-structure.cover", kind: "search", status: "active", path: ["spin-structure", "cover"], ingress: { slash: true, text: true }, problemContractId: "unordered-spin-structure-coverage.v1", inputSchemaId: "spin-structure-cover.v1", modalSchemaId: "spin-structure-cover.v1", resultContractId: "spin-structure-coverage.v1", algorithmFamily: "structural_exact", timeoutClass: "structure_long", effectClasses: ["search_space", "reachability_semantics", "score_semantics", "probability_semantics", "objective_selection"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["spin-structure-coverage.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "spin-structure-cover-v1", argvPrefix: ["spin-structure", "cover"], fixedSemantics: { objective: "min-cover", discordPortfolioSelection: "first-canonical-portfolio", discordFamilyLimit: 24 } } },
@@ -54,77 +66,33 @@ const CURRENT_CAPABILITY_ROWS = [
   { id: "utility.render", kind: "utility", status: "active", path: ["utility", "render"], ingress: { slash: true, text: true }, problemContractId: "field-document-render.v1", inputSchemaId: "field-document.v1", modalSchemaId: "utility-field.v1", resultContractId: "render-artifact.v1", algorithmFamily: "utility", timeoutClass: "utility_bounded", effectClasses: ["representation_only", "artifact_encoding"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["render-artifact.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "render-document-v1", argvPrefix: ["utility", "render"] } },
   { id: "utility.to-gray", kind: "utility", status: "active", path: ["utility", "to-gray"], ingress: { slash: true, text: true }, problemContractId: "field-color-normalization.v1", inputSchemaId: "field-document.v1", modalSchemaId: "utility-field.v1", resultContractId: "field-document.v1", algorithmFamily: "utility", timeoutClass: "utility_bounded", effectClasses: ["representation_only", "artifact_encoding"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["field-document.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "field-document-v1", argvPrefix: ["utility", "to-gray"] } },
   { id: "utility.mirror", kind: "utility", status: "active", path: ["utility", "mirror"], ingress: { slash: true, text: true }, problemContractId: "field-mirror.v1", inputSchemaId: "field-document.v1", modalSchemaId: "utility-field.v1", resultContractId: "field-document.v1", algorithmFamily: "utility", timeoutClass: "utility_bounded", effectClasses: ["representation_only", "artifact_encoding"], helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["field-document.v1"], loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY, engine: { input: "field-document-v1", argvPrefix: ["utility", "mirror"] } },
-];
-
-const PLANNED_CAPABILITY_ROWS = [
-  ["build.evaluate.cover-percent", ["build", "cover-percent"], "build.evaluate.cover-percent", "build_inverse_lock_clear", "build_long"],
-  ["build.evaluate.cover", ["build", "evaluate-cover"], "build.evaluate.cover", "build_inverse_lock_clear", "build_long"],
-  ["build.evaluate.minimals", ["build", "evaluate-minimals"], "build.evaluate.minimals", "build_inverse_lock_clear", "build_long"],
-  ["build.evaluate.score", ["build", "evaluate-score"], "build.evaluate.score", "build_inverse_lock_clear", "build_long"],
-  ["build.evaluate.b2b-cover", ["build", "evaluate-b2b-cover"], "build.evaluate.b2b-cover", "build_inverse_lock_clear", "build_long"],
-].map(([id, path, problemContractId, algorithmFamily, timeoutClass]) => ({
-  id,
-  kind: "search",
-  status: "planned",
-  path,
-  ingress: { slash: false, text: false },
-  problemContractId,
-  inputSchemaId: null,
-  modalSchemaId: null,
-  resultContractId: null,
-  algorithmFamily,
-  timeoutClass,
-  effectClasses: ["search_space", "result_materialization"],
-  helpPolicy: "internal",
-  i18nPolicy: "internal",
-  resultAllowlist: [],
-  loweringAuthority: "none",
-  engine: null,
-}));
-
-// The complete canonical Build v2 grammar is product-active only after the
-// independent native/WASM/GUI/CLI evidence has been merged into the release
-// authority. Legacy flat routes retain their separate v1 authority below.
-const BUILD_V2_DISCORD_SURFACE_ROWS = Object.freeze(new Map([
-  ["build.cover", {
-    id: "build.cover", kind: "search", status: "active", path: ["build", "cover"],
-    ingress: { slash: true, text: true }, problemContractId: "build-base-target-search.v2",
-    inputSchemaId: "build-base-target.v2", modalSchemaId: "build-base-target.v2",
-    resultContractId: "build-coverage-portfolio.v2", algorithmFamily: "build_inverse_lock_clear",
-    timeoutClass: "build_long",
-    effectClasses: ["search_space", "supply_semantics", "reachability_semantics", "probability_semantics"],
-    helpPolicy: "public", i18nPolicy: "en-ko-ja", resultAllowlist: ["build-coverage-portfolio.v2"],
-    loweringAuthority: CLI_COMMAND_LOWERING_AUTHORITY,
-    engine: { input: "build-v2-cover", argvPrefix: ["build", "cover"] },
-    discordSurfaceStatus: "ready", productActivationReady: true,
-  }],
-  ["build.evaluate.cover-percent", buildV2SurfaceRow(
+  buildV2SurfaceRow(
     "build.evaluate.cover-percent", "evaluate-cover-percent", "supplied-solution-build-evaluation.v1",
     "build-solution-document.v1", "build-supplied-probability.v1", "build-v2-supplied",
     ["probability_semantics"],
-  )],
-  ["build.evaluate.cover", buildV2SurfaceRow(
+  ),
+  buildV2SurfaceRow(
     "build.evaluate.cover", "evaluate-cover", "supplied-solution-build-evaluation.v1",
     "build-solution-document.v1", "build-supplied-coverage.v1", "build-v2-supplied",
     ["supply_semantics", "reachability_semantics", "probability_semantics"],
-  )],
-  ["build.evaluate.minimals", buildV2SurfaceRow(
+  ),
+  buildV2SurfaceRow(
     "build.evaluate.minimals", "evaluate-minimals", "supplied-solution-build-evaluation.v1",
     "build-solution-document.v1", "build-supplied-minimum-cover.v1", "build-v2-supplied",
     ["probability_semantics", "objective_selection", "result_materialization"],
-  )],
-  ["build.evaluate.score", buildV2SurfaceRow(
+  ),
+  buildV2SurfaceRow(
     "build.evaluate.score", "evaluate-score", "supplied-solution-build-score.v1",
     "build-solution-score-document.v1", "build-supplied-score.v1", "build-v2-supplied",
     ["reachability_semantics", "score_semantics", "objective_selection"],
     scoreOnlyBuildV2Semantics(),
-  )],
-  ["build.evaluate.b2b-cover", buildV2SurfaceRow(
+  ),
+  buildV2SurfaceRow(
     "build.evaluate.b2b-cover", "evaluate-b2b-cover", "supplied-solution-b2b-coverage.v1",
     "build-solution-document.v1", "build-supplied-b2b-coverage.v1", "build-v2-supplied",
     ["reachability_semantics", "score_semantics", "probability_semantics", "objective_selection"],
-  )],
-]));
+  ),
+];
 
 function buildV2SurfaceRow(
   id,
@@ -199,7 +167,8 @@ const CAPABILITY_PRESENTATION = Object.freeze({
   "setup.pc": ["Rank setup candidates by perfect-clear coverage", null, "dpc-finder", "setup-pc-v2"],
   "setup.score": ["Score canonical setup-document candidates against an explicit continuation supply", "Discord preserves the ordinary ranked family within its bounded response limit.", "setup-score", "setup-score-v1"],
   "forward.spin": ["Find ordered forward selected-profile spin completions", "Use spin-structure search for unordered pieces.", "spin"],
-  "forward.damage": ["Find damage routes or fields all queues can build", null, "damage"],
+  "forward.damage": ["Find maximum or minimum required damage routes", null, "damage"],
+  "forward.build-100": ["Find fields every queue with the same piece inventory can build", null, "build-100"],
   "forward.ren": ["Find maximum REN routes for a queue or pattern", null, "ren"],
   "spin-structure.search": ["Find subset-minimal spin structures from unordered pieces", "Discord preserves the ordinary family within its bounded response limit.", "spin-structure", "spin-structure-search-v2"],
   "spin-structure.cover": ["Find a minimum portfolio that covers the requested unordered spin patterns", "Discord fixes the exact portfolio tie to the first canonical portfolio and exposes no alternative or paging metadata.", "spin-structure-cover", "spin-structure-cover-v1"],
@@ -213,22 +182,7 @@ const CAPABILITY_PRESENTATION = Object.freeze({
   "utility.mirror": ["Mirror one typed field document", "Field, page, operation piece/rotation, and pending garbage are mirrored together; no portfolio or tie family is exposed.", "mirror"],
 });
 
-const CANONICAL_ROUTE_OVERRIDES = Object.freeze({
-  "pc.path": { input: "pc-path-v2", argvPrefix: ["pc", "path"] },
-  "pc.score-finder": { input: "pc-score-finder-v2", argvPrefix: ["pc", "score-finder"] },
-  "setup.joint": { input: "setup-v2", argvPrefix: ["setup", "joint"] },
-  "setup.build": { input: "setup-v2", argvPrefix: ["setup", "build"] },
-  "setup.pc": { input: "setup-v2", argvPrefix: ["setup", "pc"] },
-  "forward.spin": { input: "forward-spin-v2", argvPrefix: ["spin-finder"] },
-  "spin-structure.search": { input: "spin-structure-v2", argvPrefix: ["spin-structure", "search"] },
-  "spin-structure.cover": { input: "spin-structure-cover-v1", argvPrefix: ["spin-structure", "cover"] },
-  "spin-structure.guaranteed": { input: "spin-structure-guaranteed-v1", argvPrefix: ["spin-structure", "guaranteed"] },
-});
-
-export const productCapabilityRegistry = deepFreeze([
-  ...CURRENT_CAPABILITY_ROWS,
-  ...PLANNED_CAPABILITY_ROWS,
-].map((row) => capabilityFromRow(BUILD_V2_DISCORD_SURFACE_ROWS.get(row.id) ?? row)));
+export const productCapabilityRegistry = deepFreeze(CURRENT_CAPABILITY_ROWS.map(capabilityFromRow));
 
 export const discordGenericCompatibilityRoutes = Object.freeze([]);
 
@@ -375,18 +329,17 @@ function capabilityFromRow(row) {
       row.path.at(-1),
       undefined,
     ];
-  const canonicalOverride = CANONICAL_ROUTE_OVERRIDES[row.id] ?? {};
   const canonical = {
     root: row.path[0],
     subcommand: row.path[1] ?? null,
     slash: row.ingress.slash,
     text: row.ingress.text,
     classification: "canonical",
-    input: canonicalOverride.input ?? row.engine?.input ?? null,
+    input: row.engine?.input ?? null,
     inputSchemaId: row.inputSchemaId,
     modalSchemaId: row.modalSchemaId,
     argvPrefix: [
-      ...(canonicalOverride.argvPrefix ?? row.engine?.argvPrefix ?? []),
+      ...(row.engine?.argvPrefix ?? []),
     ],
     problemContractId: row.problemContractId,
     effectClasses: [...row.effectClasses],

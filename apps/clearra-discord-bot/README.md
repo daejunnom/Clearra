@@ -8,16 +8,16 @@ interaction token, webhook URL, or channel credential.
 
 ## Active Discord surface
 
-The public catalog has 38 executable commands in six groups. Each slash
+The public catalog has 33 executable commands in six groups. Each slash
 subcommand and its corresponding `$` and `>` text forms use the same input,
 worker and result contracts.
 
 | Group | Subcommands |
 | --- | --- |
 | `pc` | solutions, path, minimals, score, score-minimals, tiling, failed-queue, score-finder |
-| `build` | cover, probability, setup, congruent, congruent-cover, setup-cover, setup-cover-percent, setup-cover-score, evaluate-cover-percent, evaluate-cover, evaluate-minimals, evaluate-score, evaluate-b2b-cover |
+| `build` | cover, probability, evaluate-cover-percent, evaluate-cover, evaluate-minimals, evaluate-score, evaluate-b2b-cover |
 | `setup` | joint, build, pc, score |
-| `forward` | spin, damage, ren |
+| `forward` | spin, damage, build-100, ren |
 | `spin-structure` | search, cover, guaranteed |
 | `utility` | sequence, sequence-dependencies, parity, fumen, render, to-gray, mirror |
 
@@ -34,13 +34,23 @@ $pc solutions grid:__________ P7P4
 >pc path --field grid:######____ --next I --lines 1
 $pc score --field grid:######____ --next I --lines 1 --score-profile guideline
 $build probability --base grid:__________ --target grid:####______ --next I --finesse inputs
+/forward build-100 field:grid:__________ next:[IOSZ]! hold:on preserve-b2b:on
 ```
 
 Use `pc solutions` for distinct executable solutions and optional per-solution
 probabilities. Use `pc path` for replay, `pc score` for scoring and `pc tiling`
-for geometry. Omit `lines` to evaluate feasible target heights from 1 through 24
-in ascending order within one interaction deadline. The calculation accounts
-for occupied cells, available pieces, Hold and the selected search options.
+for geometry. PC defaults to the largest feasible height from 1 through 24
+based on occupied cells and available pieces. The explicit-height tiling and
+failed-queue commands default to 4 rows. PC and Build probability accept empty
+or disabled Hold. Build cover and supplied-solution evaluation also accept an
+initial piece.
+
+Use `forward build-100` to find common fields for every ordering in the supplied
+queue set. All orders must have the same counts of each piece. This includes
+`P7` and `[IOSZ]!` but excludes `P6` and `P5`. The supply is required. The command
+uses the entire board, with optional B2B preservation. Recovery, pinned solutions
+and detailed setup paths are unavailable on Discord.
+
 Each result must match its declared engine contract.
 
 For a multiline board omit the board option to open the guided form, or
@@ -928,8 +938,7 @@ The committed unit enables text commands in all accessible channels with the
 explicit `CLEARRA_ORACLE_ALLOW_ALL_TEXT_CHANNELS=1` safety switch. Unknown
 commands, external bots/webhooks, oversized inputs, user worker switches,
 duplicate work, and excess queue work remain rejected. `$help`/`>help` share the
-slash help pages, and omitted PC lines retain and serially execute every
-valid automatic target from 1L through 24L. An Oracle ingress slot is held
+slash help pages. Omitted PC lines select one target. An Oracle ingress slot is held
 through the complete
 render/search/send lifecycle, and integrated automatic followups are not sent
 back through the legacy self-result renderer. Text mode requires the Developer

@@ -25,18 +25,16 @@ const STAGES = ["queue", "prepare", "execute", "artifact", "projection", "render
 const FAILURES = ["engine-oom", "engine-signal", "engine-exit", "output-limit", "deadline",
   "transport-timeout", "cancelled", "result-validation"];
 
-// Use the same public option decoder as slash and text ingress. This is one
-// automatic user request, retaining all eleven draws for both target heights.
+// The probe compares two explicit heights. Automatic GUI planning selects
+// just the largest feasible target and must never schedule two searches.
 export function publicP7p4SolutionsPlan() {
-  const plan = buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands.solutions, [
+  const command = findSlashCommand("pc").subcommands.solutions;
+  const argumentSets = [2, 4].map(value => buildSlashCommandArgumentPlan(command, [
     { name: "field", value: "grid:__________" }, { name: "next", value: "P7P4" },
     { name: "hold", value: "empty" }, { name: "kicktable", value: "srs-plus" },
-  ]);
-  if (plan.automaticPcTargets !== true || plan.argumentSets.length !== 2 ||
-      plan.argumentSets.some((argv, index) => argv[argv.indexOf("--lines") + 1] !== String([2, 4][index]))) {
-    throw new Error("P7P4 public target plan differs");
-  }
-  return plan;
+    { name: "lines", value },
+  ]).argumentSets[0]);
+  return Object.freeze({ automaticPcTargets: false, argumentSets: Object.freeze(argumentSets) });
 }
 
 function probeAuthority(options, environment) {
@@ -168,7 +166,7 @@ export async function runP7p4SolutionsProbe(options, dependencies = {}) {
     ownerNonce: environment.CLEARRA_P7P4_OWNER_NONCE,
     capabilityId: "pc.solutions", countPolicy: "CountUnique", rule: "srs-plus", hold: "empty",
     queueKnowledge: "oracle", sourcePattern: "P7P4", originalPatternCount: 4_233_600,
-    originalSequenceLength: 11, automaticPcTargets: true, expectedVcpus: 8,
+    originalSequenceLength: 11, automaticPcTargets: false, expectedVcpus: 8,
     sharedDeadlineMs: P7P4_PROBE_TIMEOUT_MS, deadlineUnixMs,
     startedAt: new Date(startedAt).toISOString(), targets: [] };
   for (const [index, arguments_] of plan.argumentSets.entries()) {

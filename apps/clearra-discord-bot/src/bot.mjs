@@ -2093,9 +2093,22 @@ function resultMessage(result, tilingOnly = false, options = {}) {
   );
 }
 
+function validBuildCoverage(guarantee) {
+  return isPlainObject(guarantee) && guarantee.kind === "build" &&
+    ["within", "all"].includes(guarantee.depth) &&
+    ["fixed", "either"].includes(guarantee.mirror) &&
+    Number.isSafeInteger(guarantee.covered_fields) && guarantee.covered_fields >= 0 &&
+    Number.isSafeInteger(guarantee.total_patterns) && guarantee.total_patterns > 0;
+}
+
 function requestedStructuredResultKind(structured, fallback) {
   const publicKind = publicStructuredResultKind(structured?.kind, fallback);
   if (publicKind === null) return null;
+  // Build-100 uses the same native envelope as damage, but the two results
+  // are not interchangeable. A build must report coverage of the queue set.
+  const guarantee = structured?.summary?.guarantee;
+  if (publicKind === "build-100" && !validBuildCoverage(guarantee)) return null;
+  if (publicKind === "damage" && guarantee != null) return null;
   if (publicKind === "pc-solutions" && !validDiscordPcSolutionsResult(structured)) {
     return null;
   }
@@ -2250,14 +2263,10 @@ function structuredResultSummary(
         }
       }
     }
-    const guarantee = ["damage", "spin"].includes(structured.kind)
+    const guarantee = structured.kind === "build-100"
       ? summary.guarantee : null;
-    if (isPlainObject(guarantee) && ["build", "damage", "spin"].includes(guarantee.kind) &&
-        ["within", "all"].includes(guarantee.depth) &&
-        ["fixed", "either"].includes(guarantee.mirror) &&
-        Number.isSafeInteger(guarantee.covered_fields) && guarantee.covered_fields >= 0 &&
-        Number.isSafeInteger(guarantee.total_patterns) && guarantee.total_patterns > 0) {
-      lines.push(t(locale, `summary.guarantee_${guarantee.kind}`, {
+    if (validBuildCoverage(guarantee)) {
+      lines.push(t(locale, "summary.guarantee_build", {
         fields: guarantee.covered_fields, queues: guarantee.total_patterns,
       }));
       lines.push([

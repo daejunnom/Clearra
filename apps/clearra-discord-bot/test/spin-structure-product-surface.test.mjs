@@ -113,20 +113,15 @@ test("spin portfolio and guarantee options are capability-closed", () => {
       ]),
       /unsupported option 'max-memory-mib'/i,
     );
-    assert.throws(
-      () => buildSlashCommandArguments(commands[name], [
-        ...common,
-        { name: "kicktable", value: "no-kick" },
-      ]),
-      /kicktable must be srs-plus or srs/i,
-    );
-    assert.throws(
-      () => buildSlashCommandArguments(commands[name], [
-        ...common,
-        { name: "lines", value: "0" },
-      ]),
-      /cannot be zero/i,
-    );
+    for (const rule of ["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"]) {
+      const argv = buildSlashCommandArguments(commands[name], [
+        ...common, { name: "kicktable", value: rule }, { name: "lines", value: "0" },
+        { name: "max-patterns", value: 4_294_967_295 },
+      ]);
+      assertValue(argv, "--rule", rule);
+      assertValue(argv, "--lines", "0");
+      assertValue(argv, "--max-patterns", "4294967295");
+    }
   }
   assert.throws(
     () => buildSlashCommandArguments(commands.guaranteed, [
@@ -161,7 +156,7 @@ test("grouped text routes share slash lowering and document canonical selection"
   assertValue(cover.arguments_, "--objective", "min-cover");
 
   const guaranteed = parseClearraTextRequest(
-    ">spin-structure guaranteed grid:__________ TI --final-piece T --no-dependency-report",
+    ">spin-structure guaranteed grid:__________ TI --final-piece T --dependency-report off",
     ">",
     execution,
   );

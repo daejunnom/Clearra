@@ -11,7 +11,7 @@ export function parseQueuePatternSource(source, {
   if ([...trimmed].length > maxLength) {
     throw new Error(`${name} exceeds the ${maxLength}-character limit.`);
   }
-  const normalized = normalizeSfinderPatternForLength(trimmed, name);
+  const normalized = normalizeQueuePattern(trimmed, name);
   let firstCounts;
   const lengths = normalized.split(";").map((alternative) => {
     const counts = requireFixedInventory ? Array(STANDARD_PIECES.length).fill(0) : null;
@@ -40,7 +40,7 @@ export function isStandardBagQueue(source) {
   return true;
 }
 
-function normalizeSfinderPatternForLength(source, name) {
+function normalizeQueuePattern(source, name) {
   const characters = [...source];
   let output = "";
   for (let index = 0; index < characters.length; index += 1) {

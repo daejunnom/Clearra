@@ -107,7 +107,7 @@ test("slash ingress rejects ordinary Gateway messages and handles Gateway intera
   assert.equal(responses[1].type, 4);
   assert.match(responses[1].data.content, /Clearra slash commands/u);
   assert.match(responses[1].data.content, /failed-queue\|score-finder/u);
-  assert.match(responses[1].data.content, /forward spin\|damage\|ren/u);
+  assert.match(responses[1].data.content, /forward spin\|damage\|build-100\|ren/u);
   assert.match(responses[1].data.content, /render\|to-gray\|mirror/u);
 });
 
@@ -151,8 +151,6 @@ test("Gateway grouped /pc path reaches the canonical CLI authority", async () =>
           { type: 4, name: "lines", value: 1 },
           { type: 3, name: "hold", value: "disabled" },
           { type: 3, name: "kicktable", value: "srs-x" },
-          { type: 3, name: "spin-profile", value: "all-spin-plus" },
-          { type: 3, name: "preserve-b2b", value: "on" },
         ],
       }],
     },
@@ -170,8 +168,6 @@ test("Gateway grouped /pc path reaches the canonical CLI authority", async () =>
     "--pieces", "1",
     "--queue", "I",
     "--no-hold",
-    "--spin-profile", "all-spin-plus",
-    "--preserve-b2b",
     "--rule", "srs-x",
     "--format", "json",
     "--include-solution-data",
@@ -653,7 +649,7 @@ test("slash ingress localizes Modals from interaction locale behind stored overr
   assert.equal(
     korean.data.components.find(({ component }) => component.custom_id === "lines")
       .component.options[0].label,
-    "자동 — 1–24줄 전체 판정",
+    "자동 — 1–24줄 중 최대 높이",
   );
 
   await localePreferences.setGuild(interaction.guild_id, "ko");

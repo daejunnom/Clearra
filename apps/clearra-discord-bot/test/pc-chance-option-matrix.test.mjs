@@ -10,8 +10,8 @@ import { parseClearraTextRequest } from "../src/clearra/text-command.mjs";
 import { findSlashCommand } from "../src/discord/slash-command-catalog.mjs";
 import { buildSlashCommandArgumentPlan } from "../src/discord/slash-command-input.mjs";
 
-const rules = ["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"];
-const holds = ["disabled", "empty", "I", "O", "T", "S", "Z", "J", "L"];
+const rules = ["srs-plus", "srs", "srs-x", "jstris-180"];
+const holds = ["disabled", "empty"];
 const spins = [null, "t-spins", "t-spins-plus", "all-spin", "all-spin-plus",
   "all-mini", "all-mini-plus"];
 const sources = [
@@ -28,22 +28,19 @@ function optionValue(argv, flag) {
   return index < 0 ? undefined : argv[index + 1];
 }
 
-function inputOptions({ field = "grid:__________", source, hold, rule, spin, lines }) {
+function inputOptions({ field = "grid:__________", source, hold, rule, lines }) {
   return [{ name: "field", value: field }, { name: "next", value: source.value },
     { name: "hold", value: hold }, { name: "kicktable", value: rule },
-    { name: "preserve-b2b", value: spin === null ? "off" : "on" },
-    ...(spin === null ? [] : [{ name: "spin-profile", value: spin }]),
     ...(lines === undefined ? [] : [{ name: "lines", value: lines }])];
 }
 
-function textInput({ field = "grid:__________", source, hold, rule, spin, lines }) {
+function textInput({ field = "grid:__________", source, hold, rule, lines }) {
   return ["$pc path", "--field", field, "--next", source.value, "--hold", hold,
-    "--kicktable", rule, spin === null ? "--no-preserve-b2b" : "--preserve-b2b",
-    ...(spin === null ? [] : ["--spin-profile", spin]),
+    "--kicktable", rule,
     ...(lines === undefined ? [] : ["--lines", String(lines)])].join(" ");
 }
 
-function assertPhysicalPath(argv, { source, hold, rule, spin, lines, boardMask = 0n, pieces }) {
+function assertPhysicalPath(argv, { source, hold, rule, lines, boardMask = 0n, pieces }) {
   assert.deepEqual(argv.slice(0, 2), ["pc", "path"]);
   assert.equal(optionValue(argv, source.flag), source.value, "the complete original source is retained");
   assert.equal(argv.includes(source.flag === "--queue" ? "--patterns" : "--queue"), false);
@@ -54,30 +51,29 @@ function assertPhysicalPath(argv, { source, hold, rule, spin, lines, boardMask =
   assert.equal(optionValue(argv, "--rule"), rule);
   assert.equal(argv.includes("--no-hold"), hold === "disabled");
   assert.equal(optionValue(argv, "--hold"), hold === "disabled" ? undefined : hold);
-  assert.equal(argv.includes("--preserve-b2b"), spin !== null);
-  assert.equal(optionValue(argv, "--spin-profile"), spin ?? undefined);
+  assert.equal(argv.includes("--preserve-b2b"), false);
+  assert.equal(optionValue(argv, "--spin-profile"), undefined);
   for (const forbidden of ["--objective", "--count", "--score", "--solution-probabilities",
     "--queue-knowledge", "--source-pieces", "--retained-traces"]) {
     assert.equal(argv.includes(forbidden), false, `typed Path must not acquire ${forbidden}`);
   }
 }
 
-test("typed Path exposes all built-in rules, Hold states and meaningful B2B spin profiles", () => {
+test("typed Path exposes the GUI rules and Hold states without B2B options", () => {
   const fields = new Map(path().registration.options.map((option) => [option.name, option]));
   assert.deepEqual(fields.get("kicktable").choices.map((choice) => choice.value), rules);
   assert.deepEqual(new Set(fields.get("hold").choices.map((choice) => choice.value)), new Set(holds));
-  assert.deepEqual(new Set(fields.get("spin-profile").choices.map((choice) => choice.value)),
-    new Set(spins.filter((spin) => spin !== null)));
-  assert.ok(fields.has("preserve-b2b"));
+  assert.ok(!fields.has("spin-profile"));
+  assert.ok(!fields.has("preserve-b2b"));
   for (const inactive of ["objective", "queue-knowledge", "solution-probabilities", "initial-b2b"]) {
     assert.equal(fields.has(inactive), false, inactive);
   }
 });
 
-test("945 typed Path option combinations keep slash/text source and eight-worker parity without solving", () => {
+test("24 typed Path option combinations keep slash/text source and eight-worker parity without solving", () => {
   let checked = 0;
-  for (const source of sources) for (const hold of holds) for (const rule of rules) for (const spin of spins) {
-    const input = { source, hold, rule, spin, lines: 4 };
+  for (const source of sources) for (const hold of holds) for (const rule of rules) {
+    const input = { source, hold, rule, lines: 4 };
     const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
     assert.equal(plan.automaticPcTargets, false);
     assert.equal(plan.argumentSets.length, 1);
@@ -92,16 +88,15 @@ test("945 typed Path option combinations keep slash/text source and eight-worker
     assert.deepEqual(text.arguments_, prepared);
     checked += 1;
   }
-  assert.equal(checked, 945);
+  assert.equal(checked, 24);
 });
 
-test("automatic Path target planning retains long queues and the independent initial Hold piece", () => {
+test("automatic Path target planning retains the full queue and selects the largest feasible height", () => {
   let checked = 0;
-  for (const source of sources) for (const hold of holds) for (const spin of spins) {
-    const input = { source, hold, spin, rule: "srs-plus" };
+  for (const source of sources) for (const hold of holds) {
+    const input = { source, hold, rule: "srs-plus" };
     const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
-    const supplied = source.length + Number(!["disabled", "empty"].includes(hold));
-    const expectedLines = Array.from({ length: Math.floor(supplied / 5) }, (_, index) => 2 * (index + 1));
+    const expectedLines = [Math.floor(source.length / 5) * 2];
     assert.equal(plan.automaticPcTargets, true);
     assert.deepEqual(plan.argumentSets.map((argv) => Number(optionValue(argv, "--lines"))), expectedLines);
     for (const [index, argv] of plan.argumentSets.entries()) {
@@ -113,7 +108,7 @@ test("automatic Path target planning retains long queues and the independent ini
       plan.argumentSets.map((argv) => prepareClearraArguments(argv, execution)));
     checked += 1;
   }
-  assert.equal(checked, 189);
+  assert.equal(checked, 6);
 });
 
 test("extended Path option combinations retain every board word and exact placement count", () => {
@@ -131,16 +126,16 @@ test("extended Path option combinations retain every board word and exact placem
       fieldRows.push(cells);
     }
     const field = `grid:${fieldRows.join("/")}`;
-    for (const hold of holds) for (const rule of rules) for (const spin of spins) {
+    for (const hold of holds) for (const rule of rules) {
       const input = { field, source: { value: queue, flag: "--queue", length: queue.length },
-        hold, rule, spin, lines };
+        hold, rule, lines };
       const plan = buildSlashCommandArgumentPlan(path(), inputOptions(input));
       assert.equal(plan.argumentSets.length, 1);
       assertPhysicalPath(plan.argumentSets[0], { ...input, boardMask, pieces: Number(pieces) });
       checked += 1;
     }
   }
-  assert.equal(checked, rows.length * 315);
+  assert.equal(checked, rows.length * 8);
 });
 
 test("Path never silently ignores an inactive spin profile or changes the requested probability product", () => {
@@ -148,9 +143,9 @@ test("Path never silently ignores an inactive spin profile or changes the reques
   for (const spin of spins.filter((value) => value !== null)) {
     assert.throws(() => buildSlashCommandArgumentPlan(path(), [
       ...inputOptions(input), { name: "spin-profile", value: spin },
-    ]), /spin-profile requires preserve-b2b=on/u);
+    ]), /unsupported option/u);
   }
-  for (const [name, value] of [["queue-knowledge", "visible-7"], ["solution-probabilities", "on"],
+  for (const [name, value] of [["preserve-b2b", "on"], ["queue-knowledge", "visible-7"], ["solution-probabilities", "on"],
     ["objective", "all"], ["initial-b2b", 1]]) {
     assert.throws(() => buildSlashCommandArgumentPlan(path(), [...inputOptions(input), { name, value }]),
       /unsupported option/u);
@@ -192,7 +187,7 @@ test("tiny real native PC Solutions retains exact serial probability with public
     ]);
     assert.equal(plan.automaticPcTargets, false);
     assert.equal(plan.argumentSets.length, 1);
-    assert.equal(optionValue(plan.argumentSets[0], "--objective"), "unique");
+    assert.equal(optionValue(plan.argumentSets[0], "--count"), "unique");
     assert.equal(optionValue(plan.argumentSets[0], fixture.source.flag), fixture.source.value);
     const runSolutions = (workers, logicalProcessors = workers) => {
       const argv = prepareClearraArguments(plan.argumentSets[0], {

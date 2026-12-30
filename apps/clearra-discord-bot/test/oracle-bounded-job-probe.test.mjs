@@ -60,7 +60,7 @@ test("Oracle probe uses one fixed bounded product Job and exact runtime identity
   assert.equal(calls[0].options.endpoint.href, jobUrl);
   assert.equal(calls[0].options.authorizationToken, "synthetic-vault-token");
   assert.deepEqual(calls[1].arguments_, [
-    "pc", "--lines", "2", "--queue", "IJLOO", "--fixed", "--no-hold",
+    "pc", "--count", "unique", "--lines", "2", "--queue", "IJLOO", "--no-hold",
   ]);
   assert.equal(calls[1].options.deadlineUnixMs, 61_000);
 });

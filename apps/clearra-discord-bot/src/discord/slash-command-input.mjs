@@ -45,22 +45,12 @@ const SPIN_STRUCTURE_PROFILES = new Set([
   "all-spin",
   "all-spin-plus",
 ]);
-const DAMAGE_SPIN_PROFILES = new Set([
-  "disabled",
-  "t-spins",
-  "t-spins-plus",
-  "all-mini",
-  "all-mini-plus",
-  "all-spin",
-  "all-spin-plus",
-]);
 const FORWARD_SPIN_LINES = new Set([
   "any", "0", "1", "2", "3", "4", "1+", "2+", "3+", "4+",
 ]);
 const FORWARD_SPIN_CATEGORIES = new Set(["any", "t", "other"]);
 const PC_SCORE_PROFILES = new Set(["tetrio", "guideline", "jstris-ultra"]);
 const NATIVE_KICKTABLES = new Set(["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"]);
-const SETUP_PRIORITIES = new Set(["all", "build", "pc"]);
 const SETUP_QUEUE_KNOWLEDGE = new Set(["oracle", "visible-7"]);
 const SETUP_LENGTHS = new Set(["auto", "longer", "shorter"]);
 const FUMEN_PAYLOAD_PATTERN = /^(?:v115|[Ddm]115)@[A-Za-z0-9+/?]+$/;
@@ -99,9 +89,9 @@ export function buildSlashCommandArguments(command, rawOptions = []) {
     case "build-v2-supplied":
       return buildV2Arguments(command, values);
     case "forward-spin-v2":
-      return forwardSearchArguments(command, values, true);
     case "forward-damage-v2":
-      return forwardSearchArguments(command, values, false);
+    case "forward-build-100-v1":
+      return forwardSearchArguments(command, values);
     case "forward-ren-v1":
       return forwardRenArguments(command, values);
     case "pc-score-finder-v2":
@@ -164,25 +154,21 @@ export function buildSlashCommandArgumentPlan(command, rawOptions = []) {
   ].includes(command?.input)) {
     const values = optionValues(rawOptions, allowedOptionNames(command));
     if (!values.has("lines")) {
+      if (["pc-tiling-v2", "pc-failed-v2"].includes(command.input)) {
+        return buildSlashCommandArgumentPlan(command, [...rawOptions, { name: "lines", value: 4 }]);
+      }
       const maxRows = discordPcMaxRows(command.input);
       const field = normalizeSearchField(values.get("field"), { maxRows, maxBits: maxRows * 10 });
       const next = requiredText(values, "next", NEXT_MAX_LENGTH);
-      // A concrete initial Hold piece supplies one lock independently of next.
-      // Keep the queue unchanged: the canonical compiler owns its draw window.
-      const initialHold = normalizedChoice(optionalText(values, "hold", 16));
-      const initialHoldPieces = /^[iotszjl]$/u.test(initialHold) ? 1 : 0;
       const lines = automaticPcLines({
         occupied: field.occupied,
-        pieceCount: queuePatternPieceCount(next) + initialHoldPieces,
+        pieceCount: queuePatternPieceCount(next),
         maxLines: maxRows,
       });
       return Object.freeze({
-        argumentSets: Object.freeze(lines.map((lineCount) => Object.freeze(
-          buildSlashCommandArguments(command, [
-            ...rawOptions,
-            { name: "lines", value: lineCount },
-          ]),
-        ))),
+        argumentSets: Object.freeze([Object.freeze(buildSlashCommandArguments(command, [
+          ...rawOptions, { name: "lines", value: lines.at(-1) },
+        ]))]),
         automaticPcTargets: true,
       });
     }
@@ -511,8 +497,6 @@ export function requiresDiscordFieldModal(source) {
 }
 
 function nativePcArguments(command, values, mode = {}) {
-  const typedScoreProduct = mode.score === true;
-  const typedMinimumCover = command.capabilityId === "pc.minimals";
   const maxRows = discordPcMaxRows(command.input);
   const field = normalizeSearchField(values.get("field"), { maxRows, maxBits: maxRows * 10 });
   const next = validatedNext(values, false);
@@ -531,10 +515,10 @@ function nativePcArguments(command, values, mode = {}) {
   }
   const holdSource = optionalText(values, "hold", 16) ?? "empty";
   const hold = normalizedChoice(holdSource);
-  if (!["disabled", "empty"].includes(hold) && !/^[iotszjl]$/.test(hold)) {
+  if (!["disabled", "empty"].includes(hold)) {
     throw invalidOption(
       "hold",
-      "hold must be disabled, empty, or one IOTSZJL piece.",
+      "hold must be disabled or empty.",
     );
   }
   const queueKnowledge = normalizedChoice(
@@ -544,21 +528,6 @@ function nativePcArguments(command, values, mode = {}) {
     throw invalidOption(
       "queue-knowledge",
       "queue-knowledge must be oracle or visible-7.",
-    );
-  }
-  const objective = command.pcObjective ?? (
-    mode.failedQueue || typedScoreProduct ? null : "all"
-  );
-  if (
-    !mode.failedQueue && !typedScoreProduct &&
-    !new Set(["all", "unique", "minimum-cover", "tiling"]).has(objective)
-  ) {
-    throw new Error(`/${command.name} has an invalid PC objective.`);
-  }
-  if (queueKnowledge === "visible-7" && objective === "minimum-cover") {
-    throw invalidOption(
-      "queue-knowledge",
-      "queue-knowledge visible-7 is unavailable with minimum-cover.",
     );
   }
   const preserveB2b = onOffValue(values, "preserve-b2b", false);
@@ -598,9 +567,6 @@ function nativePcArguments(command, values, mode = {}) {
   const initialB2b = mode.score
     ? optionalInteger(values, "initial-b2b", 0, 65_535)
     : null;
-  const failedCount = mode.failedQueue
-    ? optionalInteger(values, "failed-count", 1, 4_294_967_295)
-    : null;
   return [
     ...command.argvPrefix,
     "--lines", String(lines),
@@ -612,10 +578,7 @@ function nativePcArguments(command, values, mode = {}) {
       : ["--patterns", next]),
     ...(hold === "disabled"
       ? ["--no-hold"]
-      : ["--hold", hold === "empty" ? "empty" : hold.toUpperCase()]),
-    ...(!mode.path && !mode.failedQueue && !mode.tiling && !typedScoreProduct && !typedMinimumCover
-      ? ["--objective", objective]
-      : []),
+      : ["--hold", "empty"]),
     ...(queueKnowledge === "visible-7"
       ? ["--queue-knowledge", "visible-7"]
       : []),
@@ -626,7 +589,6 @@ function nativePcArguments(command, values, mode = {}) {
     ...(preserveB2b ? ["--preserve-b2b"] : []),
     ...(initialB2b !== null ? ["--initial-b2b", String(initialB2b)] : []),
     ...(solutionProbabilities ? ["--solution-probabilities"] : []),
-    ...(failedCount !== null ? ["--failed-count", String(failedCount)] : []),
     ...(mode.tiling ? [] : nativeRuleArguments(values)),
   ];
 }
@@ -649,10 +611,10 @@ function nativePcScoreFinderArguments(command, values) {
     throw new Error("the PC target does not contain a whole number of tetrominoes.");
   }
   const hold = normalizedChoice(optionalText(values, "hold", 16) ?? "empty");
-  if (!["disabled", "empty"].includes(hold) && !/^[iotszjl]$/u.test(hold)) {
+  if (!["disabled", "empty"].includes(hold)) {
     throw invalidOption(
       "hold",
-      "hold must be disabled, empty, or one IOTSZJL piece.",
+      "hold must be disabled or empty.",
     );
   }
   const initialB2b = optionalInteger(values, "initial-b2b", 0, 1) ?? 0;
@@ -665,41 +627,28 @@ function nativePcScoreFinderArguments(command, values) {
     "--queue", queue,
     ...(hold === "disabled"
       ? ["--no-hold"]
-      : ["--hold", hold === "empty" ? "empty" : hold.toUpperCase()]),
+      : ["--hold", "empty"]),
     "--initial-b2b", String(initialB2b),
     ...nativeRuleArguments(values),
   ];
 }
 
-function forwardSupply(values, tool) {
-  const guarantee = optionalText(values, "guarantee", 16);
-  const depth = optionalText(values, "guarantee-depth", 8);
-  if (guarantee && (tool === "ren" || !["build", tool].includes(guarantee))) {
-    throw new Error("Select build or the goal matching this forward search.");
-  }
-  if (depth && (!guarantee || !["within", "all"].includes(depth))) {
-    throw new Error("guarantee-depth requires guarantee and must be within or all.");
-  }
-
-  const raw = guarantee && !values.has("next") ? "P7" : requiredText(values, "next", 6000);
+function forwardSupply(values, build100 = false) {
+  const raw = requiredText(values, "next", 6000);
   // The native forward grammar also permits a single wildcard draw.
   const normalized = raw.replace(/\*(?![!pP\d])/g, "P1").replaceAll("[^]", "[IOTSZJL]");
   const { source, kind } = parseQueuePatternSource(normalized, {
     maxLength: normalized.length,
-    requireFixedInventory: Boolean(guarantee),
+    requireFixedInventory: build100,
   });
   const sourceArguments = [kind === "pattern" ? "--patterns" : "--queue", source];
-  const representative = onOffValue(values, "representative-per-queue",
-    !guarantee && kind === "pattern" && multipleForwardQueues(source));
-  if (representative && (guarantee || kind !== "pattern")) {
-    throw new Error("representative-per-queue requires a pattern without a guarantee.");
-  }
-  if (guarantee) {
-    sourceArguments.push("--guarantee", guarantee, "--guarantee-depth", depth ?? "within");
-  } else if (representative) {
+  if (build100) return sourceArguments;
+  const multiple = kind === "pattern" && multipleForwardQueues(source);
+  if (onOffValue(values, "representative-per-queue", multiple)) {
+    if (!multiple) throw new Error("representative-per-queue requires multiple queues.");
     sourceArguments.push("--representative-per-queue");
   }
-  return { sourceArguments, guarantee };
+  return sourceArguments;
 }
 
 function multipleForwardQueues(source) {
@@ -711,18 +660,13 @@ function multipleForwardQueues(source) {
   return false;
 }
 
-function forwardBoardArguments(values, guarantee) {
+function forwardBoardArguments(values, build100 = false) {
   const field = normalizeSearchField(values.get("field"), {
     maxBits: 240,
     maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
   });
+  if (build100) return ["--board-mask", "0x" + field.occupied.toString(16)];
   const board = ["--board-mask-v1", field.mask];
-  if (guarantee === "build") {
-    if (values.has("height")) {
-      throw new Error("guarantee=build searches the whole board and does not accept height.");
-    }
-    return board;
-  }
   const requestedHeight = optionalInteger(
     values,
     "height",
@@ -736,34 +680,46 @@ function forwardBoardArguments(values, guarantee) {
   return [...board, "--height", String(height)];
 }
 
-function forwardSearchArguments(command, values, spinFinder) {
-  const { sourceArguments, guarantee } = forwardSupply(values, spinFinder ? "spin" : "damage");
-  if (guarantee === "build" && ["lines", "spin-category", "minimum-damage", "damage-mode"]
-      .some((name) => values.has(name))) {
-    throw new Error("To require a spin or damage on every queue, select guarantee=spin or guarantee=damage.");
-  }
-  const hold = onOffValue(values, "hold", true);
-
-  const requestedProfile = optionalText(values, "spin-profile", 32);
+function forwardSearchArguments(command, values) {
+  const build100 = command.input === "forward-build-100-v1";
+  const spinFinder = command.input === "forward-spin-v2";
   const profile = normalizedChoice(
-    requestedProfile ?? (spinFinder ? "t-spins" : "all-mini-plus"),
+    optionalText(values, "spin-profile", 32) ?? (spinFinder ? "t-spins" : "all-mini-plus"),
   );
-  const supportedProfiles = spinFinder
-    ? SPIN_STRUCTURE_PROFILES
-    : DAMAGE_SPIN_PROFILES;
-  if (!supportedProfiles.has(profile)) {
-    throw new Error(
-      "spin-profile must be disabled (damage only), T-Spins(+), All-Spin(+), or All-Mini(+).",
-    );
+  if (!SPIN_STRUCTURE_PROFILES.has(profile)) {
+    throw new Error("spin-profile must be T-Spins(+), All-Spin(+), or All-Mini(+).");
+  }
+  const common = [
+    ...command.argvPrefix,
+    ...forwardBoardArguments(values, build100),
+    ...forwardSupply(values, build100),
+    onOffValue(values, "hold", true) ? "--hold" : "--no-hold",
+    ...nativeRuleArguments(values),
+    "--spin-profile", profile,
+    ...(onOffValue(values, "preserve-b2b", false) ? ["--preserve-b2b"] : []),
+  ];
+  if (build100) return common;
+  if (spinFinder) {
+    const lines = normalizedChoice(optionalText(values, "lines", 8) ?? "any");
+    if (!FORWARD_SPIN_LINES.has(lines)) {
+      throw new Error("lines must be any, 0 through 4, or 1+ through 4+.");
+    }
+    const category = normalizedChoice(optionalText(values, "spin-category", 16) ?? "any");
+    if (!FORWARD_SPIN_CATEGORIES.has(category)) {
+      throw new Error("spin-category must be any, t, or other.");
+    }
+    if (category !== "any" && !profile.startsWith("all-")) {
+      throw new Error(`spin-category ${category} requires an All-Spin or All-Mini spin-profile.`);
+    }
+    return [...common, "--lines", lines, "--spin-category", category];
   }
 
-  const preserveB2b = onOffValue(values, "preserve-b2b", false);
   const initialCombo = optionalInteger(values, "initial-combo", 0, 65_535);
   const initialB2b = optionalInteger(values, "initial-b2b", 0, 65_535);
   const mode = normalizedChoice(
-    optionalText(values, "damage-mode", 16) ?? (guarantee === "damage" ? "at-least" : "maximum"),
+    optionalText(values, "damage-mode", 16) ?? "maximum",
   );
-  if (!spinFinder && !new Set(["maximum", "at-least"]).has(mode)) {
+  if (!new Set(["maximum", "at-least"]).has(mode)) {
     throw new Error("damage-mode must be maximum or at-least.");
   }
   const minimumDamage = optionalInteger(
@@ -772,62 +728,22 @@ function forwardSearchArguments(command, values, spinFinder) {
     0,
     4_294_967_295,
   );
-  if (guarantee === "damage" && (mode !== "at-least" || !(minimumDamage > 0))) {
-    throw new Error("guarantee=damage requires a positive minimum-damage in at-least mode.");
-  }
-  if (!spinFinder && mode === "at-least" && minimumDamage === null) {
+  if (mode === "at-least" && minimumDamage === null) {
     throw new Error("damage-mode=at-least requires minimum-damage.");
   }
-  if (!spinFinder && mode === "maximum" && minimumDamage !== null) {
+  if (mode === "maximum" && minimumDamage !== null) {
     throw new Error("minimum-damage is available only with damage-mode=at-least.");
   }
-
-  const lines = normalizedChoice(optionalText(values, "lines", 8) ?? "any");
-  if (spinFinder && !FORWARD_SPIN_LINES.has(lines)) {
-    throw new Error("lines must be any, 0 through 4, or 1+ through 4+.");
-  }
-  const category = normalizedChoice(
-    optionalText(values, "spin-category", 16) ?? "any",
-  );
-  if (spinFinder && !FORWARD_SPIN_CATEGORIES.has(category)) {
-    throw new Error("spin-category must be any, t, or other.");
-  }
-  const allPieceProfile = /^(?:all-spin|all-mini)(?:-plus)?$/.test(profile);
-  if (spinFinder && category === "other" && !allPieceProfile) {
-    throw new Error(
-      "spin-category other requires an All-Spin or All-Mini spin-profile.",
-    );
-  }
-
   return [
-    ...command.argvPrefix,
-    ...forwardBoardArguments(values, guarantee),
-    ...sourceArguments,
-    hold ? "--hold" : "--no-hold",
-    "--spin-profile",
-    profile,
-    ...nativeRuleArguments(values),
-    ...(preserveB2b ? ["--preserve-b2b"] : []),
-    ...(initialCombo !== null && initialCombo > 0
-      ? ["--initial-combo", String(initialCombo)]
-      : []),
-    ...(spinFinder
-      ? [
-          ...(initialB2b !== null ? ["--initial-b2b", String(initialB2b)] : []),
-          ...(guarantee === "build" ? [] : ["--lines", lines, "--spin-category", category]),
-        ]
-      : [
-          "--initial-b2b",
-          String(initialB2b ?? 0),
-          ...(mode === "at-least"
-            ? ["--minimum-damage", String(minimumDamage)]
-            : []),
-        ]),
+    ...common,
+    ...(initialCombo > 0 ? ["--initial-combo", String(initialCombo)] : []),
+    "--initial-b2b", String(initialB2b ?? 0),
+    ...(mode === "at-least" ? ["--minimum-damage", String(minimumDamage)] : []),
   ];
 }
 
 function forwardRenArguments(command, values) {
-  const { sourceArguments } = forwardSupply(values, "ren");
+  const sourceArguments = forwardSupply(values);
   const hold = onOffValue(values, "hold", true);
   return [
     ...command.argvPrefix,
@@ -902,6 +818,11 @@ function buildCoverArguments(command, values) {
     );
   }
 
+  const scoreMode = new Set([
+    "field-average-score",
+    "fixed-queue-maximum-score",
+    "highest-score-minimum-set",
+  ]).has(resultMode);
   const aggregationSource = optionalText(values, "aggregation", 16);
   const aggregation = normalizedChoice(aggregationSource ?? "buildability");
   if (!new Set(["buildability", "spin", "tiling"]).has(aggregation)) {
@@ -915,7 +836,7 @@ function buildCoverArguments(command, values) {
   if (!SPIN_STRUCTURE_PROFILES.has(spinProfile)) {
     throw new Error("spin-profile must be T-Spins(+), All-Spin(+), or All-Mini(+).");
   }
-  if (spinProfileSource !== null && aggregation !== "spin" && !preserveB2b) {
+  if (!scoreMode && spinProfileSource !== null && aggregation !== "spin" && !preserveB2b) {
     throw new Error("spin-profile requires aggregation=spin or preserve-b2b=on.");
   }
 
@@ -953,25 +874,20 @@ function buildCoverArguments(command, values) {
     }
   }
 
-  const holdArguments = buildV2HoldArguments(values);
+  const holdArguments = buildV2HoldArguments(values, false);
   const sourcePieces = optionalInteger(
     values,
     "source-pieces",
     1,
     4_294_967_295,
   );
-  const scoreMode = new Set([
-    "field-average-score",
-    "fixed-queue-maximum-score",
-    "highest-score-minimum-set",
-  ]).has(resultMode);
   const scoreProfileSource = optionalText(values, "score-profile", 32);
   const scoreProfile = normalizedChoice(scoreProfileSource ?? "tetrio");
   if (!new Set(["tetrio", "guideline", "jstris-ultra"]).has(scoreProfile)) {
     throw new Error("score-profile must be tetrio, guideline, or jstris-ultra.");
   }
   const initialB2b = optionalInteger(values, "initial-b2b", 0, 65_535);
-  const failedCount = optionalInteger(values, "failed-count", 1, 4_294_967_295);
+  const failedCount = optionalInteger(values, "failed-count", 1, 1000);
   if (!scoreMode && (scoreProfileSource !== null || initialB2b !== null)) {
     throw new Error("score-profile and initial-b2b require a score result-mode.");
   }
@@ -981,7 +897,7 @@ function buildCoverArguments(command, values) {
   if (
     resultMode !== "all-solutions" &&
     (aggregation !== "buildability" || preserveB2b || solutionProbabilities ||
-      spinProfileSource !== null || finesse !== "off" || knowledge != null)
+      (!scoreMode && spinProfileSource !== null) || finesse !== "off" || knowledge != null)
   ) {
     throw new Error(
       "Non-all Build result modes require aggregation=buildability without spin, B2B, solution-probability, or finesse options.",
@@ -1022,7 +938,7 @@ function buildCoverArguments(command, values) {
           ...(aggregationSource !== null || aggregation === "spin"
             ? ["--aggregate", aggregation]
             : []),
-          ...((aggregation === "spin" || preserveB2b)
+          ...((aggregation === "spin" || preserveB2b || scoreMode)
             ? ["--spin-profile", spinProfile]
             : []),
           ...(preserveB2b ? ["--preserve-b2b"] : []),
@@ -1211,10 +1127,11 @@ function buildV2SupplyArguments(values) {
   return ["--patterns", patterns];
 }
 
-function buildV2HoldArguments(values) {
+function buildV2HoldArguments(values, occupied = true) {
   const hold = normalizedChoice(optionalText(values, "hold", 16) ?? "empty");
   if (hold === "disabled") return ["--no-hold"];
   if (hold === "empty") return ["--hold", "empty"];
+  if (!occupied) throw new Error("hold must be disabled or empty.");
   if (/^[iotszjl]$/u.test(hold)) return ["--hold", hold.toUpperCase()];
   throw new Error("hold must be disabled, empty, or one IOTSZJL piece.");
 }
@@ -1430,9 +1347,15 @@ function optionalSignedInteger(values, name, minimum, maximum) {
 
 function spinStructureArguments(command, values) {
   const pieces = pieceInventory(
-    requiredText(values, "pieces", 64),
+    requiredText(values, "pieces", 7 * 255),
     "pieces",
   );
+  const counts = new Map();
+  for (const piece of pieces) {
+    const count = (counts.get(piece) ?? 0) + 1;
+    if (count > 255) throw invalidOption("pieces", "At most 255 copies of each piece are allowed.");
+    counts.set(piece, count);
+  }
   const field = normalizeSearchField(values.get("field"), {
     maxBits: 240,
     maxRows: DISCORD_WIDE_FIELD_MAX_ROWS,
@@ -1440,7 +1363,7 @@ function spinStructureArguments(command, values) {
   const requestedHeight = optionalInteger(
     values,
     "height",
-    1,
+    4,
     DISCORD_WIDE_FIELD_MAX_ROWS,
   );
   const height = requestedHeight ?? Math.max(8, field.height);
@@ -1450,12 +1373,6 @@ function spinStructureArguments(command, values) {
   const lines = (optionalText(values, "lines", 8) ?? "1+").toLowerCase();
   if (!/^(?:any|[0-4]|[1-4]\+)$/.test(lines)) {
     throw new Error("lines must be any, 0 through 4, or 1+ through 4+.");
-  }
-  if (
-    ["spin-structure-cover-v1", "spin-structure-guaranteed-v1"].includes(command.input) &&
-    lines === "0"
-  ) {
-    throw invalidOption("lines", "cover and guaranteed structure lines cannot be zero.");
   }
   const profile = (optionalText(
     values,
@@ -1478,10 +1395,8 @@ function spinStructureArguments(command, values) {
     pieces,
     profile,
   );
-  const rule = ["spin-structure-cover-v1", "spin-structure-guaranteed-v1"]
-    .includes(command.input)
-    ? strictSpinStructureRuleArguments(values)
-    : kicktableArguments(values);
+  const rule = command.input === "spin-structure-v2" && !values.has("kicktable")
+    ? [] : nativeRuleArguments(values, true);
   return [
     ...command.argvPrefix,
     "--board-mask-v1",
@@ -1501,7 +1416,7 @@ function spinStructureArguments(command, values) {
 
 function spinStructureProductArguments(command, values, pieces, profile) {
   if (command.input === "spin-structure-cover-v1") {
-    const maxPatterns = optionalInteger(values, "max-patterns", 1, 100_000);
+    const maxPatterns = optionalInteger(values, "max-patterns", 1, 4_294_967_295);
     return [
       "--objective",
       "min-cover",
@@ -1520,7 +1435,7 @@ function spinStructureProductArguments(command, values, pieces, profile) {
   if (profile.startsWith("t-spins") && finalPiece !== "T") {
     throw invalidOption("final-piece", "T-Spin profiles require final-piece T.");
   }
-  const maxPatterns = optionalInteger(values, "max-patterns", 1, 100_000);
+  const maxPatterns = optionalInteger(values, "max-patterns", 1, 4_294_967_295);
   const dependencyReport = onOffValue(values, "dependency-report", false);
   return [
     "--final-piece",
@@ -1528,14 +1443,6 @@ function spinStructureProductArguments(command, values, pieces, profile) {
     ...(maxPatterns === null ? [] : ["--max-patterns", String(maxPatterns)]),
     dependencyReport ? "--dependency-report" : "--no-dependency-report",
   ];
-}
-
-function strictSpinStructureRuleArguments(values) {
-  const rule = normalizedChoice(optionalText(values, "kicktable", 32) ?? "srs-plus");
-  if (!new Set(["srs-plus", "srs"]).has(rule)) {
-    throw invalidOption("kicktable", "kicktable must be srs-plus or srs.");
-  }
-  return ["--rule", rule];
 }
 
 function spinStructureNamedArguments(values, height, pieceCount) {
@@ -1550,7 +1457,7 @@ function spinStructureNamedArguments(values, height, pieceCount) {
     values,
     "max-placements",
     1,
-    pieceCount,
+    Math.min(pieceCount, 255),
   );
   const minimalitySource = optionalText(values, "minimality", 32);
   const minimality = minimalitySource === null
@@ -1996,7 +1903,7 @@ function setupScoreArguments(command, values) {
   const maxPatterns = optionalInteger(
     values,
     "max-patterns",
-    1,
+    0,
     4_294_967_295,
   );
 
@@ -2010,7 +1917,7 @@ function setupScoreArguments(command, values) {
     holdEnabled ? "--hold" : "--no-hold",
     "--score-profile", scoreProfile,
     "--initial-b2b", String(initialB2b),
-    ...nativeRuleArguments(values),
+    ...nativeRuleArguments(values, true),
     ...(maxPatterns === null
       ? []
       : ["--max-patterns", String(maxPatterns)]),
@@ -2051,23 +1958,10 @@ function setupFinderArguments(command, values) {
     requiredText(values, "remaining", SETUP_TEXT_MAX_LENGTH),
     "remaining",
   );
-  const defaultPriority = String(command.setupPriority ?? "").toLowerCase();
-  if (!SETUP_PRIORITIES.has(defaultPriority)) {
-    throw new Error(`/${command.name} has an invalid default setup priority.`);
-  }
-  const priority = normalizedSetupChoice(
-    optionalText(values, "priority", 16) ?? defaultPriority,
-  );
-  if (!SETUP_PRIORITIES.has(priority)) {
-    throw invalidOption("priority", "priority must be all, build, or pc.");
-  }
-
   const output = [
     ...command.argvPrefix,
     "--remaining",
     remaining,
-    "--priority",
-    priority,
   ];
   const maximumPieces = optionalInteger(values, "max-setup-pieces", 1, 10);
   if (maximumPieces !== null) {
@@ -2112,10 +2006,10 @@ function setupFinderArguments(command, values) {
         "setup-length must be auto, longer, or shorter.",
       );
     }
-    output.push("--setup-length", normalized);
+    if (normalized !== "auto") output.push("--setup-length", normalized);
   }
   output.push(...setupNamedArguments(values, remaining));
-  output.push(...kicktableArguments(values));
+  if (values.has("kicktable")) output.push(...nativeRuleArguments(values, true));
   return output;
 }
 
@@ -2149,8 +2043,6 @@ function setupNamedArguments(values, remaining) {
       throw new DiscordInputError("options.setup_qb_bag_capacity");
     }
     output.push("--mode", "qb", "--qb", qb.source);
-  } else if (mode !== null) {
-    output.push("--mode", mode);
   }
 
   const borrow = onOffValue(values, "post-cycle-borrow", false);
@@ -2220,10 +2112,13 @@ function kicktableArguments(values) {
   return values.has("kicktable") ? nativeRuleArguments(values) : [];
 }
 
-function nativeRuleArguments(values) {
+function nativeRuleArguments(values, allowNoKick = false) {
   const selected = normalizedChoice(
     optionalText(values, "kicktable", 32) ?? "srs-plus",
   );
+  if (selected === "no-kick" && !allowNoKick) {
+    throw invalidOption("kicktable", "no-kick is unavailable for this search.");
+  }
   if (!NATIVE_KICKTABLES.has(selected)) {
     throw new Error(
       "kicktable must be srs-plus, srs, srs-x, jstris-180, or no-kick; custom kick tables are unavailable.",

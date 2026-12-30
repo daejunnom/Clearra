@@ -173,16 +173,13 @@ test("canonical PC routes use native typed observation, B2B, probability, tiling
   assert.deepEqual(
     buildSlashCommandArguments(pc.subcommands.path, [
       ...base,
-      { name: "hold", value: "T" },
-      { name: "kicktable", value: "no-kick" },
-      { name: "spin-profile", value: "all-spin-plus" },
-      { name: "preserve-b2b", value: "on" },
+      { name: "hold", value: "empty" },
+      { name: "kicktable", value: "srs-x" },
     ]),
     [
       "pc", "path", "--lines", "2", "--board-mask", "0x0", "--height", "2",
-      "--pieces", "5", "--queue", "IOTSZ", "--hold", "T",
-      "--spin-profile", "all-spin-plus", "--preserve-b2b",
-      "--rule", "no-kick",
+      "--pieces", "5", "--queue", "IOTSZ", "--hold", "empty",
+      "--rule", "srs-x",
     ],
   );
   for (const name of [
@@ -202,7 +199,7 @@ test("canonical PC routes use native typed observation, B2B, probability, tiling
       ...base,
       { name: "queue-knowledge", value: "visible-7" },
     ]),
-    /visible-7 is unavailable with minimum-cover/,
+    /unsupported option 'queue-knowledge'/,
   );
   assert.deepEqual(
     {
@@ -240,17 +237,16 @@ test("canonical PC routes use native typed observation, B2B, probability, tiling
   assert.deepEqual(
     buildSlashCommandArguments(failedQueue, [
       ...base,
-      { name: "failed-count", value: 17 },
     ]),
     [
       "pc", "failed-queue", "--lines", "2", "--board-mask", "0x0", "--height", "2",
       "--pieces", "5", "--queue", "IOTSZ", "--hold", "empty",
-      "--failed-count", "17", "--rule", "srs-plus",
+      "--rule", "srs-plus",
     ],
   );
   for (const prefix of ["$", ">"]) {
     const request = parseClearraTextRequest(
-      `${prefix}pc failed-queue --field grid:__________/__________ --next IOTSZ --lines 2 --failed-count 17`,
+      `${prefix}pc failed-queue --field grid:__________/__________ --next IOTSZ --lines 2`,
       prefix,
     );
     assert.equal(request.command.capabilityId, "pc.failed-queue");
@@ -346,50 +342,25 @@ test("forward pattern and common-field choices share slash and text lowering", (
       .includes("--representative-per-queue"));
     assert.ok(!argumentsFor(tool, { next: "[I]" }).includes("--representative-per-queue"));
     assert.doesNotThrow(() => argumentsFor(tool, { next: "I".repeat(2050) }));
-    if (tool === "ren") continue;
-    const common = argumentsFor(tool, { guarantee: "build" });
-    assert.equal(common[common.indexOf("--patterns") + 1], "P7");
-    assert.equal(common[common.indexOf("--guarantee") + 1], "build");
-    assert.equal(common[common.indexOf("--guarantee-depth") + 1], "within");
-    for (const flag of ["--height", "--representative-per-queue", "--lines", "--minimum-damage"]) {
-      assert.ok(!common.includes(flag));
+    for (const name of ["guarantee", "guarantee-depth"]) {
+      assert.throws(() => argumentsFor(tool, { next: "P7", [name]: "build" }), /unsupported option/);
     }
-    assert.ok(!common.includes("--spin-sequence"));
-    const eventOptions = tool === "spin" ? { lines: "2+" } : { "minimum-damage": 2 };
-    for (const next of ["P7", "*!", "[IOSZ]!", "[IOSZ]4", "[^TJL]!", "I[IO]!;OII", "TTO"]) {
-      assert.doesNotThrow(() => argumentsFor(tool, { next, guarantee: "build" }));
-      assert.doesNotThrow(() => argumentsFor(tool, { next, guarantee: tool, ...eventOptions }));
-    }
-    for (const next of ["P6", "P5", "*", "P7P1", "[IOSZ]3", "[^TJL]2", "OII;OOI"]) {
-      assert.throws(() => argumentsFor(tool, { next, guarantee: "build" }), /same count/);
-      assert.throws(() => argumentsFor(tool, { next, guarantee: tool, ...eventOptions }), /same count/);
-      for (const goal of ["build", tool]) {
-        const required = goal === "damage" ? " --minimum-damage 2" : "";
-        assert.throws(() => parseClearraTextRequest(
-          `$forward ${tool} --field __________ --next ${next} --guarantee ${goal} --guarantee-depth all${required}`,
-          "$", options,
-        ), /same count/);
-      }
-      assert.doesNotThrow(() => argumentsFor(tool, { next }));
-    }
-    assert.throws(() => argumentsFor(tool, { guarantee: "build", "spin-sequence": "full:2:t" }));
-    assert.throws(() => parseClearraTextRequest(
-      `$forward ${tool} --field __________ --guarantee build --spin-sequence full:2:t`, "$", options,
-    ));
-    assert.throws(() => argumentsFor(tool, { height: 8, guarantee: "build" }), /height/);
-    assert.throws(() => parseClearraTextRequest(
-      `$forward ${tool} --field __________ --guarantee build --height 8`, "$", options,
-    ), /height/);
-    const target = argumentsFor(tool, {
-      next: "[TI]!", guarantee: tool, "guarantee-depth": "all", height: 4,
-      ...eventOptions,
-    });
-    assert.equal(target[target.indexOf("--height") + 1], "4");
-    assert.equal(target[target.indexOf("--guarantee") + 1], tool);
-    assert.equal(target[target.indexOf("--guarantee-depth") + 1], "all");
-    assert.ok(target.includes(tool === "spin" ? "--lines" : "--minimum-damage"));
-    assert.throws(() => argumentsFor(tool, { next: "P7", "guarantee-depth": "all" }));
-    assert.throws(() => argumentsFor(tool, { guarantee: "build", "representative-per-queue": "on" }));
   }
-  assert.throws(() => argumentsFor("damage", { guarantee: "damage", "minimum-damage": 0 }));
+  for (const next of ["P7", "*!", "[IOSZ]!", "[IOSZ]4", "[^TJL]!", "I[IO]!;OII", "TTO"]) {
+    const args = argumentsFor("build-100", { next, "preserve-b2b": "on" });
+    assert.deepEqual(args.slice(0, 3), ["build-100", "--board-mask", "0x0"]);
+    assert.ok(args.includes("--preserve-b2b"));
+    for (const flag of ["--initial-b2b", "--initial-combo", "--height", "--representative-per-queue", "--guarantee", "--guarantee-depth"]) {
+      assert.ok(!args.includes(flag));
+      assert.throws(() => argumentsFor("build-100", { next, [flag.slice(2)]: 1 }), /unsupported option/);
+    }
+  }
+  assert.throws(() => argumentsFor("build-100", {}), /required/);
+  for (const next of ["P6", "P5", "*", "P7P1", "[IOSZ]3", "[^TJL]2", "OII;OOI"]) {
+    assert.throws(() => argumentsFor("build-100", { next }), /same count/);
+    assert.throws(() => parseClearraTextRequest(
+      `$forward build-100 --field __________ --next ${next}`, "$", options,
+    ), /same count/);
+    assert.doesNotThrow(() => argumentsFor("damage", { next }));
+  }
 });

@@ -50,6 +50,7 @@ function previewFields(input) {
       "pc-failed-v2",
       "forward-spin-v2",
       "forward-damage-v2",
+      "forward-build-100-v1",
       "forward-ren-v1",
       "pc-score-finder-v2",
       "spin-structure-v2",

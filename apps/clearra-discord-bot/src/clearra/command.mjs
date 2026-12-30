@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { parseQueuePatternSource } from "../discord/queue-pattern-source.mjs";
 import { failedQueueSupportsB2b } from "../discord/field-limits.mjs";
 import { activeDiscordSearchCapabilities, BUILD_V2_OBJECTIVES, isBuildScoreCapability } from "../discord/capability-registry.mjs";
 
@@ -189,6 +190,76 @@ export function canonicalClearraOperationalCommand(value) {
   return COMMANDS.has(path) ? path : null;
 }
 
+// Also close the job endpoint, where no interaction metadata is available.
+// Keys are the same input contracts used by the slash and text decoders.
+const supply = "queue patterns hold no-hold";
+const pc = `board-mask lines height pieces ${supply}`;
+const policy = "rule spin-profile preserve-b2b";
+const forward = `board-mask-v1 height ${supply} rule representative-per-queue`;
+const structure = "board-mask-v1 height pieces lines spin-profile rule fill-bottom fill-top max-placements minimality";
+const score = "score-profile initial-b2b";
+const cpu = "backend no-backend-fallback";
+const JOB_OPTIONS = new Map(Object.entries({
+  "pc-v2": `${pc} ${policy} solution-probabilities`,
+  "pc-path-v2": `${pc} rule`,
+  "pc-score-v2": `${pc} rule spin-profile ${score}`,
+  "pc-tiling-v2": pc,
+  "pc-failed-v2": `${pc} ${policy} queue-knowledge`,
+  "pc-score-finder-v2": "board-mask lines height pieces queue hold no-hold rule initial-b2b",
+  "build-cover": `base-mask target-mask height ${supply} ${policy} source-pieces aggregate solution-probabilities finesse pattern-knowledge result-mode ${score} failed-count`,
+  "forward-spin-v2": `${forward} spin-profile preserve-b2b lines spin-category`,
+  "forward-damage-v2": `${forward} spin-profile preserve-b2b minimum-damage initial-b2b initial-combo`,
+  "forward-build-100-v1": `board-mask ${supply} ${policy}`,
+  "forward-ren-v1": forward,
+  "setup-v2": "remaining mode qb queue-knowledge next-cycle-remaining allow-post-cycle-borrow setup-length max-setup-pieces rule",
+  "setup-score-v1": `document document-format setup-queue setup-patterns solution-queue solution-patterns clear hold no-hold ${score} rule max-patterns ${cpu}`,
+  "spin-structure-v2": structure,
+  "spin-structure-cover-v1": `${structure} objective max-patterns`,
+  "spin-structure-guaranteed-v1": `${structure} max-patterns final-piece dependency-report no-dependency-report`,
+  "operation-document-v1": "document rule-profile kick-profile timeout-seconds",
+  "field-document-v1": "document",
+  "fumen-transform-v1": "document comment page offset",
+  "render-document-v1": "document artifact-format page",
+}).map(([input, names]) => [input, new Set(names.split(" ").map(name => "--" + name))]));
+
+function requireRegisteredOptions(tokens, capability) {
+  const input = capability.canonical.input;
+  if (input.startsWith("build-v2-")) {
+    validateBuildV2Command(tokens);
+    return;
+  }
+  const allowed = JOB_OPTIONS.get(input);
+  const fields = new Map();
+  for (const [index, token] of tokens.entries()) {
+    if (!token.startsWith("-") || /^-\d+$/u.test(token)) continue;
+    const [name, inline] = token.split("=", 2);
+    if (hostControlledOptionWidth(name) !== undefined) continue;
+    if (FILE_OPTIONS.has(name) && name !== "--document") {
+      throw new Error("File and custom-code inputs are not available through Discord.");
+    }
+    const value = inline ?? tokens[index + 1];
+    const pcOption = capability.id === "pc.solutions" &&
+      (name === "--queue-knowledge" || (name === "--count" && value === "unique"));
+    if ((!allowed?.has(name) && !pcOption) ||
+        (name === "--rule" && value === "no-kick" && !/^(?:setup-|spin-structure-)/u.test(input)) ||
+        (name === "--hold" && (input.startsWith("pc-") || input === "build-cover") && value !== "empty") ||
+        (name === "--mode" && value !== "qb") ||
+        (name === "--spin-profile" && value === "disabled") ||
+        (name === "--backend" && value !== "cpu")) {
+      throw new Error(`Option '${name}' is unavailable for this registered Discord command.`);
+    }
+    fields.set(name, value);
+  }
+  if (input === "forward-build-100-v1") {
+    if (fields.has("--queue") === fields.has("--patterns")) {
+      throw new Error("The registered build-100 command requires one queue or pattern.");
+    }
+    parseQueuePatternSource(fields.get("--queue") ?? fields.get("--patterns"), {
+      requireFixedInventory: true, maxLength: 6000,
+    });
+  }
+}
+
 export function requireDiscordCapability(tokens) {
   const path = canonicalClearraOperationalCommand(tokens);
   const capability = COMMANDS.get(path);
@@ -221,6 +292,7 @@ export function requireDiscordCapability(tokens) {
       throw new Error("The registered Failed Queue command supports B2B preservation only at 7–24 lines.");
     }
   }
+  if (Array.isArray(tokens)) requireRegisteredOptions(tokens, capability);
   return capability;
 }
 
@@ -341,16 +413,6 @@ export function projectDiscordCanonicalResultPayload(payload) {
   return buildProjection ?? typedProjection ?? scoreMinimalsProjection;
 }
 
-export function parseClearraMessage(content, prefix = "!", execution = {}) {
-  // The catalog-aware text ingress owns every executable text alias. Keeping
-  // this legacy raw parser fail-closed prevents older imports from restoring
-  // any non-catalog escape hatch.
-  void content;
-  void prefix;
-  void execution;
-  return null;
-}
-
 export function prepareClearraArguments(tokens, execution = {}) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     throw new Error("Enter a Clearra command.");
@@ -360,7 +422,6 @@ export function prepareClearraArguments(tokens, execution = {}) {
   const path = canonicalClearraOperationalCommand(tokens);
   const capability = requireDiscordCapability(tokens);
   const command = tokens[0].toLowerCase();
-  const buildV2Contract = command === "build" ? validateBuildV2Command(tokens) : null;
 
   const output = [command];
   for (let index = 1; index < tokens.length; index += 1) {
@@ -370,15 +431,6 @@ export function prepareClearraArguments(tokens, execution = {}) {
     const optionName = equalsIndex < 0
       ? normalizedToken
       : normalizedToken.slice(0, equalsIndex);
-    if (command === "build") {
-      assertBuildV2ExecutionOption(
-        buildV2Contract,
-        tokens,
-        index,
-        optionName,
-        equalsIndex,
-      );
-    }
     const inlineOperationDocument = optionName === "--document" && (
       command === "utility" ||
       command === "setup" &&
@@ -561,7 +613,7 @@ function assertClosedBuildV2Execution(tokens, contract) {
     throw new Error(`${contract.capabilityId} does not expose objective '${objective}'.`);
   }
   const rule = String(values.get("--rule")).toLowerCase();
-  if (!["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"].includes(rule)) {
+  if (!["srs-plus", "srs", "srs-x", "jstris-180"].includes(rule)) {
     throw new Error("Discord Build v2 requires one registered native rule profile.");
   }
   if (isBuildScoreCapability(contract.capabilityId)) {

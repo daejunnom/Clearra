@@ -55,8 +55,8 @@ test("solution-only lowering preserves all meaningful rule, Hold, queue and B2B 
     "t-spins", "t-spins-plus", "all-mini", "all-mini-plus", "all-spin", "all-spin-plus",
   ].map((spin) => [option("preserve-b2b", "on"), option("spin-profile", spin)])];
   let checked = 0;
-  for (const pattern of ["P7P4", "P7P7"]) for (const rule of ["srs-plus", "srs", "srs-x", "jstris-180", "no-kick"]) {
-    for (const hold of ["disabled", "empty", ..."IOTSZJL"]) for (const knowledge of ["oracle", "visible-7"]) {
+  for (const pattern of ["P7P4", "P7P7"]) for (const rule of ["srs-plus", "srs", "srs-x", "jstris-180"]) {
+    for (const hold of ["disabled", "empty"]) for (const knowledge of ["oracle", "visible-7"]) {
       for (const probability of ["off", "on"]) for (const filter of filters) {
         const raw = [option("field", "grid:__________"), option("next", pattern), option("lines", 4),
           option("hold", hold), option("kicktable", rule), option("queue-knowledge", knowledge),
@@ -64,7 +64,7 @@ test("solution-only lowering preserves all meaningful rule, Hold, queue and B2B 
         const argv = buildSlashCommandArguments(solutions, raw);
         assert.equal(argv[0], "pc");
         assert.equal(value(argv, "--count"), "unique");
-        assert.equal(value(argv, "--objective"), "unique");
+        assert.equal(argv.includes("--objective"), false);
         assert.equal(value(argv, "--patterns"), pattern);
         assert.equal(value(argv, "--rule"), rule);
         assert.equal(argv.includes("--no-hold"), hold === "disabled");
@@ -81,7 +81,7 @@ test("solution-only lowering preserves all meaningful rule, Hold, queue and B2B 
       }
     }
   }
-  assert.equal(checked, 2880);
+  assert.equal(checked, 512);
   const fullHeight = buildSlashCommandArguments(solutions, [option("field", "grid:__________"),
     option("next", "I".repeat(60)), option("lines", 24), option("queue-knowledge", "visible-7")]);
   assert.equal(value(fullHeight, "--height"), "24");
@@ -98,7 +98,7 @@ test("automatic solution targets preserve the full original queue and explicit p
   const raw = base.filter(({ name }) => name !== "lines");
   const plan = buildSlashCommandArgumentPlan(solutions, raw);
   assert.equal(plan.automaticPcTargets, true);
-  assert.deepEqual(plan.argumentSets.map((argv) => value(argv, "--lines")), ["2", "4"]);
+  assert.deepEqual(plan.argumentSets.map((argv) => value(argv, "--lines")), ["4"]);
   for (const argv of plan.argumentSets) {
     assert.equal(value(argv, "--patterns"), "P7P4");
     assert.equal(value(argv, "--count"), "unique");

@@ -10,8 +10,8 @@ import test from 'node:test';
 import { assertDiscordCanonicalOnlyResult, prepareClearraArguments } from '../src/clearra/command.mjs';
 import { ClearraDirectExecutor } from '../src/clearra/direct-executor.mjs';
 import { prepareComputeAccelerators } from '../scripts/provision-v081-accelerators.mjs';
-import { realCliProductProjectionRequests, realCliProjectionProfiles as profiles }
-  from './support/realCliProductProjectionRequests.mjs';
+import { realDiscordProductProjectionRequests, discordPcProfiles, realCliProjectionProfiles as profiles }
+  from './support/realDiscordProductProjectionRequests.mjs';
 import { assertFixtureCoverage } from './support/fixtureCoverage.mjs';
 
 const executable = process.env.CLEARRA_REAL_COMPUTE_CLI;
@@ -66,10 +66,9 @@ test('real CLI minimum, score, replay, Setup-score and Build results survive pro
     interactionDeadlineMs: 150_000, maxOutputBytes: 1024 * 1024,
     maxArtifactBytes: 1024 * 1024, terminationGraceMs: 1_000,
   });
-  const planned = new Map(profiles.map(profile => [profile, realCliProductProjectionRequests(profile)]));
+  const planned = new Map(profiles.map(profile => [profile, realDiscordProductProjectionRequests(profile)]));
   const completed = [];
   for (const profile of profiles) {
-    let setupBaseline;
     const scoreTargetBaselines = new Map();
     for (const input of planned.get(profile)) {
       const arguments_ = input.arguments;
@@ -100,9 +99,7 @@ test('real CLI minimum, score, replay, Setup-score and Build results survive pro
           assert.equal(Number(row.unconditional_expected_score), score);
         }
         assert.ok(summary.candidates[0].candidate_id < summary.candidates[1].candidate_id);
-        if (setupBaseline === undefined) setupBaseline = summary;
-        else assert.deepEqual(summary, setupBaseline,
-          `${profile}/${input.policy}: Setup coverage/continuation/reduction drift`);
+
       }
       const directProjection = assertDiscordCanonicalOnlyResult({
         exitCode: 0, signal: null, stderr: '', stdout,
@@ -142,8 +139,8 @@ test('real CLI minimum, score, replay, Setup-score and Build results survive pro
         'canonical projection must remain stable across runner/direct/client hops');
       completed.push([profile, input.name, input.kind, input.policy]);
     }
-    assert.deepEqual([...scoreTargetBaselines.keys()], [1, 2, 3, 4, 5, 6]);
-    t.diagnostic(`${profile}: PC three products, 1--6L initial-field score minima and Setup-score/four policies, Build default, actual CLI/Discord parity`);
+    assert.deepEqual([...scoreTargetBaselines.keys()], discordPcProfiles.includes(profile) ? [1, 2, 3, 4, 5, 6] : []);
+    t.diagnostic(`${profile}: ${planned.get(profile).length} registered CLI/Discord requests`);
   }
   assertFixtureCoverage(completed, [...planned].flatMap(([profile, inputs]) =>
     inputs.map(input => [profile, input.name, input.kind, input.policy])), 'real CLI/Discord products');

@@ -430,11 +430,11 @@ function registrationOptions(input, capabilityId = null) {
       return Object.freeze([
         nextOption(false),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
-        kicktableOption(true),
-        pcQueueKnowledgeOption(capabilityId !== "pc.minimals"),
-        spinProfileOption(false),
+        kicktableOption(),
+        ...(capabilityId === "pc.minimals" ? [] : [pcQueueKnowledgeOption()]),
+        spinProfileOption(),
         onOffOption("preserve-b2b", "Require a solution that preserves back-to-back", "off"),
         onOffOption("solution-probabilities", "Include exact per-solution probabilities", "off"),
       ]);
@@ -442,52 +442,37 @@ function registrationOptions(input, capabilityId = null) {
       return Object.freeze([
         nextOption(false),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
-        kicktableOption(true),
-        spinProfileOption(false),
-        onOffOption("preserve-b2b", "Require a path that preserves back-to-back", "off"),
+        kicktableOption(),
       ]);
     case "pc-score-v2":
-      return Object.freeze(["pc.score", "pc.score-minimals"].includes(capabilityId) ? [
+      return Object.freeze([
         nextOption(false),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
-        kicktableOption(true),
+        kicktableOption(),
         pcScoreProfileOption(),
-        spinProfileOption(false),
+        spinProfileOption(),
         boundedIntegerOption("initial-b2b", "Initial back-to-back chain used by scoring", 0, 65_535),
-      ] : [
-        nextOption(false),
-        fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
-        pcHoldOption(),
-        kicktableOption(true),
-        pcQueueKnowledgeOption(),
-        pcScoreProfileOption(),
-        spinProfileOption(false),
-        onOffOption("preserve-b2b", "Require a scored solution that preserves back-to-back", "off"),
-        boundedIntegerOption("initial-b2b", "Initial back-to-back chain used by scoring", 0, 65_535),
-        onOffOption("solution-probabilities", "Include exact per-solution probabilities", "off"),
       ]);
     case "pc-tiling-v2":
       return Object.freeze([
         nextOption(false),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
       ]);
     case "pc-failed-v2":
       return Object.freeze([
         nextOption(false),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
-        kicktableOption(true),
-        spinProfileOption(false),
+        kicktableOption(),
+        spinProfileOption(),
         onOffOption("preserve-b2b", "Require failed-queue evaluation to preserve back-to-back (7–24 lines)", "off"),
-        boundedIntegerOption("failed-count", "Maximum failed patterns returned", 1, 4_294_967_295),
       ]);
     case "build-cover":
       return Object.freeze([
@@ -500,9 +485,9 @@ function registrationOptions(input, capabilityId = null) {
           "target",
           `Target (1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows): CTK3/Fumen/URL or grid:row/row; omit for multiline form`,
         ),
-        kicktableOption(true),
+        kicktableOption(),
         heightOption("Search height; defaults to at least 8 and never below the supplied fields"),
-        buildHoldOption(),
+        pcHoldOption(),
         boundedIntegerOption(
           "source-pieces",
           "Exact source-piece window; omitted derives it from target pieces and initial hold",
@@ -511,14 +496,14 @@ function registrationOptions(input, capabilityId = null) {
         ),
         aggregationOption(),
         buildResultModeOption(),
-        spinProfileOption(false),
+        spinProfileOption(),
         onOffOption("preserve-b2b", "Require a solution that preserves back-to-back", "off"),
         onOffOption("solution-probabilities", "Include exact per-solution probabilities", "off"),
         buildFinesseOption(),
         buildFinesseKnowledgeOption(),
         pcScoreProfileOption(),
         boundedIntegerOption("initial-b2b", "Initial back-to-back chain used by score result modes", 0, 65_535),
-        boundedIntegerOption("failed-count", "Maximum failed Build patterns returned", 1, 4_294_967_295),
+        boundedIntegerOption("failed-count", "Maximum failed Build patterns returned", 1, 1000),
       ]);
     case "build-v2-cover":
       return Object.freeze([
@@ -535,7 +520,7 @@ function registrationOptions(input, capabilityId = null) {
         buildHoldOption(),
         pcQueueKnowledgeOption(),
         buildV2ObjectiveOption(capabilityId),
-        kicktableOption(true),
+        kicktableOption(),
         boundedIntegerOption(
           "source-pieces",
           "Exact source-piece count; available only on build cover",
@@ -555,55 +540,62 @@ function registrationOptions(input, capabilityId = null) {
         buildHoldOption(),
         pcQueueKnowledgeOption(),
         buildV2ObjectiveOption(capabilityId),
-        kicktableOption(true),
+        kicktableOption(),
         ...buildV2ScoreOptions(capabilityId),
       ]);
     case "forward-spin-v2":
       return Object.freeze([
         nextOption(false, 6000),
-        ...forwardOptions("spin"),
+        representativeOption(),
         fieldOption(input),
-        heightOption("Search height for ordinary and event searches. Omit for 100% build."),
+        heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during the ordered search", "on"),
-        kicktableOption(true),
-        spinProfileOption(false),
+        kicktableOption(),
+        spinProfileOption(),
         forwardSpinLinesOption(),
         forwardSpinCategoryOption(),
-        boundedIntegerOption("initial-combo", "Initial combo chain; zero means no active combo", 0, 65_535),
-        boundedIntegerOption("initial-b2b", "Initial back-to-back chain", 0, 65_535),
         onOffOption("preserve-b2b", "Require the selected result to preserve back-to-back", "off"),
       ]);
     case "forward-damage-v2":
       return Object.freeze([
         nextOption(false, 6000),
-        ...forwardOptions("damage"),
+        representativeOption(),
         fieldOption(input),
-        heightOption("Search height for ordinary and event searches. Omit for 100% build."),
+        heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during damage search", "on"),
-        kicktableOption(true),
-        spinProfileOption(true),
+        kicktableOption(),
+        spinProfileOption(),
         damageModeOption(),
         boundedIntegerOption("minimum-damage", "Required damage in at-least mode", 0, 4_294_967_295),
         boundedIntegerOption("initial-combo", "Initial combo chain; zero means no active combo", 0, 65_535),
         boundedIntegerOption("initial-b2b", "Initial back-to-back chain", 0, 65_535),
         onOffOption("preserve-b2b", "Require the selected result to preserve back-to-back", "off"),
       ]);
+    case "forward-build-100-v1":
+      return Object.freeze([
+        stringOption("next", "Fixed inventory queue or pattern such as P7 or [IOSZ]!", false, 6000),
+        fieldOption(input),
+        onOffOption("hold", "Whether hold is available during the ordered search", "on"),
+        kicktableOption(),
+        spinProfileOption(),
+        onOffOption("preserve-b2b", "Require the selected result to preserve back-to-back", "off"),
+      ]);
     case "forward-ren-v1":
       return Object.freeze([
         nextOption(false, 6000),
-        ...forwardOptions("ren"),
+        representativeOption(),
         fieldOption(input),
         heightOption("Visible search height; defaults to at least 8 and includes the supplied field"),
         onOffOption("hold", "Whether hold is available during exact REN search", "on"),
-        kicktableOption(true),
+        kicktableOption(),
       ]);
     case "pc-score-finder-v2":
       return Object.freeze([
         nextOption(true),
         fieldOption(input),
-        linesOption(discordPcMaxRows(input)),
+        linesOption(input),
         pcHoldOption(),
-        kicktableOption(true),
+        kicktableOption(),
         boundedIntegerOption("initial-b2b", "Initial back-to-back state fixed to zero or one", 0, 1),
       ]);
     case "setup-v2":
@@ -647,26 +639,9 @@ function registrationOptions(input, capabilityId = null) {
         pcScoreProfileOption(),
         boundedIntegerOption("initial-b2b", "Initial back-to-back chain used by scoring", 0, 4_294_967_295),
         kicktableOption(true),
-        boundedIntegerOption("max-patterns", "Maximum materialized setup and continuation patterns", 1, 4_294_967_295),
+        boundedIntegerOption("max-patterns", "Maximum materialized setup and continuation patterns", 0, 4_294_967_295),
       ]);
     case "spin-structure-v2":
-      return Object.freeze([
-        stringOption(
-          "pieces",
-          "Unordered IOTSZJL inventory; repeated letters preserve multiplicity",
-          false,
-          64,
-        ),
-        fieldOption(input),
-        heightOption("Structural search height; defaults to at least 8 and includes the supplied field"),
-        spinStructureLinesOption(),
-        spinProfileOption(false),
-        kicktableOption(true),
-        boundedIntegerOption("fill-bottom", "Inclusive lower row bound for the structure region", 0, 23),
-        boundedIntegerOption("fill-top", "Exclusive upper row bound for the structure region", 1, 24),
-        boundedIntegerOption("max-placements", "Maximum placements retained from the supplied inventory", 1, 64),
-        minimalityOption(),
-      ]);
     case "spin-structure-cover-v1":
     case "spin-structure-guaranteed-v1":
       return Object.freeze([
@@ -674,20 +649,16 @@ function registrationOptions(input, capabilityId = null) {
           "pieces",
           "Unordered IOTSZJL inventory; repeated letters preserve multiplicity",
           false,
-          64,
+          7 * 255,
         ),
         fieldOption(input),
-        heightOption("Structural search height; defaults to at least 8 and includes the supplied field"),
-        spinStructureLinesOption(false),
-        spinProfileOption(false),
-        choiceOption(
-          "kicktable",
-          "Built-in structural rule profile; defaults to SRS+",
-          [["SRS+ (default)", "srs-plus"], ["SRS", "srs"]],
-        ),
+        heightOption("Structural search height; defaults to at least 8 and includes the supplied field", 4),
+        spinStructureLinesOption(),
+        spinProfileOption(),
+        kicktableOption(true),
         boundedIntegerOption("fill-bottom", "Inclusive lower row bound for the structure region", 0, 23),
         boundedIntegerOption("fill-top", "Exclusive upper row bound for the structure region", 1, 24),
-        boundedIntegerOption("max-placements", "Maximum placements retained from the supplied inventory", 1, 64),
+        boundedIntegerOption("max-placements", "Maximum placements retained from the supplied inventory", 1, 255),
         minimalityOption(),
         ...(input === "spin-structure-guaranteed-v1"
           ? [stringOption(
@@ -697,12 +668,12 @@ function registrationOptions(input, capabilityId = null) {
               1,
             )]
           : []),
-        boundedIntegerOption(
+        ...(input === "spin-structure-v2" ? [] : [boundedIntegerOption(
           "max-patterns",
           "Maximum patterns retained by the exact structure calculation",
           1,
-          100_000,
-        ),
+          4_294_967_295,
+        )]),
         ...(input === "spin-structure-guaranteed-v1"
           ? [onOffOption(
               "dependency-report",
@@ -845,14 +816,18 @@ function fieldOption(input) {
 }
 
 function pcHoldOption() {
-  return buildHoldOption();
+  return choiceOption(
+    "hold",
+    "Initial hold state; Empty is the default",
+    [["Empty hold (default)", "empty"], ["Hold disabled", "disabled"]],
+  );
 }
 
-function pcQueueKnowledgeOption(allowVisible = true) {
+function pcQueueKnowledgeOption() {
   return choiceOption(
     "queue-knowledge",
     "Queue observation policy; Oracle is the full future queue",
-    [["Full queue oracle (default)", "oracle"], ...(allowVisible ? [["Visible 7 pieces", "visible-7"]] : [])],
+    [["Full queue oracle (default)", "oracle"], ["Visible 7 pieces", "visible-7"]],
   );
 }
 
@@ -872,11 +847,14 @@ function boardOption(name, description) {
   return stringOption(name, description, false, FIELD_MAX_LENGTH);
 }
 
-function linesOption(maxRows = DISCORD_PC_FIELD_MAX_ROWS) {
+function linesOption(input) {
+  const maxRows = discordPcMaxRows(input);
   return Object.freeze({
     type: INTEGER_OPTION,
     name: "lines",
-    description: `PC target height 1–${maxRows}; omit to evaluate every height through ${maxRows}`,
+    description: ["pc-tiling-v2", "pc-failed-v2"].includes(input)
+      ? `PC target height 1–${maxRows}, default 4`
+      : `PC target height 1–${maxRows}, default largest feasible height`,
     required: false,
     min_value: 1,
     max_value: maxRows,
@@ -889,7 +867,7 @@ function linesOption(maxRows = DISCORD_PC_FIELD_MAX_ROWS) {
   });
 }
 
-function spinStructureLinesOption(allowZero = true) {
+function spinStructureLinesOption() {
   const choices = [
     ["Any line count", "any"],
     ...Array.from({ length: 5 }, (_, lines) => [`Exactly ${lines} lines`, String(lines)]),
@@ -906,17 +884,16 @@ function spinStructureLinesOption(allowZero = true) {
       8,
     ),
     choices: Object.freeze(
-      choices.filter(([, value]) => allowZero || value !== "0")
-        .map(([name, value]) => Object.freeze({ name, value })),
+      choices.map(([name, value]) => Object.freeze({ name, value })),
     ),
   });
 }
 
-function heightOption(description) {
+function heightOption(description, minimum = 1) {
   return boundedIntegerOption(
     "height",
     description,
-    1,
+    minimum,
     DISCORD_WIDE_FIELD_MAX_ROWS,
   );
 }
@@ -946,7 +923,7 @@ function onOffOption(name, description, defaultValue) {
   ]);
 }
 
-function spinProfileOption(includeDisabled) {
+function spinProfileOption() {
   const choices = [
     ["T-Spins", "t-spins"],
     ["T-Spins+", "t-spins-plus"],
@@ -955,7 +932,6 @@ function spinProfileOption(includeDisabled) {
     ["All-Mini", "all-mini"],
     ["All-Mini+", "all-mini-plus"],
   ];
-  if (includeDisabled) choices.unshift(["Disabled", "disabled"]);
   return choiceOption(
     "spin-profile",
     "Spin recognition profile used by scoring and objective filters",
@@ -1009,7 +985,7 @@ function forwardSpinLinesOption() {
 function forwardSpinCategoryOption() {
   return choiceOption(
     "spin-category",
-    "Terminal piece category; Other requires an All-Spin or All-Mini profile",
+    "Terminal piece category; T and Other require an All-Spin or All-Mini profile",
     [["Any (default)", "any"], ["T piece", "t"], ["Other piece", "other"]],
   );
 }
@@ -1033,17 +1009,9 @@ function minimalityOption() {
   );
 }
 
-function forwardOptions(tool) {
-  const representative = onOffOption("representative-per-queue",
+function representativeOption() {
+  return onOffOption("representative-per-queue",
     "Keep one result per queue by default for ordinary multi-queue patterns", "on");
-  if (tool === "ren") return [representative];
-  return [
-    choiceOption("guarantee", "Find a field all queues can build, optionally requiring the goal on every queue. P7 by default.",
-      [["100% build", "build"], [`100% ${tool}`, tool]]),
-    choiceOption("guarantee-depth", "Match common fields after any lock or only after the last lock",
-      [["Any lock (default)", "within"], ["Last lock", "all"]]),
-    representative,
-  ];
 }
 
 function nextOption(fixed, maxLength = NEXT_MAX_LENGTH) {
@@ -1321,41 +1289,43 @@ function syntax(entry, locale = "en") {
       case "render-file":
         return "/render-file [image:<같은 채널의 미리보기 메시지 링크|메시지 ID>]";
       case "pc-v2":
-        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [queue-knowledge:<oracle|visible-7>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [solution-probabilities:<on|off>]`;
+        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>]${entry.capabilityId === "pc.minimals" ? "" : " [queue-knowledge:<oracle|visible-7>]"} [spin-profile:<프로필>] [preserve-b2b:<on|off>] [solution-probabilities:<on|off>]`;
       case "pc-path-v2":
-        return `/${path} next:<큐|패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [preserve-b2b:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>]`;
       case "pc-score-v2":
         return ["pc.score", "pc.score-minimals"].includes(entry.capabilityId)
-          ? `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<프로필>] [initial-b2b:0..65535]`
-          : `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [queue-knowledge:<oracle|visible-7>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [initial-b2b:0..65535] [solution-probabilities:<on|off>]`;
+          ? `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<프로필>] [initial-b2b:0..65535]`
+          : `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>] [queue-knowledge:<oracle|visible-7>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [initial-b2b:0..65535] [solution-probabilities:<on|off>]`;
       case "pc-score-finder-v2":
-        return `/${path} next:<정확한 IOTSZJL 큐> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [initial-b2b:<on|off>]`;
+        return `/${path} next:<정확한 IOTSZJL 큐> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>] [initial-b2b:0..1]`;
       case "pc-tiling-v2":
-        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>]`;
+        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>]`;
       case "pc-failed-v2":
-        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [failed-count:1..4294967295]`;
+        return `/${path} next:<패턴> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [preserve-b2b:<on|off>]`;
       case "build-cover":
-        return `/${path} next:<패턴> base:<기존 필드> target:<추가할 칸> [result-mode:<7개 결과 집계>] [kicktable:<내장 프로필>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<프로필>] [initial-b2b:0..65535] [failed-count:<개수>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
+        return `/${path} next:<패턴> base:<기존 필드> target:<추가할 칸> [height:1..24] [result-mode:<7개 결과 집계>] [aggregation:<buildability|spin|tiling>] [spin-profile:<프로필>] [preserve-b2b:<on|off>] [kicktable:<내장 프로필>] [hold:<disabled|empty>] [source-pieces:1..4294967295] [score-profile:<프로필>] [initial-b2b:0..65535] [failed-count:1..1000] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
       case "build-v2-cover":
         return `/${path} base-mask:<10진수|0x16진수> target-mask:<10진수|0x16진수> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>] [source-pieces:<개수>]`;
       case "build-v2-supplied":
         return `/${path} solution-format:<ctk3|fumen> solution-document:<색상 supplied-solution 문서> (queue:<정확한 큐>|patterns:<패턴>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<허용 objective>] [kicktable:<내장 프로필>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
       case "forward-spin-v2":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
       case "forward-damage-v2":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
+      case "forward-build-100-v1":
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
       case "forward-ren-v1":
         return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [representative-per-queue:<on|off>]`;
       case "setup-v2":
         return `/${path} remaining:<순서 없는 IOTSZJL 목록> [mode:<oracle|qb>] [qb:<다음 가방의 정확한 접두사|패턴>] [queue-knowledge:<full-queue|visible-7>] [next-cycle-remaining:<정확한 목록>] [post-cycle-borrow:<on|off>] [setup-length:<auto|longer|shorter>] [max-setup-pieces:1..10] [kicktable:<내장 프로필>]`;
       case "setup-score-v1":
-        return `/${path} document-format:<ctk3|fumen> document:<색상 셋업 후보 문서> (setup-queue:<정확한 큐>|setup-patterns:<패턴>) (solution-queue:<정확한 큐>|solution-patterns:<패턴>) [clear:1..6] [hold:<on|off>] [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..4294967295] [kicktable:<내장 프로필>] [max-patterns:<개수>]`;
+        return `/${path} document-format:<ctk3|fumen> document:<색상 셋업 후보 문서> (setup-queue:<정확한 큐>|setup-patterns:<패턴>) (solution-queue:<정확한 큐>|solution-patterns:<패턴>) [clear:1..6] [hold:<on|off>] [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..4294967295] [kicktable:<내장 프로필>] [max-patterns:0..4294967295]`;
       case "spin-structure-v2":
-        return `/${path} pieces:<순서 없는 IOTSZJL 목록> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [height:1..24] [lines:<any|0..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<내장 프로필>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<개수>] [minimality:<subset-minimal|minimum-piece-count>]`;
+        return `/${path} pieces:<순서 없는 IOTSZJL 목록> field:<grid:윗줄/다음줄|CTK3|v115 Fumen|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<내장 프로필>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>]`;
       case "spin-structure-cover-v1":
-        return `/${path} pieces:<순서 없는 IOTSZJL 목록> [field:<격자|CTK3|v115 Fumen|URL>] [height:1..24] [lines:<any|1..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<srs-plus|srs>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<개수>] [minimality:<subset-minimal|minimum-piece-count>] [max-patterns:1..100000]`;
+        return `/${path} pieces:<순서 없는 IOTSZJL 목록> field:<격자|CTK3|v115 Fumen|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<srs-plus|srs|srs-x|jstris-180|no-kick>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>] [max-patterns:1..4294967295]`;
       case "spin-structure-guaranteed-v1":
-        return `/${path} pieces:<순서 없는 IOTSZJL 목록> [field:<격자|CTK3|v115 Fumen|URL>] [height:1..24] [lines:<any|1..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<srs-plus|srs>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<개수>] [minimality:<subset-minimal|minimum-piece-count>] [final-piece:<IOTSZJL>] [max-patterns:1..100000] [dependency-report:<on|off>]`;
+        return `/${path} pieces:<순서 없는 IOTSZJL 목록> field:<격자|CTK3|v115 Fumen|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<프로필>] [kicktable:<srs-plus|srs|srs-x|jstris-180|no-kick>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>] [final-piece:<IOTSZJL>] [max-patterns:1..4294967295] [dependency-report:<on|off>]`;
       case "operation-document-v1":
         return `/${path} [document:<operation 포함 CTK3|v115 Fumen>] [attachment:<CTK3 파일>] [rule-profile:<내장 프로필>] [kick-profile:<내장 프로필>] [timeout-seconds:1..900]`;
       case "field-document-v1":
@@ -1372,41 +1342,43 @@ function syntax(entry, locale = "en") {
     case "render-file":
       return "/render-file [image:<same-channel preview message link|message ID>]";
     case "pc-v2":
-      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [queue-knowledge:<oracle|visible-7>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [solution-probabilities:<on|off>]`;
+      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>]${entry.capabilityId === "pc.minimals" ? "" : " [queue-knowledge:<oracle|visible-7>]"} [spin-profile:<profile>] [preserve-b2b:<on|off>] [solution-probabilities:<on|off>]`;
     case "pc-path-v2":
-      return `/${path} next:<queue|pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>]`;
     case "pc-score-v2":
       return ["pc.score", "pc.score-minimals"].includes(entry.capabilityId)
-        ? `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<profile>] [initial-b2b:0..65535]`
-        : `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [queue-knowledge:<oracle|visible-7>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [initial-b2b:0..65535] [solution-probabilities:<on|off>]`;
+        ? `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<profile>] [initial-b2b:0..65535]`
+        : `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>] [queue-knowledge:<oracle|visible-7>] [score-profile:<tetrio|guideline|jstris-ultra>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [initial-b2b:0..65535] [solution-probabilities:<on|off>]`;
     case "pc-score-finder-v2":
-      return `/${path} next:<exact IOTSZJL queue> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [initial-b2b:<on|off>]`;
+      return `/${path} next:<exact IOTSZJL queue> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>] [initial-b2b:0..1]`;
     case "pc-tiling-v2":
-      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>]`;
+      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>]`;
     case "pc-failed-v2":
-      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty|IOTSZJL>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [failed-count:1..4294967295]`;
+      return `/${path} next:<pattern> field:<grid:top-row/next-row|CTK3|v115 Fumen|URL> [lines:1..${discordPcMaxRows(entry.input)}] [hold:<disabled|empty>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
     case "build-cover":
-      return `/${path} next:<pattern> base:<field> target:<delta> [result-mode:<7 result aggregations>] [kicktable:<built-in>] [hold:<disabled|empty|IOTSZJL>] [source-pieces:1..4294967295] [score-profile:<profile>] [initial-b2b:0..65535] [failed-count:<count>] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
+      return `/${path} next:<pattern> base:<field> target:<delta> [height:1..24] [result-mode:<7 result aggregations>] [aggregation:<buildability|spin|tiling>] [spin-profile:<profile>] [preserve-b2b:<on|off>] [kicktable:<built-in>] [hold:<disabled|empty>] [source-pieces:1..4294967295] [score-profile:<profile>] [initial-b2b:0..65535] [failed-count:1..1000] [solution-probabilities:<on|off>] [finesse:<off|inputs>] [finesse-knowledge:<both|oracle|visible-7>]`;
     case "build-v2-cover":
       return `/${path} base-mask:<decimal|0x-hex> target-mask:<decimal|0x-hex> height:1..${DISCORD_WIDE_FIELD_MAX_ROWS} (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>] [source-pieces:<count>]`;
     case "build-v2-supplied":
       return `/${path} solution-format:<ctk3|fumen> solution-document:<colored supplied-solution document> (queue:<exact queue>|patterns:<pattern>) [hold:<disabled|empty|IOTSZJL>] [queue-knowledge:<oracle|visible-7>] [objective:<allowed objective>] [kicktable:<built-in>]${entry.capabilityId === "build.evaluate.score" ? " [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..65535]" : ""}`;
     case "forward-spin-v2":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|spin>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..4|1+..4+>] [spin-category:<any|t|other>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
     case "forward-damage-v2":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [guarantee:<build|damage>] [guarantee-depth:<within|all>] [representative-per-queue:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
+    case "forward-build-100-v1":
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
     case "forward-ren-v1":
       return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [representative-per-queue:<on|off>]`;
     case "setup-v2":
       return `/${path} remaining:<unordered IOTSZJL inventory> [mode:<oracle|qb>] [qb:<exact next-bag prefix|pattern>] [queue-knowledge:<full-queue|visible-7>] [next-cycle-remaining:<exact inventory>] [post-cycle-borrow:<on|off>] [setup-length:<auto|longer|shorter>] [max-setup-pieces:1..10] [kicktable:<built-in>]`;
     case "setup-score-v1":
-      return `/${path} document-format:<ctk3|fumen> document:<colored setup-candidate document> (setup-queue:<exact queue>|setup-patterns:<pattern>) (solution-queue:<exact queue>|solution-patterns:<pattern>) [clear:1..6] [hold:<on|off>] [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..4294967295] [kicktable:<built-in>] [max-patterns:<count>]`;
+      return `/${path} document-format:<ctk3|fumen> document:<colored setup-candidate document> (setup-queue:<exact queue>|setup-patterns:<pattern>) (solution-queue:<exact queue>|solution-patterns:<pattern>) [clear:1..6] [hold:<on|off>] [score-profile:<tetrio|guideline|jstris-ultra>] [initial-b2b:0..4294967295] [kicktable:<built-in>] [max-patterns:0..4294967295]`;
     case "spin-structure-v2":
-      return `/${path} pieces:<unordered IOTSZJL inventory> field:<grid:top-row/next-row|document|URL> [height:1..24] [lines:<any|0..4|1+..4+>] [spin-profile:<profile>] [kicktable:<built-in>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<count>] [minimality:<subset-minimal|minimum-piece-count>]`;
+      return `/${path} pieces:<unordered IOTSZJL inventory> field:<grid:top-row/next-row|document|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<profile>] [kicktable:<built-in>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>]`;
     case "spin-structure-cover-v1":
-      return `/${path} pieces:<unordered IOTSZJL inventory> [field:<grid|document|URL>] [height:1..24] [lines:<any|1..4|1+..4+>] [spin-profile:<profile>] [kicktable:<srs-plus|srs>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<count>] [minimality:<subset-minimal|minimum-piece-count>] [max-patterns:1..100000]`;
+      return `/${path} pieces:<unordered IOTSZJL inventory> field:<grid|document|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<profile>] [kicktable:<srs-plus|srs|srs-x|jstris-180|no-kick>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>] [max-patterns:1..4294967295]`;
     case "spin-structure-guaranteed-v1":
-      return `/${path} pieces:<unordered IOTSZJL inventory> [field:<grid|document|URL>] [height:1..24] [lines:<any|1..4|1+..4+>] [spin-profile:<profile>] [kicktable:<srs-plus|srs>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:<count>] [minimality:<subset-minimal|minimum-piece-count>] [final-piece:<IOTSZJL>] [max-patterns:1..100000] [dependency-report:<on|off>]`;
+      return `/${path} pieces:<unordered IOTSZJL inventory> field:<grid|document|URL> [height:4..24] [lines:<any|0..4|1+..4+>] [spin-profile:<profile>] [kicktable:<srs-plus|srs|srs-x|jstris-180|no-kick>] [fill-bottom:0..23] [fill-top:1..24] [max-placements:1..255] [minimality:<subset-minimal|minimum-piece-count>] [final-piece:<IOTSZJL>] [max-patterns:1..4294967295] [dependency-report:<on|off>]`;
     case "operation-document-v1":
       return `/${path} [document:<CTK3|v115 Fumen with operations>] [attachment:<CTK3 file>] [rule-profile:<built-in>] [kick-profile:<built-in>] [timeout-seconds:1..900]`;
     case "field-document-v1":
@@ -1439,102 +1411,102 @@ function inputHelp(entry, locale = "en") {
           "Finds distinct executable solutions under the selected movement, hold, and queue rules. Results are colored solution fields; use `/pc path` for complete replay paths.",
         ] : []),
         `\`field\` is a top-first 10-column grid of 1–${discordPcMaxRows(entry.input)} rows or one static CTK3/v115 Fumen/URL; \`next\` accepts the supported fixed/group/bag pattern grammar.`,
-        `\`lines\` accepts every height 1–${discordPcMaxRows(entry.input)}; omitting it evaluates all feasible heights serially. \`hold\` is disabled, empty, or one occupied piece.`,
+        `\`lines\` accepts every height 1–${discordPcMaxRows(entry.input)}; omitting it selects the largest feasible height. \`hold\` is disabled or empty.`,
         "`queue-knowledge`, `spin-profile`, B2B preservation, and per-solution probabilities are named. A spin profile requires preservation on unscored PC objectives; visible-7 is unavailable with minimum-cover.",
-        ...(entry.capabilityId === "pc.solutions" ? [] : ["Above 6 PC lines, queue knowledge must be oracle."]),
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-path-v2":
       return [
         `\`field\` is a 1–${discordPcMaxRows(entry.input)}-row initial PC board or one static document; \`next\` is one exact queue or one supported pattern source.`,
-        "This path route fixes objective and count to `all` with full-oracle queue knowledge. It accepts only hold, spin profile, B2B preservation, and the rule profile; score, tiling, probability, queue-knowledge, dependency, and max-memory controls are closed.",
+        "This path route fixes objective and count to `all` with full-oracle queue knowledge. It accepts hold and the rule profile; score, tiling, probability, queue-knowledge, dependency, and max-memory controls are closed.",
         "The typed engine result is the complete finite path family. Discord projects only its numeric-smallest canonical candidate as the single published witness.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-score-v2":
       if (entry.capabilityId === "pc.score") return [
-        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission evaluates feasible targets serially.`,
+        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission selects the largest feasible height.`,
         "`score-profile` defaults to `tetrio`; use `spin-profile` and `initial-b2b` when those settings affect the score.",
         "Built-in score profiles currently provide approximate scores rather than complete game-specific scoring.",
-        nativeKickHelp,
+        kickHelp,
       ];
       if (entry.capabilityId === "pc.score-minimals") return [
-        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission evaluates feasible targets serially.`,
+        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission selects the largest feasible height.`,
         "This route fixes exact score-only minimum-cover semantics. Attack is informational only and cannot affect equality, eligibility, ordering, membership, or canonical selection.",
         "Discord returns exactly the first result in deterministic order from the canonical portfolio and exposes no tie, alternative-page, or cursor controls.",
-        nativeKickHelp,
+        kickHelp,
       ];
       return [
-        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission evaluates feasible targets serially.`,
+        `\`field\` and \`next\` use the PC contracts; \`lines\` accepts 1–${discordPcMaxRows(entry.input)} and omission selects the largest feasible height.`,
         "`score-profile` defaults to `tetrio`; spin profile, initial/preserved B2B, queue knowledge, and per-solution probabilities are independent named options.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-score-finder-v2":
       return [
         `\`field\` is a 1–${discordPcMaxRows(entry.input)}-row initial PC board or one static document; \`next\` must be one exact IOTSZJL queue, never a pattern.`,
         "Jstris Ultra scoring, T-spin recognition, all-witness search, and CPU execution are fixed by the capability. Score/profile, spin/profile, objective, queue-knowledge, worker, backend, fallback, and max-memory overrides are unavailable.",
         "Score equality and ordering are score-only. Attack is informational and cannot select or order a witness; Discord returns only the first result in deterministic order and exposes no tie metadata.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-tiling-v2":
       return [
         "Geometry-only tiling preserves the native field, queue/pattern, and initial hold supply, but intentionally has no kick, score, observation, probability, or B2B options.",
-        `\`lines\` accepts 1–${discordPcMaxRows(entry.input)}; omission evaluates feasible targets serially.`,
+        `\`lines\` accepts 1–${discordPcMaxRows(entry.input)}; the default is 4.`,
       ];
     case "pc-failed-v2":
       return [
-        "Failed-queue search returns patterns that cannot satisfy the target. `failed-count` bounds returned failures.",
+        "Failed-queue search returns patterns that cannot satisfy the target.",
         `\`lines\` accepts 1–${discordPcMaxRows(entry.input)}. B2B preservation and spin profiles require 7–24 lines.`,
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-cover":
       return [
         "`base` is the existing field and `target` contains only cells to add. They must not overlap, and target must be non-empty with a block count divisible by four.",
         `Both fields accept 1–${DISCORD_WIDE_FIELD_MAX_ROWS} top-first grid rows or one static CTK3/v115 Fumen/URL.`,
-        "`hold` is disabled, empty, or one occupied IOTSZJL piece. `source-pieces` sets the exact source window; when omitted, the engine derives it from the target piece count and initial hold.",
+        "`hold` is disabled or empty. `source-pieces` sets the exact source window; when omitted, the engine derives it from the target piece count and initial hold.",
         "`solution-probabilities=on` includes exact per-solution probabilities. It is unavailable with geometry-only tiling.",
         "`finesse=inputs` enables minimum-input evaluation; only then may `finesse-knowledge` be set. Reflections count only when both the starting field and queue set are symmetric.",
         "`result-mode` selects All solutions, Complete replay paths, Minimum solutions, Field average score, Fixed-queue maximum score, Highest-score minimum set, or Failed queues. Non-all modes use the explicit Buildability compatibility row; score ties never use attack and Discord selects the first result in deterministic order.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-v2-cover":
       return [
         "Enter `base-mask`, `target-mask`, and `height`; plain grids and target documents are not accepted.",
         "Supply exactly one of `queue` or `patterns`. `source-pieces` is available for this command.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-v2-supplied":
       return [
         "`solution-document` is the supplied colored solution set in exactly the declared CTK3 or v115 Fumen format. A nominal target document cannot substitute for it.",
         "Supply exactly one of `queue` or `patterns`. Hold, queue knowledge, and objective are closed per capability; score options exist only on evaluate score.",
         "Execution is CPU-only with no backend fallback or max-memory option. Score equality is score-only; attack is never used for selection or ordering.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "forward-spin-v2":
       return [
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
         "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
-        "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.",
-        "`guarantee=spin` requires the lock reaching the common field to match the selected spin on every queue.",
-        "`hold`, `spin-profile`, terminal `lines`, `spin-category`, initial combo/B2B, and B2B preservation are independent named options. `other` is valid with every All-Spin(+) and All-Mini(+) profile.",
-        nativeKickHelp,
+        "`hold`, `spin-profile`, terminal `lines`, `spin-category`, and B2B preservation are independent named options. `t` and `other` are valid with every All-Spin(+) and All-Mini(+) profile.",
+        kickHelp,
       ];
     case "forward-damage-v2":
       return [
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
         "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
-        "`guarantee=build` searches the entire board for fields every queue can reach (default P7). Omit `height`. Any lock counts unless `guarantee-depth=all` limits the check to the last lock.",
-        "`guarantee=damage` requires every queue to reach the common field with at least the positive `minimum-damage`.",
         "Damage defaults to `spin-profile=all-mini-plus`, `hold=on`, and maximum mode. `damage-mode=at-least` requires `minimum-damage`; maximum mode rejects it.",
         "Initial combo/B2B and B2B preservation are named, result-affecting options.",
-        nativeKickHelp,
+        kickHelp,
+      ];
+    case "forward-build-100-v1":
+      return [
+        "All queues must contain the same pieces with the same counts. Use P7 or [IOSZ]! for all orders.",
+        kickHelp,
       ];
     case "forward-ren-v1":
       return [
         `\`field\` accepts 1–${DISCORD_WIDE_FIELD_MAX_ROWS} rows or one static document; \`next\` accepts one queue or the supported pattern grammar. \`height\` defaults to at least 8 and cannot exclude supplied rows.`,
         "Ordinary patterns with multiple queues keep one result per queue by default. Use `representative-per-queue=off` to retain all ties.",
         "Each lock must clear a line. The first clear is REN 0. Initial complete lines do not count. For a fixed queue, Discord returns the first tied route.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "setup-v2":
       return [
@@ -1562,15 +1534,15 @@ function inputHelp(entry, locale = "en") {
       return [
         "`pieces` is an unordered inventory, never a queue or hold source. Field and structural controls use the same closed grammar as structure search.",
         "The objective is fixed to exact minimum cover. Discord keeps only the first canonical portfolio, preserves that portfolio's member role, and exposes no alternative count, cursor, page, or live handle.",
-        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
-        "Only `srs-plus` and `srs` are accepted by this authoritative structural product.",
+        "`max-patterns` is bounded to 1–4294967295. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
+        nativeKickHelp,
       ];
     case "spin-structure-guaranteed-v1":
       return [
         "`pieces` is an unordered inventory. `final-piece` defaults to T, must occur in that inventory, and is checked against the selected spin profile.",
         "`dependency-report` is off by default and remains an explicit calculation option. The result is an ordinary bounded family, never a tie portfolio.",
-        "`max-patterns` is bounded to 1–100000. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
-        "Only `srs-plus` and `srs` are accepted by this authoritative structural product.",
+        "`max-patterns` is bounded to 1–4294967295. Execution is CPU-only with no backend fallback; memory budgets, GPU controls, queue, pattern, and hold inputs are rejected.",
+        nativeKickHelp,
       ];
     case "operation-document-v1":
       return [
@@ -1619,102 +1591,102 @@ function koreanInputHelp(entry) {
           "선택한 이동·홀드·큐 규칙으로 실행 가능한 고유 해법을 찾고 색상 해법 필드를 출력합니다. 전체 리플레이 경로는 `/pc path`로 탐색합니다.",
         ] : []),
         `\`field\`에는 위쪽 줄부터 적은 10열 1–${discordPcMaxRows(entry.input)}줄 격자 또는 정적 CTK3/v115 Fumen/URL 하나를 입력하며, \`next\`에는 지원되는 고정·그룹·가방 패턴을 사용합니다.`,
-        `\`lines\`는 1–${discordPcMaxRows(entry.input)} 전부를 지원하며 생략하면 가능한 높이를 순서대로 판정합니다. \`hold\`는 비활성·빈 홀드·미노 하나 중 하나입니다.`,
+        `\`lines\`는 1–${discordPcMaxRows(entry.input)} 전부를 지원하며 생략하면 가능한 최대 높이를 선택합니다. \`hold\`는 비활성 또는 빈 홀드입니다.`,
         "`queue-knowledge`, `spin-profile`, B2B 보존, 해법별 확률은 각각 명명 옵션입니다. 점수 없는 PC에서 스핀 프로필은 B2B 보존이 필요하고 visible-7은 minimum-cover와 함께 쓸 수 없습니다.",
-        ...(entry.capabilityId === "pc.solutions" ? [] : ["6L 초과 PC에서는 큐 공개 범위를 oracle로 지정해야 합니다."]),
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-path-v2":
       return [
         `\`field\`는 1–${discordPcMaxRows(entry.input)}줄 PC 초기 필드 또는 정적 문서이며 \`next\`는 정확한 큐 하나 또는 지원되는 패턴 공급원 하나입니다.`,
-        "이 path 경로는 objective와 count를 `all`, 큐 공개 범위를 full-oracle로 고정합니다. 홀드, 스핀 프로필, B2B 보존, 규칙 프로필만 받으며 점수·타일링·확률·queue-knowledge·의존성·최대 메모리 설정은 닫혀 있습니다.",
+        "이 path 경로는 objective와 count를 `all`, 큐 공개 범위를 full-oracle로 고정합니다. 홀드와 규칙 프로필만 받으며 점수·타일링·확률·queue-knowledge·의존성·최대 메모리 설정은 닫혀 있습니다.",
         "타입 엔진 결과는 완전한 유한 path family입니다. Discord는 그중 숫자로 가장 작은 canonical candidate 하나만 게시 증거로 투영합니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-score-v2":
       if (entry.capabilityId === "pc.score") return [
-        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 목표를 순서대로 계산합니다.`,
+        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 최대 높이를 선택합니다.`,
         "`score-profile`의 기본값은 `tetrio`입니다. 점수에 영향을 주는 경우 `spin-profile`과 `initial-b2b`를 설정하세요.",
         "현재 내장 점수 프로필은 게임별 모든 규칙을 완전히 재현하지 않는 근사 점수를 제공합니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
       if (entry.capabilityId === "pc.score-minimals") return [
-        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 목표를 순서대로 계산합니다.`,
+        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 최대 높이를 선택합니다.`,
         "이 경로는 정확한 score-only 최소 커버 의미를 고정합니다. 공격력은 정보일 뿐 동등성, 적격성, 순서, 해법 집합 구성, 정규 선택에 관여하지 않습니다.",
         "Discord는 정규 포트폴리오에서 결정적으로 정렬된 첫 결과 하나만 반환하며 tie, 대안 페이지, 커서 제어를 노출하지 않습니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
       return [
-        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 목표를 순서대로 계산합니다.`,
+        `\`field\`와 \`next\`는 PC 입력 계약을 사용하며 \`lines\`는 1–${discordPcMaxRows(entry.input)}이고 생략 시 가능한 최대 높이를 선택합니다.`,
         "`score-profile`은 기본값 `tetrio`이며 스핀 프로필, 초기/B2B 보존, 큐 공개 범위, 해법별 확률도 각각 명명 옵션입니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-score-finder-v2":
       return [
         `\`field\`는 1–${discordPcMaxRows(entry.input)}줄 PC 초기 필드 또는 정적 문서이며 \`next\`에는 패턴이 아닌 정확한 IOTSZJL 큐 하나를 입력합니다.`,
         "Jstris Ultra 점수, T-spin 판정, 전체 증거 탐색, CPU 실행은 capability가 고정합니다. 점수·스핀 프로필, objective, 큐 공개 범위, worker, backend, fallback, 최대 메모리 재정의는 사용할 수 없습니다.",
         "점수 동등성과 순서는 score-only입니다. attack은 정보일 뿐 증거 선택·정렬에 사용할 수 없고 Discord는 결정적으로 정렬된 첫 결과 하나만 반환하며 tie 메타데이터를 노출하지 않습니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "pc-tiling-v2":
       return [
         "기하 타일링은 필드·큐/패턴·초기 홀드 공급을 보존하지만 킥·점수·관측·확률·B2B 옵션은 의도적으로 제공하지 않습니다.",
-        `\`lines\`는 1–${discordPcMaxRows(entry.input)}이며 생략하면 가능한 목표를 순서대로 판정합니다.`,
+        `\`lines\`는 1–${discordPcMaxRows(entry.input)}이며 기본값은 4줄입니다.`,
       ];
     case "pc-failed-v2":
       return [
-        "실패 큐 탐색은 목표를 달성하지 못하는 패턴을 반환하며 `failed-count`가 반환 수를 제한합니다.",
+        "실패 큐 탐색은 목표를 달성하지 못하는 패턴을 반환합니다.",
         `\`lines\`는 1–${discordPcMaxRows(entry.input)}입니다. B2B 보존과 스핀 프로필은 7–24줄에서만 지원합니다.`,
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-cover":
       return [
         "`base`는 기존 필드이고 `target`에는 추가할 칸만 입력합니다. 두 필드는 겹칠 수 없고 목표 필드는 비어 있지 않으며 블록 수가 4의 배수여야 합니다.",
         `두 필드는 위쪽 줄부터 적은 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 격자 또는 정적 CTK3/v115 Fumen/URL 하나를 받습니다.`,
-        "`hold`는 비활성, 빈 홀드 또는 IOTSZJL 미노 하나가 들어 있는 홀드입니다. `source-pieces`는 정확한 소스 미노 창이며, 생략하면 엔진이 목표 미노 수와 초기 홀드에서 자동으로 계산합니다.",
+        "`hold`는 비활성 또는 빈 홀드입니다. `source-pieces`는 정확한 소스 미노 창이며, 생략하면 엔진이 목표 미노 수와 초기 홀드에서 자동으로 계산합니다.",
         "`solution-probabilities=on`은 해법별 정확한 확률을 포함합니다. 기하학 타일링에서는 사용할 수 없습니다.",
         "`finesse=inputs`에서만 `finesse-knowledge`를 설정할 수 있습니다. 시작 필드와 큐 집합이 모두 대칭일 때만 반전 해법을 인정합니다.",
         "`result-mode`은 전체 해법, 전체 리플레이 경로, 최소 해법, 필드 평균 점수, 고정 큐 최고 점수, 최고 점수 최소 해법 집합, 실패 큐 중 하나를 선택합니다. all 이외 모드는 명시적인 구축 가능성 호환 조합으로 실행하고, 점수 동점에는 공격력을 사용하지 않으며 Discord는 결정적으로 정렬된 첫 결과 하나만 선택합니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-v2-cover":
       return [
         "`base-mask`, `target-mask`, `height`를 입력합니다. 일반 격자와 target 문서는 사용할 수 없습니다.",
         "`queue`와 `patterns` 중 정확히 하나를 입력합니다. 이 명령에서는 `source-pieces`도 사용할 수 있습니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "build-v2-supplied":
       return [
         "`solution-document`는 선언한 CTK3 또는 v115 Fumen 형식의 supplied colored solution set입니다. 명목상 target 문서로 대체할 수 없습니다.",
         "`queue`와 `patterns` 중 정확히 하나를 입력합니다. 홀드·큐 공개 범위·objective는 capability별로 닫혀 있고 점수 옵션은 evaluate score에만 있습니다.",
         "CPU 전용이며 backend fallback과 max-memory 옵션은 없습니다. 점수 동등성은 score-only이고 attack은 선택·정렬에 사용하지 않습니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "forward-spin-v2":
       return [
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 정확한 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8이고 입력 필드를 잘라낼 수 없습니다.`,
         "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
-        "`guarantee=build`는 보드 전체에서 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. `height`는 생략하세요. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다.",
-        "`guarantee=spin`은 모든 큐에서 공통 필드를 완성하는 배치가 선택한 스핀 조건을 만족해야 합니다.",
-        "`hold`, `spin-profile`, 마지막 스핀의 `lines`, `spin-category`, 초기 콤보/B2B, B2B 보존은 각각 명명 옵션입니다. `other`는 모든 All-Spin(+)·All-Mini(+) 프로필에서 사용할 수 있습니다.",
-        nativeKickHelp,
+        "`hold`, `spin-profile`, 마지막 스핀의 `lines`, `spin-category`, B2B 보존은 각각 명명 옵션입니다. `t`와 `other`는 모든 All-Spin(+)·All-Mini(+) 프로필에서 사용할 수 있습니다.",
+        kickHelp,
       ];
     case "forward-damage-v2":
       return [
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8입니다.`,
         "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
-        "`guarantee=build`는 보드 전체에서 모든 큐(기본 P7)가 도달하는 공통 필드를 찾습니다. `height`는 생략하세요. 기본은 임의 배치 직후이며 `guarantee-depth=all`은 마지막 배치 직후만 봅니다.",
-        "`guarantee=damage`는 모든 큐에서 공통 필드에 도달할 때 양수로 지정한 `minimum-damage` 이상의 데미지를 요구합니다.",
         "기본값은 `spin-profile=all-mini-plus`, `hold=on`, 최대 피해 모드입니다. `damage-mode=at-least`에는 `minimum-damage`가 필요합니다.",
         "초기 콤보/B2B와 B2B 보존도 각각 명명 옵션입니다.",
-        nativeKickHelp,
+        kickHelp,
+      ];
+    case "forward-build-100-v1":
+      return [
+        "모든 큐에서 미노별 개수가 같아야 합니다. P7 또는 [IOSZ]!로 모든 순서를 평가할 수 있습니다.",
+        kickHelp,
       ];
     case "forward-ren-v1":
       return [
         `\`field\`는 1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 또는 정적 문서를 받으며 \`next\`는 큐 또는 지원되는 패턴을 받습니다. \`height\` 기본값은 최소 8입니다.`,
         "일반 탐색에서 여러 큐는 큐당 대표 결과 하나를 남깁니다. 동점 결과를 모두 남기려면 `representative-per-queue=off`를 선택하세요.",
         "모든 배치는 한 줄 이상을 지워야 합니다. 첫 줄 삭제는 REN 0이며 초기 완성 줄은 세지 않고 정규화합니다. 고정 큐에 동점 경로가 여럿이면 첫 결과만 반환합니다.",
-        nativeKickHelp,
+        kickHelp,
       ];
     case "setup-v2":
       return [
@@ -1742,15 +1714,15 @@ function koreanInputHelp(entry) {
       return [
         "`pieces`는 순서 없는 목록이며 큐나 홀드 공급원으로 해석하지 않습니다. 필드와 구조 제어는 structure search와 같은 닫힌 문법을 사용합니다.",
         "objective는 정확한 minimum cover로 고정됩니다. Discord는 첫 canonical portfolio만 유지하며 alternative 개수, cursor, page, live handle을 노출하지 않습니다.",
-        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
-        "이 authoritative 구조 계산은 `srs-plus`와 `srs`만 허용합니다.",
+        "`max-patterns`는 1–4294967295입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
+        nativeKickHelp,
       ];
     case "spin-structure-guaranteed-v1":
       return [
         "`pieces`는 순서 없는 목록입니다. `final-piece` 기본값은 T이며 목록 안에 있어야 하고 선택한 스핀 프로필과도 일치해야 합니다.",
         "`dependency-report` 기본값은 off이며 명시적인 계산 옵션입니다. 결과는 tie portfolio가 아닌 일반 bounded family입니다.",
-        "`max-patterns`는 1–100000입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
-        "이 authoritative 구조 계산은 `srs-plus`와 `srs`만 허용합니다.",
+        "`max-patterns`는 1–4294967295입니다. 실행은 CPU 전용이고 backend fallback이 없으며 메모리 예산, GPU, 큐, 패턴, 홀드 입력은 거부합니다.",
+        nativeKickHelp,
       ];
     case "operation-document-v1":
       return [
@@ -2046,7 +2018,9 @@ function localizeRegistrationOption(option, commandName) {
 function koreanRangeOptionDescription(option) {
   if (option?.name === "lines" && option.description?.startsWith("PC target height ")) {
     const rows = option.max_value;
-    return `PC 목표 높이 1–${rows}줄이며 생략하면 가능한 목표를 자동 판정합니다`;
+    return option.description.endsWith("default 4")
+      ? `PC 목표 높이 1–${rows}줄이며 기본값은 4줄입니다`
+      : `PC 목표 높이 1–${rows}줄이며 생략하면 가능한 최대 높이를 선택합니다`;
   }
   if (option?.name !== "field" || typeof option.description !== "string") {
     return null;
@@ -2318,12 +2292,6 @@ function koreanChoiceName(name, value, path = "") {
   if (path.endsWith(".spin-category")) {
     return ({ any: "모든 미노 (기본값)", t: "T 미노", other: "T 외 미노" })[value] ?? name;
   }
-  if (path.endsWith(".guarantee")) {
-    return ({ build: "구축 100%", damage: "데미지 100%", spin: "스핀 100%" })[value] ?? name;
-  }
-  if (path.endsWith(".guarantee-depth")) {
-    return ({ within: "임의 배치 직후 (기본값)", all: "마지막 배치 직후" })[value] ?? name;
-  }
   if (path.endsWith(".damage-mode")) {
     return ({ maximum: "최대값 (기본값)", "at-least": "최소값 이상" })[value] ?? name;
   }
@@ -2438,8 +2406,6 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   finesse: "피네스",
   "finesse-knowledge": "피네스-공개-범위",
   "post-cycle-borrow": "다음-회차-차용",
-  "guarantee": "공통필드",
-  "guarantee-depth": "공통필드-시점",
   "representative-per-queue": "큐별-대표",
   "damage-mode": "대미지-모드",
   "minimum-damage": "최소-대미지",
@@ -2512,6 +2478,7 @@ const KOREAN_OPTION_NAMES = Object.freeze({
   "setup.score": "점수",
   "forward.spin": "스핀",
   "forward.damage": "대미지",
+  "forward.build-100": "구축-100",
   "forward.ren": "렌",
   "spin-structure.search": "탐색",
   "spin-structure.cover": "커버",
@@ -2556,10 +2523,10 @@ const KOREAN_COMMAND_DESCRIPTIONS = Object.freeze({
   "evaluate-score": "제공한 해법 문서의 score-only 포트폴리오를 찾습니다",
   "evaluate-b2b-cover": "제공한 해법 문서의 일반 B2B 보존 커버 family를 평가합니다",
   "evaluate-cover-percent": "제공한 해법 문서의 정확한 커버 확률을 계산합니다",
-  spin: "선택한 스핀 조건으로 경로나 공통 필드를 찾습니다",
+  spin: "선택한 스핀 조건으로 경로를 찾습니다",
   ren: "큐 또는 패턴에서 최대 REN 경로를 찾습니다",
   "score-finder": "고정 넥스트 큐에서 Jstris 점수가 가장 높은 퍼펙트 클리어를 찾습니다",
-  damage: "큐 또는 패턴에서 피해 목표를 만족하는 경로나 공통 필드를 찾습니다",
+  damage: "큐 또는 패턴에서 피해 목표를 만족하는 경로를 찾습니다",
   "spin-structure": "순서 없는 미노 목록에서 부분집합 최소 스핀 구조를 찾습니다",
   sequence: "구체적 배치 문서의 operation trace를 정규화하고 재생 일치를 확인합니다",
   "sequence-dependencies": "구체적 배치 문서에서 정확한 순서 의존성과 독립 관계를 계산합니다",
@@ -2601,8 +2568,9 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "setup.build": "빌드 가능성을 우선해 셋업 후보의 순위를 계산합니다",
   "setup.pc": "PC 가능성을 우선해 셋업 후보의 순위를 계산합니다",
   "setup.score": "색상 셋업 문서 후보를 명시한 후속 공급으로 점수화합니다",
-  "forward.spin": "선택한 스핀 조건으로 경로나 공통 필드를 찾습니다",
-  "forward.damage": "큐 또는 패턴에서 피해 목표를 만족하는 경로나 공통 필드를 찾습니다",
+  "forward.spin": "선택한 스핀 조건으로 경로를 찾습니다",
+  "forward.damage": "큐 또는 패턴에서 피해 목표를 만족하는 경로를 찾습니다",
+  "forward.build-100": "같은 미노 구성의 모든 큐로 구축 가능한 필드를 찾습니다",
   "forward.ren": "큐 또는 패턴에서 최대 REN 경로를 찾습니다",
   "spin-structure.search": "순서 없는 미노에서 부분집합 최소 스핀 구조를 찾습니다",
   "spin-structure.cover": "요청한 스핀 패턴을 덮는 최소 구조 포트폴리오를 찾습니다",
@@ -2614,8 +2582,8 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "utility.render": "동일한 Rust renderer로 정확한 PNG 또는 GIF를 만듭니다",
   "utility.to-gray": "점유 색상만 회색으로 바꾸고 문서 identity를 보존합니다",
   "utility.mirror": "필드와 operation 조각·회전을 함께 좌우 반전합니다",
-  "forward.damage.height": "탐색 높이입니다. 구축 100%에서는 생략하세요",
-  "forward.spin.height": "탐색 높이입니다. 구축 100%에서는 생략하세요",
+  "forward.damage.height": "탐색 높이입니다",
+  "forward.spin.height": "탐색 높이입니다",
   "forward.spin.lines": "선택한 마지막 스핀이 지울 줄 수이며 기본값은 제한 없음입니다",
   arguments: "설명을 볼 명령어이며 생략하면 전체 명령어 그룹을 표시합니다",
   hold: "탐색 시작 시 사용할 홀드 상태 또는 홀드 사용 여부입니다",
@@ -2639,8 +2607,6 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   finesse: "빌드 결과에 최소 입력 수 계산을 포함할지 선택합니다",
   "finesse-knowledge": "최소 입력 수 계산에 공개되는 패턴 정보입니다",
   "post-cycle-borrow": "다음 가방에서 미노 하나를 빌리도록 허용합니다",
-  "guarantee": "모든 큐에서 만들 수 있는 필드를 찾습니다. 큐마다 목표 달성을 요구할 수 있으며 기본 입력은 P7입니다.",
-  "guarantee-depth": "임의 배치 직후 또는 마지막 배치 직후에만 공통 필드를 찾습니다",
   "representative-per-queue": "일반 탐색에서 큐가 여러 개면 기본적으로 큐당 대표 결과 하나를 남깁니다",
   "damage-mode": "최대 피해 또는 최소 피해 임계값 탐색을 선택합니다",
   "minimum-damage": "최소 피해 임계값 모드에서 요구하는 피해량입니다",
@@ -2682,7 +2648,7 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "score-finder.field": `1–${DISCORD_PC_FIELD_MAX_ROWS}줄 PC 필드: grid:줄/줄 또는 문서, 여러 줄은 입력 창 사용`,
   "score-finder.lines": `퍼펙트 클리어 목표 높이는 1–${DISCORD_PC_FIELD_MAX_ROWS}줄이며 기본값은 4줄입니다`,
   "score-finder.options": "초기 B2B 상태이며 기본값은 사용 안 함입니다",
-  "damage.next": "넥스트 큐 또는 패턴이며 공통 필드 탐색의 기본값은 P7입니다",
+  "damage.next": "넥스트 큐 또는 패턴입니다",
   "damage.options": "hold, spin-profile, minimum-damage, initial-combo, initial-b2b, preserve-b2b 설정",
   "spin-structure.pieces": "순서 없는 IOTSZJL 미노 목록이며 반복 문자는 수량을 보존합니다",
   "spin-structure.field": `1–${DISCORD_WIDE_FIELD_MAX_ROWS}줄 필드: grid:줄/줄 또는 문서, 여러 줄은 입력 창 사용`,

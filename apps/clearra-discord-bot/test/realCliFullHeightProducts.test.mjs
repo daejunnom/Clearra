@@ -16,7 +16,7 @@ import { validateSolutionTransportArtifact } from '../src/clearra/solution-artif
 import { renderDocumentGif } from '../src/viewer/gif.mjs';
 import { buildCanonicalPcPathReplayDocument, PC_PATH_REPLAY_FRAME_DELAY_MS }
   from '../src/viewer/pc-path-replay.mjs';
-import { realCliProjectionProfiles } from './support/realCliProductProjectionRequests.mjs';
+import { discordPcProfiles } from './support/realCliProductProjectionRequests.mjs';
 import { realCliFullHeightProductRequests } from './support/realCliFullHeightProductRequests.mjs';
 import { assertFixtureCoverage } from './support/fixtureCoverage.mjs';
 import { checkedCliPath } from './support/realCliFullHeightArtifact.mjs';
@@ -70,12 +70,6 @@ function verifyProduct(raw, projected, input) {
   switch (input.product) {
     case 'path': {
       const witness = projected.summary.canonical_witness;
-      if (input.preserveB2b && input.height === 7) {
-        assert.equal(witness, null);
-        assert.equal(raw.summary.witness_count, '0');
-        assert.equal(buildCanonicalPcPathReplayDocument(projected), null);
-        break;
-      }
       assert.ok(witness);
       assert.match(witness.normalized_trace_key, /^trk2:/u);
       assert.equal(witness.steps.length, input.pieces);
@@ -127,8 +121,8 @@ function verifyProduct(raw, projected, input) {
       fullHeightKey(projected.summary.canonical_winner.normalized_solution_key, input);
       break;
     case 'failed-queue':
-      assert.equal(Number(raw.summary.failed_pattern_count), 0);
-      assert.equal(Number(raw.summary.failed_queue_probability), 0);
+      assert.equal(Number(raw.summary.failed_pattern_count), Number(input.preserveB2b && input.height === 7));
+      assert.equal(Number(raw.summary.failed_queue_probability), Number(input.preserveB2b && input.height === 7));
       break;
     case '':
       assert.equal(raw.summary.solution_keys_complete, true);
@@ -188,10 +182,10 @@ test('real full-height CLI families survive Discord runner and render all physic
     searchWorkersPerSession: 1, useAllLogicalProcessors: false, searchTimeoutMs: 120_000,
     interactionDeadlineMs: 150_000, maxOutputBytes: 1024 * 1024,
     maxArtifactBytes: 1024 * 1024, terminationGraceMs: 1_000 });
-  const planned = new Map(realCliProjectionProfiles.map(profile =>
+  const planned = new Map(discordPcProfiles.map(profile =>
     [profile, realCliFullHeightProductRequests(profile)]));
   const completed = [];
-  for (const profile of realCliProjectionProfiles) {
+  for (const profile of discordPcProfiles) {
     for (const input of planned.get(profile)) {
       const stdout = invoke(cliPath, prepareClearraArguments(input.arguments, { workers: 1,
         logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true }));

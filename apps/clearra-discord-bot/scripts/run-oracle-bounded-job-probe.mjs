@@ -20,7 +20,7 @@ const PHASES = new Set(["candidate", "rollback"]);
 const PROBE_TIMEOUT_MS = 60_000;
 const PROBE_OUTPUT_BYTES = 1024 * 1024;
 const PROBE_ARGUMENTS = Object.freeze([
-  "pc", "--lines", "2", "--queue", "IJLOO", "--fixed", "--no-hold",
+  "pc", "--count", "unique", "--lines", "2", "--queue", "IJLOO", "--no-hold",
 ]);
 
 export async function runOracleBoundedJobProbe(options, dependencies = {}) {

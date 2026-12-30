@@ -205,7 +205,7 @@ export function buildCtk3Result(jsonOrObject, { forwardPatterns = false } = {}) 
           plan.forward.outcomes[index],
           `artifacts.forward.outcomes[${index}]`,
           index + 1,
-          isRecord(summary?.guarantee),
+          summary?.guarantee?.kind === "build",
         ),
       );
     }

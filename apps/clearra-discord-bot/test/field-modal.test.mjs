@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  buildMissingBoardModalResponse,
-  findFieldModalCommand,
+  buildCommandModalResponse,
+  findCommandModalCommand,
   readCommandModalLocale,
-  readFieldModalOptions,
+  readCommandModalOptions,
 } from "../src/discord/field-modal.mjs";
 import {
   findSlashCommand,
@@ -17,7 +17,7 @@ const EMPTY_EIGHT_ROWS = emptyGrid(8);
 
 test("every modal-backed search route opens its capability-specific v4 Modal while help stays direct", () => {
   for (const route of searchRoutes()) {
-    const response = buildMissingBoardModalResponse(routeInteraction(route));
+    const response = buildCommandModalResponse(routeInteraction(route));
     assert.equal(response?.type, 9, `/${route.path} must open a Modal`);
     assert.equal(response.data.custom_id, `clearra:search:v4:${route.modalKey}`);
     assert.ok(
@@ -30,7 +30,7 @@ test("every modal-backed search route opens its capability-specific v4 Modal whi
       `/${route.path} exposed the advanced text-only objective in a Modal`,
     );
     assert.equal(
-      findFieldModalCommand(modalInteraction(response.data.custom_id, []))?.capabilityId,
+      findCommandModalCommand(modalInteraction(response.data.custom_id, []))?.capabilityId,
       route.command.capabilityId,
     );
   }
@@ -38,7 +38,7 @@ test("every modal-backed search route opens its capability-specific v4 Modal whi
   for (const command of Object.values(findSlashCommand("build").subcommands)) {
     if (!command.input?.startsWith("build-v2-")) continue;
     assert.equal(
-      buildMissingBoardModalResponse(
+      buildCommandModalResponse(
         slashInteraction("build", [{ type: 1, name: command.subcommand, options: [] }]),
       ),
       null,
@@ -46,40 +46,40 @@ test("every modal-backed search route opens its capability-specific v4 Modal whi
     );
   }
 
-  assert.equal(buildMissingBoardModalResponse(slashInteraction("help")), null);
+  assert.equal(buildCommandModalResponse(slashInteraction("help")), null);
 });
 
 test("render-file stays direct and removed render Modal routes stay inactive", () => {
-  assert.equal(buildMissingBoardModalResponse(slashInteraction("render-file")), null);
-  assert.equal(buildMissingBoardModalResponse(slashInteraction("render")), null);
+  assert.equal(buildCommandModalResponse(slashInteraction("render-file")), null);
+  assert.equal(buildCommandModalResponse(slashInteraction("render")), null);
   assert.equal(
-    findFieldModalCommand(modalInteraction("clearra:search:v3:render", [])),
+    findCommandModalCommand(modalInteraction("clearra:search:v3:render", [])),
     null,
   );
 });
 
 test("forward REN accepts queues and patterns in the guided form", () => {
-  const response = buildMissingBoardModalResponse(
+  const response = buildCommandModalResponse(
     slashInteraction("forward", [{ type: 1, name: "ren", options: [] }]),
     "en",
   );
   assert.equal(response?.type, 9);
   assert.equal(response.data.custom_id, "clearra:search:v4:forward~ren");
   assert.deepEqual(componentNames(response), ["field", "next", "height", "hold", "kicktable"]);
-  const command = findFieldModalCommand(modalInteraction(response.data.custom_id, []));
+  const command = findCommandModalCommand(modalInteraction(response.data.custom_id, []));
   assert.equal(command?.capabilityId, "forward.ren");
   assert.match(label(response, "next").label, /pattern/i);
 });
 
-test("a guaranteed search with a field and no queue uses P7 without opening a modal", () => {
-  for (const name of ["spin", "damage"]) {
-    const response = buildMissingBoardModalResponse(
-      slashInteraction("forward", [{ type: 1, name, options: [
-        { type: 3, name: "field", value: "__________" },
-        { type: 3, name: "guarantee", value: "build" },
-      ] }]), "en",
-    );
-    assert.equal(response, null);
+test("build-100 requires an explicit supply and refuses retired modal versions", () => {
+  const response = buildCommandModalResponse(
+    slashInteraction("forward", [{ type: 1, name: "build-100", options: [
+      { type: 3, name: "field", value: "__________" },
+    ] }]), "en",
+  );
+  assert.deepEqual(componentNames(response), ["field", "next", "hold", "spin-profile", "kicktable"]);
+  for (const prefix of ["board:v1", "search:v2", "search:v3"]) {
+    assert.equal(findCommandModalCommand(modalInteraction(`clearra:${prefix}:pc~path`, [])), null);
   }
 });
 
@@ -89,8 +89,8 @@ test("pc score Modal discloses approximation accuracy in both locales", () => {
     name: "score",
     options: [],
   }]);
-  const english = buildMissingBoardModalResponse(interaction, "en");
-  const korean = buildMissingBoardModalResponse(interaction, "ko");
+  const english = buildCommandModalResponse(interaction, "en");
+  const korean = buildCommandModalResponse(interaction, "ko");
   assert.match(label(english, "score-profile").label, /basic approximation/i);
   assert.match(
     label(english, "score-profile").description,
@@ -116,7 +116,7 @@ test("full-height PC score forms match the 24-row capability, including Japanese
 test("missing inputs and rich-text multi-line boards open the Modal", () => {
   for (const route of searchRoutes()) {
     const complete = completeOptions(route.command.input);
-    const response = buildMissingBoardModalResponse(
+    const response = buildCommandModalResponse(
       routeInteraction(route, complete),
     );
     const hasMultilineBoard = complete.some(({ name, value }) =>
@@ -130,14 +130,14 @@ test("missing inputs and rich-text multi-line boards open the Modal", () => {
 
     const missing = complete.slice(1);
     assert.equal(
-      buildMissingBoardModalResponse(routeInteraction(route, missing))?.type,
+      buildCommandModalResponse(routeInteraction(route, missing))?.type,
       9,
       `/${route.path} with a missing runtime input must open a Modal`,
     );
   }
 
   assert.equal(
-    buildMissingBoardModalResponse(slashInteraction("spin-structure", [{
+    buildCommandModalResponse(slashInteraction("spin-structure", [{
       type: 1,
       name: "search",
       options: [
@@ -157,7 +157,7 @@ test("Build v2 source-pieces stays named while the typed mask source remains dir
     true,
   );
   assert.equal(
-    buildMissingBoardModalResponse(slashInteraction("build", [{
+    buildCommandModalResponse(slashInteraction("build", [{
       type: 1,
       name: "cover",
       options: [{ name: "source-pieces", value: 17 }],
@@ -168,7 +168,7 @@ test("Build v2 source-pieces stays named while the typed mask source remains dir
 
 test("pc tiling Modal resolves only the canonical typed tiling authority", () => {
   const modal = modalForSubcommand("pc", "tiling");
-  const command = findFieldModalCommand(modalInteraction(modal.data.custom_id, []));
+  const command = findCommandModalCommand(modalInteraction(modal.data.custom_id, []));
   assert.equal(command.capabilityId, "pc.tiling");
   assert.equal(command.input, "pc-tiling-v2");
   assert.deepEqual(command.argvPrefix, ["pc", "tiling"]);
@@ -176,15 +176,16 @@ test("pc tiling Modal resolves only the canonical typed tiling authority", () =>
   assert.deepEqual(command.resultAllowlist, ["pc-tiling-family.v1"]);
 });
 
-test("24L Tiling, Minimum, Path and Failed Queue Modals expose exactly Auto plus 24 rows in every released locale", () => {
+test("24L Modals expose Auto only where the GUI supports inferred targets", () => {
   const expected = ["auto", ...Array.from({ length: 24 }, (_, index) => String(index + 1))];
   for (const locale of ["en", "ko", "ja"]) {
     for (const product of ["tiling", "minimals", "failed-queue", "path"]) {
     const modal = modalForSubcommand("pc", product, [], locale);
-    assertStringSelect(component(modal, "lines"), expected, "auto");
-    assert.equal(component(modal, "lines").options.length, 25, "Discord's 25-choice cap");
+    const infer = !["tiling", "failed-queue"].includes(product);
+    assertStringSelect(component(modal, "lines"), infer ? expected : expected.slice(1), infer ? "auto" : "4");
+    assert.equal(component(modal, "lines").options.length, infer ? 25 : 24, "Discord's 25-choice cap");
     assert.match(modal.data.components.find(({ component: input }) => input.custom_id === "field").label, /24/u);
-    assert.match(component(modal, "lines").options[0].label, /24/u);
+    if (infer) assert.match(component(modal, "lines").options[0].label, /24/u);
     }
   }
 });
@@ -243,10 +244,10 @@ test("spin-structure Modal submits inventory, terminal lines, profile, and rule"
     selectLabel("spin-profile", ["all-mini-plus"]),
     selectLabel("kicktable", ["srs-x"]),
   ]);
-  const command = findFieldModalCommand(interaction);
+  const command = findCommandModalCommand(interaction);
   assert.equal(command?.capabilityId, "spin-structure.search");
   assert.equal(readCommandModalLocale(interaction), null);
-  assert.deepEqual(optionsByName(readFieldModalOptions(interaction, command)), {
+  assert.deepEqual(optionsByName(readCommandModalOptions(interaction, command)), {
     pieces: "Ttio",
     field: EMPTY_EIGHT_ROWS,
     lines: "2+",
@@ -262,21 +263,21 @@ test("Modal submit rejects duplicate, unknown, malformed, and multi-value inputs
     textLabel("field", ".........."),
     textLabel("next", "I"),
   ]);
-  assert.throws(() => readFieldModalOptions(duplicate, command), /more than once/);
+  assert.throws(() => readCommandModalOptions(duplicate, command), /more than once/);
 
   const unknown = modalInteraction("clearra:search:v4:pc~path", [
     textLabel("field", ".........."),
     textLabel("next", "I"),
     textLabel("surprise", "value"),
   ]);
-  assert.throws(() => readFieldModalOptions(unknown, command), /unsupported Modal input/);
+  assert.throws(() => readCommandModalOptions(unknown, command), /unsupported Modal input/);
 
   const nonIntegerV1 = modalInteraction("clearra:board:v1:pc~path", [
     textLabel("field", ".........."),
     textLabel("next", "I"),
     textLabel("lines", "auto"),
   ]);
-  assert.throws(() => readFieldModalOptions(nonIntegerV1, command), /must be an integer/);
+  assert.throws(() => readCommandModalOptions(nonIntegerV1, command), /unknown or outdated/);
 
   const multipleValues = modalInteraction("clearra:search:v4:pc~path", [
     textLabel("field", ".........."),
@@ -284,7 +285,7 @@ test("Modal submit rejects duplicate, unknown, malformed, and multi-value inputs
     selectLabel("lines", ["auto", "4"]),
   ]);
   assert.throws(
-    () => readFieldModalOptions(multipleValues, command),
+    () => readCommandModalOptions(multipleValues, command),
     /exactly one|single value|one value/,
   );
 
@@ -292,13 +293,13 @@ test("Modal submit rejects duplicate, unknown, malformed, and multi-value inputs
     { type: 999, components: [{ type: 4, custom_id: "next", value: "I" }] },
   ]);
   assert.throws(
-    () => readFieldModalOptions(unknownLayout, command),
+    () => readCommandModalOptions(unknownLayout, command),
     /invalid field Modal layout|invalid search Modal layout|invalid command Modal layout/,
   );
 });
 
 function modalForSubcommand(root, subcommand, options = [], locale = "en") {
-  const response = buildMissingBoardModalResponse(
+  const response = buildCommandModalResponse(
     slashInteraction(root, [{ type: 1, name: subcommand, options }]),
     locale,
   );
@@ -418,6 +419,7 @@ function completeOptions(input) {
         { name: "field", value: EMPTY_EIGHT_ROWS },
         { name: "next", value: "I" },
       ];
+    case "forward-build-100-v1":
     case "forward-ren-v1":
       return [
         { name: "field", value: EMPTY_EIGHT_ROWS },

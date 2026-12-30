@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   canonicalClearraOperationalCommand,
   ClearraJobExecutor,
-  parseClearraMessage,
   prepareClearraArguments,
   searchTimeoutClass,
   searchTimeoutMsForArguments,
@@ -632,11 +631,6 @@ test("Discord commands always use the Clearra exact product path", () => {
       "text",
     ],
   );
-  assert.equal(
-    parseClearraMessage("!setup --remaining SZ --priority pc"),
-    null,
-  );
-  assert.equal(parseClearraMessage("!clearra pc --lines 2"), null);
   assert.deepEqual(
     prepareClearraArguments(
       ["pc", "--lines", "2", "--format", "text", "--include-solution-data"],

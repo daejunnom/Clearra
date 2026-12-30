@@ -12,13 +12,7 @@ const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SMOKE_TIMEOUT_MS = 60_000;
 const SMOKE_OUTPUT_BYTES = 1024 * 1024;
 const SMOKE_ARGUMENTS = Object.freeze([
-  "pc",
-  "--lines",
-  "2",
-  "--queue",
-  "IJLOO",
-  "--fixed",
-  "--no-hold",
+  "pc", "--count", "unique", "--lines", "2", "--queue", "IJLOO", "--no-hold",
 ]);
 
 export async function verifyCloudRunCandidate(options, dependencies = {}) {

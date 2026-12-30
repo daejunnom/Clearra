@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareClearraArguments } from '../../apps/clearra-discord-bot/src/clearra/command.mjs';
-import { realCliProductProjectionRequests, realCliProjectionProfiles, realPcScoreTargetCases, realSetupScoreDocument }
+import { discordPcProfiles, realDiscordProductProjectionRequests, realCliProductProjectionRequests, realCliProjectionProfiles, realPcScoreTargetCases, realSetupScoreDocument }
   from '../../apps/clearra-discord-bot/test/support/realCliProductProjectionRequests.mjs';
 import { realCliFullHeightInputs, realCliFullHeightProductRequests }
   from '../../apps/clearra-discord-bot/test/support/realCliFullHeightProductRequests.mjs';
@@ -15,7 +15,7 @@ function assertNoRetiredLookupFlags(args) {
 
 const scoreExecutionOverrides = ['--backend', '--no-backend-fallback', '--count', '--objective', '--max-patterns'];
 
-test('every actual Discord product fixture obeys the existing closed command registry', () => {
+test('native accelerator policies remain covered and Discord admits only GUI controls', () => {
   assert.deepEqual(realCliProjectionProfiles, ['srs', 'srs-plus', 'srs-x', 'jstris-180', 'no-kick']);
   const policies = ['false:false', 'true:false', 'false:true', 'true:true'];
   const products = [
@@ -29,13 +29,10 @@ test('every actual Discord product fixture obeys the existing closed command reg
       [...products.flatMap(([name, kind]) => policies.map(policy => [name, kind, policy])),
         ['build-cover', 'build-coverage-portfolio.v2', 'default']], `${profile}/compact fixture`);
     for (const request of requests) {
-      const prepared = prepareClearraArguments(request.arguments, { workers: 1,
-        logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
+      if (request.policy === 'default' && discordPcProfiles.includes(profile)) continue;
+      assert.throws(() => prepareClearraArguments(request.arguments), /registered/u);
       assertNoRetiredLookupFlags(request.arguments);
-      assertNoRetiredLookupFlags(prepared);
       assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
-      assert.ok(prepared.includes('--include-solution-data'));
-      assert.deepEqual(prepared.slice(-3), ['--format', 'json', '--include-solution-data']);
       if (request.policy !== 'default') {
         const [legal, conditioned] = request.policy.split(':');
         for (const [enabled, on, off] of [[legal, '--legal-board', '--no-legal-board'],
@@ -45,6 +42,20 @@ test('every actual Discord product fixture obeys the existing closed command reg
           assert.ok(!request.arguments.includes(enabled === 'true' ? off : on));
         }
       }
+    }
+    const discordRequests = realDiscordProductProjectionRequests(profile);
+    const expected = discordPcProfiles.includes(profile)
+      ? [...products, ['build-cover', 'build-coverage-portfolio.v2']]
+      : [['setup-score', 'setup-score-ranking.v1']];
+    assertFixtureCoverage(discordRequests.map(({ name, kind }) => [name, kind]),
+      expected, `${profile}/Discord product fixture`);
+    for (const request of discordRequests) {
+      const prepared = prepareClearraArguments(request.arguments, { workers: 1,
+        logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
+      assertNoRetiredLookupFlags(prepared);
+      assert.equal(prepared[prepared.indexOf('--rule') + 1], profile);
+      assert.deepEqual(prepared.slice(-3), ['--format', 'json', '--include-solution-data']);
+      assert.ok(!prepared.some(arg => /^(?:--|--no-)(?:legal-board|conditioned-reachability)$/u.test(arg)));
     }
     const scoreRequests = requests.filter(request => request.kind === 'pc-score-portfolio.v2');
     for (const request of scoreRequests) {
@@ -108,14 +119,14 @@ test('full-height native and Discord score inputs obey product-owned execution b
     ['score', 'pc-score-summary.v2'], ['score-minimals', 'pc-score-portfolio.v2'],
     ['score-finder', 'pc-fixed-score-witness.v2'], ['path', 'pc-path-family.v2'],
   ];
-  for (const profile of realCliProjectionProfiles) {
+  for (const profile of discordPcProfiles) {
     const requests = realCliFullHeightProductRequests(profile);
     assertFixtureCoverage(requests.map(request =>
       [request.name, request.product, request.kind, request.preserveB2b]),
     realCliFullHeightInputs.flatMap(input => [
       ...products.map(([product, kind]) => [input.name, product, kind, false]),
       [input.name, 'minimals', 'pc-minimum-cover.v2', true],
-      [input.name, 'path', 'pc-path-family.v2', true],
+      [input.name, 'failed-queue', 'pc-failed-queue.v2', true],
     ]), `${profile}/full-height fixture`);
     for (const request of requests) {
       const prepared = prepareClearraArguments(request.arguments, { workers: 1,

@@ -50,13 +50,7 @@ test("candidate smoke submits one bounded exact-runtime job without exposing its
   assert.equal(calls[0].options.authorizationToken, "private-test-token");
   assert.deepEqual(calls[0].options.expectedRuntimeIdentity, TEST_RUNTIME_IDENTITY);
   assert.deepEqual(calls[1].arguments_, [
-    "pc",
-    "--lines",
-    "2",
-    "--queue",
-    "IJLOO",
-    "--fixed",
-    "--no-hold",
+    "pc", "--count", "unique", "--lines", "2", "--queue", "IJLOO", "--no-hold",
   ]);
   assert.equal(calls[1].options.deadlineUnixMs, 61_000);
   assert.match(calls[1].options.jobId, /^candidate-smoke-777777777777-/);

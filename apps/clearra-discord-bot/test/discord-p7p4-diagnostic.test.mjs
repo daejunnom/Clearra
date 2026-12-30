@@ -35,15 +35,15 @@ function configuration(executable = "clearra") {
   });
 }
 
-test("P7P4 diagnostic defaults to actual public Path and preserves both automatic target requests", () => {
+test("P7P4 diagnostic defaults to actual public Path and preserves both explicit target requests", () => {
   const automatic = buildSlashCommandArgumentPlan(publicPc.subcommands.path, p7p4Options);
   assert.equal(automatic.automaticPcTargets, true);
-  assert.equal(automatic.argumentSets.length, 2);
-  for (const [index, mode, lines] of [[0, "path-2l", 2], [1, "path", 4]]) {
+  assert.equal(automatic.argumentSets.length, 1);
+  for (const [mode, lines] of [["path-2l", 2], ["path", 4]]) {
     const fixture = discordP7p4Fixture(mode);
     const explicit = buildSlashCommandArgumentPlan(publicPc.subcommands.path,
       [...p7p4Options, { name: "lines", value: lines }]);
-    assert.deepEqual(fixture.arguments, automatic.argumentSets[index]);
+    if (lines === 4) assert.deepEqual(fixture.arguments, automatic.argumentSets[0]);
     assert.deepEqual(fixture.arguments, explicit.argumentSets[0]);
     assert.equal(fixture.capabilityId, "pc.path");
     assert.equal(fixture.countPolicy, "CountAll");

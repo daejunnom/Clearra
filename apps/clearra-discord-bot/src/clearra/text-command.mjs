@@ -10,35 +10,6 @@ import {
   buildSlashCommandArgumentPlan,
 } from "../discord/slash-command-input.mjs";
 
-const OPTION_ALIASES = new Map([
-  ["--fumen", "field"],
-  ["--tetfu", "field"],
-  ["-t", "field"],
-  ["--patterns", "next"],
-  ["--pattern", "next"],
-  ["--queue", "next"],
-  ["-p", "next"],
-  ["--clear", "lines"],
-  ["--clear-height", "clear"],
-  ["-c", "lines"],
-  ["--rule", "kicktable"],
-  ["--inventory", "pieces"],
-  ["--aggregate", "aggregation"],
-]);
-
-const BOOLEAN_FLAGS = new Map([
-  ["--allow-post-cycle-borrow", ["post-cycle-borrow", "on"]],
-  ["--no-post-cycle-borrow", ["post-cycle-borrow", "off"]],
-  ["--representative-per-queue", ["representative-per-queue", "on"]],
-  ["--no-representative-per-queue", ["representative-per-queue", "off"]],
-  ["--preserve-b2b", ["preserve-b2b", "on"]],
-  ["--no-preserve-b2b", ["preserve-b2b", "off"]],
-  ["--solution-probabilities", ["solution-probabilities", "on"]],
-  ["--no-solution-probabilities", ["solution-probabilities", "off"]],
-  ["--dependency-report", ["dependency-report", "on"]],
-  ["--no-dependency-report", ["dependency-report", "off"]],
-]);
-
 export function parseClearraTextMessage(
   content,
   prefix = "!",
@@ -146,20 +117,6 @@ function resolveGroupedTextVariant(command, tokens, subcommandIndex, strict) {
 }
 
 function resolveCanonicalTextVariant(command, tokens, subcommandIndex, strict) {
-  if (
-    command?.name === "build" &&
-    normalizeCatalogName(tokens[subcommandIndex]) === "evaluate"
-  ) {
-    const evaluation = normalizeCatalogName(tokens[subcommandIndex + 1]);
-    const variant = command.subcommands?.[`evaluate-${evaluation}`] ?? null;
-    if (variant) return { command: variant, width: 2 };
-    if (strict) {
-      throw new Error(
-        "Text command /build evaluate requires cover, minimals, score, b2b-cover, or cover-percent.",
-      );
-    }
-    return { command: null, width: 0 };
-  }
   const variant = resolveGroupedTextVariant(command, tokens, subcommandIndex, strict);
   return {
     command: variant,
@@ -251,92 +208,13 @@ function readCatalogTextOptions(command, tokens) {
       continue;
     }
 
-    const controlledWidth = hostControlledOptionWidth(parsed.name);
-    if (controlledWidth !== undefined) {
-      if (["pc.score", "pc.score-minimals"].includes(command.capabilityId)) {
-        throw new Error(
-          `Text command /${command.name} does not expose execution option '${parsed.name}'.`,
-        );
-      }
-      if (controlledWidth === 1 && parsed.value === null) index += 1;
-      continue;
+    if (hostControlledOptionWidth(parsed.name) !== undefined) {
+      throw new Error(
+        `Text command /${command.name} does not expose execution option '${parsed.name}'.`,
+      );
     }
-    if (parsed.name === "--no-hold" && supportsNamedOption(command, "hold")) {
-      const value = command.input.startsWith("forward-") || command.input === "setup-score-v1"
-        ? "off" : "disabled";
-      options.push({ name: "hold", value });
-      continue;
-    }
-    const boolean = BOOLEAN_FLAGS.get(parsed.name);
-    if (boolean && supportsNamedOption(command, boolean[0])) {
-      const [name, implicit] = boolean;
-      // A named switch accepts both the bare CLI flag and its slash value.
-      // Negative flags already encode the value, so reject ambiguous overrides.
-      let value = implicit;
-      if (parsed.name === "--" + name) {
-        if (parsed.value !== null) value = parsed.value;
-        else if (/^(?:on|off)$/iu.test(tokens[index + 1] ?? "")) value = tokens[++index];
-      } else if (parsed.value !== null) {
-        throw new Error(parsed.name + " does not accept a value.");
-      }
-      options.push({ name, value });
-      continue;
-    }
-    if (parsed.name === "--hold" || parsed.name === "-h") {
-      if (
-        command.input === "setup-score-v1" &&
-        parsed.value === null &&
-        (tokens[index + 1] === undefined || tokens[index + 1].startsWith("-"))
-      ) {
-        options.push({ name: "hold", value: "on" });
-        continue;
-      }
-      if (!supportsNamedOption(command, "hold")) {
-        throw new Error("This command does not expose hold.");
-      }
-      const value = optionValue(tokens, index, parsed, "--hold");
-      if (parsed.value === null) index += 1;
-      options.push({ name: "hold", value });
-      continue;
-    }
-    if (
-      command.input?.startsWith("build-v2-") &&
-      ["--queue", "--patterns", "--pattern"].includes(parsed.name)
-    ) {
-      const optionName = parsed.name === "--queue" ? "queue" : "patterns";
-      if (!supportsNamedOption(command, optionName)) {
-        throw new Error(`Text command /${command.name} does not expose option '${parsed.name}'.`);
-      }
-      const value = optionValue(tokens, index, parsed, parsed.name);
-      if (parsed.value === null) index += 1;
-      options.push({ name: optionName, value });
-      continue;
-    }
-    if (parsed.name === "--knowledge" || parsed.name === "--queue-knowledge" || parsed.name === "--pattern-knowledge") {
-      const value = optionValue(tokens, index, parsed, parsed.name);
-      if (parsed.value === null) index += 1;
-      if (supportsNamedOption(command, "queue-knowledge")) {
-        options.push({ name: "queue-knowledge", value });
-      } else if (supportsNamedOption(command, "finesse-knowledge")) {
-        options.push({ name: "finesse-knowledge", value });
-      } else if (supportsNamedOption(command, "knowledge")) {
-        options.push({ name: "knowledge", value });
-      } else {
-        throw new Error("This command does not expose queue knowledge.");
-      }
-      continue;
-    }
-    // Slash registration is the allow-list, including document utilities.
-    let optionName = OPTION_ALIASES.get(parsed.name) ??
-      (parsed.name.startsWith("--") ? parsed.name.slice(2) : null);
-    if (optionName === "lines" && command.input === "setup-score-v1") {
-      optionName = "clear";
-    }
-    if (optionName === "profile" && supportsNamedOption(command, "spin-profile")) {
-      optionName = "spin-profile";
-    } else if (optionName === "spin-profile" && supportsNamedOption(command, "profile")) {
-      optionName = "profile";
-    }
+    // Slash registration is the one allow-list for both input surfaces.
+    const optionName = parsed.name.startsWith("--") ? parsed.name.slice(2) : null;
     if (
       !optionName ||
       !supportsNamedOption(command, optionName)
@@ -405,6 +283,7 @@ function positionalOptionOrder(input) {
       return [];
     case "forward-spin-v2":
     case "forward-damage-v2":
+    case "forward-build-100-v1":
     case "forward-ren-v1":
       return ["field", "next"];
     case "operation-document-v1":

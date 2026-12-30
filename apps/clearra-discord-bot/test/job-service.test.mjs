@@ -480,7 +480,7 @@ test("job runner preserves the declared CPU allocation when the startup probe is
       },
     });
     const result = await runner.execute({
-      arguments: ["pc", "path", "--supply", "P7P4", "--rule", "srs-plus"],
+      arguments: ["pc", "path", "--patterns", "P7P4", "--rule", "srs-plus"],
       deadlineUnixMs: Date.now() + 5_000,
       maxOutputBytes: 4096,
     });

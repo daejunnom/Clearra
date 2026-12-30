@@ -23,7 +23,7 @@ const SOLUTIONS = findProductCapability("pc.solutions");
 const SMOKE_ARGUMENTS = Object.freeze([
   ...SOLUTIONS.engine.argvPrefix,
   "--lines", "2", "--board-mask", "0x0", "--height", "2", "--pieces", "5",
-  "--queue", "IJLOO", "--no-hold", "--objective", SOLUTIONS.engine.pcObjective,
+  "--queue", "IJLOO", "--no-hold",
   "--rule", "srs-plus",
 ]);
 

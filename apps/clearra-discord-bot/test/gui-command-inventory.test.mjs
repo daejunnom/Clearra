@@ -46,6 +46,7 @@ const inputs = {
   "setup-score-v1": { "document-format": "ctk3", document, "setup-queue": "I", "solution-queue": "OOOI", clear: 2, hold: "off" },
   "forward-spin-v2": { field, next: "T" },
   "forward-damage-v2": { field, next: "I" },
+  "forward-build-100-v1": { field, next: "[IOSZ]!" },
   "forward-ren-v1": { field, next: "I" },
   "spin-structure-v2": { field, pieces: "T" },
   "spin-structure-cover-v1": { field, pieces: "T" },
@@ -66,8 +67,6 @@ function inputFor(command) {
 function choiceInput(command, name, value) {
   const params = { ...inputFor(command), [name]: value };
   if (name === "representative-per-queue") params.next = "[TI]";
-  if (name === "guarantee-depth") params.guarantee = "build";
-  if (name === "guarantee" && value === "damage") params["minimum-damage"] = 1;
   return params;
 }
 
@@ -79,7 +78,7 @@ test("every GUI command has one registered path and one result authority", () =>
     "pc", "build", "setup", "forward", "spin-structure", "utility", "Get original GIF",
   ]);
   const ids = commands.map(command => command.capabilityId).sort();
-  assert.equal(ids.length, 32);
+  assert.equal(ids.length, 33);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(activeDiscordSearchCapabilities().map(c => c.id).sort(), ids);
   assert.deepEqual(DISCORD_PUBLIC_SEARCH_CONTRACT.map(c => c.capabilityId).sort(), ids);
@@ -135,6 +134,11 @@ test("retired names cannot open a modal, classify or reach a worker", () => {
     ["sfinder", "path"], ["sfinder", "verify"], ["pc", "chance"], ["pc", "saves"],
     ["pc", "best-save"], ["pc", "allspin-sol"], ["pc", "allspin-pres-chance"],
     ["recovery", "boundary"], ["setup-finder"], ["finesse", "score"],
+    ["pc", "pinned-minimals"], ["build", "pinned-minimals"], ["setup", "joint", "--setup-id", "x"],
+    ["pc", "path", "--preserve-b2b"], ["pc", "path", "--hold", "I"], ["pc", "--objective", "unique"],
+    ["damage", "--guarantee", "build"], ["spin-finder", "--initial-combo", "2"],
+    ["build-100", "--patterns", "P7", "--height", "8"],
+    ["build-100", "--patterns", "P7", "--representative-per-queue"],
     ["pc", "--score"], ["pc", "--score=true"], ["pc", "--paths"], ["pc", "--tiling-only"],
     ["pc", "--workers", "1", "chance"], ["pc", "--score-profile", "tetrio"],
     ["pc", "failed-queue", "--preserve-b2b"], ["pc", "failed-queue", "--spin-profile=all-spin"],
@@ -168,7 +172,7 @@ test("all registered on/off controls have identical slash and text semantics", (
       assert.notDeepEqual(...results, path + " " + option.name);
     }
   }
-  assert.equal(checked, 42);
+  assert.equal(checked, 44);
 });
 
 test("every registered choice reaches the same worker argv through text and slash", () => {
@@ -189,7 +193,7 @@ test("every registered choice reaches the same worker argv through text and slas
         if (name === "mode" && value === "qb") params.qb = "IO";
         if (name === "mode" && value !== "qb") delete params.qb;
         if (name === "damage-mode" && value === "at-least") params["minimum-damage"] = 1;
-        if (name === "spin-category" && value === "other") params["spin-profile"] = "all-spin";
+        if (name === "spin-category" && value !== "any") params["spin-profile"] = "all-spin";
         if (value === "fumen" && name.endsWith("-format")) {
           params[name === "document-format" ? "document" : name.replace("-format", "-document")] = fumen;
         }
@@ -209,7 +213,7 @@ test("every registered choice reaches the same worker argv through text and slas
       }
     }
   }
-  assert.equal(checked, 568);
+  assert.equal(checked, commands.flatMap(c => c.registration.options.flatMap(o => o.choices ?? [])).length);
 });
 
 test("field-based minimum solutions and masked Build cover share the same request at all heights", () => {

@@ -66,6 +66,7 @@ test("Discord 7..24L Tiling, Minimum, Chance, Failed Queue and Replay retain all
     assert.equal(args[args.indexOf("--height") + 1], height, id);
     assert.equal(args[args.indexOf("--pieces") + 1], pieces, id);
     assert.equal(BigInt(args[args.indexOf("--board-mask") + 1]), BigInt(`0x${hex}`), id);
+    if (["tiling", "failed-queue"].includes(product)) continue;
     const automatic = buildSlashCommandArgumentPlan(command, options.filter(option => option.name !== "lines"));
     assert.equal(automatic.automaticPcTargets, true);
     assert.deepEqual(automatic.argumentSets, [args], `${id}: only the whole target fits this supply`);
@@ -81,10 +82,10 @@ test("Discord 7..24L Tiling, Minimum, Chance, Failed Queue and Replay retain all
   }
 });
 
-test("7..24L Minimum, Replay and Failed Queue preserve B2B and spin profile without erasing field words", () => {
+test("7..24L Minimum and Failed Queue preserve B2B and spin profile without erasing field words", () => {
   const rows = readFileSync(new URL("../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv", import.meta.url), "utf8")
     .split(/\r?\n/u).filter(line => line && !line.startsWith("#"));
-  for (const product of ["minimals", "path", "failed-queue"]) {
+  for (const product of ["minimals", "failed-queue"]) {
     const command = findSlashCommand("pc").subcommands[product];
     for (const row of rows) {
       const [id, height, hex, , queue] = row.split("\t");
@@ -625,24 +626,23 @@ test("automatic PC targets use field blocks and the exact required piece window"
   );
 });
 
-test("typed PC automatic targets count an occupied Hold without changing the finite next source", () => {
+test("typed PC selects one automatic target or defaults to 4L on explicit-only modes", () => {
   const products = ["tiling", "path", "minimals", "failed-queue", "score", "score-minimals", "score-finder"];
-  const fullHeightTargets = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
+
   for (const product of products) {
     const command = findSlashCommand("pc").subcommands[product];
     for (const queueLength of [14, 15, 60]) {
       const queue = "O".repeat(queueLength);
-      for (const hold of ["disabled", "empty", "O"]) {
+      for (const hold of ["disabled", "empty"]) {
         const options = [
           { name: "field", value: "grid:__________" },
           { name: "next", value: queue },
           { name: "hold", value: hold },
         ];
         const plan = buildSlashCommandArgumentPlan(command, options);
-        const expected = queueLength === 60
-          ? fullHeightTargets
-          : queueLength === 14 && hold !== "O" ? [2, 4] : [2, 4, 6];
-        assert.equal(plan.automaticPcTargets, true);
+        const auto = !["tiling", "failed-queue"].includes(product);
+        const expected = auto ? [Math.floor(queueLength / 5) * 2] : [4];
+        assert.equal(plan.automaticPcTargets, auto);
         assert.deepEqual(
           plan.argumentSets.map(args => Number(args[args.indexOf("--lines") + 1])),
           expected,
@@ -664,42 +664,16 @@ test("typed PC automatic targets count an occupied Hold without changing the fin
   }
 });
 
-test("occupied Hold completes a five-lock automatic target but does not invent missing supply", () => {
-  for (const product of ["tiling", "path", "minimals", "failed-queue", "score", "score-minimals", "score-finder"]) {
-    const command = findSlashCommand("pc").subcommands[product];
-    const options = [
-      { name: "field", value: "grid:__________" },
-      { name: "next", value: "OOOO" },
-      { name: "hold", value: "o" },
-    ];
-    const automatic = buildSlashCommandArgumentPlan(command, options);
-    assert.equal(automatic.automaticPcTargets, true);
-    assert.equal(automatic.argumentSets.length, 1);
-    const args = automatic.argumentSets[0];
-    assert.equal(args[args.indexOf("--lines") + 1], "2");
-    assert.equal(args[args.indexOf("--pieces") + 1], "5");
-    assert.equal(args[args.indexOf("--queue") + 1], "OOOO");
-    assert.equal(args[args.indexOf("--hold") + 1], "O");
-    assert.deepEqual(buildSlashCommandArgumentPlan(command, [
-      ...options, { name: "lines", value: 2 },
-    ]).argumentSets, [args]);
-    for (const hold of ["disabled", "empty"]) {
-      assert.throws(() => buildSlashCommandArgumentPlan(command, [
-        ...options.filter(option => option.name !== "hold"), { name: "hold", value: hold },
-      ]), /no valid automatic/u);
-    }
+test("PC rejects occupied Hold and never adds supply while planning", () => {
+  for (const command of Object.values(findSlashCommand("pc").subcommands)) {
+    const field = { name: "field", value: "grid:__________" };
+    const next = { name: "next", value: "OOOO" };
     assert.throws(() => buildSlashCommandArgumentPlan(command, [
-      ...options.filter(option => option.name !== "next"), { name: "next", value: "OOO" },
-    ]), /no valid automatic/u);
-    // Explicit targets continue through the shared compiler's supply checks;
-    // planning must not change their requested target or manufacture a piece.
-    const explicitInsufficient = buildSlashCommandArgumentPlan(command, [
-      ...options.filter(option => option.name !== "next"),
-      { name: "next", value: "OOO" }, { name: "lines", value: 2 },
-    ]);
-    assert.equal(explicitInsufficient.automaticPcTargets, false);
-    assert.equal(explicitInsufficient.argumentSets[0][explicitInsufficient.argumentSets[0].indexOf("--pieces") + 1], "5");
-    assert.equal(explicitInsufficient.argumentSets[0][explicitInsufficient.argumentSets[0].indexOf("--queue") + 1], "OOO");
+      field, next, { name: "hold", value: "O" }, { name: "lines", value: 2 },
+    ]), /hold must be disabled or empty/);
+    if (!["pc-tiling-v2", "pc-failed-v2"].includes(command.input)) {
+      assert.throws(() => buildSlashCommandArgumentPlan(command, [field, next]), /no valid automatic/);
+    }
   }
 });
 
@@ -742,7 +716,7 @@ test("native PC slash inputs compact completed rows without shrinking explicit l
 
 });
 
-test("PC slash lines can be explicit or expand to serial automatic targets", () => {
+test("PC slash lines can be explicit or inferred from supply", () => {
   // Display padding is not field height: only the highest occupied cell
   // constrains the target. This is also the Modal's default four-row value.
   const field = "..........\n..........\n..........\n..........";
@@ -751,8 +725,6 @@ test("PC slash lines can be explicit or expand to serial automatic targets", () 
     { name: "field", value: field },
   ]);
   assert.deepEqual(auto.map((arguments_) => arguments_.slice(2, 4)), [
-    ["--lines", "2"],
-    ["--lines", "4"],
     ["--lines", "6"],
   ]);
 
@@ -902,7 +874,7 @@ test("fixed queues and remaining inventories fail closed", () => {
     buildSlashCommandArguments(findSlashCommand("setup").subcommands["joint"], [
       { name: "remaining", value: "tio" },
     ]),
-    ["setup", "joint", "--remaining", "TIO", "--priority", "all"],
+    ["setup", "joint", "--remaining", "TIO"],
   );
 });
 

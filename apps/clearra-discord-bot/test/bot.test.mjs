@@ -68,7 +68,7 @@ test("registered command metadata and every help page stay inside Discord limits
   }
 
   assert.ok(
-    findVariant("pc", "minimals").registration.options
+    findVariant("pc", "solutions").registration.options
       .find(({ name }) => name === "queue-knowledge").choices.length > 0,
     "wire compaction must not remove choices from the product catalog",
   );
@@ -115,7 +115,7 @@ test("registered command metadata and every help page stay inside Discord limits
     assert.ok(koreanHelp.length <= 2_000, `/${name} Korean help exceeds Discord's message limit`);
   }
   const koreanScoreFinderHelp = formatSlashCommandHelp("pc score-finder", "ko");
-  assert.match(koreanScoreFinderHelp, /initial-b2b:<on\|off>/);
+  assert.match(koreanScoreFinderHelp, /initial-b2b:0..1/);
 });
 
 test("bot locale resolution preserves Discord interaction locale behind stored overrides", async () => {
@@ -224,7 +224,7 @@ test("help explains one command without starting a search", async () => {
   assert.equal(administratorChecks, 0);
   assert.equal(messages.length, 1);
   assert.match(messages[0].payload.content, /Direct syntax: `\/pc path next:/);
-  assert.match(messages[0].payload.content, /\[hold:<disabled\|empty\|IOTSZJL>\]/);
+  assert.match(messages[0].payload.content, /\[hold:<disabled\|empty>\]/);
   assert.doesNotMatch(messages[0].payload.content, /options:\"/);
   assert.match(messages[0].payload.content, /1–24-row/);
   assert.doesNotMatch(messages[0].payload.content, /2L\/4L\/6L/);
@@ -426,7 +426,7 @@ test("configured bot administrators mutate settings without an application looku
   assert.match(messages.at(-1).payload.content, /채널 기본 언어/u);
 });
 
-test("field Modal submit reuses the slash parser, interaction locale, and serial automatic PC targets", async () => {
+test("field Modal submit reuses the slash parser, interaction locale, and the largest feasible PC target", async () => {
   const calls = [];
   const edits = [];
   const followups = [];
@@ -465,8 +465,11 @@ test("field Modal submit reuses the slash parser, interaction locale, and serial
     locale: "ko",
     type: 5,
     data: {
-      custom_id: "clearra:board:v1:pc~path",
+      custom_id: "clearra:search:v4:pc~path",
       components: [
+        ...[["lines", "auto"], ["hold", "empty"], ["kicktable", "srs-plus"]].map(([custom_id, value]) => ({
+          type: 18, component: { type: 3, custom_id, values: [value] },
+        })),
         {
           type: 18,
           component: {
@@ -486,24 +489,21 @@ test("field Modal submit reuses the slash parser, interaction locale, and serial
   assert.equal(defers, 1);
   assert.deepEqual(
     calls.map(({ arguments_ }) => arguments_[arguments_.indexOf("--lines") + 1]),
-    ["2", "4", "6"],
+    ["6"],
   );
   assert.deepEqual(
     calls.map(({ options }) => options.jobId),
     [
       `discord-interaction:${interactionId}:0`,
-      `discord-interaction:${interactionId}:1`,
-      `discord-interaction:${interactionId}:2`,
     ],
   );
   assert.deepEqual(
     calls.map(({ options }) => options.deadlineUnixMs),
-    Array(3).fill(interactionCreatedAt + 4_000),
+    Array(1).fill(interactionCreatedAt + 4_000),
   );
   assert.equal(edits.length, 1);
-  assert.equal(followups.length, 2);
-  assert.match(edits[0].payload.content, /자동 PC 목표: 2L/);
-  assert.match(followups[1].payload.content, /자동 PC 목표: 6L/);
+  assert.equal(followups.length, 0);
+  assert.match(edits[0].payload.content, /자동 PC 목표: 6L/);
 });
 
 test("one feasible automatic slash PC target stays labeled while explicit 1L does not", async () => {
@@ -803,7 +803,7 @@ test("Oracle starts remote work immediately, then edits a render-first preview w
   );
   const incoming = oracleMessage(
     "oracle-command",
-    "$pc path --field XXXXXX____ --patterns I --lines 1",
+    "$pc path --field XXXXXX____ --next I --lines 1",
   );
 
   assert.equal(
@@ -886,7 +886,7 @@ test("Oracle text help returns the same help page without starting a search", as
   assert.match(events[0].outgoing.payload.content, /Direct syntax/);
 });
 
-test("Oracle text PC auto targets execute serially like slash commands", async () => {
+test("Oracle text PC auto target matches slash commands", async () => {
   const lines = [];
   const messages = [];
   const bot = oracleBot(
@@ -925,19 +925,17 @@ test("Oracle text PC auto targets execute serially like slash commands", async (
     await bot.handleOracleMessage(
       oracleMessage(
         "text-auto-lines",
-        "$pc path --field __________ --patterns IOTSZJLIOTSZJLI",
+        "$pc path --field __________ --next IOTSZJLIOTSZJLI",
       ),
     ),
     true,
   );
-  assert.deepEqual(lines, ["2", "4", "6"]);
-  assert.equal(messages.length, 3);
+  assert.deepEqual(lines, ["6"]);
+  assert.equal(messages.length, 1);
   assert.ok(messages.every(({ outgoing }) =>
     outgoing.payload.message_reference.message_id === "text-auto-lines"
   ));
-  assert.match(messages[0].outgoing.payload.content, /Automatic PC target: 2L/);
-  assert.match(messages[1].outgoing.payload.content, /Automatic PC target: 4L/);
-  assert.match(messages[2].outgoing.payload.content, /Automatic PC target: 6L/);
+  assert.match(messages[0].outgoing.payload.content, /Automatic PC target: 6L/);
 });
 
 test("one feasible automatic text PC target stays labeled while explicit 1L does not", async () => {
@@ -972,11 +970,11 @@ test("one feasible automatic text PC target stays labeled while explicit 1L does
 
   await bot.handleOracleMessage(oracleMessage(
     "automatic-text-one-line",
-    "$pc path --field ######____ --patterns I",
+    "$pc path --field ######____ --next I",
   ));
   await bot.handleOracleMessage(oracleMessage(
     "explicit-text-one-line",
-    ">pc path --field ######____ --patterns I --lines 1",
+    ">pc path --field ######____ --next I --lines 1",
   ));
 
   assert.equal(messages.length, 2);
@@ -1185,7 +1183,7 @@ test("Oracle sends a search-first failure and later GIF together in one reply", 
   const handling = bot.handleOracleMessage(
       oracleMessage(
         "failed-command",
-        `$pc path --field ${fumen} --patterns I --lines 4`,
+        `$pc path --field ${fumen} --next I --lines 4`,
       ),
     );
   await new Promise((resolve) => setImmediate(resolve));
@@ -1901,6 +1899,7 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     probability: ["build-probability result aggregation", "구축 확률 결과 집계"],
     spin: ["forward spin search", "정방향 스핀 탐색"],
     score_finder: ["Jstris-score perfect-clear search", "Jstris 점수 퍼펙트 클리어 탐색"],
+    build_100: ["100% build search", "구축 100% 탐색"],
     damage: ["damage search", "대미지 탐색"],
     ren: ["maximum REN search", "최대 REN 탐색"],
     spin_structure: ["spin-structure search", "스핀 구조 탐색"],
@@ -1923,7 +1922,7 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     evaluate_b2b_cover: ["supplied-solution B2B coverage family", "제공 해법 B2B 커버리지 패밀리"],
     evaluate_cover_percent: ["supplied-solution coverage probability", "제공 해법 커버리지 확률"],
   };
-  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 32);
+  assert.equal(DISCORD_PUBLIC_SEARCH_CONTRACT.length, 33);
   assert.equal(Object.isFrozen(DISCORD_PUBLIC_SEARCH_CONTRACT), true);
   assert.equal(
     DISCORD_PUBLIC_SEARCH_CONTRACT.every((entry) =>
@@ -1956,6 +1955,12 @@ test("every public search result kind has an exact allowed engine kind and EN/KO
     {
       executor: {
         async execute() {
+          if (requestedCapabilityId === "forward.build-100") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ kind: engineKind,
+              summary: { guarantee: { kind: "build", depth: "within", mirror: "fixed",
+                total_patterns: 1, covered_fields: 0 } },
+            }) };
+          }
           if (requestedCapabilityId === "pc.solutions") {
             return { exitCode: 0, stderr: "", stdout: JSON.stringify({ kind: engineKind,
               contract: { command: { kind: engineKind } },
@@ -2982,6 +2987,7 @@ function validSearchOptions(command, field, finesseDocument, coloredDocument) {
     case "fixed-next":
     case "forward-spin-v2":
     case "forward-damage-v2":
+    case "forward-build-100-v1":
     case "forward-ren-v1":
       return [
         { name: "field", value: field },

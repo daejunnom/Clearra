@@ -4,6 +4,7 @@ import test from "node:test";
 import { decodeCtk3, encodeCtk3 } from "ctk3";
 import { encoder as fumenEncoder, Field } from "tetris-fumen";
 
+import { ClearraDirectExecutor } from "../src/clearra/direct-executor.mjs";
 import { Clearrabot } from "../src/bot.mjs";
 import {
   classifyClearraTextCommand,
@@ -47,7 +48,7 @@ test("retired compatibility spellings have no executable identity", () => {
 
 test("catalog text requests retain the raw field for the parallel preview", () => {
   const request = parseClearraTextRequest(
-    "$pc path --field XXXXXX____ --patterns I --lines 1",
+    "$pc path --field XXXXXX____ --next I --lines 1",
     "$",
     remoteExecution,
   );
@@ -108,7 +109,7 @@ test("spin-structure text shorthand accepts positional and named field contracts
   ]);
 
   const named = parseClearraTextRequest(
-    "$spin-structure search --field __________ --inventory zst --profile all-spin-plus",
+    "$spin-structure search --field __________ --pieces zst --spin-profile all-spin-plus",
     "$",
     remoteExecution,
   );
@@ -172,12 +173,10 @@ test("damage text command keeps the native 24-row forward-search prefix", () => 
   ]);
 });
 
-test("forward guarantees show the shared field count and distinguish each goal", async () => {
+test("build-100 shows its shared field count instead of damage", async () => {
   const bot = new Clearrabot({}, {}, { executor: {}, gifRenderer: { stop() {} } });
   for (const [kind, resultKind, goal, label] of [
-    ["spin-finder", "spin", "spin", "스핀"],
-    ["damage", "damage", "damage", "데미지"],
-    ["spin-finder", "spin", "build", "구축"],
+    ["damage", "build-100", "build", "구축"],
   ]) {
     const stdout = JSON.stringify({
       kind,
@@ -198,7 +197,7 @@ test("forward guarantees show the shared field count and distinguish each goal",
 
 test("REN text command preserves fixed queue geometry", () => {
   const request = parseClearraTextRequest(
-    "$forward ren --field ______XXXX --next TI --height 4 --no-hold --kicktable srs-plus",
+    "$forward ren --field ______XXXX --next TI --height 4 --hold off --kicktable srs-plus",
     "$",
     remoteExecution,
   );
@@ -223,7 +222,7 @@ test("REN text command preserves fixed queue geometry", () => {
 
 test("greater-than cover text commands reuse the two-field slash contract", () => {
   const arguments_ = parseClearraTextMessage(
-    ">build probability --base __________ --target XXXX______ --patterns I --kicktable srs-plus",
+    ">build probability --base __________ --target XXXX______ --next I --kicktable srs-plus",
     ">",
     { ...remoteExecution, workers: 4, logicalProcessors: 4 },
   );
@@ -506,4 +505,41 @@ test("text help rejects ambiguous or empty arguments", () => {
     () => parseClearraTextRequest("$help --arguments=", "$", remoteExecution),
     /cannot be empty/,
   );
+});
+
+test("text input rejects unregistered aliases, switches and command paths", () => {
+  for (const flag of ["-t", "-p", "-h", "--fumen", "--tetfu", "--patterns", "--queue",
+    "--pattern", "--rule", "--knowledge", "--aggregate", "--no-hold", "--clear"]) {
+    assert.throws(() => parseClearraTextRequest(`$pc solutions ${flag} I`, "$"), /does not expose/);
+  }
+  assert.throws(() => parseClearraTextRequest("$build evaluate cover", "$"), /requires one of/);
+});
+
+test("real build-100 result reaches the Discord runner and common-field attachment", {
+  skip: !process.env.CLEARRA_PARITY_EXECUTABLE, timeout: 25_000,
+}, async () => {
+  const executor = new ClearraDirectExecutor({
+    executable: process.env.CLEARRA_PARITY_EXECUTABLE, processLogicalProcessors: 1,
+    searchWorkersPerSession: 1, useAllLogicalProcessors: false, searchTimeoutMs: 10_000,
+    interactionDeadlineMs: 15_000, maxOutputBytes: 4 * 1024 * 1024,
+    maxArtifactBytes: 4 * 1024 * 1024, terminationGraceMs: 1_000,
+  });
+  const bot = new Clearrabot({}, {}, { executor, gifRenderer: { stop() {} } });
+  const request = parseClearraTextRequest("$forward build-100 grid:__________ [IO]! --hold on", "$");
+  const result = await executor.execute(request.arguments_);
+  assert.equal(result.exitCode, 0, result.stderr);
+  const native = JSON.parse(result.stdout);
+  assert.equal(native.runtime_identity.source_commit, process.env.CLEARRA_PARITY_SOURCE_COMMIT);
+  assert.equal(native.kind, "damage");
+  assert.equal(native.summary.guarantee.kind, "build");
+  assert.equal(native.summary.guarantee.total_patterns, 2);
+  assert.ok(native.summary.guarantee.covered_fields > 0);
+  const message = await bot.buildResultMessage(result, false, {
+    resultKind: request.command.resultAuthorityId, locale: "ko",
+  });
+  assert.match(message.payload.content, /구축 100%/u);
+  assert.match(message.payload.content, /2개 큐/u);
+  assert.equal(message.files.length, 1);
+  const doc = decodeCtk3(new TextDecoder().decode(message.files[0].bytes));
+  assert.equal(doc.pages.length, native.summary.guarantee.covered_fields);
 });

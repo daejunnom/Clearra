@@ -927,7 +927,7 @@ test("forward exact masks preserve cleared history colors and validate the final
   const result = buildCtk3Result(artifacts);
   const common = buildCtk3Result({
     kind: "damage", artifacts,
-    summary: { guarantee: { kind: "damage", depth: "all", mirror: "fixed", covered_fields: 1, total_patterns: 1 } },
+    summary: { guarantee: { kind: "build", depth: "all", mirror: "fixed", covered_fields: 1, total_patterns: 1 } },
   });
   const field = decodeCtk3(common.source).pages[0];
   assert.equal(field.height, 2);

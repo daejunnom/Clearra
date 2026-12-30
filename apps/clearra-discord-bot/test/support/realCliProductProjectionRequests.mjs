@@ -1,8 +1,10 @@
-// SRP rationale: enumerate small real product inputs accepted by the existing
-// Discord command registry. These are requests, never manufactured results.
+// Compact physical fixtures shared by the native accelerator tests and
+// the smaller set of requests the Discord product accepts.
 export const realCliProjectionProfiles = Object.freeze([
   'srs', 'srs-plus', 'srs-x', 'jstris-180', 'no-kick',
 ]);
+
+export const discordPcProfiles = Object.freeze(realCliProjectionProfiles.filter(rule => rule !== 'no-kick'));
 
 const pc = ['--lines', '2', '--board-mask', '0', '--height', '2', '--pieces', '5',
   '--queue', 'IIOOO', '--no-hold'];
@@ -33,6 +35,26 @@ export const realPcScoreTargetCases = Object.freeze(Array.from({ length: 6 }, (_
 // Produced by the repository CTK3 codec; no solver result is embedded here.
 export const realSetupScoreDocument = 'ctk3_w0kGEPVAACzgA2A9EAAw3A';
 
+// Diagnostics keep the explicit accelerator matrix in the native tool.
+// The Discord product owns no such overrides.
+export function realDiscordProductProjectionRequests(profile) {
+  if (!realCliProjectionProfiles.includes(profile)) throw new Error('unknown real fixture profile');
+  const setup = {
+    name: 'setup-score', kind: 'setup-score-ranking.v1', policy: 'default',
+    arguments: ['setup', 'score', '--document-format', 'ctk3', '--document', realSetupScoreDocument,
+      '--setup-queue', 'I', '--solution-queue', 'OOOI', '--clear', '2', '--no-hold',
+      '--score-profile', 'tetrio', '--initial-b2b', '0', '--rule', profile,
+      '--backend', 'cpu', '--no-backend-fallback'],
+  };
+  if (!discordPcProfiles.includes(profile)) return [setup];
+  return [
+    ...[...pcCases, ...realPcScoreTargetCases].map(input => ({
+      ...input, policy: 'default', arguments: [...input.arguments, '--rule', profile],
+    })),
+    setup, buildCover(profile),
+  ];
+}
+
 export function realCliProductProjectionRequests(profile) {
   if (!realCliProjectionProfiles.includes(profile)) throw new Error('unknown real fixture profile');
   const requests = [];
@@ -56,9 +78,13 @@ export function realCliProductProjectionRequests(profile) {
   }
   // Build's closed public registry has no accelerator override authority.
   // Verify the existing installed-data/default path without widening it.
-  requests.push({ name: 'build-cover', kind: 'build-coverage-portfolio.v2', policy: 'default',
+  requests.push(buildCover(profile));
+  return requests;
+}
+
+function buildCover(profile) {
+  return { name: 'build-cover', kind: 'build-coverage-portfolio.v2', policy: 'default',
     arguments: ['build', 'cover', '--base-mask', '0', '--target-mask', '15', '--height', '4',
       '--queue', 'I', '--no-hold', '--queue-knowledge', 'oracle', '--objective', 'min-cover',
-      '--backend', 'cpu', '--no-backend-fallback', '--rule', profile] });
-  return requests;
+      '--backend', 'cpu', '--no-backend-fallback', '--rule', profile] };
 }

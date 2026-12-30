@@ -1,7 +1,7 @@
 // These are the same few-piece physical inputs as the native PC24 contract.
 // No expected solver response, performance sample, or generated asset is stored.
 import { readFileSync } from 'node:fs';
-import { realCliProjectionProfiles } from './realCliProductProjectionRequests.mjs';
+import { discordPcProfiles } from './realCliProductProjectionRequests.mjs';
 
 const fixture = readFileSync(new URL('../../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv',
   import.meta.url), 'utf8');
@@ -23,24 +23,18 @@ const PRODUCTS = Object.freeze([
 ]);
 
 export function realCliFullHeightProductRequests(profile) {
-  if (!realCliProjectionProfiles.includes(profile)) throw new Error('unknown full-height fixture profile');
+  if (!discordPcProfiles.includes(profile)) throw new Error('unknown full-height fixture profile');
   return realCliFullHeightInputs.flatMap(input => [
     ...PRODUCTS.map(([product, kind]) => [product, kind, false]),
     // The 7L pair clears 3+4 and therefore has no preserving-B2B execution;
     // 8/12/24L clear only tetrises. Empty is a normal exact result, not an
     // unsupported runtime or a fabricated minimum/replay candidate.
-    ['minimals', 'pc-minimum-cover.v2', true], ['path', 'pc-path-family.v2', true],
+    ['minimals', 'pc-minimum-cover.v2', true], ['failed-queue', 'pc-failed-queue.v2', true],
   ].map(([product, kind, preserveB2b]) => ({
     ...input, profile, product, kind, preserveB2b,
-    arguments: ['pc', ...(product ? [product] : []), '--lines', String(input.height),
+    arguments: ['pc', ...(product ? [product] : ['--count', 'unique']), '--lines', String(input.height),
       '--height', String(input.height), '--board-mask', `0x${input.mask}`,
       '--pieces', String(input.pieces), '--queue', input.queue, '--no-hold', '--rule', profile,
-      '--no-legal-board', '--no-conditioned-reachability',
-      // The full-height scenario options select the shared CLI grammar:
-      // --queue is already fixed, unlike the native legacy opening default.
-      // Every closed score product owns CPU execution.
-      ...(['score', 'score-minimals', 'score-finder'].includes(product) ? [] : ['--backend', 'cpu']),
-      ...(preserveB2b ? ['--preserve-b2b', '--spin-profile', 't-spins'] : []),
-      ...(product === 'failed-queue' ? ['--failed-count', '1'] : [])],
+      ...(preserveB2b ? ['--preserve-b2b', '--spin-profile', 't-spins'] : [])],
   })));
 }

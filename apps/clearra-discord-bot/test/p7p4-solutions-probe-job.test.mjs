@@ -28,12 +28,12 @@ const options = Object.freeze({
   serviceUrl: "https://candidate---service-test-an.a.run.app",
   authorizationToken: "synthetic-managed-probe-token",
 });
-const expectedPlan = () => buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands.solutions, [
+const expectedPlan = () => ({ automaticPcTargets: false, argumentSets: [2, 4].map(value => buildSlashCommandArgumentPlan(findSlashCommand("pc").subcommands.solutions, [
   { name: "field", value: "grid:__________" },
   { name: "next", value: "P7P4" },
   { name: "hold", value: "empty" },
-  { name: "kicktable", value: "srs-plus" },
-]);
+  { name: "kicktable", value: "srs-plus" }, { name: "lines", value },
+]).argumentSets[0]) });
 const value = (args, key) => args[args.indexOf(key) + 1];
 
 function runtimeEnvironment() {
@@ -127,10 +127,10 @@ function harness({ environment = runtimeEnvironment(), runtime = { platform: "li
   return state;
 }
 
-test("P7P4 proof uses the actual public solutions form and retains both automatic targets", () => {
+test("P7P4 proof uses the actual public solutions form and retains both explicit targets", () => {
   const plan = publicP7p4SolutionsPlan();
   assert.deepEqual(plan, expectedPlan());
-  assert.equal(plan.automaticPcTargets, true);
+  assert.equal(plan.automaticPcTargets, false);
   assert.deepEqual(plan.argumentSets.map((args) => value(args, "--lines")), ["2", "4"]);
   assert.deepEqual(plan.argumentSets.map((args) => value(args, "--pieces")), ["5", "10"]);
   for (const args of plan.argumentSets) {
@@ -138,7 +138,7 @@ test("P7P4 proof uses the actual public solutions form and retains both automati
     assert.equal(value(args, "--hold"), "empty");
     assert.equal(value(args, "--rule"), "srs-plus");
     assert.equal(value(args, "--count"), "unique");
-    assert.equal(value(args, "--objective"), "unique");
+    assert.equal(args.includes("--objective"), false);
     assert.ok(!args.includes("path"));
     assert.ok(!args.includes("--tiling-only"));
     assert.ok(!args.includes("--solution-probabilities"));
@@ -176,7 +176,7 @@ test("one public request executes 2L then 4L with one exact-runtime executor and
   assert.equal(report.sourcePattern, "P7P4");
   assert.equal(report.originalPatternCount, 4_233_600);
   assert.equal(report.originalSequenceLength, 11);
-  assert.equal(report.automaticPcTargets, true);
+  assert.equal(report.automaticPcTargets, false);
   assert.equal(report.sharedDeadlineMs, 840_000);
   assert.equal(report.expectedVcpus, 8);
   assert.equal(report.durationMs, 200);
