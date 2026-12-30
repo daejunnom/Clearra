@@ -79,6 +79,71 @@ static TRANSFERS: Transfers = {
     t
 };
 
+// Rank five remaining draws exactly as in lift(): unordered pair,
+// then three ordered names. For each blocked pair, record the draws in
+// which both precede every member of an external support set.
+static STALL: [[u64; 32]; 10] = {
+    let mut t = [[0u64; 32]; 10];
+    let mut bit = 1u64;
+    let mut a = 0;
+    while a < 5 {
+        let mut b = a + 1;
+        while b < 5 {
+            let mut c = 0;
+            while c < 5 {
+                let mut d = 0;
+                while d < 5 {
+                    if c != a && c != b && d != a && d != b && d != c {
+                        let order = [a, b, c, d, 10 - a - b - c - d];
+                        let mut unseen = 31;
+                        let mut j = 0;
+                        while j < 5 {
+                            unseen ^= 1 << order[j];
+                            let mut i = 0;
+                            while i < j {
+                                t[pair(5, order[i], order[j])][unseen] |= bit;
+                                i += 1;
+                            }
+                            j += 1;
+                        }
+                        bit <<= 1;
+                    }
+                    d += 1;
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    // If all unseen names come later, every subset does too.
+    let mut p = 0;
+    while p < 10 {
+        let mut mask = 31usize;
+        while mask != 0 {
+            let mut rest = mask;
+            while rest != 0 {
+                let b = rest & rest.wrapping_neg();
+                t[p][mask ^ b] |= t[p][mask];
+                rest ^= b;
+            }
+            mask -= 1;
+        }
+        p += 1;
+    }
+    assert!(bit == 1 << 60);
+    t
+};
+
+// Remove a pair of locked identities while preserving the order of
+// the other five. Both bits are absent in the queried set.
+#[inline]
+fn compact(set: u8, locked: u8) -> u8 {
+    let first = locked.isolate_lowest_one();
+    let last = locked ^ first;
+    (set & (first - 1)) | ((set & (last - first)) >> 1) | ((set & !(last - 1)) >> 2)
+}
+
 // Ready edges have a constructive witness (or are sufficient for the
 // relaxed pass). Pending edges need a physical check before their result
 // can contribute. Keep the parent data by value across recursive calls.
@@ -224,6 +289,84 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
+    // Support is monotone in a fixed, no-clear tiling. Two currently
+    // unsupported draws stop play iff they arrive before all their
+    // external supporters. At the first stop every earlier draw except
+    // this pair has locked. A single last draw is checked up front.
+    pub(super) fn support(&mut self, floor: u8, out: [u8; 7], visited: &mut u64) -> bool {
+        use super::tiling::BAG;
+        if self.checked == TRIPLES.len() {
+            return true;
+        }
+        *visited += 1;
+        if floor == 0 {
+            return false;
+        }
+        let mut pred = [0u8; 7];
+        for (i, &targets) in out.iter().enumerate() {
+            let mut lifted = targets & !floor;
+            while lifted != 0 {
+                let j = lifted.trailing_zeros() as usize;
+                lifted &= lifted - 1;
+                pred[j] |= 1 << i;
+            }
+        }
+        if pred
+            .iter()
+            .enumerate()
+            .any(|(p, &s)| s == 0 && floor & (1 << p) == 0)
+        {
+            return false;
+        }
+        let mut changed = false;
+        let mut first = floor;
+        while first != 0 {
+            let x = first.isolate_lowest_one();
+            first ^= x;
+            let a = x.trailing_zeros() as usize;
+            let mut second = first | (out[a] & !floor);
+            while second != 0 {
+                let y = second.isolate_lowest_one();
+                second ^= y;
+                let b = y.trailing_zeros() as usize;
+                let reverse = y & floor != 0;
+                if self.orders[a][b] == FIVE && (!reverse || self.orders[b][a] == FIVE) {
+                    continue;
+                }
+                *visited += 1;
+                let mut missing = BAG & !(floor | out[a] | out[b]);
+                let locked = x | y;
+                let mut wins = FIVE;
+                while missing != 0 && wins != 0 {
+                    let p = missing.isolate_lowest_one();
+                    missing ^= p;
+                    let mut others = missing;
+                    while others != 0 {
+                        let q = others.isolate_lowest_one();
+                        others ^= q;
+                        let supports = (pred[p.trailing_zeros() as usize]
+                            | pred[q.trailing_zeros() as usize])
+                            & !(p | q);
+                        let i = ((p - 1) & !locked).count_ones() as usize;
+                        let j = ((q - 1) & !locked).count_ones() as usize;
+                        wins &= !STALL[pair(5, i, j)][compact(supports, locked) as usize];
+                    }
+                }
+                if wins & !self.orders[a][b] != 0 {
+                    self.orders[a][b] |= wins;
+                    self.starters |= x;
+                    changed = true;
+                }
+                if reverse && wins & !self.orders[b][a] != 0 {
+                    self.orders[b][a] |= wins;
+                    self.starters |= y;
+                    changed = true;
+                }
+            }
+        }
+        changed && self.complete()
+    }
+
     pub(super) fn include<T>(
         &mut self,
         active: u8,
@@ -379,4 +522,47 @@ fn reflection_maps_each_concrete_draw_to_its_tail_bit() {
         seen[group] |= 1 << tail;
     }
     assert_eq!(seen, [TAILS; 35]);
+}
+
+#[test]
+fn stall_table_matches_every_order_and_external_support_set() {
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let source = QueuePatternExpression::parse("[IOTSZ]!", 120).unwrap();
+    let mut seen = 0u64;
+    for n in 0..120 {
+        let q = source.sequence_at(n);
+        let names: [usize; 5] = std::array::from_fn(|i| super::piece_index(q[i]));
+        let mut pos = [0; 5];
+        for (i, &p) in names.iter().enumerate() {
+            pos[p] = i;
+        }
+        let mut tail = 0;
+        for i in 2..5 {
+            tail = tail * (5 - i) + names[i + 1..].iter().filter(|&&v| v < names[i]).count();
+        }
+        let bit = 1u64 << (6 * pair(5, names[0], names[1]) + tail);
+        seen |= bit;
+        for a in 0..5 {
+            for b in a + 1..5 {
+                for supporters in 0..32 {
+                    if supporters & ((1 << a) | (1 << b)) != 0 {
+                        continue;
+                    }
+                    let cutoff = pos[a].max(pos[b]);
+                    let stalled = names[..=cutoff].iter().all(|&p| supporters & (1 << p) == 0);
+                    assert_eq!(STALL[pair(5, a, b)][supporters] & bit != 0, stalled);
+                }
+            }
+        }
+    }
+    assert_eq!(seen, FIVE);
+    for locked in (0..=127u8).filter(|x| x.count_ones() == 2) {
+        for set in (0..=127u8).filter(|s| s & locked == 0) {
+            let expected = (0..7)
+                .filter(|&i| locked & (1 << i) == 0)
+                .enumerate()
+                .fold(0, |m, (j, i)| m | (((set >> i) & 1) << j));
+            assert_eq!(compact(set, locked), expected);
+        }
+    }
 }

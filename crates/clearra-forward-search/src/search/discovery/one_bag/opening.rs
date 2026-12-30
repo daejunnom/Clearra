@@ -165,28 +165,49 @@ impl Catalog {
     }
 
     fn visit(&self, free: u128, remaining: u8, ground: u8, support: u128, out: &mut Openings) {
-        if free == 0 {
-            out.first |= ground;
-            // First two tiles must coexist in a single complete tiling.
-            let mut first = ground;
-            while first != 0 {
-                let p = first.trailing_zeros() as usize;
-                first &= first - 1;
-                let mut second = ground & !(1 << p);
-                let mut elevated = BAG & !remaining & !ground & !out.second[p];
-                while elevated != 0 {
-                    let q = elevated.trailing_zeros() as usize;
-                    elevated &= elevated - 1;
-                    if (out.tiles[p] << 10) & out.tiles[q] != 0 {
-                        second |= 1 << q
+        self.walk(
+            free,
+            remaining,
+            ground,
+            support,
+            &mut out.tiles,
+            &mut |remaining, ground, tiles| {
+                out.first |= ground;
+                // First two tiles must coexist in a single complete tiling.
+                let mut first = ground;
+                while first != 0 {
+                    let p = first.trailing_zeros() as usize;
+                    first &= first - 1;
+                    let mut second = ground & !(1 << p);
+                    let mut elevated = BAG & !remaining & !ground & !out.second[p];
+                    while elevated != 0 {
+                        let q = elevated.trailing_zeros() as usize;
+                        elevated &= elevated - 1;
+                        if (tiles[p] << 10) & tiles[q] != 0 {
+                            second |= 1 << q
+                        }
                     }
+                    out.second[p] |= second;
                 }
-                out.second[p] |= second;
-            }
-            return;
+                false
+            },
+        );
+    }
+
+    fn walk(
+        &self,
+        free: u128,
+        remaining: u8,
+        ground: u8,
+        support: u128,
+        tiles: &mut [u128; 7],
+        visit: &mut impl FnMut(u8, u8, &[u128; 7]) -> bool,
+    ) -> bool {
+        if free == 0 {
+            return visit(remaining, ground, tiles);
         }
         if isolated(free) {
-            return;
+            return false;
         }
         let top = free.ilog2() as usize;
         let mut options = self.options(free, remaining, top);
@@ -196,8 +217,8 @@ impl Catalog {
             let p = self.kind[k];
             let bit = 1 << p;
             let mask = self.masks[top][k];
-            out.tiles[p] = mask;
-            self.visit(
+            tiles[p] = mask;
+            if self.walk(
                 free ^ mask,
                 remaining ^ bit,
                 if mask & support != 0 {
@@ -206,11 +227,24 @@ impl Catalog {
                     ground
                 },
                 support,
-                out,
-            )
+                tiles,
+                visit,
+            ) {
+                return true;
+            }
         }
+        false
     }
 }
+
+// A no-clear target has no gap projections. Use the ordinary opening
+// catalog to visit each tiling directly, without per-cell pose buckets.
+pub(super) fn covers(free: u128, mut visit: impl FnMut(u8, &[u128; 7]) -> bool) -> bool {
+    catalog().walk(free, BAG, 0, 0, &mut [0; 7], &mut |remaining, _, tiles| {
+        visit(BAG ^ remaining, tiles)
+    })
+}
+
 // Above the packed window keep peeling exact tiles off the highest
 // occupied cell. Only a four-row window can contain each such tile.
 // With start height <= 5, the first two locks reach at most row 12

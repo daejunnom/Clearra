@@ -173,6 +173,76 @@ B2B 보존을 켰을 때 짧은 구간은 2.6% 느려졌고, 같은 구간을 4,
 
 다섯 번째 잠금 개수 제한을 푼 첫 9개 작업은 각 1회씩 동일한 단계 계측으로 실행했다. 기존 84.983초에서 변경 후 80.024초로 5.8% 감소했다. 작업별 경과 시간의 합계는 610.110초에서 569.318초, 그중 다섯 잠금 뒤 선별은 306.874초에서 268.919초로 줄었다. 이 선별의 비중은 50.30%에서 47.24%가 됐다. 28칸 검증은 165.094초에서 166.050초, 여섯 잠금 뒤 선별은 16.816초에서 18.133초였다. 표본 최대 메모리는 두 경우 모두 약 272 MiB였다. 전체 출력 수 200,183개와 순서 해시 `3e1613cc3418bcf4`가 일치했다. 앞선 측정에서 같은 기준 코드가 77.609초였으므로 실행 환경의 변동을 고려해야 한다. 이 값으로 전체 P7의 완료 시간이나 가속률을 예측할 수 없다.
 
+## 무삭제 타일링의 홀드 정체 조건
+
+### 적용 범위
+
+이번 비교의 기준은 원격 `53dbba9`다. 원래 로컬 기준 `a5d51a3`과 Git 트리가 같다. 아래의 정체 판정은 7종을 정확히 한 번씩 쓰는 완성 타일링에서 홀드를 활성화하고 삭제 행이 없을 때 **지지 관계만 확인하는 단계**에 적용한다. 미노 모양이나 초기 칸의 위치에는 별도 제약을 추가하지 않는다. 한 번이라도 줄을 지우면 지지가 사라질 수 있다. 회전이나 이동도 다른 미노가 추가되면 막힐 수 있다. 이들 판정은 기존의 배치 부분집합과 물리 검증으로 처리한다.
+
+### 다음 두 미노가 모두 막히는 사건
+
+고정된 타일링에서 처음부터 놓을 수 있는 종류를 G, 종류 p의 밑면을 받칠 수 있는 다른 종류를 P(p)라고 하자. 이미 잠근 종류 집합 S에서 p가 지지될 필요충분조건은 p가 G에 속하거나 P(p)와 S가 만나는 것이다. 무삭제 상태이므로 S에 종류를 추가해도 기존 지지는 유지된다. G에 속하지 않고 지지자도 전혀 없는 종류가 하나라도 있으면 마지막까지 남겨도 놓을 수 없다. 이 경우를 먼저 제외한다.
+
+첫 두 잠금의 순서가 가능하면 남은 5종의 공급만 검사한다. 처음 두 선택지를 바꾸어도 홀드로 선택 가능한 쌍은 같다. 따라서 다섯 종류의 120개 순열을 60가지로 묶을 수 있다. 첫 두 잠금 순서가 달라도 이미 잠근 두 종류가 같다면 남은 60비트 결과는 동일하다. 두 순서가 모두 가능한 경우 한 번만 계산한다.
+
+현재 지지되지 않는 두 종류 x, y에 대해 외부 지지자는 다음 집합이다.
+
+$$
+D(x,y)=(P(x)\cup P(y))\setminus\{x,y\}.
+$$
+
+나머지 공급에서 x, y가 모두 D(x,y)의 모든 원소보다 먼저 등장하는 사건을 실패로 표시한다. D가 비어 있으면 그 쌍은 모든 공급에서 막힌다.
+
+- **충분성**. 둘 중 먼저 등장한 미노는 외부 지지자가 없고 나머지 하나도 아직 없어서 잠글 수 없다. 두 번째가 등장하면 둘 다 지지되지 않는다. 그보다 앞서 이미 멈춘 경우에도 그 공급은 실패한다.
+- **필요성**. 처음 멈춘 순간 선택 가능한 두 종류를 x, y라 하자. 이 둘을 제외한 앞선 공급은 전부 잠긴 상태다. 외부 지지자가 앞에 있었다면 적어도 하나는 잠글 수 있으므로 모순이다. 마지막 하나만 남은 경우는 처음에 지지자가 없는 종류를 제외했으므로 멈출 수 없다.
+
+이로써 다섯 종류가 남은 뒤의 실패 집합은 위 사건들의 합집합과 정확히 같다. `STALL`은 두 종류를 고르는 10가지와 5비트 지지자 집합 32가지를 64비트 마스크로 저장한다. 크기는 2,560바이트이고 컴파일 때 생성한다. 개별 타일링이 보장하는 비트만 기존 성공 집합에 합친다. 물리 검증에 들어가기 전 명백한 실패를 거르는 용도다. 지지 검사 방문 수에는 그래프 진입과 실제 검사한 첫 두 잠금 집합을 반영하므로 이전 부분집합 방문 수와 서로 다른 연산 단위를 센다.
+
+### 중복 작업과 대안의 비용
+
+무삭제 타일링에는 삭제 간격이 없다. 첫 배치 검사가 쓰는 19개 모양과 최상단 칸별 적합성 표를 지지 검증과 실제 물리 검증에서도 재사용한다. 각 단계의 검증 결과는 따로 유지한다. 각 분기에서 남은 칸과 공급에 맞는 모양만 열거하고 이웃 없는 칸을 제외한다. 물리 높이 밖의 칸은 먼저 제외하며, 행 복원이 필요할 때는 기존 간격별 후보 목록을 유지한다.
+
+마지막 미노가 새 지지를 얻을 때 접촉 칸이 두 개 이상이거나 줄을 지울 수 있는 위치를 방향별로 한 번에 선별하는 방법도 시험했다. 접두 필드 17,831개 재생에서 기존 약 4.66초와 비교해 4.61~4.65초였다. 추가 마스크가 절약하는 시간의 차이가 작아서 채택하지 않았다.
+
+### 계측과 검증
+
+지지 그래프는 초기 지지 집합 128개에 대해 각각 6개의 그래프를 만들었다. 각 그래프의 잠금 순서를 직접 열거해 2,520개 홀드 입력 클래스마다 성공 여부를 비교했다. 개별 결과와 같은 초기 지지를 갖는 그래프들의 누적 결과를 따로 검사했다.
+
+별도 검사에서 남은 다섯 미노 순열 120개 각각에 대해 정체 쌍 10개, 그 쌍을 제외한 지지자 부분집합 8개를 직접 대조한다. 이미 잠근 두 종류를 지운 뒤의 비트 위치도 21개 잠금 집합과 각 32개 부분집합에서 대조한다.
+
+`discover_guaranteed_fields`의 작업 분할, 작업자 준비, 탐색과 대표 경로 병합을 포함한 구간을 측정했다. 이전과 같은 Rust 도구 체인과 9워커를 사용했다. 아래 4개 표본에서 ABBA, BAAB 순서로 각 빌드를 4회 실행했다. 단계별 시간 계측과 결과 덤프는 이 측정에서 제외했다. 모든 결과의 검증은 별도 실행에서 수행했다.
+
+| 구간 | B2B 보존 | 기준 중앙값 | 변경 중앙값 | 변화 |
+| --- | --- | ---: | ---: | ---: |
+| 앞쪽 9개 × 1,600 | 끔 | 1.970초 | 1.900초 | −3.6% |
+| 분산 18개 × 1,200 | 끔 | 2.300초 | 2.240초 | −2.6% |
+| 분산 18개 × 1,200 | 켬 | 2.332초 | 2.139초 | −8.3% |
+| 분산 18개 × 4,000 | 켬 | 5.809초 | 5.473초 | −5.8% |
+| 회차별 합계의 중앙값 | 혼합 | 12.447초 | 11.990초 | −3.7% |
+
+회차별 합계는 기존 11.17~13.66초, 변경 11.26~13.42초였다. 서로 겹치는 구간이 커서 작은 차이에 주의해야 한다. 단계별 분석은 앞쪽 구간과 분산 구간의 B2B 끔, 분산 확장 구간의 B2B 켬을 묶어 별도 실행했다. 기준 3회, 정체 조건만 적용한 버전 2회, 타일링 재사용까지 적용한 버전 2회의 평균이다. 단계별 초는 워커별 경과 시간을 더한 값이며 맨 아래 행은 구간별 실제 시간을 더한 값이다.
+
+| 측정 대상 | 기준 | 정체 조건 | 정체 조건과 타일링 재사용 |
+| --- | ---: | ---: | ---: |
+| 다섯 잠금 후 선별 | 31.431 | 30.571 | 32.137 |
+| 8칸 검증 | 0.335 | 0.329 | 0.358 |
+| 18칸 검증 | 3.669 | 3.419 | 3.710 |
+| 28칸 검증 | 17.483 | 15.071 | 13.475 |
+| 실제 시간 합계 | 10.886 | 10.578 | 10.377 |
+
+28칸 검증 횟수는 약 217,126회였다. 28칸 검증의 평균 누적 시간이 22.9% 감소했다. 다섯 잠금 후 선별의 평균은 2.2% 증가했고 여전히 가장 비싸다. 28칸의 절감분 전체를 제품의 시간 절감으로 간주하지 않는다.
+
+첫 9개 작업에 걸었던 다섯 번째 잠금 수 제한을 풀고 B2B 보존을 끈 상태에서 실행 순서를 바꿔 두 번 비교했다. 같은 프로세스 내부 구간을 기준으로 한 경과 시간이다.
+
+| 실행 순서 | 기준 | 변경 | 변화 |
+| --- | ---: | ---: | ---: |
+| 기준 → 변경 | 78.498초 | 89.953초 | +14.6% |
+| 변경 → 기준 | 84.757초 | 78.635초 | −7.2% |
+
+첫 비교의 표본 최대 메모리는 각각 288.24 MiB와 284.34 MiB였다. 두 비교의 시간 평균은 81.628초에서 84.294초로 3.3% 늘었다. 순서에 따라 우열이 바뀌었고 반복 수가 적어 장시간 구간의 가속은 입증되지 않았다. 첫 9개는 전체 1,404개 작업 중 일부이며 전체 P7의 완료 시간을 추정하는 데 쓰지 않는다.
+
+별도로 위 네 표본과 첫 9개 작업의 모든 결과를 대표 경로까지 순서대로 기록하여 기준과 변경을 바이트 단위로 비교했다. 다섯 구간 모두 일치했다. 첫 9개 작업의 결과는 8칸 455개, 18칸 18,007개, 28칸 181,721개로 총 200,183개였다.
+
 ## 이전 측정 기록
 
 아래 측정은 중간 종료를 허용했던 버전에 관한 기록이다. 현재의 전량 소모 결과 수나 성능 기준으로 사용하지 않는다.
@@ -217,3 +287,5 @@ Discover targets from a real seed queue. Require every supplied tetromino to loc
 For a complete bag with hold, a single restored line admits a necessary two-lock test. A possibly clearing first lock weakens the test to starters alone. Only geometric support coverage reuses reflected draw permutations. Physical arrivals retain directional verification. In a nine-worker empty-field experiment, the first nine native packets took 143.208 s before and 77.609 s after the change, returning the same 200,183 fields by count and ordered digest. This covers a limited interval of the full product search. The remaining largest cost is screening the last two pieces after five locks without a clear.
 
 The follow-up comparison against `695c1ab` reuses six-piece proofs whenever the selected top tile matches a complete suffix footprint, even if another cover could split it. Reject isolated residual cells only where vertical adjacency is fixed. The first nine native packets took 84.983 s and 80.024 s in the same session. The B2B-preserving samples moved in opposite directions at two sample lengths, so no consistent B2B speedup is established.
+
+For a fixed no-clear tiling of seven distinct pieces with hold, support is monotone. After two locks, a failure occurs exactly when two unsupported draws precede all of their external supporters, provided every piece can eventually obtain support. A 2,560-byte table combines those events. Physical reachability is checked separately. The four bounded windows took 3.7% less time by the median of per-run sums. Two longer comparisons gave opposite results. Their mean increased by 3.3%. All five ordered dumps including representative paths were byte-identical.

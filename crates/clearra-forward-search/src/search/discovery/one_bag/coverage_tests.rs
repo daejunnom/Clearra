@@ -233,3 +233,51 @@ fn two_clear_fields_respect_the_requested_stopping_depth() {
         }
     }
 }
+
+#[test]
+fn support_pairs_match_explicit_hold_orders() {
+    let bag = tests::compile("P7", true).unwrap();
+    let classes = classes(&bag);
+    let mut seed = 0x07ca_41b1_132d_357au64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 57) as u8
+    };
+    for floor in 0..=127u8 {
+        let mut coverage = coverage::Coverage::default();
+        let mut missing = OneBag::missing();
+        for case in 0..6 {
+            let graph: [u8; 7] = std::array::from_fn(|i| {
+                let targets = match case {
+                    0 => 0,
+                    1 => 1 << ((i + 1) % 7),
+                    2 => next() & next(),
+                    _ => next(),
+                };
+                targets & !(1 << i)
+            });
+            let edges = std::array::from_fn(|used| {
+                let mut ready = floor;
+                for (i, edges) in graph.iter().enumerate() {
+                    if used & (1 << i) != 0 {
+                        ready |= edges;
+                    }
+                }
+                ready & !(used as u8)
+            });
+            let mut alone = OneBag::missing();
+            enumerate(&bag, 127, &edges, 0, &mut Vec::new(), &mut alone);
+            let mut single = coverage::Coverage::default();
+            let mut visits = 0;
+            let complete = single.support(floor, graph, &mut visits);
+            verify(&classes, &single, complete, &alone);
+            // Check unions independently: every row must come from one
+            // complete cover, even if other covers solve some inputs.
+            for (dst, src) in missing.iter_mut().zip(alone) {
+                *dst &= src;
+            }
+            let complete = coverage.support(floor, graph, &mut visits);
+            verify(&classes, &coverage, complete, &missing);
+        }
+    }
+}

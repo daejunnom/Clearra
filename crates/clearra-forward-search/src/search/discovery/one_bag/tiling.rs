@@ -431,7 +431,7 @@ impl Layout {
 
     // Cover the highest remaining cell. It must be the highest cell
     // of its own tile, so each tiling is visited exactly once.
-    fn tile<const SUPPORT_ONLY: bool, const CHECK_STRIPS: bool>(
+    fn tile<const SUPPORT_ONLY: bool>(
         &mut self,
         free: u128,
         remaining: u8,
@@ -444,7 +444,7 @@ impl Layout {
             }
             return fixed.covers::<SUPPORT_ONLY>(BAG ^ remaining, self.rows, proof);
         }
-        if CHECK_STRIPS && !strips_fit(free) {
+        if !strips_fit(free) {
             return false;
         }
         let top = free.ilog2() as usize;
@@ -455,12 +455,7 @@ impl Layout {
             if remaining & bit != 0 && tile.mask & !free == 0 {
                 fixed.tiles[tile.piece] = tile.mask;
                 fixed.gaps[tile.piece] = tile.gaps;
-                if self.tile::<SUPPORT_ONLY, CHECK_STRIPS>(
-                    free ^ tile.mask,
-                    remaining ^ bit,
-                    fixed,
-                    proof,
-                ) {
+                if self.tile::<SUPPORT_ONLY>(free ^ tile.mask, remaining ^ bit, fixed, proof) {
                     return true;
                 }
             }
@@ -491,7 +486,7 @@ struct ProofRun<'a> {
 struct Contacts([u16; 24]);
 
 impl Contacts {
-    fn compile<const RELAXED: bool>(base: u128, tiles: &[u128; 7], active: u8) -> Self {
+    fn effects<const RELAXED: bool>(base: u128, tiles: &[u128; 7], active: u8) -> (u16, [u16; 7]) {
         let effects = |source: u128, floor: u128, mut targets: u8| {
             let support = floor | (source << 10);
             let shadow = if RELAXED { 0 } else { drop_shadow(source) };
@@ -517,10 +512,14 @@ impl Contacts {
             let i = bit.trailing_zeros() as usize;
             changes[i] = effects(tiles[i], 0, active ^ bit);
         }
+        (effects(base, FULL, active), changes)
+    }
+    fn compile<const RELAXED: bool>(base: u128, tiles: &[u128; 7], active: u8) -> Self {
+        let (floor, changes) = Self::effects::<RELAXED>(base, tiles, active);
         // Split the subset into four and three bits, so 16 + 8 entries
         // suffice. Apply the starting board once, on the low side.
         let mut table = [0; 24];
-        table[0] = effects(base, FULL, active);
+        table[0] = floor;
         for set in 1usize..16 {
             table[set] = table[set & (set - 1)] | changes[set.trailing_zeros() as usize];
         }
@@ -555,6 +554,14 @@ impl Fixed {
         // All tiles in this completed cover were legal in phase zero
         // when no rows were restored. A subset cannot complete a line
         // absent from the final board.
+        if RELAXED && rows.selected == 0 && active == BAG {
+            let (floor, edges) = Contacts::effects::<true>(proof.base, &self.tiles, BAG);
+            return proof.coverage.support(
+                floor as u8,
+                edges.map(|v| v as u8),
+                &mut proof.metrics.visited,
+            );
+        }
         let contacts = (rows.selected == 0 && active.count_ones() >= 6)
             .then(|| Contacts::compile::<RELAXED>(proof.base, &self.tiles, active));
         let mut confirmed = 0;
@@ -908,21 +915,23 @@ impl Solver {
                     if control.is_cancelled() {
                         return true;
                     }
-                    self.layout.prepare(frame ^ start, rows, physical_mask);
-                    if count != 0 {
-                        return self.layout.tile::<SUPPORT_ONLY, true>(
-                            frame ^ start,
-                            BAG,
-                            &mut Fixed::default(),
-                            &mut proof,
-                        );
+                    let free = frame ^ start;
+                    if count == 0 {
+                        if free & !physical_mask != 0 {
+                            return false;
+                        }
+                        return super::opening::covers(free, |active, tiles| {
+                            proof.control.is_cancelled()
+                                || Fixed {
+                                    tiles: *tiles,
+                                    gaps: [0; 7],
+                                }
+                                .covers::<SUPPORT_ONLY>(active, rows, &mut proof)
+                        });
                     }
-                    self.layout.tile::<SUPPORT_ONLY, false>(
-                        frame ^ start,
-                        BAG,
-                        &mut Fixed::default(),
-                        &mut proof,
-                    )
+                    self.layout.prepare(free, rows, physical_mask);
+                    self.layout
+                        .tile::<SUPPORT_ONLY>(free, BAG, &mut Fixed::default(), &mut proof)
                 });
                 if control.is_cancelled() {
                     return Err(ForwardSearchError::Cancelled);
