@@ -2334,7 +2334,9 @@ fn build_portfolio_ties_require_a_snapshot_and_help_freezes_score_only_equality(
         .stdout()
         .contains("Score equality and ordering never use attack"));
     assert!(help.stdout().contains("--base-mask HEX --target-mask HEX"));
-    assert!(help.stdout().contains("nominally distinct"));
+    assert!(help.stdout().contains("--solution-document"));
+    assert!(help.stdout().contains("--required-document"));
+    assert!(!help.stdout().contains("--target-document"));
 }
 
 #[test]

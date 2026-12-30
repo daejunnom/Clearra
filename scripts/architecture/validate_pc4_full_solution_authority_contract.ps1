@@ -195,7 +195,7 @@ function Assert-RetiredTablebaseAbsence() {
         '(?i)\bclearra_wasm_tablebase_(?:install|release)\b',
         '(?i)\bclearra_wasm_online_pc4_\w+',
         '(?i)\b(?:online-pc4-tablebase|clearra-pc4-tablebase)\b',
-        '(?i)\b(?:tablebaseRequested|tablebaseEnabled|tablebase_warmup)\b',
+        '(?i)\b(?:tablebase_?requested|tablebase_?enabled|tablebase_warmup)\b',
         '(?i)--(?:no-)?(?:tablebase|tb)\b'
     )
     foreach ($file in Get-Pc4ProductAuthoritySourceFiles) {

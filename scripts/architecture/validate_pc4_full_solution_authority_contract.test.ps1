@@ -132,6 +132,7 @@ const DATASET_REPOSITORY: &str = "muse918/tetris-4lpc-mdp-vstar-policy";
 
     Write-ContractFixture $temporaryRoot 'crates/clearra-wasm-abi/src/lib.rs' 'pub fn clearra_wasm_online_pc4_admit() {}'
     Write-ContractFixture $temporaryRoot 'apps/clearra-web/src/workers/worker.ts' 'const tablebaseRequested = true;'
+    Write-ContractFixture $temporaryRoot 'crates/clearra-gui-host/src/options.rs' 'pub struct Options { tablebase_requested: bool }'
     Write-ContractFixture $temporaryRoot 'packages/clearra-ui/src/lib/solver.ts' 'const args = ["--no-tablebase"];'
     $Errors.Clear()
     Assert-RetiredTablebaseAbsence
@@ -142,7 +143,7 @@ const DATASET_REPOSITORY: &str = "muse918/tetris-4lpc-mdp-vstar-policy";
         'the retired CLR4TB12 loader was accepted'
     Assert-Contract (-not $migrationErrors.Contains('legacy-static-beta.test.mjs')) `
         'a test-only legacy fixture was rejected'
-    foreach ($path in @('clearra-wasm-abi/src/lib.rs', 'workers/worker.ts', 'lib/solver.ts')) {
+    foreach ($path in @('clearra-wasm-abi/src/lib.rs', 'workers/worker.ts', 'lib/solver.ts', 'clearra-gui-host/src/options.rs')) {
         Assert-Contract ($migrationErrors.Contains($path)) "retired product reference was accepted in $path"
     }
 
