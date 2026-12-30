@@ -64,7 +64,7 @@ fn full_height_failed_queue_real_cli_executes_instead_of_relabelling_an_unsuppor
         );
         for (piece, failed) in [("I", 0), ("O", 1)] {
             let queue = piece.repeat(pieces);
-            let command = format!("clearra --format json pc failed-queue --lines {height} --height {height} --board-mask 0x{board_hex} --pieces {pieces} --queue {queue} --workers 1 --backend cpu --no-hold --failed-count 1");
+            let command = format!("clearra --format json pc failed-queue --lines {height} --height {height} --board-mask 0x{board_hex} --pieces {pieces} --queue {queue} --workers 1 --backend cpu --no-hold --count all");
             let output = run_with_args(command.split_whitespace().map(str::to_owned));
             assert_eq!(output.exit_code(), ExitCode::Success, "{output:?}");
             let json: serde_json::Value = serde_json::from_str(output.stdout()).unwrap();
@@ -74,6 +74,7 @@ fn full_height_failed_queue_real_cli_executes_instead_of_relabelling_an_unsuppor
     }
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn empty_extended_cli_opening_preserves_resource_failure_without_large_enumeration() {
     for height in [8, 24] {
@@ -125,6 +126,7 @@ fn empty_extended_cli_opening_preserves_resource_failure_without_large_enumerati
     }
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn extended_native_opening_does_not_bypass_observed_bag_validation() {
     let command = format!(
@@ -287,7 +289,7 @@ fn extended_parallel_ordinary_pc_real_cli_preserves_buildup_and_the_whole_family
     let mut baseline = None;
     for workers in [1, 2] {
         let command = format!(
-            "clearra --format json --include-solution-data pc --lines {HEIGHT} --height {HEIGHT} --board-mask 0x{board_hex} --pieces {pieces} --queue {} --count all --workers {workers}{all_cpu_opt_in} --backend cpu --no-hold",
+            "clearra --format json --include-solution-data pc --lines {HEIGHT} --height {HEIGHT} --board-mask 0x{board_hex} --pieces {pieces} --queue {} --count unique --workers {workers}{all_cpu_opt_in} --backend cpu --no-hold",
             "I".repeat(pieces)
         );
         let output = run_with_args(command.split_whitespace().map(str::to_owned));

@@ -1,5 +1,7 @@
+#[cfg(not(feature = "gui-only"))]
 use super::*;
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn process_e2e_mvp2_cli_commands_are_routed() {
     let rules = clearra()
@@ -46,6 +48,7 @@ fn process_e2e_mvp2_cli_commands_are_routed() {
         .contains("kind: path"));
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn process_e2e_m18_cli_commands_use_search_problem_executor_route() {
     // Opening, scenario, Path and Percent are covered by their command-specific
@@ -101,6 +104,7 @@ fn cycle_seven_setup_condition_keeps_its_canonical_universe_and_qb_denominator()
     );
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn process_e2e_setup_alias_uses_the_same_inventory_validation() {
     let mut reference = None;
@@ -145,6 +149,7 @@ fn process_e2e_setup_alias_uses_the_same_inventory_validation() {
     assert!(String::from_utf8_lossy(&obsolete.stderr).contains("E_CLI_UNKNOWN_OPTION"));
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 #[ignore = "full empty-4L exact Setup acceptance; run outside the fast process smoke"]
 fn process_e2e_setup_uses_redesigned_ranked_family_and_preserves_legacy_alias() {

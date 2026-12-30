@@ -4501,11 +4501,22 @@ fn pc_contract_command(selections: &[SearchContractSelection<'_>]) -> String {
         _ => vec!["clearra".to_owned(), "pc".to_owned()],
     };
     let height = selection_value(selections, "lines").unwrap_or("4");
-    if height == "1" || matches!(selection_value(selections, "hold"), Some("empty" | "I")) {
+    if matches!(height, "1" | "7" | "24")
+        || matches!(selection_value(selections, "hold"), Some("empty" | "I"))
+    {
         let (board_mask, pieces) = match height {
             "1" => ("0x387", "1"),
             "4" => ("0", "10"),
             "6" => ("0", "15"),
+            // Odd targets cannot use an empty opening board. Five occupied
+            // columns in each of two rows leave 60 cells for 15 locks.
+            "7" => ("0x7c1f", "15"),
+            // Keep the full 24-row frame and the finite fixture supply.
+            // Eight occupied columns per row leave 48 cells for 12 locks.
+            "24" => (
+                "0x3fcff3fcff3fcff3fcff3fcff3fcff3fcff3fcff3fcff3fcff3fcff3fcff",
+                "12",
+            ),
             _ => panic!("unsupported PC fixture height {height}"),
         };
         tokens.extend([

@@ -86,9 +86,9 @@ test('ProductE2E verifies and executes the same Rust release CLI that Windows sh
     .split(/^  [a-z][a-z0-9-]*:\n/mu)[0];
   const operations = [
     'Ensure-ClearraBuildArtifactCache -RepositoryRoot $env:GITHUB_WORKSPACE -Purpose product',
-    'cargo build --locked --release --package clearra-cli --bin clearra --no-default-features --features wasm-cpu-runtime',
+    'cargo build --locked --release --package clearra-cli --package clearra-inverse-search --package clearra-forward-search --no-default-features --features clearra-cli/gui-only',
     'Copy-Item -LiteralPath $builtCli -Destination $cli',
-    "Invoke-ClearraJsonSmoke -Name 'terminal-supply-p0'",
+    "node scripts/tools/check-product-binary.mjs $cli $env:GITHUB_SHA cli",
     'node scripts/release/product-e2e-cli-artifact.mjs seal',
     '--binary $cli',
     'Complete-ClearraBuildTransaction',

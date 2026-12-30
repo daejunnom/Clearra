@@ -4365,7 +4365,9 @@ mod finite_memory_tests {
 
     fn finite_prepared_command(runtime: &WasmCommandRuntime) -> PreparedWasmCommand {
         runtime
-            .prepare_command_text(FINITE_BUILD_COMMAND)
+            .clone()
+            .with_fixture_policy(|request| request.with_max_memory_mib(64))
+            .prepare_command_text(UNBOUNDED_BUILD_COMMAND)
             .expect("finite Build command prepares")
     }
 
@@ -4410,8 +4412,10 @@ mod finite_memory_tests {
     #[test]
     fn build_memory_authority_comparison_is_fieldwise_and_fails_closed() {
         let runtime = WasmCommandRuntime::default();
+        assert!(runtime.compile_command_text(FINITE_BUILD_COMMAND).is_err());
         let request = runtime
-            .compile_command_text(FINITE_BUILD_COMMAND)
+            .with_fixture_policy(|request| request.with_max_memory_mib(64))
+            .compile_command_text(UNBOUNDED_BUILD_COMMAND)
             .expect("matching finite Build authorities");
         assert_eq!(request.resource_budget().max_memory_mib(), Some(64));
 

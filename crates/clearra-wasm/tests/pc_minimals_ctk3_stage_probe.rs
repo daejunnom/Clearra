@@ -33,7 +33,7 @@ use clearra_wasm::WasmCommandRuntime;
 mod parallel_wave;
 
 const SOURCE_COMMAND: &str = "clearra pc --lines 4 --board-mask 0x3c0f03c0f \
-    --height 4 --pieces 6 --patterns P7 --hold empty --objective unique \
+    --height 4 --pieces 6 --patterns P7 --hold empty \
     --count unique --solution-probabilities --backend cpu --workers 1";
 const KNOWN_MINIMUM_COVER_SOURCE_ROWS: [usize; 25] = [
     2, 6, 24, 37, 55, 57, 66, 69, 72, 85, 124, 148, 151, 159, 165, 167, 177, 181, 204, 206, 211,

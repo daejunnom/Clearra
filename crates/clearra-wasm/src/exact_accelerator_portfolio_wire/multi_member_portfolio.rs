@@ -1,15 +1,15 @@
 //! SRP rationale: create a real public pinned-PC portfolio exceeding the UI's
 //! 100-member render page, without fabricating candidates or changing page size.
 
+use crate::{
+    serialize_coverage_portfolio_page, serialize_distributed_final_events,
+    CoveragePortfolioPageStore, ProductPageSourceOwner,
+};
 use clearra_app::{
     decode_ctk3_exact, encode_ctk3_compact, Ctk3Color, Ctk3Document, Ctk3Page, Ctk3Piece,
 };
 use clearra_core_domain::{piece::piece_kind::PieceKind, solution::NormalizedTilingSolutionKey};
 use clearra_host_contract::{AppStatus, HOST_SOLUTION_SET_ARTIFACT_MAX_BYTES};
-use clearra_wasm::{
-    serialize_coverage_portfolio_page, serialize_distributed_final_events,
-    CoveragePortfolioPageStore, ProductPageSourceOwner, WasmCommandRuntime, WasmHostCapabilities,
-};
 use serde_json::{json, Value};
 
 const QUERY: &str = "--lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 \
@@ -56,14 +56,9 @@ fn selected_document(keys: &[String]) -> String {
 }
 
 pub(super) fn capture_multi_member_cases() -> Vec<Value> {
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
     eprintln!("real_multi_member_source=started");
-    let source = runtime
-        .run_command_text(&format!(
-            "clearra pc {QUERY} --objective unique --count unique \
-            --no-legal-board --no-conditioned-reachability"
-        ))
+    let source = super::fixture_runtime(false, false)
+        .run_command_text(&format!("clearra pc {QUERY} --count unique"))
         .unwrap();
     assert_eq!(source.app_response().status(), AppStatus::Success);
     let report = source.search_report().unwrap();
@@ -83,11 +78,9 @@ pub(super) fn capture_multi_member_cases() -> Vec<Value> {
             eprintln!("real_multi_member_portfolio=started legal={legal} conditioned={conditioned}");
             let command = format!(
                 "clearra pc pinned-minimals {QUERY} --required-format ctk3 \
-                --required-document {document} --expected-source-set-hash {source_hash} {} {}",
-                if legal { "--legal-board" } else { "--no-legal-board" },
-                if conditioned { "--conditioned-reachability" } else { "--no-conditioned-reachability" }
+                --required-document {document} --expected-source-set-hash {source_hash}"
             );
-            let execution = runtime.run_command_text(&command).unwrap();
+            let execution = super::fixture_runtime(legal, conditioned).run_command_text(&command).unwrap();
             assert_eq!(execution.app_response().status(), AppStatus::Success);
             let ProductPageSourceOwner::CoveragePortfolio(set) =
                 execution.product_page_source_owner().unwrap()

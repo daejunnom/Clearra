@@ -43,13 +43,67 @@ fn assert_rust_cpu(summary: &Value) {
 
 #[path = "process_e2e/process_e2e_opening.rs"]
 mod process_e2e_opening;
+#[cfg(not(feature = "gui-only"))]
 #[path = "process_e2e/process_e2e_path_percent.rs"]
 mod process_e2e_path_percent;
 #[path = "process_e2e/process_e2e_routing.rs"]
 mod process_e2e_routing;
+#[cfg(not(feature = "gui-only"))]
 #[path = "process_e2e/process_e2e_scenario.rs"]
 mod process_e2e_scenario;
+#[cfg(not(feature = "gui-only"))]
 #[path = "process_e2e/process_e2e_setup_backend.rs"]
 mod process_e2e_setup_backend;
+#[cfg(not(feature = "gui-only"))]
 #[path = "process_e2e/process_e2e_verify_continue.rs"]
 mod process_e2e_verify_continue;
+
+#[cfg(feature = "gui-only")]
+#[test]
+fn product_dispatch_rejects_retired_entry_points_and_variable_bags() {
+    for command in [
+        "sfinder path",
+        "pc-scenario --fixture test",
+        "path --queue IIOOO",
+        "percent --patterns P5",
+        "cover --template basic",
+        "verify",
+        "continue old",
+        "pc --score --queue IIOOO",
+        "setup-finder --remaining IOT",
+        "rules list",
+        "pc --backend gpu",
+        "damage --queue I --guarantee build",
+        "spin-finder --queue T --guarantee spin",
+        "build-100 --board-mask 0 --patterns P6",
+        "build-100 --queue I --height 4",
+        "build-100 --board-mask 0",
+    ] {
+        let result = clearra().args(command.split_whitespace()).output().unwrap();
+        assert!(!result.status.success(), "{command}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("E_CLI_"),
+            "{command}"
+        );
+    }
+}
+
+#[cfg(feature = "gui-only")]
+#[test]
+fn build_100_returns_shared_fields_from_the_forward_engine() {
+    let value = run_json(&[
+        "build-100",
+        "--board-mask",
+        "0",
+        "--patterns",
+        "[IO]!",
+        "--hold",
+        "--preserve-b2b",
+        "--workers",
+        "1",
+    ]);
+    let guarantee = &value["summary"]["guarantee"];
+    assert_eq!(guarantee["kind"], "build");
+    assert_eq!(guarantee["total_patterns"], 2);
+    assert!(guarantee["covered_fields"].as_u64().unwrap() > 0);
+}

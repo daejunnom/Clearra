@@ -62,6 +62,9 @@ pub use webgpu::{
 };
 
 #[cfg(test)]
+mod exact_accelerator_portfolio_wire;
+
+#[cfg(test)]
 mod isolated_cpu_test;
 
 #[cfg(test)]

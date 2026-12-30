@@ -18,12 +18,11 @@ use clearra_cli::activate_native_accelerators_for_request;
 use clearra_gui_host::DesktopTauriCommandBridge;
 use serde_json::{json, Value};
 
-const PROFILES: [&str; 5] = ["srs", "srs-plus", "srs-x", "jstris-180", "no-kick"];
+const PROFILES: [&str; 4] = ["srs", "srs-plus", "srs-x", "jstris-180"];
 const INPUTS: &str =
     include_str!("../../../tests/fixtures/contracts/extended_pc_surface_input.v1.tsv");
-const PRODUCTS: [(&str, &str); 8] = [
+const PRODUCTS: [(&str, &str); 7] = [
     ("", "pc-scenario"),
-    ("chance", "pc-probability.v2"),
     ("failed-queue", "pc-failed-queue.v2"),
     ("minimals", "pc-minimum-cover.v2"),
     ("score", "pc-score-summary.v2"),
@@ -97,8 +96,6 @@ fn arguments(input: &[&str], profile: &str, product: &str, b2b: bool) -> Vec<Str
             profile,
             "--workers",
             "1",
-            "--no-legal-board",
-            "--no-conditioned-reachability",
         ]
         .into_iter()
         .map(str::to_owned),
@@ -109,7 +106,7 @@ fn arguments(input: &[&str], profile: &str, product: &str, b2b: bool) -> Vec<Str
         args.extend(["--backend".to_owned(), "cpu".to_owned()]);
     }
     if product == "failed-queue" {
-        args.extend(["--failed-count".to_owned(), "1".to_owned()]);
+        args.extend(["--count".to_owned(), "all".to_owned()]);
     }
     if b2b {
         args.extend([
@@ -260,29 +257,22 @@ fn compare_coverage(event: &Value, native: &Value, product: &str, failed_queue: 
     }
     assert_eq!(report["normalized_solution_keys"], json!([]));
     assert!(event["response"]["solution_set_artifact"].is_null());
-    if product == "chance" {
-        assert_eq!(summary["covered_pattern_count"], covered);
-        assert_eq!(summary["coverage_probability"], covered as f64);
-        assert_eq!(summary["probability_complete"], true);
-        assert!(summary.get("probability").is_none());
-    } else {
-        assert_eq!(
-            field("failed_queue_contract"),
-            Some("exact-coverage-complement")
-        );
-        assert_eq!(
-            field("failed_pattern_count"),
-            Some(if missed == 1 { "1" } else { "0" })
-        );
-        assert_eq!(field("failed_pattern_0"), failed_queue);
-        assert_eq!(summary["failed_pattern_count"], missed);
-        assert_eq!(summary["failed_queue_probability"], missed as f64);
-        assert_eq!(summary["failed_pattern_examples_truncated"], false);
-        assert_eq!(
-            summary.get("failed_pattern_0").and_then(Value::as_str),
-            failed_queue
-        );
-    }
+    assert_eq!(
+        field("failed_queue_contract"),
+        Some("exact-coverage-complement")
+    );
+    assert_eq!(
+        field("failed_pattern_count"),
+        Some(if missed == 1 { "1" } else { "0" })
+    );
+    assert_eq!(field("failed_pattern_0"), failed_queue);
+    assert_eq!(summary["failed_pattern_count"], missed);
+    assert_eq!(summary["failed_queue_probability"], missed as f64);
+    assert_eq!(summary["failed_pattern_examples_truncated"], false);
+    assert_eq!(
+        summary.get("failed_pattern_0").and_then(Value::as_str),
+        failed_queue
+    );
 }
 
 fn compare_payload(event: &Value, native: &Value, input: &[&str], product: &str, b2b: bool) {
@@ -396,7 +386,12 @@ fn compare_payload(event: &Value, native: &Value, input: &[&str], product: &str,
                 input,
             );
         }
-        "chance" | "failed-queue" => compare_coverage(event, native, product, None),
+        "failed-queue" => compare_coverage(
+            event,
+            native,
+            product,
+            (b2b && input[1] == "7").then_some(input[4]),
+        ),
         "" => {
             assert_eq!(report["solution_keys_complete"], true);
             assert_eq!(
@@ -432,7 +427,7 @@ fn actual_desktop_jobs_preserve_all_full_height_cli_products_and_exact_empty_min
                 .map(|(product, kind)| (product, kind, false))
                 .chain([
                     ("minimals", "pc-minimum-cover.v2", true),
-                    ("path", "pc-path-family.v2", true),
+                    ("failed-queue", "pc-failed-queue.v2", true),
                 ])
             {
                 let args = arguments(input, profile, product, b2b);
@@ -472,16 +467,15 @@ fn actual_desktop_jobs_preserve_all_full_height_cli_products_and_exact_empty_min
             }
         }
     }
-    assert_eq!(cases, 200);
+    let success_and_preservation_cases = PROFILES.len() * inputs.len() * (PRODUCTS.len() + 2);
+    assert_eq!(cases, success_and_preservation_cases);
     for input in &inputs {
         // The tracked fields have column-shaped holes and no O packing;
         // changing the fixed supply must fail that queue, not lose the universe.
         let queue = "O".repeat(input[4].len());
         let impossible = [input[0], input[1], input[2], input[3], queue.as_str()];
-        for (product, kind) in [
-            ("chance", "pc-probability.v2"),
-            ("failed-queue", "pc-failed-queue.v2"),
-        ] {
+        {
+            let (product, kind) = ("failed-queue", "pc-failed-queue.v2");
             let args = arguments(&impossible, "srs-plus", product, false);
             let native = cli(&args, &source, kind);
             let event = job(&mut bridge, &args, &source, kind);
@@ -489,7 +483,7 @@ fn actual_desktop_jobs_preserve_all_full_height_cli_products_and_exact_empty_min
             cases += 1;
         }
     }
-    assert_eq!(cases, 208);
+    assert_eq!(cases, success_and_preservation_cases + inputs.len());
     eprintln!(
         "source={source}: {cases} actual full-height CLI/Desktop product pairs; release_authority=false"
     );

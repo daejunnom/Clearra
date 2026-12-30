@@ -2,22 +2,39 @@
 //! native copy artifacts across the browser's production JSON boundary. This
 //! is a small functional smoke, not timing, dataset qualification or a benchmark.
 
-use clearra_app::{decode_ctk3_exact, PortfolioEnumerationStop};
-use clearra_host_contract::{AppStatus, HOST_SOLUTION_SET_ARTIFACT_MAX_BYTES};
-use clearra_wasm::{
+use crate::{
     serialize_coverage_portfolio_page, serialize_distributed_final_events,
     CoveragePortfolioPageStore, ProductPageSourceOwner, WasmCommandRuntime, WasmHostCapabilities,
 };
+use clearra_app::{decode_ctk3_exact, PortfolioEnumerationStop};
+use clearra_host_contract::{AppStatus, HOST_SOLUTION_SET_ARTIFACT_MAX_BYTES};
 use serde_json::{json, Value};
 
-#[path = "support/multi_member_portfolio.rs"]
 mod multi_member_portfolio;
 
 const FIXTURE_LEAF: &str = "v081-product-page-smoke";
 const FIXTURE_FILE: &str = "portfolio-wire-smoke.json";
 const SLICE_LIMIT: usize = 128;
 
-fn command(legal: bool, conditioned: bool, build: bool) -> String {
+// The GUI now always selects both accelerators. Retain the four internal
+// comparisons without adding diagnostic command switches to the web product.
+fn fixture_runtime(legal: bool, conditioned: bool) -> WasmCommandRuntime {
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
+    match (legal, conditioned) {
+        (true, true) => runtime,
+        (true, false) => {
+            runtime.with_fixture_policy(|r| r.with_conditioned_reachability_enabled(false))
+        }
+        (false, true) => runtime.with_fixture_policy(|r| r.with_exact_legal_board_enabled(false)),
+        (false, false) => runtime.with_fixture_policy(|r| {
+            r.with_exact_legal_board_enabled(false)
+                .with_conditioned_reachability_enabled(false)
+        }),
+    }
+}
+
+fn command(build: bool) -> String {
     let request = if build {
         // Real mirrored candidates; both are mandatory, so Copy all must
         // retain the two-member portfolio rather than one representative.
@@ -53,19 +70,7 @@ fn command(legal: bool, conditioned: bool, build: bool) -> String {
          --queue IIOOO --no-hold"
             .to_owned()
     };
-    format!(
-        "{request} --backend cpu --workers 1 {} {}",
-        if legal {
-            "--legal-board"
-        } else {
-            "--no-legal-board"
-        },
-        if conditioned {
-            "--conditioned-reachability"
-        } else {
-            "--no-conditioned-reachability"
-        }
-    )
+    format!("{request} --backend cpu --workers 1")
 }
 
 fn snapshot(store: &CoveragePortfolioPageStore, outer: usize, kind: &str) -> Value {
@@ -100,10 +105,8 @@ fn snapshot(store: &CoveragePortfolioPageStore, outer: usize, kind: &str) -> Val
 }
 
 fn run_case(legal: bool, conditioned: bool, build: bool) -> Value {
-    let runtime = WasmCommandRuntime::default()
-        .with_host_capabilities(WasmHostCapabilities::new(12, false, false));
-    let execution = runtime
-        .run_command_text(&command(legal, conditioned, build))
+    let execution = fixture_runtime(legal, conditioned)
+        .run_command_text(&command(build))
         .unwrap();
     assert_eq!(execution.app_response().status(), AppStatus::Success);
     let owner = execution.product_page_source_owner().unwrap();

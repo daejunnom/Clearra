@@ -386,7 +386,7 @@ function Invoke-WasmBuildTestGate {
         Invoke-WasmReleaseCommand $nodeCommand.Source @(
             (Join-Path $Root 'scripts/tools/wasm-pc-environment-probe.mjs'),
             $wasmBindings,
-            'clearra pc --board-mask 0x000000e0f87e3f87 --height 4 --pieces 4 --hold I --count all --max-patterns 840 --max-candidates 250000 --backend cpu',
+            'clearra pc --board-mask 0x000000e0f87e3f87 --height 4 --lines 4 --pieces 4 --hold I --patterns P4 --count unique --max-patterns 840 --backend cpu',
             '8192',
             'summary',
             '--manifest',

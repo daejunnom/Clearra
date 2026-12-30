@@ -152,10 +152,10 @@ fn extended_pc_minimum_preserves_exact_empty_optimum_instead_of_runtime_unsuppor
         .unwrap()
         .split('\t')
         .collect::<Vec<_>>();
-    for profile in ["srs", "srs-plus", "srs-x", "jstris-180", "no-kick"] {
+    for profile in ["srs", "srs-plus", "srs-x", "jstris-180"] {
         for preserve_b2b in [false, true] {
             let command = format!(
-                "clearra --format json pc minimals --lines 7 --height 7 --board-mask 0x{} --pieces {} --queue {} --no-hold --workers 1 --backend cpu --rule {profile} --no-legal-board --no-conditioned-reachability {}",
+                "clearra --format json pc minimals --lines 7 --height 7 --board-mask 0x{} --pieces {} --queue {} --no-hold --workers 1 --backend cpu --rule {profile} {}",
                 input[2], input[3], input[4], if preserve_b2b { "--preserve-b2b --spin-profile t-spins" } else { "" },
             );
             let arguments = command.split_whitespace().collect::<Vec<_>>();

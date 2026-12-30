@@ -22,7 +22,7 @@ use serde_json::Value;
 
 const TERMINAL_SUPPLY_P0_COMMAND: &str = "clearra pc \
     --board-mask 0x1c0701c07 --height 4 --pieces 7 \
-    --queue STOILJZ --hold empty --count unique --objective all \
+    --queue STOILJZ --hold empty --count unique \
     --backend cpu --workers 1";
 const TERMINAL_SUPPLY_P0_INITIAL_MASK: u64 = 0x1c0701c07;
 const TERMINAL_SUPPLY_P0_EXPECTED_UNIQUE_COUNT: usize = 18;
@@ -164,7 +164,7 @@ fn assert_terminal_supply_app_and_json() {
     assert_eq!(scenario.exact_pieces(), Some(7));
     assert!(scenario.allow_hold());
     assert_eq!(scenario.count_policy(), PcCountPolicy::CountUnique);
-    assert_eq!(scenario.objective().kind(), ObjectiveKind::All);
+    assert_eq!(scenario.objective().kind(), ObjectiveKind::Unique);
     assert_eq!(
         scenario.execution_policy().requested_backend(),
         RequestedSearchBackend::Cpu

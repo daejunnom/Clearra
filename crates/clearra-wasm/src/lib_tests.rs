@@ -286,14 +286,11 @@ fn wasm_command_compiles_to_app_request() {
     );
     assert_eq!(
         result.webgpu_backend().outcome_state,
-        WebGpuBackendOutcomeState::Unavailable
+        WebGpuBackendOutcomeState::NotRequested
     );
+    assert_eq!(result.webgpu_backend().webgpu_unavailable_reason, None);
     assert!(!result.webgpu_backend().fallback_used);
     assert_eq!(result.webgpu_backend().fallback_backend, None);
-    assert_eq!(
-        result.webgpu_backend().webgpu_unavailable_reason.as_deref(),
-        Some("webgpu_not_selected")
-    );
 
     // AppContext alone has no browser worker pool. Check the direct
     // executor explicitly with one worker after the automatic host path.
@@ -358,6 +355,28 @@ fn wasm_command_profiles_are_request_local_and_fail_closed() {
             "{command} must reject without fallback"
         );
     }
+}
+
+#[test]
+fn automatic_engine_backend_keeps_unselected_webgpu_report() {
+    let result = WasmCommandRuntime::default()
+        .with_fixture_policy(|r| {
+            r.with_backend(RequestedSearchBackend::Auto)
+                .with_allow_backend_fallback(true)
+        })
+        .run_command_text("clearra pc --lines 2 --queue IIOOO --workers 1")
+        .expect("automatic backend");
+    assert_eq!(result.app_response().status(), AppStatus::Success);
+    assert_eq!(
+        result.webgpu_backend().outcome_state,
+        WebGpuBackendOutcomeState::Unavailable
+    );
+    assert!(!result.webgpu_backend().fallback_used);
+    assert_eq!(result.webgpu_backend().fallback_backend, None);
+    assert_eq!(
+        result.webgpu_backend().webgpu_unavailable_reason.as_deref(),
+        Some("webgpu_not_selected")
+    );
 }
 
 #[test]
@@ -2257,7 +2276,8 @@ fn wasm_runtime_does_not_use_native_path_semantics() {
         .compile_command_text("clearra pc --fixture C:\\field.json")
         .expect_err("native paths are rejected");
 
-    assert_eq!(error.code(), "E_WASM_NATIVE_PATH_FORBIDDEN");
+    // Raw file flags are rejected before any path interpretation.
+    assert_eq!(error.code(), "E_WASM_COMMAND_UNSUPPORTED");
 }
 
 #[test]
@@ -3853,6 +3873,26 @@ fn visible_seven_pc_uses_the_global_serial_policy_finalizer() {
     .expect("visible-seven distributed preparation");
 
     assert!(matches!(preparation, WasmDistributedPreparation::Serial));
+}
+
+#[test]
+fn build_100_keeps_the_shared_forward_result_and_typed_field_report() {
+    let runtime = WasmCommandRuntime::default();
+    let result = runtime
+        .run_command_text("clearra build-100 --board-mask 0 --queue I --hold --rule srs-plus --spin-profile t-spins --workers 1")
+        .expect("build-100 product request");
+    assert_eq!(result.app_response().status(), AppStatus::Success);
+    let report = result.search_report().expect("forward search report");
+    assert_eq!(report.forward_search_kind.as_deref(), Some("damage"));
+    let goal = report.forward_guarantee.as_ref().expect("common fields");
+    assert_eq!(goal.kind, "build");
+    assert_eq!(goal.depth, "within");
+    assert_eq!(goal.total_patterns, 1);
+    assert!(goal.covered_fields > 0);
+    assert!(!report.forward_outcomes.is_empty());
+    assert!(runtime
+        .compile_command_text("clearra damage --queue I --guarantee build")
+        .is_err());
 }
 
 #[test]

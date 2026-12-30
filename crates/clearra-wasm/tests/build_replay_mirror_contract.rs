@@ -9,12 +9,12 @@ fn build_replay_accepts_only_query_authorized_original_and_mirror_targets() {
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             let base = "clearra build-probability --base-mask 0 --target-mask 0xf --height 4 \
-                --queue I --aggregate buildability --rule srs-plus \
+                --hold empty --aggregate buildability --rule srs-plus \
                 --result-mode complete-replay-paths \
                 --backend cpu --no-backend-fallback --workers 1";
             for (option, expected_mirror) in [
-                ("--hold J", None),
-                ("--hold empty", Some("0x00000000000003c0")),
+                ("--queue IJ", None),
+                ("--queue I", Some("0x00000000000003c0")),
             ] {
                 let result = WasmCommandRuntime::default()
                     .run_command_text(&format!("{base} {option}"))

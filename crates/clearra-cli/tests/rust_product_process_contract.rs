@@ -35,6 +35,7 @@ fn run_json(args: &[&str]) -> Value {
     result
 }
 
+#[cfg(not(feature = "gui-only"))]
 fn assert_exact_cpu_pc(result: &Value, expected_kind: &str, solution_count: u64) {
     assert_eq!(result["kind"], expected_kind);
     let summary = &result["summary"];
@@ -49,6 +50,7 @@ fn assert_exact_cpu_pc(result: &Value, expected_kind: &str, solution_count: u64)
     assert_eq!(summary["normalized_unique_solution_count"], solution_count);
 }
 
+#[cfg(not(feature = "gui-only"))]
 fn assert_reported_true(summary: &Value, field: &str) {
     let value = &summary[field];
     // Continue can relay a core field directly rather than projecting the PC
@@ -59,6 +61,7 @@ fn assert_reported_true(summary: &Value, field: &str) {
     );
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn fixed_queue_continuation_matches_the_exact_direct_suffix() {
     let opening = |queue| {
@@ -122,17 +125,12 @@ fn patterned_pc_uses_two_workers_without_changing_the_exact_result() {
             "empty",
             "--rule",
             "srs-plus",
-            "--objective",
-            "unique",
             "--count",
             "unique",
             "--backend",
             "cpu",
             "--workers",
             workers,
-            "--no-legal-board",
-            "--no-conditioned-reachability",
-            "--no-build-dependency-dag",
         ];
         if workers == "2" && WorkerPolicy::default_worker_limit_for_hardware(hardware_limit) < 2 {
             args.push("--use-all-cpu-threads");
@@ -183,6 +181,7 @@ fn patterned_pc_uses_two_workers_without_changing_the_exact_result() {
     }
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn verified_scenario_preserves_replay_without_a_c_link() {
     let result = run_json(&[
@@ -203,6 +202,7 @@ fn verified_scenario_preserves_replay_without_a_c_link() {
     assert_eq!(summary["retained_trace_count"], 1);
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn legacy_percent_uses_the_same_pattern_denominator_and_exact_row_union() {
     // The Percent input has one horizontal-I target. Fixed IOT covers it,
@@ -225,6 +225,7 @@ fn legacy_percent_uses_the_same_pattern_denominator_and_exact_row_union() {
     }
 }
 
+#[cfg(not(feature = "gui-only"))]
 #[test]
 fn limited_rust_search_does_not_claim_complete_count_or_probability() {
     let result = run_json(&[

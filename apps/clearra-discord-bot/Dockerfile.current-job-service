@@ -14,8 +14,8 @@ RUN printf '%s\n' "${CLEARRA_SOURCE_COMMIT}" | grep -Eq '^[0-9a-f]{40}$' \
 RUN cargo build \
       --locked \
       --release \
-      --package clearra-cli \
-      --no-default-features --features gui-only \
+      --package clearra-cli --package clearra-inverse-search --package clearra-forward-search \
+      --no-default-features --features clearra-cli/gui-only \
     && output="$(/workspace/target/release/clearra --format json pc score --lines 2 --queue IIOOO --no-hold --workers 1)" \
     && printf '%s' "${output}" | grep -Fq "\"source_commit\":\"${CLEARRA_SOURCE_COMMIT}\"" \
     && printf '%s' "${output}" | grep -Fq "\"engine_build_id\":\"${CLEARRA_ENGINE_BUILD_ID}\"" \
