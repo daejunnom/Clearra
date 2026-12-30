@@ -55,27 +55,49 @@ try {
             -Name "opening 2L product pipeline" `
             -FixturePath "tests/fixtures/pc/opening_2l_empty.json" `
             -GoldenPath "tests/golden/product/pc_2l_fixed_queue.json" `
-            -CommandArgs (Get-FixtureCommandArgs "tests/fixtures/pc/opening_2l_empty.json")
+            -CommandArgs ((Get-FixtureCommandArgs "tests/fixtures/pc/opening_2l_empty.json") -cne "--fixed") `
+            -CheckRelatedCommands {
+                Assert-ProductE2ERetiredCommand (Get-FixtureCommandArgs "tests/fixtures/pc/opening_2l_empty.json")
+            }
 
         Invoke-ProductE2ECommandCase `
             -Name "scenario 4L simple product pipeline" `
-            -FixturePath "tests/fixtures/pc/scenario_simple_4l.json" `
-            -CheckOutput { param($json) Assert-ProductE2EScenarioResult $json "fixture" } `
-            -CommandArgs @("--format", "json", "pc-scenario", "--fixture", "tests/fixtures/pc/scenario_simple_4l.json", "--verify-expected")
+            -CommandArgs (Get-ProductE2EScenario4LArgs) `
+            -CheckOutput {
+                param($json)
+                Assert-ProductE2EPcResult $json "pc-scenario" 1 1
+                Assert-ProductE2EJsonFieldUniqueEquals $json "normalized_solution_set_hash" "cts1:116476fb5674e5df"
+                Assert-ProductE2EKickProfile $json "srs" "srs-90" 56
+                Assert-ProductE2EScenarioPath $CommandArgs 4 "0x000000ffbfeffbfe" "0x0000000040100401"
+            } -CheckRelatedCommands {
+                Assert-ProductE2ERetiredCommand @("--format", "json", "pc-scenario", "--fixture", "tests/fixtures/pc/scenario_simple_4l.json", "--verify-expected")
+            }
 
         Invoke-ProductE2ET4GoldenCases
 
+        # Same target and queue. A 90-degree-only SRS search cannot place the T,
+        # while SRS+ can complete both locks with its 180-degree transitions.
+        $turnArgs = @("--format", "json", "pc", "--lines", "3", "--height", "3",
+            "--board-mask", "0x3f3f83fd", "--pieces", "2", "--queue", "TZ", "--no-hold")
         Invoke-ProductE2ECommandCase `
-            -Name "unsupported 180 scenario reports capability reason" `
-            -FixturePath "tests/fixtures/pc/requires_180_unsupported.json" `
-            -CheckOutput { param($json) Assert-ProductE2EScenarioResult $json "fixture" -Unsupported180 } `
-            -CommandArgs @("--format", "json", "pc-scenario", "--fixture", "tests/fixtures/pc/requires_180_unsupported.json", "--verify-expected")
+            -Name "SRS and SRS+ distinguish a 180-dependent PC" `
+            -CommandArgs ($turnArgs + @("--rule", "srs")) `
+            -CheckOutput {
+                param($json)
+                Assert-ProductE2EPcResult $json "pc-scenario" 0 0 -Covered 0
+                Assert-ProductE2EKickProfile $json "srs" "srs-90" 56
+                $plus = Read-ProductE2EProbeJson ($turnArgs + @("--rule", "srs-plus"))
+                Assert-ProductE2EPcResult $plus "pc-scenario" 1 2
+                Assert-ProductE2EKickProfile $plus "srs-plus" "srs-plus-180" 80
+            } -CheckRelatedCommands {
+                Assert-ProductE2ERetiredCommand @("--format", "json", "pc-scenario", "--fixture", "tests/fixtures/pc/requires_180_unsupported.json", "--verify-expected")
+            }
 
         Invoke-ProductE2ECommandCase `
             -Name "post-PC continuation token contract" `
             -FixturePath "tests/fixtures/continuation/pc_then_next_pc_available.json" `
             -GoldenPath "tests/golden/continuation/next_pc_available.json" `
-            -CommandArgs (Get-FixtureCommandArgs "tests/fixtures/continuation/pc_then_next_pc_available.json")
+            -CommandArgs ((Get-FixtureCommandArgs "tests/fixtures/continuation/pc_then_next_pc_available.json") -cne "--fixed")
 
         Invoke-ProductE2EOpening2LBackendEquivalenceCase
 

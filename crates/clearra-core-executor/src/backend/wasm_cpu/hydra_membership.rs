@@ -1,6 +1,7 @@
 //! On-demand adjacency in a positive snapshot. A miss only has
 //! authority inside the induced graph, never in the full graph.
 use super::super::hydra_muse::{encode, Dag};
+pub(super) use super::hydra_runtime::config;
 use super::*;
 use std::fs;
 const CELLS: usize = 16 * 7;
@@ -52,19 +53,6 @@ impl Graph {
         out.sort_unstable();
         out.dedup();
     }
-}
-pub(super) fn config() -> (usize, std::path::PathBuf) {
-    assert_eq!(
-        std::env::var("CLEARRA_RUNTIME_SUPERVISED").as_deref(),
-        Ok("1")
-    );
-    assert_eq!(
-        std::env::var("CLEARRA_RUNTIME_PROFILE").as_deref(),
-        Ok("benchmark-search")
-    );
-    let workers = clearra_core_domain::runtime_cpu_capacity::CpuCapacity::current().hard_limit();
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_local/artifacts/hydra-clearra");
-    (workers, base)
 }
 #[test]
 #[ignore = "encode muse918 shards from four-row witnesses and six-row traces"]

@@ -57,12 +57,14 @@ function Invoke-NoProductDebtMaxScoreProbe {
     param([string]$CargoPath)
 
     Write-Output '[no-product-debt] Rust max-score library product probe'
+    # This library-only matrix contract is compiled outside the GUI-only
+    # parser. Leave the default features of both shipped CLIs untouched.
     Invoke-NoProductDebtRustCase $CargoPath 'clearra-cli' `
-        @('--features', 'wasm-cpu-runtime', '--lib') `
+        @('--no-default-features', '--features', 'wasm-cpu-runtime', '--lib') `
         'library_route_max_score_materializes_profile_specific_nonzero_matrix' `
         'library_route_max_score_materializes_profile_specific_nonzero_matrix' `
         'max_score_nonzero_profile_matrix'
-    Write-Output 'no_product_debt_execution_surface=max-score route=clearra_cli::run_with_args process-launch=False'
+    Write-Output 'no_product_debt_execution_surface=max-score route=clearra_cli::commands::PcCommand::run process-launch=False'
 }
 
 function Invoke-NoProductDebtDesktopProbe {

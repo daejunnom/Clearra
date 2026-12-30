@@ -1,11 +1,9 @@
 //! Exact 7+4 split for an empty Hold, ten locks, no projected draws.
 //! First-bag prefix supports never depend on any draw from the second bag.
 use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind};
+use clearra_postprocess::score_batch::{ScoreProfile, ScoredPrefix};
 use clearra_problem::SearchProblem;
 use clearra_replay::ExactScoringExecutionGraph as Graph;
-use clearra_scoring::{
-    event::SpinDetector, model::ScoreModelEvaluator, profile::ScoreProfile, state::ScoreState,
-};
 use clearra_supply::execution_automaton::piece_tag;
 
 pub const ROWS: usize = 2520;
@@ -85,7 +83,7 @@ pub struct Split {
     prefix_index: Vec<u16>,
     prefixes: Vec<[u16; 32]>,
     pub columns: Vec<Columns>,
-    initial: ScoreState,
+    initial: ScoredPrefix,
 }
 
 fn index(p: PieceKind) -> usize {
@@ -252,8 +250,7 @@ impl Split {
             prefix_index,
             prefixes,
             columns,
-            initial: ScoreState::default()
-                .with_b2b_chain(problem.objective().score().initial_b2b()),
+            initial: ScoredPrefix::initial(problem.objective().score().initial_b2b()),
         })
     }
 }
@@ -264,7 +261,7 @@ pub struct Value {
     pub attack: u16,
 }
 impl Value {
-    fn from_state(s: ScoreState) -> Result<Self, &'static str> {
+    fn from_state(s: ScoredPrefix) -> Result<Self, &'static str> {
         // Zero denotes failure even in the presence of a legal zero score.
         Ok(Self {
             score: u16::try_from(s.score())
@@ -368,7 +365,7 @@ impl Board {
         depth: usize,
         seen: usize,
         key: usize,
-        state: ScoreState,
+        state: ScoredPrefix,
     ) -> Result<(), &'static str> {
         if depth == 6 {
             if c.control.is_cancelled() {
@@ -381,8 +378,7 @@ impl Board {
                 .get_mut(node as usize)
                 .filter(|_| (node as usize) < c.graph.node_count())
                 .ok_or("invalid score node")?;
-            let combo = state.combo().combo();
-            let b2b = state.b2b_active();
+            let (combo, b2b) = state.split_key();
             if slot.is_none_or(|t| (t.node, t.combo, t.b2b) != (node, combo, b2b)) {
                 let mut tail = Tail {
                     node,
@@ -391,10 +387,7 @@ impl Board {
                     values: [Value::default(); COLS],
                     active: 0,
                 };
-                let initial = ScoreState::default()
-                    .with_combo(state.combo())
-                    .with_b2b_active(b2b);
-                c.suffix(node, 6, seen, initial, ALL, &mut tail)?;
+                c.suffix(node, 6, seen, state.split_suffix(), ALL, &mut tail)?;
                 *slot = Some(tail);
             }
             let t = slot.as_ref().unwrap();
@@ -436,7 +429,7 @@ impl Board {
             if seen & (1 << p) != 0 {
                 continue;
             }
-            let next = c.step(e, state, depth);
+            let next = state.advance(c.profile, depth, e);
             if prev.replace((e.to(), next)) == Some((e.to(), next)) {
                 continue;
             }
@@ -463,27 +456,12 @@ impl Context<'_> {
             .checked_edges(n)
             .ok_or("invalid scoring edge range")
     }
-    fn step(
-        &self,
-        e: clearra_replay::ScoringExecutionEdge,
-        state: ScoreState,
-        depth: usize,
-    ) -> ScoreState {
-        ScoreModelEvaluator::evaluate_classified_lock(
-            self.profile,
-            state,
-            depth,
-            e.cleared_lines(),
-            e.perfect_clear(),
-            SpinDetector::detect_scoring_edge_with_profile(e, self.profile.spin_profile()),
-        )
-    }
     fn suffix(
         &self,
         node: u32,
         depth: usize,
         seen: usize,
-        state: ScoreState,
+        state: ScoredPrefix,
         mask: u32,
         out: &mut Tail,
     ) -> Result<(), &'static str> {
@@ -516,7 +494,7 @@ impl Context<'_> {
             if bits == 0 {
                 continue;
             }
-            let next = self.step(e, state, depth);
+            let next = state.advance(self.profile, depth, e);
             if prev.replace((e.to(), next)) == Some((e.to(), next)) {
                 continue;
             }

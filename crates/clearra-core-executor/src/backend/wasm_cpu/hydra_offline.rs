@@ -438,15 +438,7 @@ impl Graph {
 #[test]
 #[ignore = "supervised offline generator, see the graph projection research"]
 fn generate_hydra() {
-    assert_eq!(
-        std::env::var("CLEARRA_RUNTIME_SUPERVISED").as_deref(),
-        Ok("1")
-    );
-    assert_eq!(
-        std::env::var("CLEARRA_RUNTIME_PROFILE").as_deref(),
-        Ok("benchmark-search")
-    );
-    let workers = clearra_core_domain::runtime_cpu_capacity::CpuCapacity::current().hard_limit();
+    let (workers, base) = membership::config();
     let task = std::env::var("CLEARRA_GRAPH").unwrap();
     let (height, first, max) = match task.as_str() {
         "all2" => (2, true, 5),
@@ -457,7 +449,6 @@ fn generate_hydra() {
     };
     let g = Graph::new(height, first);
     let start = Instant::now();
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_local/artifacts/hydra-clearra");
     std::fs::create_dir_all(&base).unwrap();
     let path = base.join(format!("{task}.bin"));
     let keys = if height == 6 {
@@ -586,6 +577,9 @@ impl Graph {
         keys
     }
 }
+
+#[path = "test_support/hydra_runtime.rs"]
+mod hydra_runtime;
 
 #[path = "hydra_membership.rs"]
 mod membership;

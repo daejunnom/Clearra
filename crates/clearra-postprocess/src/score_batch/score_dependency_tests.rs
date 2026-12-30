@@ -247,6 +247,64 @@ fn lock(to: u32, op: u8, piece: PieceKind, lines: u8, action: Action) -> Scoring
 }
 
 #[test]
+fn split_score_retains_combo_and_b2b_activity_at_the_six_lock_cut() {
+    use crate::score_batch::ScoredPrefix;
+    let edges = [
+        lock(1, 0, J, 0, Plain),
+        lock(2, 1, L, 0, Plain),
+        lock(3, 2, Z, 0, Plain),
+        lock(4, 3, S, 0, Plain),
+        lock(5, 4, T, 1, FifthKick),
+        lock(6, 5, I, 4, Plain),
+        lock(7, 6, T, 1, Mini),
+        lock(8, 7, O, 0, Plain),
+        lock(9, 8, L, 1, Immobile),
+        lock(10, 9, I, 1, Plain).with_perfect_clear(true),
+    ];
+    for model in [
+        ScoreProfileSelection::Guideline,
+        ScoreProfileSelection::JstrisUltra,
+        ScoreProfileSelection::Tetrio,
+    ] {
+        let policy = ScoreObjectivePolicy::summary()
+            .with_profile(model)
+            .with_spin_profile(SpinProfileSelection::AllMiniPlus);
+        let profile = crate::score_profile_selection::score_profile(policy);
+        let mut prefix = ScoredPrefix::initial(7);
+        let mut reference = ScoreState::default().with_b2b_chain(7);
+        for (depth, edge) in edges.into_iter().enumerate() {
+            if depth == 6 {
+                assert!(reference.b2b_chain() > 1);
+                prefix = prefix.split_suffix();
+                reference = ScoreState::default()
+                    .with_combo(reference.combo())
+                    .with_b2b_active(reference.b2b_active());
+                assert_eq!(
+                    (prefix.score(), prefix.attack(), prefix.b2b_chain()),
+                    (0, 0, 1)
+                );
+            }
+            prefix = prefix.advance(&profile, depth, edge);
+            reference = ScoreModelEvaluator::evaluate_classified_lock(
+                &profile,
+                reference,
+                depth,
+                edge.cleared_lines(),
+                edge.perfect_clear(),
+                SpinDetector::detect_scoring_edge_with_profile(edge, profile.spin_profile()),
+            );
+            assert_eq!(prefix.score(), reference.score());
+            assert_eq!(prefix.attack(), reference.attack());
+            assert_eq!(prefix.b2b_chain(), reference.b2b_chain());
+            assert_eq!(
+                prefix.split_key(),
+                (reference.combo().combo(), reference.b2b_active())
+            );
+        }
+    }
+}
+
+#[test]
 fn expression_overflow_and_wide_sources_retain_every_winning_cell() {
     let wide = fixture(
         &[I],

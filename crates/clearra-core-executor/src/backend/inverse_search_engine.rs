@@ -18,9 +18,9 @@ use clearra_pc_graph::request::{
     PcCountPolicy, PcExecutionPolicy, PcQueueInput, PcScenarioBoard, PcScenarioQuery, PieceWindow,
     RequestedSearchBackend, SupplyWindowSize,
 };
+use clearra_postprocess::score_batch::SpinProfileId;
 use clearra_problem::{ProblemCompiler, SearchOutputPolicy};
 use clearra_rules::profile::rule_profile::{RuleProfile, RuleProfileId};
-use clearra_scoring::profile::SpinProfileId;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 
 /// Every supplied piece must lock, even if a prefix could already clear

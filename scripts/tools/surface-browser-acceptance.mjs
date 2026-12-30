@@ -408,7 +408,7 @@ async function tilingUiCase({ height, hold, workers }, expectedIdentity) {
 // The original product WASM runs in a real browser worker. The page only
 // observes it and owns the same 60-second acceptance deadline as UI cases.
 // Large geometry stops after preparation. Only a one-family 2L field is
-// searched, with a long explicit source window and an occupied initial hold.
+// searched, with a long input queue and an occupied initial hold.
 function stagedTilingProbeWorker() {
   self.onmessage = async ({ data }) => {
     try {
@@ -469,8 +469,11 @@ async function tilingArtifactCase(expectedIdentity, manifest) {
     'clearra pc tiling --lines 2 --board-mask 0 --height 2 --pieces 5 --queue OOOOO --no-hold --backend cpu',
     held(14), held(16)
   ].map(command => `${command} --workers 8 --use-all-cpu-threads`);
+  // Only four O pieces are in the queue. The all-O family requires the held
+  // O, and a single horizontal I cannot complete the two rows with four O's.
+  const sourceQueue = 'OOOO' + 'I'.repeat(12);
   const runCommand = `clearra pc tiling --lines 2 --board-mask 0 --height 2 --pieces 5 \
-    --queue ${'O'.repeat(16)} --source-pieces 16 --hold O --backend cpu --workers 1 --use-all-cpu-threads`;
+    --queue ${sourceQueue} --hold O --backend cpu --workers 1 --use-all-cpu-threads`;
   try {
     await page.goto(`http://127.0.0.1:4194${base}/?tool=pc`);
     await page.evaluate(({ source, prepareCommands, runCommand, base, bindingsPath, wasmPath }) => {
@@ -501,11 +504,16 @@ async function tilingArtifactCase(expectedIdentity, manifest) {
     }
     const final = validateWasmProbeTerminal({ ...outcome, expectedRuntimeIdentity: expectedIdentity });
     const report = assertTilingFinal(final, 2, expectedIdentity);
-    assert.equal(report.source_sequence_length, 16, 'the explicit source window must survive execution');
+    // The GUI derives the draw window from the lock count, hold allowance
+    // and already occupied hold (5 + 1 - 1), independently of queue length.
+    assert.equal(sourceQueue.length, 16);
+    assert.equal(report.source_sequence_length, 5);
+    assert.equal(report.supply_window_resolution, 'materialized-source');
     assert.equal(report.workers_used, 1);
     results.push({ case: label, result: 'passed', preparedCases: prepareCommands.length,
       preparedGeometryLocks: 15, preparedSourceDraws: [14, 16],
-      executedGeometryLocks: 5, initialHold: 'O', sourceDraws: 16, explicitSourceWindow: 16,
+      executedGeometryLocks: 5, initialHold: 'O', sourceDraws: sourceQueue.length,
+      automaticSourceWindow: report.source_sequence_length,
       solutionCount: report.unique_solution_count,
       initialPageCount: report.normalized_solution_keys.length,
       normalizedSolutionSetHash: report.normalized_solution_set_hash });
@@ -802,12 +810,18 @@ try {
           assert.equal(await queue.inputValue(), '', `${tool}: no prefilled queue`);
           assert.doesNotMatch(await queue.getAttribute('placeholder') ?? '', /P7/iu);
           await assertRunState(workspace, false, `${tool}: initial`);
-          assert.equal(await workspace.locator('.dimension-field input').count(), tool === 'build-100' ? 0 : 1);
+          const dimension = workspace.locator('.dimension-field input');
+          assert.equal(await dimension.count(), 1);
+          assert.equal(await dimension.inputValue(), '8', `${tool}: default editor height`);
+          assert.equal(await readPaintedMask(page, 0, 8), 0n);
           if (tool === 'build-100') {
             assert.equal(await workspace.locator('.workspace-controls option[value="within"]').count(), 0);
             assert.doesNotMatch(await workspace.locator('.workspace-controls').innerText(), /mirror/iu);
           }
-          for (const [pattern, enabled] of [['P', false], ['P7', true], ['[I', false], ['I', true], ['', false]]) {
+          for (const [pattern, enabled] of [
+            ['P', false], ['P5', tool !== 'build-100'], ['P6', tool !== 'build-100'],
+            ['P7', true], ['[I', false], ['[IOSZ]!', true], ['I', true], ['', false]
+          ]) {
             await queue.fill(pattern);
             await assertRunState(workspace, enabled, `${tool}: ${pattern || 'cleared'}`);
           }
@@ -815,7 +829,11 @@ try {
             // A vertical I on the ninth-row support must be selectable at row 13.
             const support = 1n << 80n;
             const tall = support | (1n << 90n) | (1n << 100n) | (1n << 110n) | (1n << 120n);
+            await dimension.fill('24');
+            await page.waitForFunction(() => document.querySelectorAll('.board-tool .board button').length === 240);
+            assert.equal(await dimension.inputValue(), '24');
             await paint(page, 0, support, 24);
+            assert.equal(await readPaintedMask(page, 0, 24), support);
             await queue.fill('I');
             await completeRun(page, () => workspace.locator('.run-actions button.run').click(), 'full-height common fields');
             const cards = workspace.locator('.outcome-grid article');

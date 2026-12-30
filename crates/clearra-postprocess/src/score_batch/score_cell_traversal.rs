@@ -17,6 +17,60 @@ use super::{
     },
 };
 
+/// Score accumulated along an accepted replay prefix. Equality includes the
+/// full scoring state, even when two prefixes have the same numeric score.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScoredPrefix(ScoreState);
+
+impl ScoredPrefix {
+    pub fn initial(b2b_chain: u32) -> Self {
+        Self(ScoreState::default().with_b2b_chain(b2b_chain))
+    }
+
+    #[inline]
+    pub fn advance(self, profile: &ScoreProfile, depth: usize, edge: ScoringExecutionEdge) -> Self {
+        Self(ScoreModelEvaluator::evaluate_classified_lock(
+            profile,
+            self.0,
+            depth,
+            edge.cleared_lines(),
+            edge.perfect_clear(),
+            SpinDetector::detect_scoring_edge_with_profile(edge, profile.spin_profile()),
+        ))
+    }
+
+    /// The split-bag cache stores increments for a fixed combo and B2B
+    /// activity. Only that cache may discard the preceding totals and chain length.
+    #[inline]
+    pub fn split_suffix(self) -> Self {
+        Self(
+            ScoreState::default()
+                .with_combo(self.0.combo())
+                .with_b2b_active(self.0.b2b_active()),
+        )
+    }
+
+    #[inline]
+    pub fn split_key(self) -> (u16, bool) {
+        (self.0.combo().combo(), self.0.b2b_active())
+    }
+
+    #[inline]
+    pub fn b2b_chain(self) -> u32 {
+        self.0.b2b_chain()
+    }
+
+    #[inline]
+    pub fn score(self) -> u64 {
+        self.0.score()
+    }
+
+    #[inline]
+    pub fn attack(self) -> u32 {
+        self.0.attack()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ScoreCellTraversalError {
     Cancelled,
@@ -102,14 +156,7 @@ where
         .ok_or(ScoreCellTraversalError::InvalidEvidence)?
     {
         let next_physical = projection.advance(physical_state, edge)?;
-        let next_score = ScoreModelEvaluator::evaluate_classified_lock(
-            profile,
-            score_state,
-            path.len(),
-            edge.cleared_lines(),
-            edge.perfect_clear(),
-            SpinDetector::detect_scoring_edge_with_profile(edge, profile.spin_profile()),
-        );
+        let ScoredPrefix(next_score) = ScoredPrefix(score_state).advance(profile, path.len(), edge);
         let mut visit = |decision: HoldDecision, next: SupplyState| {
             if path.len() >= max_path_len
                 || holds.len() >= max_path_len

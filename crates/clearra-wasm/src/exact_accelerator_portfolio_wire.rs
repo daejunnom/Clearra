@@ -11,9 +11,8 @@ use clearra_host_contract::{AppStatus, HOST_SOLUTION_SET_ARTIFACT_MAX_BYTES};
 use serde_json::{json, Value};
 
 mod multi_member_portfolio;
+mod test_fixture;
 
-const FIXTURE_LEAF: &str = "v081-product-page-smoke";
-const FIXTURE_FILE: &str = "portfolio-wire-smoke.json";
 const SLICE_LIMIT: usize = 128;
 
 // The GUI now always selects both accelerators. Retain the four internal
@@ -248,37 +247,5 @@ fn real_minimum_ties_preserve_lazy_pages_cancellation_and_whole_selected_copy() 
 #[test]
 #[ignore = "writes only to the explicit managed smoke root for the real UI consumer"]
 fn write_real_portfolio_wire_for_ui() {
-    let configured = std::path::PathBuf::from(
-        std::env::var_os("CLEARRA_REAL_PORTFOLIO_SMOKE_DIR").expect("explicit managed smoke root"),
-    );
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap();
-    let root = configured.canonicalize().unwrap();
-    assert_eq!(
-        root,
-        workspace
-            .join("_local")
-            .join("artifacts")
-            .join(FIXTURE_LEAF)
-    );
-    let fixture = capture();
-    // Identity is emitted by the compiled product, never supplied by this
-    // writer. A local unverified binary cannot produce an exact-source fixture.
-    let identity = &fixture["runtime_identity"];
-    let source = identity["source_commit"].as_str().unwrap();
-    assert_eq!(source.len(), 40);
-    assert!(source
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    assert_eq!(identity["engine_build_id"], source);
-    std::fs::write(
-        root.join(FIXTURE_FILE),
-        serde_json::to_vec_pretty(&fixture).unwrap(),
-    )
-    .unwrap();
+    test_fixture::write_portfolio_wire();
 }

@@ -16,6 +16,9 @@ pub use b2b_execution_filter::{
     BackToBackFilterMemoryProjection, BackToBackFilterMemoryReport, BeforeSpinEvidenceDecision,
 };
 pub use candidate_execution_aggregate::{CandidateExecution, CandidateExecutionAggregate};
+// Profile types already accepted by the replay and B2B filters. Keep spin
+// classification and score transitions inside post-processing.
+pub use clearra_scoring::profile::{ScoreProfile, SpinProfileId};
 pub use exact_replay_language::{
     ExactReplayGraphLocation, ExactReplayLanguageSession, FullHeightReplayLanguageSession,
 };
@@ -33,6 +36,7 @@ pub use full_height_score_cell_materializer::{
     FullHeightScoreCellError, FullHeightScoreCellMaterialization, FullHeightScoreCellMaterializer,
     FullHeightScoreCellMemoryProjection, PreparedFullHeightScoreCells,
 };
+pub use score_cell_traversal::ScoredPrefix;
 pub use score_matrix::{
     ScoreCell, ScoreMatrix, ScoreMatrixMemoryGuardError, ScoreMatrixMemoryProjection,
     ScoreMatrixMemoryReport,

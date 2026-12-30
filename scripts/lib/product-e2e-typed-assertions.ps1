@@ -119,15 +119,14 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
     if ($unexpected.Count -gt 0) {
         throw "typed assertion failed: no-fallback result reported reason '$($unexpected -join ', ')'"
     }
-}function Assert-ProductE2EGpuDenial([string]$Output) {
-    # The JSON-request error contract is stderr-only for unsupported requests.
-    if ($Output -cnotmatch '(?m)^error E_BACKEND_GPU_UNAVAILABLE\b') {
-        throw "typed assertion failed: denied GPU fallback must report GPU unavailability without exposing a CPU result"
+}function Assert-ProductE2ERetiredCommandOutput([object]$Result, [string]$RootCommand) {
+    $expected = "error E_CLI_COMMAND_UNKNOWN unknown command '$RootCommand'"
+    if ($Result.ExitCode -ne 2 -or $Result.Output.Trim() -cne $expected) {
+        throw "expected only '$expected' from $($Result.Command), got exit $($Result.ExitCode): $(Get-ProductE2EExcerpt $Result.Output)"
     }
-    if ($Output -match '(?im)^\s*\{|(?:backend_selected|actual_backend|selected_backend)["'']?\s*[:=]\s*["'']?(?:wasm-cpu|cpu)(?![\w-])') {
-        throw "typed assertion failed: denied GPU fallback included a result or CPU selection"
-    }
-}function Assert-ProductE2EJsonFieldSame(
+}
+
+function Assert-ProductE2EJsonFieldSame(
     [object]$ExpectedJson,
     [object]$ActualJson,
     [string]$FieldName
@@ -229,6 +228,8 @@ function ConvertTo-ProductE2ETypedScalar([object]$Value) {
         Assert-ProductE2EBackendReportFieldEquals $Json "hybrid_status" "not-requested"
     }
 }
+# Historical diagnostic reports have fallback fields. Product requests must
+# reject these options before dispatch and never reach these legacy assertions.
 function Assert-ProductE2EGpuCpuFallbackReport([object]$Json) {
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_requested" "gpu"
     Assert-ProductE2EJsonFieldUniqueEquals $Json "backend_selected" "wasm-cpu"
@@ -270,55 +271,47 @@ function Assert-ProductE2EU0BackendCapabilityReport(
     }
 }
 
-function Assert-ProductE2EScenarioResult(
+function Assert-ProductE2EPcResult(
     [object]$Json,
-    [ValidateSet("fixture", "inline")]
-    [string]$InputMode,
-    [switch]$Unsupported180
+    [string]$Kind,
+    [int]$Solutions,
+    [int]$Steps,
+    [int]$Patterns = 1,
+    [int]$Covered = 1
 ) {
-    if ($Json.kind -cne "pc-scenario") {
-        throw "typed assertion failed: expected a PC scenario result"
+    if ($Json.kind -cne $Kind) {
+        throw "typed assertion failed: expected '$Kind', got '$($Json.kind)'"
     }
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "input_mode" $InputMode
-    Assert-ProductE2EJsonFieldUniqueEquals $Json "expected_checked" ($InputMode -eq "fixture")
-
-    if ($Unsupported180.IsPresent) {
-        foreach ($entry in @{
-            expected_match = $true
-            expected_unsupported = $true
-            actual_unsupported = $true
-            actual_unsupported_reason = "scenario_requires_180_unsupported"
-            unsupported_stage = "validation"
-            solution_found = $false
-            count_complete = $false
-        }.GetEnumerator()) {
-            Assert-ProductE2EJsonFieldUniqueEquals $Json $entry.Key $entry.Value
-        }
-        return
-    }
-
-    if ($InputMode -eq "fixture") {
-        Assert-ProductE2EJsonFieldUniqueEquals $Json "expected_match" $true
-    }
+    Assert-ProductE2ECpuSelectionReport $Json
     foreach ($entry in @{
-        visible_height = 4
-        initial_board_mask = "0x00000000000003f0"
-        solution_found = $true
-        normalized_unique_solution_count = 1
+        actual_backend = "wasm-cpu"
+        solution_found = ($Solutions -gt 0)
+        normalized_unique_solution_count = $Solutions
         count_complete = $true
         probability_complete = $true
-        coverage_probability = 1
-        retained_trace_count = 1
-        trace_steps = 1
-        scenario_replay_token_version = "sr2"
+        resource_truncated = $false
+        resource_truncation_reason = "none"
+        coverage_pattern_count = $Patterns
+        covered_pattern_count = $Covered
+        coverage_probability = ($Covered / $Patterns)
+        renormalized = $false
+        retained_trace_count = [int]($Steps -gt 0)
+        trace_steps = $Steps
     }.GetEnumerator()) {
         Assert-ProductE2EJsonFieldUniqueEquals $Json $entry.Key $entry.Value
     }
-    $replay = Get-ProductE2EJsonFieldScalar $Json "scenario_replay_token"
-    if (-not $replay.StartsWith("sr2:w10:v4:m0x00000000000003f0:", [StringComparison]::Ordinal) -or
-        -not $replay.Contains(":qI:p1:x1:")) {
-        throw "typed assertion failed: scenario replay must retain the four-line input and exact one-piece request"
-    }
+}
+
+function Assert-ProductE2EKickProfile(
+    [object]$Json,
+    [string]$Rule,
+    [string]$KickModel,
+    [int]$Transitions
+) {
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "rule_profile" $Rule
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "effective_kick_model" $KickModel
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "verified_kick_profile" $true
+    Assert-ProductE2EJsonFieldUniqueEquals $Json "kick_profile_transition_count" $Transitions
 }
 
 function Assert-ProductE2ETypedCommandAssertions(
@@ -337,29 +330,6 @@ function Assert-ProductE2ETypedCommandAssertions(
                 probability_complete = $true
                 covered_pattern_count = 1
                 coverage_probability = 1
-            }.GetEnumerator()) {
-                Assert-ProductE2EJsonFieldUniqueEquals $json $entry.Key $entry.Value
-            }
-        }
-        "T4 pc 4L fixed candidate budget golden contract" {
-            $json = ConvertFrom-ProductE2EJsonOutput $Output
-            Assert-ProductE2ECpuSelectionReport $json
-            Assert-ProductE2EJsonFieldUniqueEquals $json "resource_truncated" $true
-            Assert-ProductE2EJsonFieldUniqueEquals $json "resource_truncation_reason" "candidate_budget_exceeded"
-            Assert-ProductE2EJsonFieldUniqueEquals $json "probability_complete" $false
-            Assert-ProductE2EJsonFieldUniqueEquals $json "count_complete" $false
-        }
-        "T4 percent uniform bag golden contract" {
-            $json = ConvertFrom-ProductE2EJsonOutput $Output
-            if ($json.kind -cne "percent") { throw "typed assertion failed: expected a Percent result" }
-            Assert-ProductE2EJsonFieldUniqueEquals $json "actual_backend" "wasm-cpu"
-            foreach ($entry in @{
-                total_pattern_count = 1
-                covered_pattern_count = 1
-                coverage_probability = 1
-                probability_complete = $true
-                failed_pattern_count = 0
-                renormalized = $false
             }.GetEnumerator()) {
                 Assert-ProductE2EJsonFieldUniqueEquals $json $entry.Key $entry.Value
             }

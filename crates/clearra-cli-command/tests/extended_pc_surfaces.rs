@@ -2,15 +2,17 @@
 //! These few-piece fields are not a sixty-piece performance qualification.
 use clearra_app::{
     AppCommand, AppContext, AppCoreExecutorService, AppResponse, AppServices, AppStatus,
-    CooperativeAppAdvance, ProductCapabilityContract,
+    CooperativeAppAdvance, PcChanceIngressOrigin, ProductCapabilityContract,
 };
-use clearra_cli_command::CliCommandParser;
+use clearra_cli_command::{CliCommandErrorCode, CliCommandParser};
 use clearra_core_domain::{
     board::standard_pc_board::Board256Mask, execution_cancellation::ExecutionControl,
     piece::piece_kind::PieceKind, solution::ExtendedTilingSolutionKey,
 };
 use clearra_host_contract::ProductResultPayloadContent;
-use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+use clearra_objectives::policy::{
+    objective_policy::ObjectivePolicy, score_objective_policy::SpinProfileSelection,
+};
 use clearra_pc_graph::request::{PcExecutionPolicy, SupplyWindowSize, WorkerPolicy};
 
 const INPUTS: &str =
@@ -21,6 +23,19 @@ fn inputs() -> impl Iterator<Item = Vec<&'static str>> {
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| line.split('\t').collect())
+}
+
+fn assert_gui_rejects(command: &str) {
+    let tokens: Vec<_> = command
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let error = CliCommandParser::parse_gui_tokens(&tokens).expect_err(command);
+    assert_eq!(
+        error.code(),
+        CliCommandErrorCode::UnsupportedCommand,
+        "{command}"
+    );
 }
 
 fn selected_i_drawing(input: &[&str]) -> String {
@@ -161,7 +176,7 @@ fn canonical_full_height_pinned_drawings_resolve_only_against_the_complete_minim
     let context = context();
     for input in inputs() {
         let base = format!(
-            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let ordinary = context.run(
@@ -271,7 +286,7 @@ fn full_height_pinned_drawing_rejects_touching_same_kind_placement_ambiguity() {
     );
     let input = ["ambiguous-eight", "8", mask.as_str(), "5", "IIIII"];
     let command = format!(
-        "clearra pc pinned-minimals --lines 8 --height 8 --board-mask 0x{mask} --pieces 5 --queue IIIII --no-hold --rule srs-plus --backend cpu --workers 1 --no-build-dependency-dag --required-format ctk3 --required-document {}",
+        "clearra pc pinned-minimals --lines 8 --height 8 --board-mask 0x{mask} --pieces 5 --queue IIIII --no-hold --rule srs-plus --backend cpu --workers 1 --required-format ctk3 --required-document {}",
         selected_i_drawing(&input),
     );
     let response = context().run(
@@ -300,7 +315,7 @@ fn extended_minimum_publishes_first_canonical_set_and_keeps_equal_minima_lazy() 
     }
     let words = Board256Mask::all_cells(80).unwrap().without(holes).words();
     let command = format!(
-        "clearra pc minimals --lines 8 --height 8 --pieces 5 --board-mask 0x{:016x}{:016x}{:016x}{:016x} --queue IIIII --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
+        "clearra pc minimals --lines 8 --height 8 --pieces 5 --board-mask 0x{:016x}{:016x}{:016x}{:016x} --queue IIIII --no-hold --rule srs-plus --backend cpu --workers 1",
         words[3], words[2], words[1], words[0],
     );
     let request = CliCommandParser::parse(&command)
@@ -341,19 +356,29 @@ fn context() -> AppContext {
 }
 
 #[test]
-fn full_height_b2b_canonical_commands_keep_the_original_denominator_and_typed_products() {
+fn full_height_b2b_keeps_the_original_denominator_and_typed_products() {
     let context = context();
     for input in inputs() {
         let accepted = input[1] != "7";
         for product in ["", "minimals", "path", "failed-queue"] {
             let command = format!(
-                "clearra pc {product} --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --spin-profile t-spins --preserve-b2b",
+                "clearra pc {product} --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1",
                 input[1], input[2], input[1], input[3], input[4],
             );
-            let request = CliCommandParser::parse(&command)
-                .unwrap()
-                .to_app_request()
-                .unwrap();
+            let request = if product == "path" {
+                // The GUI exposes plain replay. Check the B2B replay constraint
+                // independently on the same typed path request.
+                assert_gui_rejects(&format!("{command} --preserve-b2b"));
+                CliCommandParser::parse(&command).unwrap().with_objective(
+                    ObjectivePolicy::all()
+                        .with_back_to_back_preservation(SpinProfileSelection::TSpins),
+                )
+            } else {
+                CliCommandParser::parse(&format!("{command} --spin-profile t-spins --preserve-b2b"))
+                    .unwrap()
+            }
+            .to_app_request()
+            .unwrap();
             let direct = context.run(request.clone());
             assert_eq!(direct.status(), AppStatus::Success, "{command}: {direct:?}");
             let check = |response: &AppResponse| {
@@ -425,7 +450,7 @@ fn canonical_full_height_gui_and_discord_replay_commands_share_one_lazy_source()
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend auto --allow-backend-fallback --workers 1 --gpu-warmup",
+            "clearra pc path --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --no-backend-fallback --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let request = CliCommandParser::parse(&command)
@@ -597,7 +622,7 @@ fn canonical_full_height_failed_queue_uses_the_same_direct_and_gui_completion() 
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc failed-queue --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --failed-count 1",
+            "clearra pc failed-queue --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1 --count all",
             input[1], input[2], input[1], input[3], input[4],
         );
         let request = CliCommandParser::parse(&command)
@@ -662,15 +687,19 @@ fn canonical_full_height_failed_queue_uses_the_same_direct_and_gui_completion() 
 }
 
 #[test]
-fn canonical_full_height_chance_preserves_four_word_authority_and_exact_probability() {
+fn full_height_typed_chance_preserves_four_word_authority_and_exact_probability() {
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc chance --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc chance --lines {} --board-mask 0x{} --height {} --pieces {} --queue {} --no-hold --rule srs-plus --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4]
         );
-        let request = CliCommandParser::parse(&command)
+        // The standalone chance command was retired. Retain the exact
+        // probability and four-word board checks on the typed projection.
+        assert_gui_rejects(&command);
+        let request = CliCommandParser::parse(&command.replacen("pc chance", "pc", 1))
             .unwrap()
+            .with_pc_chance_product_capability(PcChanceIngressOrigin::CanonicalPcChance)
             .to_app_request()
             .unwrap();
         let assert_report = |response: &AppResponse| {
@@ -783,15 +812,13 @@ fn canonical_extended_gui_commands_complete_with_the_same_direct_and_cooperative
     let context = context();
     for input in inputs() {
         for product in ["pc", "pc tiling"] {
-            // Exact options emitted by SolverWorkspace, including the automatic
-            // backend choice but explicitly selected, unchanged worker count.
             let options = if product == "pc" {
-                " --rule srs-plus --count unique --no-build-dependency-dag --queue-knowledge oracle --no-legal-board --no-conditioned-reachability"
+                " --rule srs-plus --count unique --queue-knowledge oracle"
             } else {
                 ""
             };
             let command = format!(
-                "clearra {product} --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {}{options} --backend auto --allow-backend-fallback --workers 1 --gpu-warmup",
+                "clearra {product} --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {}{options} --backend cpu --no-backend-fallback --workers 1",
                 input[1], input[2], input[1], input[3], input[4]
             );
             let request = CliCommandParser::parse(&command)
@@ -884,7 +911,7 @@ fn canonical_extended_gui_and_discord_minimum_commands_use_the_exact_common_redu
     let context = context();
     for input in inputs() {
         let command = format!(
-            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {} --rule srs-plus --no-build-dependency-dag --backend cpu --workers 1",
+            "clearra pc minimals --lines {} --board-mask 0x{} --height {} --pieces {} --no-hold --queue {} --rule srs-plus --backend cpu --workers 1",
             input[1], input[2], input[1], input[3], input[4],
         );
         let request = CliCommandParser::parse(&command)
