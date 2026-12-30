@@ -460,7 +460,6 @@ dependencies = [
  "clearra-problem",
  "clearra-replay",
  "clearra-rules",
- "clearra-scoring",
  "clearra-supply",
  "serde_json",
  "sha2",

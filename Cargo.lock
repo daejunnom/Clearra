@@ -336,16 +336,6 @@ name = "clearra-i18n"
 version = "0.9.4"
 
 [[package]]
-name = "clearra-inverse-search"
-version = "0.9.4"
-dependencies = [
- "clearra-core-domain",
- "clearra-core-executor",
- "clearra-coverage",
- "clearra-problem",
-]
-
-[[package]]
 name = "clearra-invariant-tests"
 version = "0.9.4"
 dependencies = [
@@ -367,6 +357,16 @@ dependencies = [
  "clearra-validation",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "clearra-inverse-search"
+version = "0.9.4"
+dependencies = [
+ "clearra-core-domain",
+ "clearra-core-executor",
+ "clearra-coverage",
+ "clearra-problem",
 ]
 
 [[package]]
