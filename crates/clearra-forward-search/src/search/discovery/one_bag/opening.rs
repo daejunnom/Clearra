@@ -527,6 +527,11 @@ impl CoverSummary {
 
 const _: () = assert!(COUNT + 8 <= u32::BITS as usize);
 
+// Keep the table local to the initial support, across five-lock prefixes.
+// Store full keys even where the index uses only a subset of the bits.
+const COVER_INDEX_BITS: u32 = 15;
+const COVER_SLOTS: usize = 1 << COVER_INDEX_BITS;
+
 // Which pieces can start any exact cover of this residual mask?
 // Bit 7 records a nonempty set of covers even with no grounded piece.
 // Include all remaining identities in each key. Eviction can only cost work.
@@ -541,8 +546,8 @@ impl Prefix {
         Self {
             support: FULL,
             mirrored: true,
-            keys: vec![0; 4096],
-            values: vec![CoverSummary::default(); 4096],
+            keys: vec![0; COVER_SLOTS],
+            values: vec![CoverSummary::default(); COVER_SLOTS],
         }
     }
     #[inline]
@@ -550,7 +555,7 @@ impl Prefix {
         let key = free | ((remaining as u128) << BITS);
         let idx = (((free as u64 ^ (free >> 35) as u64 ^ remaining as u64)
             .wrapping_mul(0x9e3779b97f4a7c15))
-            >> 52) as usize;
+            >> (u64::BITS - COVER_INDEX_BITS)) as usize;
         (idx, key)
     }
 
@@ -558,6 +563,13 @@ impl Prefix {
     fn lookup(&self, free: u128, remaining: u8) -> Option<CoverSummary> {
         let (idx, key) = Self::location(free, remaining);
         (self.keys[idx] == key).then(|| self.values[idx])
+    }
+
+    #[inline]
+    fn store(&mut self, idx: usize, key: u128, summary: CoverSummary) -> u8 {
+        self.keys[idx] = key;
+        self.values[idx] = summary;
+        summary.starters()
     }
 
     fn openings(&self, free: u128) -> bool {
@@ -614,8 +626,9 @@ impl Prefix {
         CoverSummary(found)
     }
 
-    // Specialize on depth to remove bottom-level cache probes.
-    #[inline(always)]
+    // Only the one-tile leaf needs no cache. Six-tile residuals can
+    // recur across prefixes, and a later walk needs their viable edges.
+    #[inline]
     fn rec<const D: usize>(&mut self, c: &Catalog, free: u128, r: u8) -> u8 {
         let top = free.ilog2() as usize;
         if D <= 6 && isolated(free) {
@@ -633,7 +646,7 @@ impl Prefix {
             return 0;
         }
         let (idx, key) = Self::location(free, r);
-        if (2..=5).contains(&D) && self.keys[idx] == key {
+        if self.keys[idx] == key {
             return self.values[idx].starters();
         }
         let found = self.collect(c, top, choices, |cache, m, bit| {
@@ -649,11 +662,7 @@ impl Prefix {
                 _ => unreachable!(),
             }
         });
-        if (2..=5).contains(&D) {
-            self.keys[idx] = key;
-            self.values[idx] = found;
-        }
-        found.starters()
+        self.store(idx, key, found)
     }
     // Even without a forced tile, one top choice can leave the exact
     // six-piece board already solved for this route. A newly supported
@@ -668,7 +677,7 @@ impl Prefix {
     ) -> u8 {
         let c = catalog();
         let top = free.ilog2() as usize;
-        self.collect(
+        let found = self.collect(
             c,
             top,
             c.complete_options(free, BAG, top),
@@ -684,8 +693,12 @@ impl Prefix {
                 }
                 solve()
             },
-        )
-        .starters()
+        );
+        // The route shortcuts above supply exact child starter sets.
+        // Their existence bits also determine the complete root choices.
+        // The second walk can reuse these even if a child slot was evicted.
+        let (idx, key) = Self::location(free, BAG);
+        self.store(idx, key, found)
     }
 
     #[cfg(test)]
@@ -1832,6 +1845,11 @@ mod tests {
         starts
     }
 
+    fn top_choice(top: usize, tiles: &[u128; 7]) -> u32 {
+        let tile = tiles.iter().find(|&&m| m & (1 << top) != 0).unwrap();
+        1 << catalog().masks[top].iter().position(|m| m == tile).unwrap()
+    }
+
     #[test]
     fn cached_choices_preserve_whole_covers_and_their_order() {
         let c = catalog();
@@ -1839,7 +1857,7 @@ mod tests {
         let mut seen = [false; 3];
         // Translate each residual above the ground as well. A nonempty
         // cover with no starter is still a successful child of its parent.
-        for kinds in (1u8..=BAG).filter(|m| (2..=5).contains(&m.count_ones())) {
+        for kinds in (1u8..=BAG).filter(|m| m.count_ones() >= 2) {
             for shift in [0, 40, 80] {
                 let size = kinds.count_ones() * 4;
                 for width in 4..=9 {
@@ -1872,6 +1890,8 @@ mod tests {
                         3 => prefix.rec::<3>(c, free, kinds),
                         4 => prefix.rec::<4>(c, free, kinds),
                         5 => prefix.rec::<5>(c, free, kinds),
+                        6 => prefix.rec::<6>(c, free, kinds),
+                        7 => prefix.rec::<7>(c, free, kinds),
                         _ => unreachable!(),
                     };
                     assert_eq!(result, enumerate_starters(free, kinds, FULL));
@@ -1887,8 +1907,7 @@ mod tests {
                         let top = free.ilog2() as usize;
                         let mut viable = 0;
                         for (_, tiles) in &expected {
-                            let m = *tiles.iter().find(|&&m| m & (1u128 << top) != 0).unwrap();
-                            viable |= 1u32 << c.masks[top].iter().position(|&v| v == m).unwrap();
+                            viable |= top_choice(top, tiles);
                         }
                         assert_eq!(summary.choices(), viable);
                         // Evict this entry and leave unrelated payload behind.
@@ -1904,6 +1923,27 @@ mod tests {
     }
 
     #[test]
+    fn residual_hits_check_high_rows_and_inventory() {
+        let mut cache = Prefix::new();
+        let kinds = (1 << piece_index(PieceKind::O)) | (1 << piece_index(PieceKind::I));
+        let bottom = 3 | (3 << 10);
+        let a = bottom | (15u128 << 110);
+        let b = bottom | (15u128 << 111);
+        // Both horizontal I positions fall outside the bits used for
+        // indexing. They remain distinct in the full key.
+        assert_eq!(Prefix::location(a, kinds).0, Prefix::location(b, kinds).0);
+        for (free, other) in [(a, b), (b, a), (a, b)] {
+            assert!(cache.lookup(free, kinds).is_none());
+            let expected = enumerate_starters(free, kinds, FULL);
+            assert_ne!(expected, 0);
+            assert_eq!(cache.rec::<2>(catalog(), free, kinds), expected);
+            assert_eq!(cache.lookup(free, kinds).unwrap().starters(), expected);
+            assert!(cache.lookup(other, kinds).is_none());
+            assert!(cache.lookup(free, BAG).is_none());
+        }
+    }
+
+    #[test]
     fn isolation_distinguishes_rows_and_word_boundaries() {
         for i in 0..BITS {
             for j in i + 1..BITS {
@@ -1911,6 +1951,17 @@ mod tests {
                 assert_eq!(isolated((1u128 << i) | (1u128 << j)), !adjacent, "{i} {j}");
             }
         }
+    }
+
+    fn assert_paired_choices(cache: &Prefix, free: u128) {
+        let summary = cache.lookup(free, BAG).unwrap();
+        let top = free.ilog2() as usize;
+        let mut viable = 0;
+        covers(free, |_, tiles| {
+            viable |= top_choice(top, tiles);
+            false
+        });
+        assert_eq!(summary.choices(), viable);
     }
 
     #[test]
@@ -1959,7 +2010,9 @@ mod tests {
                         expected,
                         "{board:x}"
                     );
-                    if branch != 0 && expected != 0 {
+                    if branch == 0 {
+                        assert_paired_choices(&cache, board ^ base);
+                    } else if expected != 0 {
                         let mut reference = Openings::default();
                         catalog().visit(board ^ base, BAG, 0, cache.support, &mut reference, None);
                         if forced[0] {
@@ -1991,6 +2044,7 @@ mod tests {
                             let free = (next | m) ^ base;
                             let expected = enumerate_starters(free, BAG, cache.support);
                             assert_eq!(cache.paired(free, x, m, None), expected, "{free:x}");
+                            assert_paired_choices(&cache, free);
                             let six = next ^ base;
                             if expected != 0
                                 && (at_most_one(m & adjacent(six))
