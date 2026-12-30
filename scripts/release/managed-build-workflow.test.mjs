@@ -136,3 +136,33 @@ test('CLI qualification executes and records exactly the managed product command
   assert.match(source, /--command "\$CLI_COMPONENT_COMMAND"/u);
   assert.doesNotMatch(source, /run: cargo test/u);
 });
+
+test('the CLI and Discord link the same two libraries, with GUI assets only on frontend builds', async () => {
+  const source = path => readFile(new URL('../../' + path, import.meta.url), 'utf8');
+  const app = await source('crates/clearra-app/Cargo.toml');
+  const cli = await source('crates/clearra-cli/Cargo.toml');
+  assert.match(cli, /^default = \["gui-only"\]$/mu);
+  assert.match(cli, /^clearra-app = /mu);
+  const engines = ['clearra-inverse-search', 'clearra-forward-search'];
+  for (const engine of engines) {
+    const manifest = await source('crates/' + engine + '/Cargo.toml');
+    assert.ok(app.includes(engine + ' = { path = "../' + engine + '" }'));
+    assert.match(manifest, /^crate-type = \["rlib"\]$/mu);
+    for (const other of [...engines, 'clearra-app', 'clearra-cli', 'clearra-gui-host']) {
+      assert.ok(!manifest.includes(other + ' = '), engine + ' must not depend on ' + other);
+    }
+  }
+  const linux = await source('scripts/tools/package-release-cli.sh');
+  const docker = await source('apps/clearra-discord-bot/Dockerfile.current-job-service');
+  for (const build of [linux, docker, workflows.get('release-cli.yml')]) {
+    for (const name of ['clearra-cli', ...engines]) assert.ok(build.includes('--package ' + name));
+    assert.ok(build.includes('--no-default-features --features clearra-cli/gui-only'));
+  }
+  assert.match(linux, /check-product-binary\.mjs".+ discord/u);
+  assert.doesNotMatch(linux + docker, /clearra-gui-assets\.bin|clearra-desktop\/build/u);
+  const desktop = await source('apps/clearra-desktop/src-tauri/Cargo.toml');
+  assert.match(desktop, /^clearra-cli = .*default-features = false, features = \["gui-only"\]/mu);
+  for (const target of ['desktop', 'web']) {
+    assert.match(await source('apps/clearra-' + target + '/svelte.config.js'), /guiAssetAdapter\(/u);
+  }
+});

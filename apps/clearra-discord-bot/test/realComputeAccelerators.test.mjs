@@ -38,13 +38,14 @@ function invoke(arguments_, options = {}) {
 
 function exactResult(input, profile, legalBoard, conditionedReachability) {
   const value = invoke(['--format', 'json', '--include-solution-data', 'pc', ...input.arguments,
-    '--objective', 'unique', '--count', 'unique', '--solution-probabilities',
-    '--backend', 'cpu', '--workers', '1', '--rule', profile,
-    legalBoard ? '--legal-board' : '--no-legal-board',
-    conditionedReachability ? '--conditioned-reachability' : '--no-conditioned-reachability'], {
+    '--count', 'unique', '--solution-probabilities',
+    '--backend', 'cpu', '--workers', '1', '--rule', profile], {
+    // Keep product arguments identical. Each CLI is a fresh process so a
+    // missing store tests exact fallback without toggling search options.
     env: { ...process.env,
-      CLEARRA_LEGAL_BOARD_DIRECTORY: join(assetRoot, 'legal-board'),
-      CLEARRA_CONDITIONED_REACHABILITY_DIRECTORY: join(assetRoot, 'conditioned-reachability') },
+      CLEARRA_LEGAL_BOARD_DIRECTORY: join(assetRoot, legalBoard ? 'legal-board' : 'missing-legal-board'),
+      CLEARRA_CONDITIONED_REACHABILITY_DIRECTORY: join(assetRoot,
+        conditionedReachability ? 'conditioned-reachability' : 'missing-conditioned-reachability') },
   });
   const summary = value.summary;
   assert.equal(value.schema_version, 2);
@@ -59,8 +60,17 @@ function exactResult(input, profile, legalBoard, conditionedReachability) {
   for (const field of ['solution_found', 'solution_count_calculated', 'solution_set_materialized',
     'solution_keys_complete', 'coverage_calculated', 'probability_calculated', 'probability_complete',
     'count_complete', 'objective_complete']) assert.equal(summary[field], true, field);
-  assert.equal(summary.conditioned_reachability_policy_enabled, String(conditionedReachability));
-  assert.equal(summary.conditioned_reachability_snapshot_active, String(conditionedReachability));
+  const dependencies = summary.pc_placement_dependency_selected === 'true';
+  if (dependencies && summary.conditioned_reachability_requested === 'false') {
+    // Dependency verification bypasses the legacy lock walker. Its counters
+    // must not claim an asset hit merely because a signed store is present.
+    assert.equal(summary.reachability_conditioned_lookup_attempts, '0');
+    assert.equal(summary.conditioned_reachability_snapshot_active, 'false');
+    assert.equal(summary.legal_board_verified_negative_prunes, '0');
+  } else {
+    assert.equal(summary.conditioned_reachability_policy_enabled, 'true');
+    assert.equal(summary.conditioned_reachability_snapshot_active, String(conditionedReachability));
+  }
   const artifacts = value.contract.artifacts;
   const keys = artifacts?.solution_keys;
   assert.ok(Array.isArray(keys));
@@ -73,7 +83,7 @@ function exactResult(input, profile, legalBoard, conditionedReachability) {
   if (input.name === 'outside-initial-4L') {
     assert.equal(summary.legal_board_verified_negative_prunes, '0');
   }
-  if (input.name === 'eligible-empty-4L' && profile === 'srs-plus' && legalBoard && !conditionedReachability) {
+  if (!dependencies && input.name === 'eligible-empty-4L' && profile === 'srs-plus' && legalBoard && !conditionedReachability) {
     assert.ok(Number(summary.legal_board_verified_negative_prunes) > 0,
       'the qualified native legal-board must prune, not only pass admission');
   }
@@ -94,7 +104,7 @@ function installedSnapshot() {
   }));
 }
 
-test('real CLI provisions the ten signed compute slots and consumes them without changing results', {
+test('real CLI provisions the ten signed compute slots and preserves results across store combinations', {
   skip: !executable && !assetRoot && !sourceCommit,
   timeout: 1_200_000,
 }, async t => {
@@ -120,14 +130,15 @@ test('real CLI provisions the ten signed compute slots and consumes them without
   const before = installedSnapshot();
   assert.deepEqual(prepareComputeAccelerators({ mode: 'verify', version: '0.8.1', executable, root: assetRoot }),
     { required: true, profiles: 5 });
-  for (const profile of profiles) {
+  // No Kick is still a signed Setup profile. PC has four rules.
+  for (const profile of profiles.filter(value => value !== 'no-kick')) {
     for (const input of inputs) {
       const baseline = exactResult(input, profile, false, false);
       for (const [legalBoard, conditionedReachability] of policyPairs.slice(1)) {
         assert.deepEqual(exactResult(input, profile, legalBoard, conditionedReachability), baseline,
           `${profile}/${input.name}/${legalBoard}/${conditionedReachability}`);
       }
-      t.diagnostic(`${profile}/${input.name}: ${baseline.keys.length} complete identities, four policies agree`);
+      t.diagnostic(`${profile}/${input.name}: ${baseline.keys.length} complete identities, four store combinations agree`);
     }
   }
   assert.deepEqual(installedSnapshot(), before, 'execution must not replace the installed generations');

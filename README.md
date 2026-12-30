@@ -33,17 +33,20 @@ are never summed because multiple variants may cover the same queue pattern.
 
 ## CLI
 
-The [command inventory and migration guide](docs/research/command-inventory-2026-12-25.md)
-lists the Web, desktop, Discord and native routes. Common entry points include
+The [product component guide](docs/product-components.md) describes the engine
+libraries, UI assets and host boundaries. Common entry points include
 `pc`, `build`, `build-probability`, `setup`, `recovery`, `damage`, `ren`,
-`spin-finder`, `spin-structure` and `utility`.
+`spin-finder`, `build-100`, `spin-structure` and `utility`.
 
 Use `pc score` for field averages, `pc score-finder` for the maximum
 score of one fixed queue and `pc score-minimals` for the smallest set
 covering each pattern's best score. The old `pc --score` form is rejected.
 Use `pc tiling` for geometry, `pc minimals` for minimum cover and
 `pc failed-queue` for the exact complement of successful queues.
-`--failed-count N` limits the examples without changing the count.
+Build probability accepts `--failed-count N` (1–1000) for its failed queues.
+Use `clearra build-100 --board-mask 0 --patterns '[IOSZ]!' --hold` for
+a common field across all permutations of one piece inventory. The board
+editor's row count never restricts this search.
 
 The [GUI option map](docs/research/gui-option-map.md) documents which
 settings each screen sends and the [solver guide](docs/research/gui-dependency-evaluation.md)
@@ -51,13 +54,13 @@ traces the requests through candidate verification. The Player uses the
 same PC and Setup input models. The old positional compatibility namespace
 has been retired from the product.
 
-Desktop and the Linux service select `clearra-cli` with
-`--no-default-features --features gui-only`. The standalone developer
-build also enables native tools. In document utility arguments,
+The default CLI, both native releases, Desktop and the Discord service
+use the same `gui-only` command set. Developer tools require an explicit
+`--no-default-features --features native-tools,wasm-cpu-runtime` build. In document utility arguments,
 `--format ctk3` and `--format fumen` describe the input document. Put
 `--format json` before the command to request a JSON response.
 
-Global options include `--lang en|ko|ja`, `--verbose` and `--verbose-paths`.
+Use `--lang en|ko|ja` to select the output language.
 The default text output gives a short human summary. JSON contains the
 complete response.
 
@@ -171,11 +174,13 @@ review or release source.
 ## Clearrabot
 
 The [Discord registry](apps/clearra-discord-bot/src/discord/capability-registry.mjs)
-exposes 38 GUI-backed operations under `/pc`, `/build`, `/setup`,
+exposes 33 GUI-backed operations under `/pc`, `/build`, `/setup`,
 `/forward`, `/spin-structure` and `/utility`. Text input, slash commands,
 modal submissions and compute jobs use this same list. Old compatibility
 commands and alternate spellings are rejected. Help, channel and server
 settings, file rendering and GIF retrieval remain Discord interface actions.
+`/forward build-100` returns common fields as CTK3. Boundary recovery,
+required-solution selection and detailed setup paths stay in CLI and GUI.
 
 Discord search results use CTK3. Generated pieces keep their colors and
 pre-existing cells use `G`. The Gateway acknowledges interactions, renders

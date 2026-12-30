@@ -15,11 +15,11 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { frontendAcceleratorAssets } from './clearra-frontend-paths.mjs';
 import { createClearraWasmBuildContract, clearraWasmBuildContractsEqual }
   from './clearra-wasm-build-contract.mjs';
-import { realCliProductProjectionRequests, realPcScoreTargetCases, realSetupScoreDocument }
+import { discordPcProfiles, realCliProjectionProfiles as profiles, realDiscordProductProjectionRequests,
+  realPcScoreTargetCases, realSetupScoreDocument }
   from '../../apps/clearra-discord-bot/test/support/realCliProductProjectionRequests.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const profiles = ['srs', 'srs-plus', 'srs-x', 'jstris-180', 'no-kick'];
 const buildResultSurfaces = {
   'all-solutions': 'section.solutions-section',
   'complete-replay-paths': 'section.product-pager.path-family',
@@ -28,16 +28,13 @@ const buildResultSurfaces = {
   'fixed-queue-maximum-score': 'section.product-pager.score-family',
   'highest-score-minimum-set': 'section.product-pager'
 };
-const pcProductInputs = Object.fromEntries(profiles.map(profile => {
-  const requests = realCliProductProjectionRequests(profile);
+const pcProductInputs = Object.fromEntries(discordPcProfiles.map(profile => {
+  const requests = realDiscordProductProjectionRequests(profile);
   const names = ['minimum', 'score-minimum', 'replay', ...realPcScoreTargetCases.map(input => input.name)];
   const products = Object.fromEntries(names.map(name => {
-    const baseline = requests.find(request => request.name === name && request.policy === 'false:false');
-    const activated = requests.find(request => request.name === name && request.policy === 'true:true');
-    assert.ok(baseline && activated && baseline.kind === activated.kind,
-      `${profile}/${name}: the shared real CLI fixture must supply both accelerator policies`);
-    return [name, { kind: baseline.kind, targetLines: baseline.targetLines,
-      baseline: baseline.arguments, activated: activated.arguments }];
+    const request = requests.find(candidate => candidate.name === name);
+    assert.ok(request && request.policy === 'default', `${profile}/${name}: missing product fixture`);
+    return [name, { kind: request.kind, targetLines: request.targetLines, arguments: request.arguments }];
   }));
   return [profile, products];
 }));
@@ -312,7 +309,35 @@ async function browserAcceptance() {
       });
       const workers = Math.min(3, logicalProcessors);
       const workerAuthority = resolveWorkerAuthority(snapshot, workers);
+      // Searches always use automatic accelerator selection. In this isolated
+      // Chromium context, temporarily withhold the active pointers only. Keep
+      // the signed payloads intact and restore the exact bytes even on failure.
       async function runOnWorker(rootWorker, profile, legal, relation, input, options = {}) {
+        const restore = [];
+        try {
+          const origin = await navigator.storage.getDirectory();
+          const root = await origin.getDirectoryHandle('clearra-exact-accelerators-v1');
+          for (const [product, enabled] of [
+            ['exact-legal-board', legal], ['board-conditioned-reachability', relation]
+          ]) {
+            if (enabled) continue;
+            const directory = await (await root.getDirectoryHandle(product)).getDirectoryHandle(profile);
+            const handle = await directory.getFileHandle('active.json');
+            const bytes = await (await handle.getFile()).arrayBuffer();
+            await directory.removeEntry('active.json');
+            restore.push(async () => {
+              const pointer = await directory.getFileHandle('active.json', { create: true });
+              const stream = await pointer.createWritable();
+              await stream.write(bytes);
+              await stream.close();
+            });
+          }
+          return await runCommand(rootWorker, profile, legal, relation, input, options);
+        } finally {
+          await Promise.all(restore.map(write => write()));
+        }
+      }
+      async function runCommand(rootWorker, profile, legal, relation, input, options) {
         let timeout;
         let onMessage;
         let onError;
@@ -338,19 +363,17 @@ async function browserAcceptance() {
             rootWorker.addEventListener('error', onError);
             rootWorker.addEventListener('message', onMessage);
           });
-          const acceleratorFlags = (legal ? '--legal-board ' : '--no-legal-board ') +
-            (relation ? '--conditioned-reachability' : '--no-conditioned-reachability');
           let commandText;
           if (Array.isArray(input)) {
             commandText = `clearra ${input.join(' ')} --workers ${requestedWorkers}`;
           } else if (input === 'setup-score') {
             commandText = `clearra setup score --document-format ctk3 --document ${setupScoreDocument} ` +
               '--setup-queue I --solution-queue OOOI --clear 2 --no-hold ' +
-              `--score-profile tetrio --initial-b2b 0 --workers ${workers} --rule ${profile} ${acceleratorFlags}`;
+              `--score-profile tetrio --initial-b2b 0 --workers ${workers} --rule ${profile}`;
           } else if (input === 'build-minimum') {
             commandText = 'clearra build cover --base-mask 0 --target-mask 0xf --height 4 ' +
               '--queue I --no-hold --queue-knowledge oracle --objective min-cover ' +
-              `--backend cpu --no-backend-fallback --workers ${workers} --rule ${profile} ${acceleratorFlags}`;
+              `--backend cpu --no-backend-fallback --workers ${workers} --rule ${profile}`;
           } else if (input.startsWith('build-probability:')) {
             const resultMode = input.slice('build-probability:'.length);
             const scoreOptions = [
@@ -358,16 +381,16 @@ async function browserAcceptance() {
             ].includes(resultMode) ? '--score-profile tetrio --initial-b2b 0 ' : '';
             commandText = 'clearra build-probability --base-mask 0 --target-mask 0xf --height 4 ' +
               '--queue I --no-hold --aggregate buildability ' +
-              `--result-mode ${resultMode} --solution-probabilities ${scoreOptions}` +
-              `--backend cpu --workers ${workers} --rule ${profile} ${acceleratorFlags}`;
+              (resultMode === 'all-solutions' ? '--solution-probabilities ' : `--result-mode ${resultMode} `) +
+              scoreOptions +
+              `--backend cpu --workers ${workers} --rule ${profile}`;
           } else {
             commandText = `clearra pc --lines 4 --height 4 ` +
               (input === 'existing'
                 ? '--board-mask 0x3c0f03c0f --pieces 6 --patterns P7 --hold empty '
                 : '--board-mask 0 --pieces 10 --queue IIOOOIIOOO --no-hold ') +
-              '--objective unique --count unique ' +
-              `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile} ` +
-              acceleratorFlags;
+              '--count unique ' +
+              `--solution-probabilities --backend cpu --workers ${workers} --rule ${profile}`;
           }
           rootWorker.postMessage({ type: 'run_command_text', commandText,
             prewarmWorkerCount: requestedWorkers,
@@ -537,24 +560,26 @@ async function browserAcceptance() {
       const results = {};
       for (const profile of profiles) {
         results[profile] = {
-          eligible: {
-            baseline: await run(profile, false, false, 'eligible'),
-            activated: await run(profile, true, true, 'eligible')
+          setup: {
+            baseline: await run(profile, false, false, 'setup-score'),
+            activated: await run(profile, true, true, 'setup-score')
           }
+        };
+        // Setup score supports all five profiles. PC and Build expose four.
+        if (!pcProductInputs[profile]) continue;
+        results[profile].eligible = {
+          baseline: await run(profile, false, false, 'eligible'),
+          activated: await run(profile, true, true, 'eligible')
         };
         results[profile].existing = {
           baseline: await run(profile, false, false, 'existing'),
           activated: await run(profile, true, true, 'existing')
         };
-        results[profile].setup = {
-          baseline: await run(profile, false, false, 'setup-score'),
-          activated: await run(profile, true, true, 'setup-score')
-        };
         results[profile].products = {};
         for (const [name, input] of Object.entries(pcProductInputs[profile])) {
           results[profile].products[name] = {
-            baseline: await run(profile, false, false, input.baseline),
-            activated: await run(profile, true, true, input.activated)
+            baseline: await run(profile, false, false, input.arguments),
+            activated: await run(profile, true, true, input.arguments)
           };
         }
         results[profile].build = {};
@@ -577,17 +602,12 @@ async function browserAcceptance() {
       try {
         const ordinaryArgs = ['pc', '--lines', '4', '--height', '4', '--board-mask', '0x3c0f03c0f',
           '--pieces', '6', '--patterns', 'P7', '--hold', 'empty', '--count', 'unique',
-          '--backend', 'cpu', '--rule', 'srs-plus', '--no-legal-board',
-          '--no-conditioned-reachability'];
+          '--backend', 'cpu', '--rule', 'srs-plus'];
         ordinaryRootRuns.push(await runOnWorker(ordinaryRootWorker, 'srs-plus', false, false,
           ordinaryArgs, { workers: 1 }));
         for (let repeat = 0; repeat < 4; repeat++) {
-          const flags = repeat % 2 === 0
-            ? ordinaryArgs.map(arg => arg === '--no-legal-board' ? '--legal-board'
-              : arg === '--no-conditioned-reachability' ? '--conditioned-reachability' : arg)
-            : ordinaryArgs;
           ordinaryRootRuns.push(await runOnWorker(ordinaryRootWorker, 'srs-plus', repeat % 2 === 0,
-            repeat % 2 === 0, flags, { cpuWarmup: true }));
+            repeat % 2 === 0, ordinaryArgs, { cpuWarmup: true }));
         }
         // The complete seven-piece bag has one natural multiset root. It must
         // use streaming CPU verification, not collapse to a one-worker root
@@ -595,8 +615,7 @@ async function browserAcceptance() {
         // Omit --backend here to exercise the PC parser's new CPU default.
         const singleBagArgs = ['pc', '--lines', '4', '--height', '4', '--board-mask', '0x30080f67',
           '--pieces', '7', '--patterns', 'P7', '--hold', 'empty', '--count', 'unique',
-          '--rule', 'srs-plus', '--no-legal-board',
-          '--no-conditioned-reachability'];
+          '--rule', 'srs-plus'];
         singleBagRuns.push(await runOnWorker(ordinaryRootWorker, 'srs-plus', false, false,
           singleBagArgs, { workers: 1 }));
         for (const cpuWarmup of [false, true]) {
@@ -660,7 +679,7 @@ async function browserAcceptance() {
     assert.equal(execution.ordinaryRootRuns.length, 5,
       'one serial baseline and four warm-worker repetitions must actually complete');
     const existingCounts = { srs: 245, 'srs-plus': 246, 'srs-x': 289,
-      'jstris-180': 246, 'no-kick': 175 };
+      'jstris-180': 246 };
     const ordinaryBaseline = compact(execution.ordinaryRootRuns[0]);
     assert.equal(ordinaryBaseline.keys.length, 246);
     for (const [repeat, sample] of execution.ordinaryRootRuns.slice(1).entries()) {
@@ -685,7 +704,16 @@ async function browserAcceptance() {
         'a single multiset root must not reduce the requested CPU capacity');
     }
     console.log(`browser_single_bag_cpu_repeats=passed repeats=2 solutions=22 workers=${execution.workers}`);
-    for (const profile of profiles) {
+    // A dependency proof can finish the request without consulting either store.
+    const bypassesStores = fields => {
+      if (fields.get('pc_placement_dependency_selected') !== 'true'
+          || fields.get('conditioned_reachability_requested') !== 'false') return false;
+      assert.equal(fields.get('reachability_conditioned_lookup_attempts'), '0');
+      assert.equal(fields.get('conditioned_reachability_snapshot_active'), 'false');
+      assert.equal(fields.get('legal_board_verified_negative_prunes'), '0');
+      return true;
+    };
+    for (const profile of discordPcProfiles) {
       for (const scope of ['eligible', 'existing']) {
         const pair = execution.results[profile][scope];
         const name = `${profile}/${scope}`;
@@ -702,12 +730,16 @@ async function browserAcceptance() {
         const baselineFields = new Map(pair.baseline.result.search_report.summary_fields);
         const activatedFields = new Map(pair.activated.result.search_report.summary_fields);
         assert.equal(baselineFields.get('conditioned_reachability_snapshot_active'), 'false');
-        assert.equal(activatedFields.get('conditioned_reachability_requested'), 'true');
-        assert.equal(activatedFields.get('conditioned_reachability_snapshot_active'), 'true',
-          `${name}: the browser root must activate the matching OPFS relation generation`);
+        if (!bypassesStores(activatedFields)) {
+          assert.equal(activatedFields.get('conditioned_reachability_requested'), 'true');
+          assert.equal(activatedFields.get('conditioned_reachability_snapshot_active'), 'true',
+            `${name}: the browser root must activate the matching OPFS relation generation`);
+        }
         assert.match(activatedFields.get('legal_board_verified_negative_prunes') ?? '', /^\d+$/u,
           `${name}: retain the legal-board pruning counter, including zero outside its scope`);
       }
+    }
+    for (const profile of profiles) {
       const setup = execution.results[profile].setup;
       const ranking = sample => {
         assert.equal(sample.result.event, 'final_response');
@@ -748,7 +780,7 @@ async function browserAcceptance() {
     }
     assert.deepEqual(compact(build.activated), buildBaseline,
       'installed accelerators must preserve complete Web Build probability results');
-    for (const profile of profiles) {
+    for (const profile of discordPcProfiles) {
       const pair = execution.results[profile].buildAllSolutions;
       const baseline = compact(pair.baseline);
       assert.ok(baseline.keys.length > 0,
@@ -786,7 +818,7 @@ async function browserAcceptance() {
       'fixed-queue-maximum-score': ['build.fixed-queue-maximum-score', 'build-fixed-score-witness.v1'],
       'highest-score-minimum-set': ['build.highest-score-minimum-set', 'build-probability-score-minimum.v1']
     };
-    for (const profile of profiles) {
+    for (const profile of discordPcProfiles) {
       assert.deepEqual(Object.keys(execution.results[profile].build), Object.keys(buildResultSurfaces),
         `${profile}: every Build result mode must execute, not inherit another profile's result`);
       for (const [mode, [contract, resultKind]] of Object.entries(buildProducts)) {
@@ -817,7 +849,7 @@ async function browserAcceptance() {
           `${context}: signed assets must preserve the complete Build product result`);
       }
     }
-    for (const profile of profiles) {
+    for (const profile of discordPcProfiles) {
       for (const [name, input] of Object.entries(pcProductInputs[profile])) {
         const pair = execution.results[profile].products[name];
         for (const sample of Object.values(pair)) {
@@ -863,11 +895,15 @@ async function browserAcceptance() {
     }
     const summary = sample => new Map(sample.result.search_report.summary_fields);
     const legalPrunesBefore = Number(summary(corruption.legalBefore).get('legal_board_verified_negative_prunes'));
-    assert.ok(legalPrunesBefore > 0,
-      `the warm legal-board owner must have exercised a real negative prune; observed=${legalPrunesBefore}`);
+    if (!bypassesStores(summary(corruption.legalBefore))) {
+      assert.ok(legalPrunesBefore > 0,
+        `the warm legal-board owner must have exercised a real negative prune; observed=${legalPrunesBefore}`);
+    }
     assert.equal(summary(corruption.legalAfter).get('legal_board_verified_negative_prunes'), '0',
       'a corrupt legal-board pointer must revoke the warm negative proof');
-    assert.equal(summary(corruption.relationBefore).get('conditioned_reachability_snapshot_active'), 'true');
+    if (!bypassesStores(summary(corruption.relationBefore))) {
+      assert.equal(summary(corruption.relationBefore).get('conditioned_reachability_snapshot_active'), 'true');
+    }
     assert.equal(summary(corruption.relationAfter).get('conditioned_reachability_snapshot_active'), 'false',
       'a corrupt relation pointer must revoke the warm relation snapshot');
     assert.ok(verifierRequests.length >= 1, 'the actual verifier worker must be loaded');
@@ -924,9 +960,8 @@ async function browserAcceptance() {
             worker.postMessage({
               type: 'run_command_text',
               commandText: 'clearra pc --lines 4 --height 4 --board-mask 0 --pieces 10 ' +
-                '--queue IIOOOIIOOO --no-hold --objective unique --count unique ' +
-                '--solution-probabilities --backend cpu --workers 1 --rule srs-x ' +
-                '--legal-board --no-conditioned-reachability',
+                '--queue IIOOOIIOOO --no-hold --count unique ' +
+                '--solution-probabilities --backend cpu --workers 1 --rule srs-x',
               prewarmWorkerCount: 1,
               hostCapabilitySnapshot: snapshot,
               workerAuthority: resolveWorkerAuthority(snapshot, 1),
@@ -951,7 +986,7 @@ async function browserAcceptance() {
       await lowMemoryPage.close();
     }
     await context.close();
-    console.log('v0.8.1 signed browser UI and product pool: five profiles, OPFS, cross-tab read, actual verifier workers, warm corrupt-pointer fail-open and complete PC/Setup-score/minimum/score-minimum/replay parity, plus all five profiles and six Build result-mode/production renderer pairs passed');
+    console.log('v0.8.1 signed browser UI and product pool: five profiles, OPFS, cross-tab read, actual verifier workers, warm corrupt-pointer fail-open and complete PC/Setup-score/minimum/score-minimum/replay parity, plus four GUI PC/Build profiles and six Build result-mode/production renderer pairs passed');
   } finally {
     await browser?.close();
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

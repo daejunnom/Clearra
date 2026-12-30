@@ -513,6 +513,7 @@ test("text input rejects unregistered aliases, switches and command paths", () =
     assert.throws(() => parseClearraTextRequest(`$pc solutions ${flag} I`, "$"), /does not expose/);
   }
   assert.throws(() => parseClearraTextRequest("$build evaluate cover", "$"), /requires one of/);
+  assert.throws(() => parseClearraTextRequest("$forward build_100 I", "$"), /requires one of/);
 });
 
 test("real build-100 result reaches the Discord runner and common-field attachment", {

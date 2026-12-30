@@ -460,6 +460,7 @@ test('Discord projects only current GUI capabilities and excludes all retired ro
     .sort(byStableId);
   // Keep the pre-GUI fixtures immutable. Current forward inputs also support patterns.
   const forwardInputs = {
+    'forward.spin': { schema: 'forward-spin', input: 'forward-spin-v2' },
     'forward.damage': { schema: 'forward-damage', input: 'forward-damage-v2' },
     'forward.ren': { schema: 'forward-ren', input: 'forward-ren-v1' },
   };

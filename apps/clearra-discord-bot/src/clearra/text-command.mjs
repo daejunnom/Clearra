@@ -317,8 +317,7 @@ function optionValue(tokens, index, parsed, name) {
 
 function normalizeCatalogName(value) {
   if (typeof value !== "string") return "";
-  const normalized = value.trim().toLowerCase().replaceAll("_", "-");
-  return normalized;
+  return value.trim().toLowerCase();
 }
 
 function tokenizeTextCommand(source) {

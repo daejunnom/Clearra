@@ -76,7 +76,34 @@ fn canonical_pc_cli_json_supplies_every_single_witness_presenter_authority() {
         "score_pattern_winners",
         "candidate_id",
     );
+}
 
+#[cfg(feature = "gui-only")]
+#[test]
+fn retired_save_families_are_not_product_commands() {
+    for mode in ["saves", "best-save"] {
+        let output = run_with_args([
+            "clearra",
+            "pc",
+            mode,
+            "--board-mask",
+            "0x3f0",
+            "--height",
+            "1",
+            "--pieces",
+            "1",
+            "--lines",
+            "1",
+            "--patterns",
+            "I",
+        ]);
+        assert_eq!(output.exit_code(), ExitCode::ValidationFailed);
+    }
+}
+
+#[cfg(all(feature = "native-tools", not(feature = "gui-only")))]
+#[test]
+fn native_tool_save_families_keep_canonical_witnesses() {
     let best_save = run_json(&[
         "clearra",
         "--format",

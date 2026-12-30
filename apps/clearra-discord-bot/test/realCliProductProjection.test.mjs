@@ -11,7 +11,7 @@ import { assertDiscordCanonicalOnlyResult, prepareClearraArguments } from '../sr
 import { ClearraDirectExecutor } from '../src/clearra/direct-executor.mjs';
 import { prepareComputeAccelerators } from '../scripts/provision-v081-accelerators.mjs';
 import { realDiscordProductProjectionRequests, discordPcProfiles, realCliProjectionProfiles as profiles }
-  from './support/realDiscordProductProjectionRequests.mjs';
+  from './support/realCliProductProjectionRequests.mjs';
 import { assertFixtureCoverage } from './support/fixtureCoverage.mjs';
 
 const executable = process.env.CLEARRA_REAL_COMPUTE_CLI;

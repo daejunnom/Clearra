@@ -130,28 +130,11 @@ fn installed() -> Value {
     )
 }
 
-fn arguments(input: &[&str], profile: &str, legal: bool, relation: bool) -> Vec<String> {
+fn arguments(input: &[&str], profile: &str) -> Vec<String> {
     ["clearra"]
         .into_iter()
         .chain(input.iter().copied())
-        .chain([
-            "--backend",
-            "cpu",
-            "--workers",
-            "1",
-            "--rule",
-            profile,
-            if legal {
-                "--legal-board"
-            } else {
-                "--no-legal-board"
-            },
-            if relation {
-                "--conditioned-reachability"
-            } else {
-                "--no-conditioned-reachability"
-            },
-        ])
+        .chain(["--backend", "cpu", "--workers", "1", "--rule", profile])
         .map(str::to_owned)
         .collect()
 }
@@ -174,7 +157,23 @@ fn start(
     // pre-clear the page store or manufacture a registered asset in the test.
     let request = bridge.parse_app_request(&wire).unwrap();
     bridge.ensure_no_running_job().unwrap();
-    activate_native_accelerators_for_request(&request).unwrap();
+    assert_eq!(
+        request.command().exact_accelerator_policy(),
+        Some((true, true))
+    );
+    // Only the test host varies the admitted assets. Every job still sees
+    // the exact GUI wire and the ordinary parser, including both defaults.
+    let activation = if legal && relation {
+        request
+    } else {
+        clearra_cli_command::CliCommandParser::parse_gui_tokens(arguments)
+            .unwrap()
+            .with_exact_legal_board_enabled(legal)
+            .with_conditioned_reachability_enabled(relation)
+            .to_app_request()
+            .unwrap()
+    };
+    activate_native_accelerators_for_request(&activation).unwrap();
     for ((product, kind), enabled) in PRODUCTS.iter().zip([legal, relation]) {
         for other in PROFILES {
             assert_eq!(
@@ -445,11 +444,11 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         "--solution-probabilities",
     ];
     let baseline = meaning(
-        &cli_result(&arguments(&build_input, "srs-plus", false, false), &source),
+        &cli_result(&arguments(&build_input, "srs-plus"), &source),
         true,
     );
     for (legal, relation) in POLICIES {
-        let arguments = arguments(&build_input, "srs-plus", legal, relation);
+        let arguments = arguments(&build_input, "srs-plus");
         assert_meaning(
             &meaning(
                 &complete(
@@ -478,8 +477,6 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         "--queue",
         "IIOOOIIOOO",
         "--no-hold",
-        "--objective",
-        "unique",
         "--count",
         "unique",
         "--solution-probabilities",
@@ -498,22 +495,21 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         "P7",
         "--hold",
         "empty",
-        "--objective",
-        "unique",
         "--count",
         "unique",
         "--solution-probabilities",
     ];
-    for (index, profile) in PROFILES.iter().enumerate() {
+    // No Kick is provisioned for Setup, but cannot be selected in PC.
+    for (index, profile) in PROFILES.iter().filter(|p| **p != "no-kick").enumerate() {
         for (input, expected) in [
             (&eligible[..], 159),
-            (&initial[..], [245, 246, 289, 246, 175][index]),
+            (&initial[..], [245, 246, 289, 246][index]),
         ] {
-            let baseline_arguments = arguments(input, profile, false, false);
+            let baseline_arguments = arguments(input, profile);
             let baseline = meaning(&cli_result(&baseline_arguments, &source), true);
             assert_eq!(baseline["keys"].as_array().unwrap().len(), expected);
             for (legal, relation) in POLICIES {
-                let arguments = arguments(input, profile, legal, relation);
+                let arguments = arguments(input, profile);
                 assert_meaning(
                     &meaning(
                         &complete(&mut bridge, &arguments, profile, legal, relation, &source),
@@ -540,8 +536,6 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
                 "--no-hold",
             ],
             profile,
-            true,
-            true,
         );
         complete(&mut bridge, &minimum, profile, true, true, &source);
         let first: Value =
@@ -565,14 +559,14 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         // Keep the lazy page store open while preparing the next request.
         // Production activation happens before start_job clears that store;
         // manually releasing it here would hide a surviving asset lease.
-        let after_minimum = arguments(&eligible, profile, false, false);
+        let after_minimum = arguments(&eligible, profile);
         complete(&mut bridge, &after_minimum, profile, false, false, &source);
         assert!(bridge.product_page_get("1", "1").is_err());
 
         // Use a real bounded job, not a fake executor or another profile's
         // relation. Pre-completion cancellation must end in Cancelled, drain
         // the worker, and permit a fresh profile/policy transition.
-        let cancelled_arguments = arguments(&initial, profile, true, true);
+        let cancelled_arguments = arguments(&initial, profile);
         let job = start(&mut bridge, &cancelled_arguments, profile, true, true);
         assert!(bridge.ensure_no_running_job().is_err());
         bridge.cancel_job(job).unwrap();
@@ -580,7 +574,7 @@ fn installed_signed_assets_survive_actual_desktop_profile_jobs_pages_and_cancell
         assert_eq!(cancelled["event"], "cancelled", "{cancelled}");
         assert_eq!(cancelled["scope_released"], true);
         assert!(bridge.product_page_get("1", "1").is_err());
-        let restart = arguments(&eligible, profile, false, false);
+        let restart = arguments(&eligible, profile);
         assert_eq!(
             meaning(
                 &complete(&mut bridge, &restart, profile, false, false, &source),
