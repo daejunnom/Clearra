@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+mod distributed;
 mod tiles;
 
 use clearra_core_domain::{
@@ -330,14 +331,46 @@ fn apply_with_tile_size(
                     component: "pc_score_distributed_profile_mismatch",
                 });
             }
-            (
-                None,
-                0_u128,
-                result.postprocess_score_cells_complete()
-                    && result.postprocess_execution_complete()
-                    && compact_batch.is_some_and(|batch| batch.complete())
-                    && search_objective_complete,
-            )
+            let complete = result.postprocess_score_cells_complete()
+                && result.postprocess_execution_complete()
+                && compact_batch.is_some_and(|batch| batch.complete())
+                && search_objective_complete;
+            let reduced = if complete
+                && score_policy.mode() == ScoreObjectiveMode::Summary
+                && result.postprocess_score_cells().len() > tile_cells
+                && result.postprocess_score_cells().len() >= pattern_count
+                && result.normalized_solution_identities().len()
+                    == result.normalized_identity_count()
+            {
+                distributed::reduce(
+                    result.postprocess_score_cells(),
+                    result.normalized_solution_identities(),
+                    &pattern_weights,
+                    &profile,
+                    control,
+                    |future| {
+                        memory_guard(
+                            &result,
+                            checked_score_sum(
+                                &[profile_retained_bytes, pattern_weight_bytes, future],
+                                "pc_score_matrix_memory_projection_overflow",
+                            )?,
+                        )
+                    },
+                )?
+            } else {
+                None
+            };
+            if let Some(reduced) = reduced {
+                let bytes = reduced.retained_bytes()?;
+                (
+                    Some(ScoreCellMaterialization::Tiled(reduced)),
+                    bytes,
+                    complete,
+                )
+            } else {
+                (None, 0_u128, complete)
+            }
         } else if let Some(batch) = full_batch {
             let projection =
                 FullHeightScoreCellMaterializer::checked_memory_projection_with_parallelism(
@@ -504,7 +537,7 @@ fn apply_with_tile_size(
             "pc_score_matrix_memory_projection_overflow",
         )?
     };
-    let projected_trace_identity_bytes = if distributed_score_available {
+    let projected_trace_identity_bytes = if distributed_score_available && !moves_cells {
         result
             .postprocess_score_cells()
             .iter()

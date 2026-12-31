@@ -704,10 +704,34 @@ impl WasmDistributedResultMerger {
     }
 
     pub fn absorb(&mut self, result: &CoreExecutionResult) -> Result<(), &'static str> {
-        if self.failed_queue_owner.is_some() {
-            return self.absorb_failed_queue_worker(result);
+        if self.absorb_metadata(result)? {
+            self.score_cells
+                .extend(result.postprocess_score_cells().iter().cloned());
         }
-        if let Some(profile_id) = result.postprocess_score_profile_id() {
+        Ok(())
+    }
+
+    /// The wire reader owns its decoded results. Transfer the strings after
+    /// validating each intact result, without a second allocation per trace.
+    pub fn absorb_owned(&mut self, result: CoreExecutionResult) -> Result<(), &'static str> {
+        if self.absorb_metadata(&result)? {
+            let cells = result.into_postprocess_score_cells();
+            if self.score_cells.is_empty() {
+                self.score_cells = cells;
+            } else {
+                self.score_cells.extend(cells);
+            }
+        }
+        Ok(())
+    }
+
+    fn absorb_metadata(&mut self, result: &CoreExecutionResult) -> Result<bool, &'static str> {
+        if self.failed_queue_owner.is_some() {
+            self.absorb_failed_queue_worker(result)?;
+            return Ok(false);
+        }
+        let profile = result.postprocess_score_profile_id();
+        if let Some(profile_id) = profile {
             if self
                 .score_profile_id
                 .as_deref()
@@ -715,14 +739,16 @@ impl WasmDistributedResultMerger {
             {
                 return Err("wasm_distributed_score_profile_mismatch");
             }
-            self.score_profile_id = Some(profile_id.to_owned());
-            self.score_cells
-                .extend(result.postprocess_score_cells().iter().cloned());
-            self.score_cells_complete &= result.postprocess_score_cells_complete();
         }
         self.session
             .absorb_distributed_result(result)
-            .map_err(map_error)
+            .map_err(map_error)?;
+        if let Some(profile_id) = profile {
+            self.score_profile_id
+                .get_or_insert_with(|| profile_id.to_owned());
+            self.score_cells_complete &= result.postprocess_score_cells_complete();
+        }
+        Ok(profile.is_some())
     }
 
     fn absorb_failed_queue_worker(

@@ -2867,7 +2867,7 @@ impl WasmDistributedCoordinator {
         merger
             .validate_external_result_memory(external_result_bytes, 0)
             .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_MERGE", reason))?;
-        for result in &results {
+        for result in results {
             let absorb_future_bytes = result.checked_resource_retained_bytes().ok_or_else(|| {
                 distributed_error(
                     "E_WASM_DISTRIBUTED_PARTIAL_INVALID",
@@ -3942,15 +3942,15 @@ impl DistributedResultMerger {
 
     fn absorb(
         &mut self,
-        result: &clearra_core_executor::CoreExecutionResult,
+        result: clearra_core_executor::CoreExecutionResult,
     ) -> Result<(), &'static str> {
         match self {
-            Self::Pc(merger) => merger.absorb(result),
+            Self::Pc(merger) => merger.absorb_owned(result),
             Self::FullHeightPc(_) => Err("full_height_pc_merger_requires_raw_partial"),
             Self::FullHeightTiling(_) => Err("full_height_tiling_merger_requires_raw_partial"),
-            Self::PcRoots(merger) => merger.absorb(result),
+            Self::PcRoots(merger) => merger.absorb(&result),
             Self::Tiling(_) => Err("tiling_merger_requires_tiling_chunk"),
-            Self::BuildProbability(merger) => merger.absorb(result),
+            Self::BuildProbability(merger) => merger.absorb(&result),
             Self::Forward(_) => Err("forward_merger_requires_forward_result_wire"),
         }
     }

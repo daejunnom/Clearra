@@ -1932,6 +1932,10 @@ impl CoreExecutionResult {
         &self.postprocess_score_cells
     }
 
+    pub(crate) fn into_postprocess_score_cells(self) -> Vec<CorePostProcessScoreCell> {
+        self.postprocess_score_cells
+    }
+
     pub const fn postprocess_score_cells_complete(&self) -> bool {
         self.postprocess_score_cells_complete
     }

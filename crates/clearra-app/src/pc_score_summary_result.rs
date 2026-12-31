@@ -997,17 +997,23 @@ impl PcScoreCompiledAuthority {
         }
         let identities = result.normalized_solution_identities();
         let cells = result.postprocess_score_cells();
-        if !cells.windows(2).all(|pair| pair[0] < pair[1])
-            || cells.iter().any(|cell| {
-                cell.pattern_id() >= self.materialized_pattern_count
-                    || identities
-                        .binary_search(&cell.candidate_identity())
-                        .is_err()
-                    || cell.trace_identity().is_empty()
-                    || cell.trace_identity().chars().any(char::is_control)
-            })
-        {
-            return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+        // The verified merger groups by identity. Check membership once
+        // per field while retaining strict ordering within and across groups.
+        let mut previous = None;
+        for field in cells.chunk_by(|a, b| a.candidate_identity() == b.candidate_identity()) {
+            let identity = field[0].candidate_identity();
+            if previous.is_some_and(|prev| prev >= identity)
+                || identities.binary_search(&identity).is_err()
+                || !field.windows(2).all(|pair| pair[0] < pair[1])
+                || field.iter().any(|cell| {
+                    cell.pattern_id() >= self.materialized_pattern_count
+                        || cell.trace_identity().is_empty()
+                        || cell.trace_identity().chars().any(char::is_control)
+                })
+            {
+                return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+            }
+            previous = Some(identity);
         }
         Ok(())
     }
