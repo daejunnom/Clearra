@@ -947,9 +947,17 @@ impl ForwardParallelCoordinator {
         if self.batch_policy == ForwardParallelBatchPolicy::Fixed {
             return requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH);
         }
-        // Both transports can use up to half the per-worker reorder budget,
-        // keeping two waves in flight. Small frontiers still shrink below it.
-        let mut maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * 2);
+        // Terminal layers cannot grow a successor frontier. Amortize
+        // transport over more parents without increasing the outstanding
+        // state budget. Small layers and tails still shrink below the cap.
+        let terminal = match &self.state {
+            CoordinatorState::Fixed(f) => Some(&f.session),
+            CoordinatorState::Pattern(p) if p.layered => p.active_session.as_ref(),
+            _ => None,
+        }
+        .is_some_and(|s| s.layer_index.saturating_add(1) == s.queue.len());
+        let ceiling = if terminal { 3 } else { 2 };
+        let mut maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * ceiling);
         let counts = |session: &ForwardQueueSession| {
             let size = session.current.len();
             (size, size.saturating_sub(session.current_cursor))
@@ -962,7 +970,15 @@ impl ForwardParallelCoordinator {
             CoordinatorState::Pattern(pattern) => {
                 // Batch only the transport. Each queue keeps its own session,
                 // ordinal and report, including duplicate projected ranks.
-                maximum = maximum.min(MAX_PATTERN_TASKS_PER_BATCH);
+                // An independent REN queue prunes every non-clearing
+                // continuation. Keep the same 16 outstanding queues per
+                // worker and reserve one quarter for head-of-line skew.
+                let packet = if self.config.mode.is_ren() {
+                    MAX_PATTERN_TASKS_PER_BATCH * 3 / 2
+                } else {
+                    MAX_PATTERN_TASKS_PER_BATCH
+                };
+                maximum = maximum.min(packet);
                 let total = pattern.query.piece_source().pattern_count();
                 (total, total.saturating_sub(pattern.next_pattern))
             }
@@ -3743,7 +3759,7 @@ mod tests {
             match status {
                 ForwardParallelProduce::Batch => {
                     let (count, reply) = worker.consume(&bytes, &ctl).unwrap();
-                    assert!((1..=8).contains(&count));
+                    assert!((1..=12).contains(&count));
                     sizes.push(count);
                     pending.push((count, reply));
                     assert!(coordinator.outstanding_tasks() <= workers * 16);
@@ -3759,7 +3775,7 @@ mod tests {
                 ForwardParallelProduce::Cancelled => panic!("unexpected cancellation"),
             }
         }
-        assert_eq!(sizes.first(), Some(&8));
+        assert_eq!(sizes.first(), Some(&12));
         assert_eq!(sizes.last(), Some(&1));
         assert!(sizes.len() < 120);
         assert_eq!(coordinator.progress().tasks_completed, 720);

@@ -238,7 +238,46 @@ impl ReachabilityScratch {
     }
 }
 
+// Target probes and independent queues revisit the same parent. Cache only
+// movement results, before any target, combo, B2B or queue filtering.
+// Height and the kick profile are immutable properties of the workspace.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct LockKey {
+    board: ForwardBoard,
+    piece: PieceKind,
+    retain: bool,
+    immobile: bool,
+}
+
+#[derive(Default)]
+struct LockSlot {
+    key: Option<LockKey>,
+    locks: Vec<ReachableLock>,
+}
+
+impl LockKey {
+    // Roots have only one board. Keep all evidence variants resident.
+    // Deeper states cannot evict the small, heavily shared first layer.
+    const ROOTS: usize = 7 * 4;
+    const BANK: usize = 256;
+    const SLOTS: usize = Self::ROOTS + 2 * Self::BANK;
+
+    fn slot(self, depth: usize) -> usize {
+        let id =
+            piece_index(self.piece) * 4 + usize::from(self.retain) * 2 + usize::from(self.immobile);
+        if depth == 0 {
+            return id;
+        }
+        let [a, b, c, d] = self.board.words();
+        let mixed = a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(47);
+        let hash = (mixed ^ id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let bucket = (hash >> (64 - Self::BANK.ilog2())) as usize;
+        Self::ROOTS + usize::from(depth > 1) * Self::BANK + bucket
+    }
+}
+
 pub(crate) struct ReachabilityWorkspace {
+    cached: Vec<LockSlot>,
     templates: [Option<ReachabilityTemplate>; 7],
     forward: [Option<planes::ForwardPlanes>; 7],
     scratch: ReachabilityScratch,
@@ -299,6 +338,7 @@ impl ReachabilityWorkspace {
     pub fn new(height: u8, rule_profile: RuleProfileId) -> Result<Self, &'static str> {
         builtin_kick_profile(rule_profile)?;
         Ok(Self {
+            cached: Vec::new(),
             templates: std::array::from_fn(|_| None),
             forward: std::array::from_fn(|_| None),
             scratch: ReachabilityScratch::default(),
@@ -378,6 +418,49 @@ impl ReachabilityWorkspace {
             .any(|lock| {
                 lock.mask == mask && (!require_rotation || lock.evidence.last_action_was_rotation())
             })
+    }
+
+    // Cache exact ordered lists, including scalar fallback witnesses. The
+    // depth is a replacement hint only. A collision costs one recomputation.
+    pub(crate) fn cached_forward_locks(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        retain: bool,
+        immobile: bool,
+        depth: usize,
+    ) -> &[ReachableLock] {
+        let key = LockKey {
+            board,
+            piece,
+            retain,
+            immobile,
+        };
+        let i = key.slot(depth);
+        if self.cached.is_empty() {
+            self.cached.resize_with(LockKey::SLOTS, LockSlot::default);
+        }
+        if self.cached[i].key != Some(key) {
+            self.forward_locks(board, piece, retain, immobile);
+            // Bound retained memory even on tall, highly irregular boards.
+            // Leave oversized results in the normal reusable scratch buffer.
+            if self.lock_output.len() > 128 {
+                return &self.lock_output;
+            }
+            let slot = &mut self.cached[i];
+            slot.key = Some(key);
+            if self.lock_output.capacity() > 128 {
+                // A previous tall parent may have enlarged scratch. Retain
+                // that allocation for later large parents without poisoning
+                // all subsequent cache fills.
+                slot.locks.clear();
+                slot.locks.reserve_exact(self.lock_output.len());
+                slot.locks.extend_from_slice(&self.lock_output);
+            } else {
+                std::mem::swap(&mut slot.locks, &mut self.lock_output);
+            }
+        }
+        &self.cached[i].locks
     }
 
     /// Forward scoring only exposes the arrival class and the physical pose.
@@ -890,6 +973,75 @@ pub(crate) const fn piece_index(piece: PieceKind) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_reuse_preserves_all_lock_evidence_and_rechecks_collisions() {
+        for (height, rule) in [(4, RuleProfileId::SrsPlus), (24, RuleProfileId::Jstris180)] {
+            let mut cached = ReachabilityWorkspace::new(height, rule).unwrap();
+            let mut reference = ReachabilityWorkspace::new(height, rule).unwrap();
+            for board in [
+                ForwardBoard::EMPTY,
+                ForwardBoard::from_words([0x280e3, 0, 0, 0]),
+                ForwardBoard::EMPTY,
+            ] {
+                for piece in PieceKind::STANDARD_TETROMINOES {
+                    for (retain, immobile) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let expected = reference.forward_locks(board, piece, retain, immobile);
+                        for depth in [0, 1, 2, 5, 1, 0] {
+                            assert_eq!(
+                                cached.cached_forward_locks(board, piece, retain, immobile, depth),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(reference.cached.is_empty());
+            assert!(cached
+                .cached
+                .iter()
+                .all(|slot| slot.locks.capacity() <= 128));
+        }
+    }
+
+    #[test]
+    fn cached_ren_poses_match_scalar_bfs_after_workspace_reuse() {
+        // REN never reads a rotation predecessor. Its public lock order
+        // still distinguishes physical rotations with identical footprints.
+        for rule in [
+            RuleProfileId::Srs,
+            RuleProfileId::SrsPlus,
+            RuleProfileId::NoKick,
+            RuleProfileId::SrsX,
+            RuleProfileId::Jstris180,
+        ] {
+            let mut workspace = ReachabilityWorkspace::new(24, rule).unwrap();
+            let mut reference = ReachabilityWorkspace::new(24, rule).unwrap();
+            workspace.lock_output.reserve(256);
+            for words in [[0xff3fcff3fcff3fc, 0, 0, 0], [0x03fe, 1, 7, 8]] {
+                let board = ForwardBoard::from_words(words);
+                for piece in PieceKind::STANDARD_TETROMINOES {
+                    let poses = |lock: &ReachableLock| (lock.rotation, lock.x, lock.y, lock.mask);
+                    let expected: Vec<_> = reference
+                        .reachable_locks(board, piece, false, false)
+                        .iter()
+                        .map(poses)
+                        .collect();
+                    for depth in [0, 3, 5, 0] {
+                        let actual =
+                            workspace.cached_forward_locks(board, piece, false, false, depth);
+                        assert!(actual.iter().map(poses).eq(expected.iter().copied()));
+                    }
+                }
+            }
+            assert!(workspace
+                .cached
+                .iter()
+                .all(|slot| slot.locks.capacity() <= 128));
+        }
+    }
 
     #[test]
     fn slide_needs_a_free_descent_and_every_intermediate_pose() {

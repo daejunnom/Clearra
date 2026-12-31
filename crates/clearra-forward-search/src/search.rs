@@ -1829,13 +1829,13 @@ fn expand_locks<const DISCOVER: bool>(
             d
         };
         no_more = d == 0;
-        if no_more && t.pair[0] == t.pair[1] {
+        if no_more {
             // All remaining cells survive, including after an intermediate PC.
-            let Some(free) = t.surviving_holes(key.board) else {
-                return Ok(0);
-            };
             debug_assert!(footprints.is_none());
-            footprints = Some(discovery_target::Footprints::Free(free));
+            footprints = t.surviving_footprints(key.board);
+            if footprints.is_none() {
+                return Ok(0);
+            }
             after_lock = None;
         } else if t.gap_free_pc {
             // Beyond the physical ceiling every lock fits.
@@ -1889,12 +1889,23 @@ fn expand_locks<const DISCOVER: bool>(
             && rotation_evidence_affects_result(config.spin_profile, source.piece);
         let measure_immobility =
             !geometry_only && immobility_affects_result(config.spin_profile, source.piece);
-        let locks = if config.mode.is_ren() {
-            reachability.reachable_locks(
+        // REN excludes spin profiles and reports ordered lock poses, not
+        // the BFS predecessor. It can use the same movement planes as the
+        // other modes. Its line-clearing paths coalesce across many queues.
+        // Other ordinary searches mostly reuse their opening prefixes.
+        let reuse = if DISCOVER {
+            target.is_some()
+        } else {
+            config.mode.is_ren() || key.cursor <= 2
+        };
+        let locks = if reuse {
+            let depth = (key.cursor as usize).saturating_sub(1 + usize::from(key.hold.is_some()));
+            reachability.cached_forward_locks(
                 key.board,
                 source.piece,
                 retain_rotation_evidence,
                 measure_immobility,
+                depth,
             )
         } else {
             reachability.forward_locks(
@@ -1949,8 +1960,13 @@ fn expand_locks<const DISCOVER: bool>(
                 continue;
             }
             let placed = key.board.union_for_height(lock.mask, config.height);
-            let (board_after, cleared_rows, cleared_lines) =
-                place_and_clear(10, config.height, placed);
+            // Every discovery target comes from a post-clear witness.
+            // Any subset of that orientation is also free of full rows.
+            let (board_after, cleared_rows, cleared_lines) = if DISCOVER && no_more {
+                (placed, 0, 0)
+            } else {
+                place_and_clear(10, config.height, placed)
+            };
             if needs_clear && cleared_lines == 0 {
                 continue;
             }

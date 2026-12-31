@@ -25,6 +25,7 @@ pub(super) struct Target {
 pub(super) enum Footprints<'a> {
     Listed(&'a [ForwardBoard]),
     Free(ForwardBoard),
+    Either(ForwardBoard, ForwardBoard),
 }
 
 impl Footprints<'_> {
@@ -33,6 +34,7 @@ impl Footprints<'_> {
         match self {
             Self::Listed(masks) => masks.contains(&mask),
             Self::Free(free) => subset(mask, *free),
+            Self::Either(a, b) => subset(mask, *a) || subset(mask, *b),
         }
     }
 }
@@ -276,8 +278,18 @@ impl Target {
     }
 
     #[inline]
-    pub(super) fn surviving_holes(&self, board: ForwardBoard) -> Option<ForwardBoard> {
-        Self::holes_in(self.pair[0], board)
+    pub(super) fn surviving_footprints(&self, board: ForwardBoard) -> Option<Footprints<'_>> {
+        let a = Self::holes_in(self.pair[0], board);
+        if self.pair[0] == self.pair[1] {
+            return a.map(Footprints::Free);
+        }
+        // Both parent and lock must fit the SAME orientation. Taking
+        // the union of the masks would admit a mixed-orientation lock.
+        match (a, Self::holes_in(self.pair[1], board)) {
+            (Some(x), Some(y)) => Some(Footprints::Either(x, y)),
+            (Some(x), None) | (None, Some(x)) => Some(Footprints::Free(x)),
+            (None, None) => None,
+        }
     }
 
     // If the pre-clear roof is h and this lock clears c rows, a gap-free
@@ -458,6 +470,24 @@ mod tests {
             before: Vec::new(),
             require_t: false,
             gap_free_pc: false,
+        }
+    }
+
+    #[test]
+    fn surviving_footprints_agree_with_parent_and_lock_in_one_orientation() {
+        let board = |bits| ForwardBoard::from_words([bits, 0, 0, 0]);
+        let t = target([board(0x3f), board(0x3f0)], 0);
+        for parent in [0, 1, 0x10, 0x200, 0x201] {
+            let filter = t.surviving_footprints(board(parent));
+            for locked in 0..1024_u64 {
+                if locked.count_ones() != 4 || locked & parent != 0 {
+                    continue;
+                }
+                assert_eq!(
+                    filter.as_ref().is_some_and(|f| f.admits(board(locked))),
+                    t.embeds(board(parent | locked), 0)
+                );
+            }
         }
     }
 
