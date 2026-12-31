@@ -52,23 +52,35 @@ impl StructureBoard {
         }
         let mut board = Self::EMPTY;
         for (y, row) in rows.iter().copied().enumerate() {
-            for x in 0..Self::WIDTH {
-                if row & (1_u16 << x) != 0 {
-                    board.insert_index(y as u16 * u16::from(Self::WIDTH) + u16::from(x));
-                }
-            }
+            board.insert_row(y as u8, row);
         }
         Some(board)
     }
 
     pub fn row_bits(self, row: u8) -> u16 {
-        let mut bits = 0_u16;
-        for x in 0..Self::WIDTH {
-            if self.contains(x, row) {
-                bits |= 1_u16 << x;
-            }
+        if row >= Self::MAX_HEIGHT {
+            return 0;
         }
-        bits
+        let offset = usize::from(row) * usize::from(Self::WIDTH);
+        let word = offset / 64;
+        let shift = offset % 64;
+        let mut bits = self.words[word] >> shift;
+        if shift > 54 {
+            bits |= self.words[word + 1] << (64 - shift);
+        }
+        bits as u16 & 0x3ff
+    }
+
+    // A ten-cell row can straddle a word, including at rows 6, 12 and 19.
+    pub(crate) fn insert_row(&mut self, row: u8, bits: u16) {
+        debug_assert!(row < Self::MAX_HEIGHT && bits <= 0x3ff);
+        let offset = usize::from(row) * usize::from(Self::WIDTH);
+        let word = offset / 64;
+        let shift = offset % 64;
+        self.words[word] |= u64::from(bits) << shift;
+        if shift > 54 {
+            self.words[word + 1] |= u64::from(bits) >> (64 - shift);
+        }
     }
 
     pub(crate) fn intersects(self, other: Self) -> bool {
@@ -119,13 +131,7 @@ pub(crate) fn place_and_clear(height: u8, board: StructureBoard) -> (StructureBo
             cleared_rows |= 1_u32 << input_row;
             continue;
         }
-        for x in 0..StructureBoard::WIDTH {
-            if row & (1_u16 << x) != 0 {
-                compacted.insert_index(
-                    u16::from(output_row) * u16::from(StructureBoard::WIDTH) + u16::from(x),
-                );
-            }
-        }
+        compacted.insert_row(output_row, row);
         output_row += 1;
     }
     (compacted, cleared_rows, cleared_rows.count_ones() as u8)
@@ -134,6 +140,22 @@ pub(crate) fn place_and_clear(height: u8, board: StructureBoard) -> (StructureBo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_rows_match_cell_access_for_every_offset_and_pattern() {
+        for y in 0..StructureBoard::MAX_HEIGHT {
+            for bits in 0..=0x3ff {
+                let mut board = StructureBoard::EMPTY;
+                board.insert_row(y, bits);
+                assert_eq!(board.row_bits(y), bits);
+                for x in 0..10 {
+                    assert_eq!(board.contains(x, y), bits & (1 << x) != 0);
+                }
+                assert_eq!(board.row_bits(y.wrapping_sub(1)), 0);
+                assert_eq!(board.row_bits(y + 1), 0);
+            }
+        }
+    }
 
     #[test]
     fn line_clear_compacts_rows_exactly() {

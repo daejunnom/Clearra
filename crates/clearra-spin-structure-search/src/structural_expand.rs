@@ -537,11 +537,23 @@ fn operation_is_grounded(
     if operation.need_deleted_rows() & !deleted != 0 {
         return false;
     }
-    let Some(projected) = project_operation(operation, deleted, height) else {
-        return false;
-    };
-    let board = compact_board(board_without_operation, deleted, height);
-    mask_is_grounded(projected.mask, board)
+    // Projection deletes precisely the same rows on both boards. A
+    // contact is therefore an intersection with the previous surviving
+    // row (or the floor). Never project a cell through a deleted row.
+    let mut below = 0x3ff;
+    let mut supported = false;
+    for row in 0..height {
+        let mask = operation.mask().row_bits(row);
+        if deleted & (1 << row) != 0 {
+            if mask != 0 {
+                return false;
+            }
+        } else {
+            supported |= mask & below != 0;
+            below = board_without_operation.row_bits(row);
+        }
+    }
+    supported
 }
 
 fn all_operations_grounded(
@@ -810,6 +822,7 @@ fn is_blocked(board: StructureBoard, x: i16, y: i16) -> bool {
         || (y < i16::from(StructureBoard::MAX_HEIGHT) && board.contains(x as u8, y as u8))
 }
 
+#[cfg(test)]
 fn mask_is_grounded(mask: StructureBoard, board: StructureBoard) -> bool {
     for y in 0..StructureBoard::MAX_HEIGHT {
         for x in 0..StructureBoard::WIDTH {
@@ -866,13 +879,15 @@ fn logical_row_for_physical(deleted: u32, physical: u8, height: u8) -> Option<u8
 }
 
 fn compact_board(board: StructureBoard, deleted: u32, height: u8) -> StructureBoard {
-    let mut rows = Vec::with_capacity(usize::from(height));
+    let mut result = StructureBoard::EMPTY;
+    let mut dst = 0;
     for logical in 0..height {
         if deleted & (1_u32 << logical) == 0 {
-            rows.push(board.row_bits(logical));
+            result.insert_row(dst, board.row_bits(logical));
+            dst += 1;
         }
     }
-    StructureBoard::from_rows(&rows).expect("bounded compact board")
+    result
 }
 
 fn remaining_inventory(
@@ -959,6 +974,25 @@ fn strict_subset(left: &[StructureOperation], right: &[StructureOperation]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surviving_row_support_matches_projected_contact() {
+        let board = StructureBoard::from_rows(&[0, 7, 4, 0x120, 7, 2, 0x190, 3]).unwrap();
+        for y in 0..8 {
+            for x in 0..7 {
+                let mut mask = StructureBoard::EMPTY;
+                mask.insert_row(y, 15 << x);
+                let op =
+                    StructureOperation::new(PieceKind::I, RotationState::Zero, x, y as i8, mask, 0);
+                for deleted in 0..256 {
+                    let expected = project_operation(op, deleted, 8).is_some_and(|p| {
+                        mask_is_grounded(p.mask, compact_board(board, deleted, 8))
+                    });
+                    assert_eq!(operation_is_grounded(op, board, deleted, 8), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn compact_board_removes_exact_logical_rows() {

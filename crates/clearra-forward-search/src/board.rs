@@ -258,6 +258,16 @@ impl ForwardBoard {
         read_packed_row_10::<4>(self.words, row)
     }
 
+    // The field was validated on input and each surviving row has exactly
+    // ten columns. Reverse the occupied rows, including cross-word rows.
+    pub(crate) fn reflected_10(self) -> Self {
+        let mut result = [0; 4];
+        for y in 0..self.occupied_height_10() {
+            write_packed_row_10::<4>(&mut result, y, self.row_10(y).reverse_bits() >> 6);
+        }
+        Self::from_words(result)
+    }
+
     pub fn row_bits(self, width: u8, row: u8) -> u16 {
         let mut bits = 0_u16;
         for x in 0..width {
@@ -429,6 +439,19 @@ fn place_and_clear_cells(width: u8, height: u8, board: ForwardBoard) -> (Forward
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_reflection_matches_the_domain_on_all_240_basis_cells() {
+        for i in 0..240 {
+            let mut board = ForwardBoard::EMPTY;
+            board.insert(i);
+            let expected = Board256Mask::from_words(board.words())
+                .mirrored_horizontally(10, 24)
+                .unwrap();
+            assert_eq!(board.reflected_10().words(), expected.words());
+            assert_eq!(board.reflected_10().reflected_10(), board);
+        }
+    }
 
     #[test]
     fn one_row_inverse_matches_individual_rows() {

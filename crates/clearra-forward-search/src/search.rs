@@ -832,6 +832,25 @@ impl ForwardQueueSession {
         Self::start_pass(config, queue, pattern_index)
     }
 
+    // A recorded scoring prefix is an attainable lower bound. Promote
+    // it only after ordered retirement of the entire layer, so the floor
+    // and the work counts cannot depend on the worker completion order.
+    // Saturation weakens the bound for very large attacks and never drops
+    // a tie. A speculative higher pass floor must still retry on failure.
+    pub(crate) fn advance_layer(&mut self) {
+        if matches!(self.config.mode, ForwardSearchMode::MaximumDamage) {
+            if let Some(best @ 2..) = self.maximum_damage {
+                self.config.damage_floor = self.config.damage_floor.max(best.min(255) as u8);
+            }
+        }
+        std::mem::swap(&mut self.current, &mut self.next);
+        self.next.clear();
+        self.current_cursor = 0;
+        self.layer_index = self.layer_index.saturating_add(1);
+        self.next_index.clear();
+        self.peak_frontier = self.peak_frontier.max(self.current.len());
+    }
+
     /// Called only after the whole frontier, including in-flight packets, drained.
     /// A failed pass proves that no optimum was discarded above its floor.
     /// The final unbounded pass also preserves zero-damage first-step ties.
@@ -950,12 +969,7 @@ impl ForwardQueueSession {
                     }
                     return completed_report_advance(self.build_report(control));
                 }
-                std::mem::swap(&mut self.current, &mut self.next);
-                self.next.clear();
-                self.current_cursor = 0;
-                self.layer_index = self.layer_index.saturating_add(1);
-                self.next_index.clear();
-                self.peak_frontier = self.peak_frontier.max(self.current.len());
+                self.advance_layer();
             }
             let node = self.current[self.current_cursor].clone();
             self.current_cursor += 1;
@@ -1850,11 +1864,11 @@ fn expand_locks<const DISCOVER: bool>(
     {
         return Ok(0);
     }
-    // Hold can mix remaining depths when the coordinator fuses layers.
-    // Keep those frontier sizes (and representative order) stable by
-    // testing a terminal spin on entry, before solving its movement.
+    // A one-piece input has no parent that can prefilter it. Discovery
+    // also retains its own edge stopping semantics. Ordinary held-piece
+    // searches test the last lock on its producer, before trace creation.
     let defer_spin = spin_search && config.hold_enabled;
-    if (defer_spin || queue.len() == 1 && spin_search)
+    if (DISCOVER && defer_spin || queue.len() == 1 && spin_search)
         && (key.cursor != 1 || !(0..config.height).any(|y| key.board.row_10(y) == 0x3ff))
         && demand::Demand::compile(config, queue, key.active, key.cursor, key.hold)
             .is_some_and(|goal| !goal.accepts(key.board, damage_state))
@@ -1902,7 +1916,11 @@ fn expand_locks<const DISCOVER: bool>(
             })
         });
         let demand = next_piece
-            .filter(|_| !defer_spin && !unconstrained)
+            .filter(|_| {
+                !unconstrained
+                    && (!defer_spin
+                        || !DISCOVER && next_hold.is_none() && next_cursor as usize == queue.len())
+            })
             .and_then(|active| {
                 demand::Demand::compile(config, queue, active, next_cursor, next_hold)
             });
@@ -2704,6 +2722,19 @@ mod tests {
             next_active(&queue, next.1, next.2),
             (Some(PieceKind::O), len as u32, None)
         );
+    }
+
+    #[test]
+    fn completed_layers_promote_only_proven_damage_and_keep_ties() {
+        let q = fixed_queue_query(4);
+        let config = ForwardSearchConfig::from_query(&q);
+        for (old, best, expected) in [(4, 2, 4), (0, 1, 0), (3, 12, 12), (0, 300, 255)] {
+            let mut session = ForwardQueueSession::new(config, vec![PieceKind::O; 4], 0);
+            session.config.damage_floor = old;
+            session.maximum_damage = Some(best);
+            session.advance_layer();
+            assert_eq!(session.config.damage_floor, expected);
+        }
     }
 
     #[test]

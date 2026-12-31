@@ -12,10 +12,9 @@ use super::*;
 use crate::{
     ForwardGuarantee, ForwardGuaranteeKind as Kind, ForwardGuaranteeReport, ForwardPieceSource,
 };
-use clearra_core_domain::{
-    board::standard_pc_board::Board256Mask,
-    parallel_work::{try_for_each_chunk, ParallelWorkError},
-};
+#[cfg(test)]
+use clearra_core_domain::board::standard_pc_board::Board256Mask;
+use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
 use one_bag::OneBag;
 use orders::Orders;
 use std::sync::{Arc, Mutex};
@@ -103,11 +102,8 @@ impl Plan {
         Ok(plan)
     }
     fn reverse(self, board: ForwardBoard) -> ForwardBoard {
-        ForwardBoard::from_mask(
-            Board256Mask::from_words(board.words())
-                .mirrored_horizontally(10, self.config.height.into())
-                .expect("validated field"),
-        )
+        debug_assert!(board.occupied_height_10() <= self.config.height);
+        board.reflected_10()
     }
     fn orientations(self, board: ForwardBoard) -> [ForwardBoard; 2] {
         let other = if self.mirror {

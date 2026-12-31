@@ -33,14 +33,17 @@ mod field_wire;
 const INIT_MAGIC: u32 = u32::from_le_bytes(*b"FWIN");
 const TASK_MAGIC: u32 = u32::from_le_bytes(*b"FWTK");
 const RESULT_MAGIC: u32 = u32::from_le_bytes(*b"FWRS");
-// v15 carries folded terminal counts and omits zero board words. Both
-// transports reduce the same ordered packet before handing it off.
-const WIRE_VERSION: u32 = 15;
+// v16 permits proved attack floors above the speculative first-bag ceiling.
+const WIRE_VERSION: u32 = 16;
 // Minimum wire sizes with an empty board (one mask byte) and no spin.
 const MIN_ACTION_BYTES: usize = 1 + 1 + 1 + 11; // REN tag, board, REN, action step
 const MIN_OUTCOME_BYTES: usize = 4 + 4 + 1 + 1 + 4 + 4 + 5 + 1 + 4;
 const MIN_STEP_BYTES: usize = 8 + 8 + 1 + 4 + 1;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
+// An independent item is a complete queue, much larger than a frontier node.
+// Amortize worker handoffs without retaining an unbounded set of reports.
+const MAX_PATTERN_TASKS_PER_BATCH: usize = 8;
+const PATTERN_REORDER_WAVES: usize = 2;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
 
@@ -354,14 +357,25 @@ impl ForwardParallelCoordinator {
             })
         };
         let parallel_workers = worker_count.max(1);
-        let tasks_per_batch = match &state {
-            CoordinatorState::Fields { .. } => 1,
-            CoordinatorState::Pattern(pattern) if !pattern.layered => 1,
-            CoordinatorState::Fixed(_) | CoordinatorState::Pattern(_) => MAX_FIXED_TASKS_PER_BATCH,
+        let window_per_worker = match &state {
+            CoordinatorState::Fields { .. } => MAX_REORDER_BATCHES_PER_WORKER,
+            CoordinatorState::Pattern(pattern) if !pattern.layered => {
+                if batch_policy == ForwardParallelBatchPolicy::Adaptive {
+                    let steady = adaptive_batch_capacity(
+                        pattern.query.piece_source().pattern_count(),
+                        parallel_workers.saturating_mul(TARGET_ADAPTIVE_BATCHES_PER_WORKER),
+                        MAX_PATTERN_TASKS_PER_BATCH,
+                    );
+                    (steady * PATTERN_REORDER_WAVES).max(MAX_REORDER_BATCHES_PER_WORKER)
+                } else {
+                    MAX_REORDER_BATCHES_PER_WORKER
+                }
+            }
+            CoordinatorState::Fixed(_) | CoordinatorState::Pattern(_) => {
+                MAX_FIXED_TASKS_PER_BATCH * MAX_REORDER_BATCHES_PER_WORKER
+            }
         };
-        let max_outstanding_tasks = parallel_workers
-            .saturating_mul(tasks_per_batch)
-            .saturating_mul(MAX_REORDER_BATCHES_PER_WORKER);
+        let max_outstanding_tasks = parallel_workers.saturating_mul(window_per_worker);
         Ok(Self {
             config,
             state,
@@ -935,7 +949,7 @@ impl ForwardParallelCoordinator {
         }
         // Both transports can use up to half the per-worker reorder budget,
         // keeping two waves in flight. Small frontiers still shrink below it.
-        let maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * 2);
+        let mut maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * 2);
         let counts = |session: &ForwardQueueSession| {
             let size = session.current.len();
             (size, size.saturating_sub(session.current_cursor))
@@ -945,9 +959,14 @@ impl ForwardParallelCoordinator {
             CoordinatorState::Pattern(pattern) if pattern.layered => {
                 pattern.active_session.as_ref().map_or((0, 0), counts)
             }
-            // Independent pattern searches are already the natural indivisible
-            // unit. Combining them would recreate the coarse-tail problem.
-            CoordinatorState::Pattern(_) | CoordinatorState::Fields { .. } => return 1,
+            CoordinatorState::Pattern(pattern) => {
+                // Batch only the transport. Each queue keeps its own session,
+                // ordinal and report, including duplicate projected ranks.
+                maximum = maximum.min(MAX_PATTERN_TASKS_PER_BATCH);
+                let total = pattern.query.piece_source().pattern_count();
+                (total, total.saturating_sub(pattern.next_pattern))
+            }
+            CoordinatorState::Fields { .. } => return 1,
         };
         let target_batches = self
             .parallel_workers
@@ -1426,12 +1445,7 @@ fn seal_session_layer(session: &mut ForwardQueueSession, pending: &PendingTasks)
             session.finish_pass();
             return;
         }
-        std::mem::swap(&mut session.current, &mut session.next);
-        session.next.clear();
-        session.current_cursor = 0;
-        session.layer_index = session.layer_index.saturating_add(1);
-        session.next_index.clear();
-        session.peak_frontier = session.peak_frontier.max(session.current.len());
+        session.advance_layer();
     }
 }
 
@@ -1669,7 +1683,7 @@ fn decode_tasks(input: &[u8]) -> Result<Vec<WireTask>, ForwardParallelError> {
                 let (key, damage) = decode_state(&mut reader)?;
                 let fuse_terminal = reader.bool()?;
                 let damage_floor = match reader.u8()? {
-                    n @ (0 | 2..=4) => n,
+                    n @ (0 | 2..) => n,
                     _ => {
                         return Err(ForwardParallelError::InvalidWire(
                             "forward_damage_floor_invalid",
@@ -2628,15 +2642,20 @@ mod tests {
             ForwardSearchMode::DamageAtLeast(0),
             ForwardSearchMode::SpinFinder(ForwardSpinTarget::default()),
         ] {
+            // Leave a double for O after an off-center T. The spin fixture
+            // needs real corner support to survive the worker's prefilter.
+            let (board, profile) = if matches!(mode, ForwardSearchMode::SpinFinder(_)) {
+                (0x100005, SpinProfileId::AllMiniPlus)
+            } else {
+                (0x3fc | (0x3fc << 10), SpinProfileId::TSpins)
+            };
             let query = ForwardSearchQuery::new(
-                // Leave a double for O after an off-center T. An empty
-                // board cannot score with this supply and prunes at the root.
-                Board256Mask::from_words([0x3fc | (0x3fc << 10), 0, 0, 0]),
+                Board256Mask::from_words([board, 0, 0, 0]),
                 4,
                 vec![PieceKind::T, PieceKind::O],
                 true,
                 RuleProfileId::SrsPlus,
-                SpinProfileId::TSpins,
+                profile,
                 None,
                 None,
                 mode,
@@ -3612,7 +3631,15 @@ mod tests {
         };
         assert_eq!(round_trip, key);
         assert_eq!(damage_floor, 3);
-        *bytes.last_mut().unwrap() = 5;
+        *bytes.last_mut().unwrap() = 12;
+        assert!(matches!(
+            decode_tasks(&bytes).unwrap()[0],
+            WireTask::ExpandPattern {
+                damage_floor: 12,
+                ..
+            }
+        ));
+        *bytes.last_mut().unwrap() = 1;
         assert!(matches!(
             decode_tasks(&bytes),
             Err(ForwardParallelError::InvalidWire(
@@ -3676,6 +3703,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn broad_independent_queues_batch_then_shrink_and_retire_in_order() {
+        // With a single nearly full row, REN stops after at most one clear.
+        // The 720 different queues cover both successful and empty reports.
+        let query = ForwardSearchQuery::new_with_source(
+            Board256Mask::from_words([0x3fe, 0, 0, 0]),
+            4,
+            ForwardPieceSource::pattern(QueuePatternExpression::parse("[IOTSZJ]!", 720).unwrap()),
+            false,
+            RuleProfileId::SrsPlus,
+            SpinProfileId::Disabled,
+            None,
+            None,
+            ForwardSearchMode::MaximumRen,
+        );
+        let workers = 4;
+        let fixed = ForwardParallelCoordinator::new_with_batch_policy(
+            query.clone(),
+            workers,
+            ForwardParallelBatchPolicy::Fixed,
+        )
+        .unwrap();
+        assert_eq!(fixed.max_outstanding_tasks, workers * 4);
+        assert_eq!(fixed.selected_batch_capacity(256), 32);
+        let serial = run_serial(query.clone());
+        assert!(!serial.outcomes().is_empty());
+        let mut coordinator = ForwardParallelCoordinator::new(query, workers).unwrap();
+        assert_eq!(coordinator.max_outstanding_tasks, workers * 2 * 8);
+        assert_eq!(coordinator.selected_batch_capacity(3), 3);
+        let ctl = ExecutionControl::default();
+        let mut worker = ForwardParallelWorker::new(&coordinator.worker_initialization()).unwrap();
+        let mut pending = Vec::new();
+        let mut sizes = Vec::new();
+        loop {
+            let (status, bytes) = coordinator.produce(256, &ctl).unwrap();
+            match status {
+                ForwardParallelProduce::Batch => {
+                    let (count, reply) = worker.consume(&bytes, &ctl).unwrap();
+                    assert!((1..=8).contains(&count));
+                    sizes.push(count);
+                    pending.push((count, reply));
+                    assert!(coordinator.outstanding_tasks() <= workers * 16);
+                }
+                ForwardParallelProduce::Pending => {
+                    assert!(coordinator.waiting_for_results());
+                    assert!(!pending.is_empty());
+                    while let Some((count, reply)) = pending.pop() {
+                        assert_eq!(coordinator.absorb(&reply, &ctl).unwrap(), count);
+                    }
+                }
+                ForwardParallelProduce::Completed => break,
+                ForwardParallelProduce::Cancelled => panic!("unexpected cancellation"),
+            }
+        }
+        assert_eq!(sizes.first(), Some(&8));
+        assert_eq!(sizes.last(), Some(&1));
+        assert!(sizes.len() < 120);
+        assert_eq!(coordinator.progress().tasks_completed, 720);
+        let parallel = coordinator.finish(workers).unwrap();
+        assert_eq!(parallel.maximum_ren(), serial.maximum_ren());
+        assert_same_search_semantics(serial, parallel);
     }
 
     #[test]
