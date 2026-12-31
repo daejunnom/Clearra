@@ -4113,6 +4113,42 @@ fn four_piece_high_work_score_minimals_uses_distributed_workers_with_serial_payl
 }
 
 #[test]
+fn supplied_score_ties_export_one_selected_witness_per_pattern() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    // Two distinct 4x6 colorings share some of their best-scoring queues.
+    let output = runtime
+        .run_command_text(
+            "clearra build evaluate score --solution-format ctk3 \
+             --solution-document ctk3_w0kEQAU__PDDvycAoMMVAgjBgh9--OHfW4rtRpjtH3Yf \
+             --patterns P7 --hold empty --rule srs-plus --objective max-score-cover \
+             --score-profile jstris-ultra --initial-b2b 7 --workers 1",
+        )
+        .expect("supplied score with tied candidates");
+    let payload = output
+        .app_response()
+        .product_result_payload()
+        .expect("canonical score portfolio");
+    let ProductResultPayloadContent::BuildV2(score) = payload.content() else {
+        panic!("expected Build v2 score portfolio");
+    };
+    assert_eq!(score.required_pattern_count(), Some("1160"));
+    assert_eq!(score.canonical_candidate_keys().len(), 2);
+    assert_eq!(score.winners().len(), 1160);
+    let mut previous = None;
+    for winner in score.winners() {
+        let id = winner.pattern_id().parse::<usize>().unwrap();
+        assert!(id < 5040 && previous.is_none_or(|prev| prev < id));
+        assert!(score
+            .canonical_candidate_keys()
+            .iter()
+            .any(|key| key == winner.candidate_key()));
+        previous = Some(id);
+    }
+}
+
+#[test]
 fn four_piece_high_work_build_score_minimum_uses_distributed_workers_with_serial_payload_parity() {
     let _resource_guard = typed_pc_distributed_test_guard();
     let runtime = WasmCommandRuntime::default()

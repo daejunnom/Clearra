@@ -171,18 +171,32 @@ pub fn project_build_supplied_score_v1(
     let owner = report
         .portfolio_alternative_owner()
         .ok_or(BuildV2ProductProjectionError::PageSourceMissing)?;
-    let winners = report
+    // The validated replay retains all equal-score candidates so the
+    // portfolio can enumerate every optimum. The host takes one witness
+    // per covered pattern from the canonical page, in normalized key order.
+    // The score matrix already groups the witnesses by pattern. Preserve
+    // the first trace for equal keys and never use attack as a tiebreak.
+    let keys = report.canonical_candidate_keys();
+    let mut winners = Vec::with_capacity(report.required_pattern_count());
+    for tied in report
         .winners()
-        .iter()
-        .map(|winner| {
-            BuildV2ScoreWinnerPayload::try_new(
-                winner.pattern_id().to_string(),
-                winner.candidate_key(),
-                winner.score().to_string(),
-                winner.informational_attack().to_string(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .chunk_by(|a, b| a.pattern_id() == b.pattern_id())
+    {
+        let winner = tied
+            .iter()
+            .filter(|w| {
+                keys.binary_search_by(|key| key.as_str().cmp(w.candidate_key()))
+                    .is_ok()
+            })
+            .min_by(|a, b| a.candidate_key().cmp(b.candidate_key()))
+            .ok_or(BuildV2ProductPayloadError::CountMismatch)?;
+        winners.push(BuildV2ScoreWinnerPayload::try_new(
+            winner.pattern_id().to_string(),
+            winner.candidate_key(),
+            winner.score().to_string(),
+            winner.informational_attack().to_string(),
+        )?);
+    }
     let content = BuildV2ProductPayload::try_score_portfolio(
         "build.evaluate.score",
         report.contract_id(),
@@ -198,7 +212,7 @@ pub fn project_build_supplied_score_v1(
         report.selected_candidate_count().to_string(),
         report.pattern_count().to_string(),
         report.required_pattern_count().to_string(),
-        report.canonical_candidate_keys().to_vec(),
+        keys.to_vec(),
         winners,
         supplied_replay_completeness(report.completeness(), true),
         owner.set_identity_sha256(),
