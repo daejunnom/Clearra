@@ -27,9 +27,9 @@ const PARTIAL_BATCH_MAGIC: u32 = 0x5052_4231;
 const TILING_ROOT_CHUNK_MAGIC: u32 = 0x5452_4331;
 const PC_ROOT_SUMMARY_MAGIC: u32 = 0x5052_5331;
 // Candidate bytes are a public canonical stream shared with Core. Only
-// partial results changed format when score cells gained run references.
+// partial results change format with the addition of masked score bands.
 const WIRE_VERSION: u32 = 8;
-const PARTIAL_WIRE_VERSION: u32 = 9;
+const PARTIAL_WIRE_VERSION: u32 = 10;
 const MAX_WIRE_ITEMS: usize = 16_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,6 +708,21 @@ const SCORE_TRACE_TEMPLATE: &[u8; 63] =
     b"score-cell-v1:0000000000000000:00000000000000000000000000000000";
 const REPEAT_ID: u8 = 1;
 const COMPACT_TRACE: u8 = 2;
+const SCORE_BANDS: u8 = 4; // Requires COMPACT_TRACE. All higher bits remain reserved.
+
+#[derive(Clone, Copy, Default)]
+struct ScoreBand {
+    lanes: u64,
+    score: u64,
+    attack: u32,
+}
+
+fn bands_save_bytes(cell_count: usize, band_count: usize) -> bool {
+    // Identity is present exactly once in either encoding. A compact cell has
+    // flags + pattern + tag + score + attack. A group shares flags, aligned
+    // base and tag, then stores a count and (mask, score, attack) per band.
+    22 + 20 * band_count < 33 * cell_count
+}
 
 fn set_trace_pattern(trace: &mut [u8; 63], pattern: usize) {
     // The wire count always fits u32.
@@ -716,54 +731,185 @@ fn set_trace_pattern(trace: &mut [u8; 63], pattern: usize) {
     }
 }
 
+fn compact_tag(cell: &CorePostProcessScoreCell) -> Option<&[u8]> {
+    let trace = cell.trace_identity().as_bytes();
+    if trace.len() != SCORE_TRACE_TEMPLATE.len() || cell.pattern_id() > MAX_WIRE_ITEMS {
+        return None;
+    }
+    let mut template = *SCORE_TRACE_TEMPLATE;
+    set_trace_pattern(&mut template, cell.pattern_id());
+    (trace[..14] == template[..14] && trace[30..] == template[30..]).then_some(&trace[14..30])
+}
+
 fn emit_score_cells(
     output: &mut impl CheckedWireSink,
-    cells: &[CorePostProcessScoreCell],
+    mut cells: &[CorePostProcessScoreCell],
 ) -> Result<(), DistributedWireError> {
     let mut previous = None;
-    let mut template = *SCORE_TRACE_TEMPLATE;
-    for cell in cells {
+    let mut bands = [ScoreBand::default(); 64];
+    while let Some(cell) = cells.first() {
         let id = cell.candidate_identity();
         let repeat = previous.as_ref() == Some(&id);
-        let trace = cell.trace_identity().as_bytes();
-        let compact = trace.len() == template.len() && {
-            template[14..30].copy_from_slice(&trace[14..30]);
-            set_trace_pattern(&mut template, cell.pattern_id());
-            template == trace
-        };
-        checked_put_u8(output, u8::from(repeat) | (u8::from(compact) << 1))?;
+        let tag = compact_tag(cell);
+        let mut flags = u8::from(repeat);
+        let base = cell.pattern_id() & !63;
+        let mut band_count = 0;
+        let mut count = 0;
+        if let Some(tag) = tag {
+            flags |= COMPACT_TRACE;
+            // Only contiguous, increasing cells may share a word. Arbitrary
+            // labels, reversals, duplicates and field changes split the run.
+            let mut last = cell.pattern_id();
+            for next in cells.iter().take(64) {
+                let pattern = next.pattern_id();
+                if pattern & !63 != base
+                    || (count != 0
+                        && (pattern <= last
+                            || next.candidate_identity() != id
+                            || compact_tag(next) != Some(tag)))
+                {
+                    break;
+                }
+                let score = next.score();
+                let attack = next.attack();
+                let lane = 1u64 << (pattern - base);
+                if let Some(band) = bands[..band_count]
+                    .iter_mut()
+                    .find(|b| b.score == score && b.attack == attack)
+                {
+                    band.lanes |= lane;
+                } else {
+                    bands[band_count] = ScoreBand {
+                        lanes: lane,
+                        score,
+                        attack,
+                    };
+                    band_count += 1;
+                }
+                last = pattern;
+                count += 1;
+            }
+            if bands_save_bytes(count, band_count) {
+                flags |= SCORE_BANDS;
+            }
+        }
+        checked_put_u8(output, flags)?;
         if !repeat {
             checked_encode_identity(output, id)?;
             previous = Some(id);
         }
-        checked_put_count(output, cell.pattern_id())?;
-        if compact {
-            output.extend_checked(&template[14..30])?;
+        if let Some(tag) = tag {
+            if flags & SCORE_BANDS != 0 {
+                checked_put_count(output, base)?;
+                output.extend_checked(tag)?;
+                checked_put_u8(output, band_count as u8)?;
+                for band in &bands[..band_count] {
+                    checked_put_u64(output, band.lanes)?;
+                    checked_put_u64(output, band.score)?;
+                    checked_put_u32(output, band.attack)?;
+                }
+                cells = &cells[count..];
+                continue;
+            }
+            checked_put_count(output, cell.pattern_id())?;
+            output.extend_checked(tag)?;
         } else {
-            checked_put_bytes(output, trace)?;
+            checked_put_count(output, cell.pattern_id())?;
+            checked_put_bytes(output, cell.trace_identity().as_bytes())?;
         }
         checked_put_u64(output, cell.score())?;
         checked_put_u32(output, cell.attack())?;
+        cells = &cells[1..];
     }
     Ok(())
 }
 
 // The validation pass, guarded decoder and single-result decoder use the
 // very same parser. Project and charge the full reconstructed trace length.
-#[derive(Default)]
 struct ScoreCellReader {
     previous: Option<StandardBoard64TilingIdentity>,
+    pending: u64,
+    base: usize,
+    tag: [u8; 16],
+    bands: [ScoreBand; 64],
+    owner: [u8; 64],
+}
+
+impl Default for ScoreCellReader {
+    fn default() -> Self {
+        Self {
+            previous: None,
+            pending: 0,
+            base: 0,
+            tag: [0; 16],
+            bands: [ScoreBand::default(); 64],
+            owner: [0; 64],
+        }
+    }
 }
 
 impl ScoreCellReader {
+    fn read_bands(&mut self, reader: &mut Reader<'_>) -> Result<(), DistributedWireError> {
+        self.base = reader.count()?;
+        self.tag.copy_from_slice(reader.take(16)?);
+        let count = reader.u8()? as usize;
+        if self.base & 63 != 0 || !(1..=64).contains(&count) {
+            return Err(DistributedWireError("partial_score_band_header_invalid"));
+        }
+        for index in 0..count {
+            let lanes = reader.u64()?;
+            let score = reader.u64()?;
+            let attack = reader.u32()?;
+            if lanes == 0
+                || lanes & self.pending != 0
+                || self.base + (63 - lanes.leading_zeros()) as usize > MAX_WIRE_ITEMS
+            {
+                return Err(DistributedWireError("partial_score_band_lanes_invalid"));
+            }
+            // Canonical order is by first occurrence, with one mask per
+            // distinct (score, attack) pair, including zero-valued pairs.
+            if (index != 0
+                && self.bands[index - 1].lanes.trailing_zeros() >= lanes.trailing_zeros())
+                || self.bands[..index]
+                    .iter()
+                    .any(|b| b.score == score && b.attack == attack)
+            {
+                return Err(DistributedWireError("partial_score_band_order_invalid"));
+            }
+            self.bands[index] = ScoreBand {
+                lanes,
+                score,
+                attack,
+            };
+            self.pending |= lanes;
+            let mut remaining = lanes;
+            while remaining != 0 {
+                self.owner[remaining.trailing_zeros() as usize] = index as u8;
+                remaining &= remaining - 1;
+            }
+        }
+        if !bands_save_bytes(self.pending.count_ones() as usize, count) {
+            return Err(DistributedWireError("partial_score_band_size_invalid"));
+        }
+        Ok(())
+    }
+
     fn read<'a, 'b: 'a>(
         &mut self,
         reader: &mut Reader<'b>,
         scratch: &'a mut [u8; 63],
     ) -> Result<(StandardBoard64TilingIdentity, usize, &'a str, u64, u32), DistributedWireError>
     {
-        let flags = reader.u8()?;
-        if flags & !(REPEAT_ID | COMPACT_TRACE) != 0 {
+        // Pending lanes reuse the identity and tag without consuming a
+        // second record. Parse a fresh header only at a record boundary.
+        let flags = if self.pending == 0 {
+            reader.u8()?
+        } else {
+            REPEAT_ID | COMPACT_TRACE
+        };
+        if flags & !(REPEAT_ID | COMPACT_TRACE | SCORE_BANDS) != 0
+            || (flags & SCORE_BANDS != 0 && flags & COMPACT_TRACE == 0)
+        {
             return Err(DistributedWireError("partial_score_cell_flags_invalid"));
         }
         let id = if flags & REPEAT_ID != 0 {
@@ -774,16 +920,40 @@ impl ScoreCellReader {
             self.previous = Some(id);
             id
         };
-        let pattern = reader.count()?;
-        let trace = if flags & COMPACT_TRACE != 0 {
-            scratch[14..30].copy_from_slice(reader.take(16)?);
-            set_trace_pattern(scratch, pattern);
-            std::str::from_utf8(scratch)
-                .map_err(|_| DistributedWireError("partial_score_tag_invalid"))?
+        if flags & SCORE_BANDS != 0 {
+            self.read_bands(reader)?;
+        }
+        let (pattern, score, attack) = if self.pending != 0 {
+            let lane = self.pending.trailing_zeros() as usize;
+            self.pending &= self.pending - 1;
+            let band = self.bands[self.owner[lane] as usize];
+            (self.base + lane, band.score, band.attack)
         } else {
-            reader.borrowed_string()?
+            let pattern = reader.count()?;
+            if flags & COMPACT_TRACE == 0 {
+                return Ok((
+                    id,
+                    pattern,
+                    reader.borrowed_string()?,
+                    reader.u64()?,
+                    reader.u32()?,
+                ));
+            }
+            self.tag.copy_from_slice(reader.take(16)?);
+            (pattern, reader.u64()?, reader.u32()?)
         };
-        Ok((id, pattern, trace, reader.u64()?, reader.u32()?))
+        scratch[14..30].copy_from_slice(&self.tag);
+        set_trace_pattern(scratch, pattern);
+        let trace = std::str::from_utf8(scratch)
+            .map_err(|_| DistributedWireError("partial_score_tag_invalid"))?;
+        Ok((id, pattern, trace, score, attack))
+    }
+
+    fn finish(&self) -> Result<(), DistributedWireError> {
+        if self.pending != 0 {
+            return Err(DistributedWireError("partial_score_band_count_mismatch"));
+        }
+        Ok(())
     }
 }
 
@@ -1452,6 +1622,7 @@ fn checked_partial_result_decode_projection_for_contract(
                 let (_, _, trace_identity, _, _) = decoder.read(&mut reader, &mut scratch)?;
                 checked_add_usize(&mut nested_retained_bytes, trace_identity.len())?;
             }
+            decoder.finish()?;
         }
         _ => return Err(DistributedWireError("partial_score_shard_flag_invalid")),
     }
@@ -2177,6 +2348,9 @@ fn decode_partial_result_with_memory_guard<E>(
                     attack,
                 ));
             }
+            decoder
+                .finish()
+                .map_err(GuardedDistributedWireError::Wire)?;
             Some((profile_id, complete, cells))
         }
         _ => {
@@ -2631,6 +2805,7 @@ pub fn decode_partial_result(input: &[u8]) -> Result<CoreExecutionResult, Distri
                     attack,
                 ));
             }
+            decoder.finish()?;
             Some((profile_id, complete, cells))
         }
         _ => return Err(DistributedWireError("partial_score_shard_flag_invalid")),
@@ -3410,6 +3585,116 @@ mod tests {
             assert!(ScoreCellReader::default()
                 .read(&mut Reader::new(&[flags]), &mut scratch)
                 .is_err());
+        }
+    }
+
+    fn band_test_cell(
+        pattern: usize,
+        board: u64,
+        tag: u64,
+        score: u64,
+        attack: u32,
+    ) -> CorePostProcessScoreCell {
+        CorePostProcessScoreCell::new(
+            StandardBoard64TilingIdentity::from_placements(board, std::iter::empty()).unwrap(),
+            pattern,
+            format!("score-cell-v1:{tag:016x}:{pattern:032x}"),
+            score,
+            attack,
+        )
+    }
+
+    #[test]
+    fn score_bands_preserve_sparse_interleaved_values_order_and_full_guard_charge() {
+        let mut cells: Vec<_> = (0..64)
+            .map(|i| band_test_cell(i, 0, 1, u64::MAX, (i % 2) as u32))
+            .collect();
+        let mut length = CheckedWireLength::default();
+        emit_score_cells(&mut length, &cells).unwrap();
+        // One empty-placement identity, one word header, two distinct attacks.
+        assert_eq!(length.len(), 17 + 22 + 2 * 20);
+        cells.extend([
+            band_test_cell(64, 0, 1, 0, 0),
+            band_test_cell(127, 0, 1, 0, 0),
+            band_test_cell(127, 0, 1, 19, 7),
+            band_test_cell(66, 0, 1, 0, 0),
+            band_test_cell(67, 0, 2, 0, 0),
+            band_test_cell(70, 0, 2, 0, 0),
+            band_test_cell(71, 1, 2, 0, 0),
+            band_test_cell(72, 1, 2, u64::MAX, u32::MAX),
+        ]);
+        let result = CoreExecutionResult::new(Vec::new(), Vec::new()).with_postprocess_score_cells(
+            cells.clone(),
+            false,
+            "tetrio",
+        );
+        let bytes = encode_partial_result(&result).unwrap();
+        assert_eq!(
+            decode_partial_result(&bytes)
+                .unwrap()
+                .postprocess_score_cells(),
+            cells
+        );
+        let minimum =
+            (cells.len() * (std::mem::size_of::<CorePostProcessScoreCell>() + 63)) as u128;
+        let batch = encode_partial_results(&[result]).unwrap();
+        let mut peak = 0;
+        let guarded = decode_partial_results_with_memory_guard(&batch, |n| {
+            peak = peak.max(n);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(guarded[0].postprocess_score_cells(), cells);
+        assert!(peak >= minimum);
+        assert!(decode_partial_results_with_memory_guard(&batch, |n| {
+            if n < minimum {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn invalid_score_bands_fail_in_single_and_guarded_prepass() {
+        let cells = vec![band_test_cell(0, 0, 1, 5, 0), band_test_cell(1, 0, 1, 5, 1)];
+        let mut group = Vec::with_capacity(256);
+        emit_score_cells(&mut CheckedWireOutput::new(&mut group), &cells).unwrap();
+        assert_eq!(group[0], COMPACT_TRACE | SCORE_BANDS);
+        let result = CoreExecutionResult::new(Vec::new(), Vec::new())
+            .with_postprocess_score_cells(cells, true, "tetrio");
+        let bytes = encode_partial_result(&result).unwrap();
+        let batch = encode_partial_results(&[result]).unwrap();
+        let start = |data: &[u8]| data.windows(group.len()).position(|w| w == group).unwrap();
+        let base = 1 + 17;
+        let tag = base + 4;
+        let count = tag + 16;
+        let first = count + 1;
+        let second = first + 20;
+        for (offset, value) in [
+            (0, SCORE_BANDS),
+            (0, 0x86),
+            (base, 1),
+            (tag, 0xff),
+            (count, 0),
+            (count, 65),
+            (first, 0),
+            (second, 1),      // overlap
+            (second, 6),      // more lanes than the declared cell count
+            (second + 16, 0), // duplicate score + attack
+        ] {
+            let mut single = bytes.clone();
+            single[start(&bytes) + offset] = value;
+            assert!(decode_partial_result(&single).is_err());
+            let mut guarded = batch.clone();
+            guarded[start(&batch) + offset] = value;
+            assert!(matches!(
+                decode_partial_results_with_memory_guard::<()>(&guarded, |_| panic!(
+                    "invalid group reached allocation guard"
+                )),
+                Err(GuardedDistributedWireError::Wire(_))
+            ));
         }
     }
 

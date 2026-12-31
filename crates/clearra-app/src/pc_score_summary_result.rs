@@ -988,8 +988,7 @@ impl PcScoreCompiledAuthority {
         result: &CoreExecutionResult,
     ) -> Result<(), PcScoreExecutionError> {
         self.validate_wasm_execution_problem_and_batch(executed_problem, result)?;
-        if result.pc_score_distributed_merge_evidence()
-            != Some(PcScoreDistributedMergeEvidence::WasmVerifiedMerger)
+        if result.pc_score_distributed_merge_evidence().is_none()
             || !result.postprocess_score_cells_complete()
             || result.postprocess_score_profile_id() != Some(self.score_profile_id.as_ref())
         {
@@ -1031,6 +1030,27 @@ impl PcScoreCompiledAuthority {
             .ok_or_else(|| rejected("pc_score_executed_problem_evidence_missing"))?;
         if !problem_evidence.matches_search_problem(self.problem.as_ref()) {
             return Err(rejected("pc_score_executed_problem_evidence_mismatch"));
+        }
+        if result.pc_score_distributed_merge_evidence()
+            == Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary)
+        {
+            if self.problem.pc_chance_evidence_policy() != PcChanceEvidencePolicy::Disabled
+                || !result.exact_scoring_execution_batches().is_empty()
+                || result.full_height_scoring_execution_batch().is_some()
+                || !result.postprocess_execution_complete()
+                || result.unique_field("objective_search_complete") != Some("true")
+                || result.unique_field("resource_truncated") != Some("false")
+                || result.usize_field("coverage_pattern_count")
+                    != Some(self.materialized_pattern_count)
+                || result.usize_field("normalized_unique_solution_count")
+                    != Some(result.normalized_identity_count())
+            {
+                return Err(rejected("pc_score_distributed_summary_mismatch"));
+            }
+            // Worker-side replay headers and graph identities were checked
+            // before transport. The producer-owned evidence above binds the
+            // exact problem including source, rule and kick profiles.
+            return self.validate_compact_weights(result);
         }
         if let Some(batch) = result.full_height_scoring_execution_batch() {
             // The batch is public execution data, not a family proof. The
@@ -1077,7 +1097,33 @@ impl PcScoreCompiledAuthority {
                 .iter()
                 .enumerate()
                 .any(|(index, pattern)| pattern.as_slice() != universe.sequence_at(index).as_ref())
-            || result.postprocess_pattern_weights().len() != self.materialized_pattern_count
+        {
+            return Err(rejected("pc_score_exact_wasm_pattern_mismatch"));
+        }
+        self.validate_compact_weights(result)?;
+
+        let identities = result.normalized_solution_identities();
+        if batch.graphs().len() != identities.len()
+            || !identities.windows(2).all(|pair| pair[0] < pair[1])
+            || batch.graphs().iter().enumerate().any(|(index, graph)| {
+                graph.candidate_id() != (index + 1) as u64 || graph.identity() != identities[index]
+            })
+        {
+            return Err(rejected("pc_score_exact_wasm_solution_identity_mismatch"));
+        }
+        Ok(())
+    }
+
+    fn validate_compact_weights(
+        &self,
+        result: &CoreExecutionResult,
+    ) -> Result<(), PcScoreExecutionError> {
+        let universe = self
+            .problem
+            .piece_source()
+            .materialized_universe()
+            .ok_or_else(|| rejected("pc_score_pattern_universe_missing"))?;
+        if result.postprocess_pattern_weights().len() != self.materialized_pattern_count
             || result
                 .postprocess_pattern_weights()
                 .iter()
@@ -1090,15 +1136,6 @@ impl PcScoreCompiledAuthority {
             return Err(rejected("pc_score_exact_wasm_pattern_mismatch"));
         }
 
-        let identities = result.normalized_solution_identities();
-        if batch.graphs().len() != identities.len()
-            || !identities.windows(2).all(|pair| pair[0] < pair[1])
-            || batch.graphs().iter().enumerate().any(|(index, graph)| {
-                graph.candidate_id() != (index + 1) as u64 || graph.identity() != identities[index]
-            })
-        {
-            return Err(rejected("pc_score_exact_wasm_solution_identity_mismatch"));
-        }
         Ok(())
     }
 
@@ -1207,8 +1244,7 @@ impl PcScoreCompiledAuthority {
                     && result.unique_field("score_distributed_cell_count") == Some("0")
             }
             PcScoreExecutionSource::DistributedPrecomputedCells => {
-                result.pc_score_distributed_merge_evidence()
-                    == Some(PcScoreDistributedMergeEvidence::WasmVerifiedMerger)
+                result.pc_score_distributed_merge_evidence().is_some()
                     && result.unique_field("score_execution_distribution")
                         == Some("worker-partitions")
                     && result.usize_field("score_distributed_cell_count")

@@ -127,6 +127,9 @@ pub enum PcTilingMemoryAdmissionEvidence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PcScoreDistributedMergeEvidence {
     WasmVerifiedMerger,
+    /// Complete ordinary PC score. Worker graphs have already been reduced
+    /// to cells and their exact identity and coverage families checked.
+    WasmVerifiedSummary,
 }
 
 /// Explicit packet owners transfer their buffer. Native PC can instead
@@ -431,6 +434,7 @@ impl CoreExecutionResult {
 }
 impl CoreExecutionResult {
     pub fn with_normalized_solution_keys(mut self, keys: Vec<String>) -> Self {
+        self.invalidate_distributed_summary();
         self.normalized_solution_keys = keys;
         self
     }
@@ -484,6 +488,7 @@ impl CoreExecutionResult {
         mut self,
         identities: Vec<StandardBoard64TilingIdentity>,
     ) -> Self {
+        self.invalidate_distributed_summary();
         self.normalized_solution_identities = ResultIdentities::Owned(identities);
         self
     }
@@ -514,6 +519,7 @@ impl CoreExecutionResult {
     }
 
     pub fn with_coverage_pattern_words(mut self, words: Vec<u64>) -> Self {
+        self.invalidate_distributed_summary();
         self.coverage_pattern_words = ResultCoverage::Words(words);
         self
     }
@@ -586,6 +592,7 @@ impl CoreExecutionResult {
         mut self,
         batch: Option<ExactScoringExecutionBatch>,
     ) -> Self {
+        self.invalidate_distributed_summary();
         self.exact_scoring_execution_batches = batch.into_iter().collect();
         self.pc_path_supply_evidence = None;
         self
@@ -633,6 +640,7 @@ impl CoreExecutionResult {
         mut self,
         batches: Vec<ExactScoringExecutionBatch>,
     ) -> Self {
+        self.invalidate_distributed_summary();
         self.exact_scoring_execution_batches = batches;
         self.pc_path_supply_evidence = None;
         self
@@ -681,6 +689,27 @@ impl CoreExecutionResult {
         self.pc_score_distributed_merge_evidence =
             Some(PcScoreDistributedMergeEvidence::WasmVerifiedMerger);
         self
+    }
+
+    pub(crate) fn with_verified_distributed_summary(
+        mut self,
+        cells: Vec<CorePostProcessScoreCell>,
+        profile_id: String,
+    ) -> Self {
+        debug_assert!(self.exact_scoring_execution_batches.is_empty());
+        debug_assert!(self.postprocess_execution_complete);
+        self = self.with_postprocess_score_cells(cells, true, profile_id);
+        self.pc_score_distributed_merge_evidence =
+            Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary);
+        self
+    }
+
+    fn invalidate_distributed_summary(&mut self) {
+        if self.pc_score_distributed_merge_evidence
+            == Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary)
+        {
+            self.pc_score_distributed_merge_evidence = None;
+        }
     }
 
     pub fn without_postprocess_score_cells(mut self) -> Self {
@@ -1096,6 +1125,7 @@ impl CoreExecutionResult {
         complete: bool,
         pattern_weights: Vec<String>,
     ) -> Self {
+        self.invalidate_distributed_summary();
         self.postprocess_executions = executions;
         self.postprocess_execution_complete = complete;
         self.postprocess_pattern_weights = pattern_weights;

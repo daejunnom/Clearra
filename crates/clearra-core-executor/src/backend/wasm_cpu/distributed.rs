@@ -15,7 +15,7 @@ use super::{
     geometry::GeometryCandidate,
     mix_digest,
     result::{
-        compact_pc_failed_queue, DistributedGeometryAdvance, ExactSearchAdvance,
+        compact_pc_failed_queue, DistributedGeometryAdvance, ExactSearchAdvance, ScoringSource,
         WasmExactSearchSession,
     },
     WasmExactSearchError,
@@ -611,6 +611,7 @@ pub struct WasmDistributedResultMerger {
     session: WasmExactSearchSession,
     score_cells: Vec<CorePostProcessScoreCell>,
     score_cells_complete: bool,
+    score_worker_candidates: Option<usize>,
     score_profile_id: Option<String>,
     tiling_candidate_count: usize,
     tiling_candidate_family_count: Option<u128>,
@@ -634,6 +635,7 @@ impl WasmDistributedResultMerger {
             session,
             score_cells: Vec::new(),
             score_cells_complete: true,
+            score_worker_candidates: None,
             score_profile_id: None,
             tiling_candidate_count: 0,
             tiling_candidate_family_count: Some(0),
@@ -731,6 +733,20 @@ impl WasmDistributedResultMerger {
             return Ok(false);
         }
         let profile = result.postprocess_score_profile_id();
+        let candidates = if self.session.accepts_score_worker_summary() {
+            let count = self
+                .session
+                .validate_score_worker(result)
+                .map_err(map_error)?;
+            Some(
+                self.score_worker_candidates
+                    .unwrap_or(0)
+                    .checked_add(count)
+                    .ok_or("wasm_score_worker_count_overflow")?,
+            )
+        } else {
+            None
+        };
         if let Some(profile_id) = profile {
             if self
                 .score_profile_id
@@ -743,6 +759,7 @@ impl WasmDistributedResultMerger {
         self.session
             .absorb_distributed_result(result)
             .map_err(map_error)?;
+        self.score_worker_candidates = candidates;
         if let Some(profile_id) = profile {
             self.score_profile_id
                 .get_or_insert_with(|| profile_id.to_owned());
@@ -898,9 +915,24 @@ impl WasmDistributedResultMerger {
             summary.column_pruned_states = self.tiling_column_pruned_states;
             summary.component_compositions = self.tiling_component_compositions;
         }
+        let source = match self.score_worker_candidates {
+            Some(count)
+                if count == summary.candidate_count
+                    && summary.truncated_reason.is_none()
+                    && self.score_profile_id.is_some()
+                    && self.score_cells_complete =>
+            {
+                ScoringSource::VerifiedWorkers
+            }
+            Some(_) => return Err("wasm_score_worker_transcript_incomplete"),
+            None if summary.candidate_count != 0 && self.session.accepts_score_worker_summary() => {
+                return Err("wasm_score_worker_transcript_missing");
+            }
+            None => ScoringSource::Local,
+        };
         let result = match self
             .session
-            .complete_distributed_geometry(&summary, workers_used)
+            .complete_distributed_geometry(&summary, workers_used, source)
             .map_err(map_error)?
         {
             ExactSearchAdvance::Completed(result) => result,
@@ -910,6 +942,11 @@ impl WasmDistributedResultMerger {
         self.score_cells.sort_unstable();
         self.score_cells.dedup();
         Ok(match self.score_profile_id.take() {
+            Some(profile_id) if source == ScoringSource::VerifiedWorkers => result
+                .with_verified_distributed_summary(
+                    core::mem::take(&mut self.score_cells),
+                    profile_id,
+                ),
             Some(profile_id) => result.with_verified_distributed_postprocess_score_cells(
                 core::mem::take(&mut self.score_cells),
                 self.score_cells_complete,

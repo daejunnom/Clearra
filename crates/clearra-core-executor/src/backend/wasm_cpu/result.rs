@@ -1145,6 +1145,15 @@ pub(super) fn physical_pc_prefix_mode(
     }
 }
 
+#[path = "score_worker.rs"]
+mod score_worker;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScoringSource {
+    Local,
+    VerifiedWorkers,
+}
+
 pub(crate) struct WasmExactSearchSession {
     problem: Arc<SearchProblem>,
     problem_retention: SearchProblemRetention,
@@ -2400,7 +2409,7 @@ impl WasmExactSearchSession {
                 self.cpu_warmup_performed = false;
                 let terminal_identities =
                     self.absorb_parallel_outcome(outcome, terminal_identity_move)?;
-                match self.complete_internal(true, terminal_identities)? {
+                match self.complete_internal(true, terminal_identities, ScoringSource::Local)? {
                     ExactSearchAdvance::Completed(result) => Ok(Some(result)),
                     ExactSearchAdvance::Pending | ExactSearchAdvance::Cancelled => {
                         Err(WasmExactSearchError::InvalidProblem(
@@ -4908,6 +4917,7 @@ impl WasmExactSearchSession {
         &mut self,
         summary: &WasmDistributedGeometrySummary,
         workers_used: usize,
+        source: ScoringSource,
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
         if self.buildup_workspace.pc_deferred_memberships != 0
             && self.covered_patterns.count_ones() as usize != self.covered_patterns.pattern_count()
@@ -4954,7 +4964,7 @@ impl WasmExactSearchSession {
         if let Some(reason) = summary.truncated_reason {
             self.mark_truncated(reason);
         }
-        self.complete()
+        self.complete_internal(true, None, source)
     }
 
     pub(super) fn compact_failed_queue_rows_fit_candidate_count(
@@ -4985,17 +4995,18 @@ impl WasmExactSearchSession {
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
         self.geometry
             .finish_external(self.packing_candidate_count, 0, 0);
-        self.complete_internal(false, None)
+        self.complete_internal(false, None, ScoringSource::Local)
     }
 
     fn complete(&mut self) -> Result<ExactSearchAdvance, WasmExactSearchError> {
-        self.complete_internal(true, None)
+        self.complete_internal(true, None, ScoringSource::Local)
     }
 
     fn complete_internal(
         &mut self,
         include_normalized_keys: bool,
         terminal_identities: Option<TerminalIdentities>,
+        source: ScoringSource,
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
         let coverage_span = SearchStageSpan::begin(ExecutorSearchStage::WasmFinalCoverage);
         if self.problem.objective().kind() != ObjectiveKind::Tiling {
@@ -5079,7 +5090,9 @@ impl WasmExactSearchSession {
         self.finished = true;
         let result_span = SearchStageSpan::begin(ExecutorSearchStage::WasmResultCanonicalize);
         let scoring_requested = self.problem.objective().score().requested();
-        let scoring_batch = if exact_execution_evidence_requested(&self.problem) {
+        let scoring_batch = if source == ScoringSource::Local
+            && exact_execution_evidence_requested(&self.problem)
+        {
             Some(self.prepare_exact_scoring_execution_batch()?)
         } else {
             None
@@ -5087,8 +5100,12 @@ impl WasmExactSearchSession {
         let solution_identity_count = terminal_identities
             .as_ref()
             .map_or_else(|| self.solution_identity_count(), TerminalIdentities::len);
-        let result =
-            self.build_result(include_normalized_keys, scoring_batch, terminal_identities)?;
+        let result = self.build_result(
+            include_normalized_keys,
+            scoring_batch,
+            terminal_identities,
+            source,
+        )?;
         if (scoring_requested || self.canonical_tiling_terminal_authorized())
             && matches!(
                 self.problem_retention,
@@ -5466,6 +5483,7 @@ impl WasmExactSearchSession {
         include_normalized_keys: bool,
         scoring_batch: Option<ExactScoringExecutionBatch>,
         terminal_identities: Option<TerminalIdentities>,
+        source: ScoringSource,
     ) -> Result<CoreExecutionResult, WasmExactSearchError> {
         if matches!(
             self.problem_retention,
@@ -5827,9 +5845,10 @@ impl WasmExactSearchSession {
             .problem
             .pc_chance_evidence_policy()
             .retains_pc_path_v2_evidence();
-        let scoring_execution_complete = scoring_batch
-            .as_ref()
-            .is_some_and(ExactScoringExecutionBatch::complete);
+        let scoring_execution_complete = source == ScoringSource::VerifiedWorkers
+            || scoring_batch
+                .as_ref()
+                .is_some_and(ExactScoringExecutionBatch::complete);
         let score_objective_requested = score_policy.requested();
         // Coverage evidence certifies the complete producer rows, not whether
         // the score-aware coordinator has already selected its portfolio. For
@@ -6549,6 +6568,14 @@ impl WasmExactSearchSession {
             WasmExactSearchError::InvalidProblem("wasm_result_field_storage_unavailable")
         })?;
         fields.extend(field_values);
+        if !include_normalized_keys && self.ordinary_score_summary() && scoring_execution_complete {
+            let batch = scoring_batch
+                .as_ref()
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_score_worker_batch_missing",
+                ))?;
+            self.bind_score_worker(batch, &identities, &mut fields)?;
+        }
         let deferred = self.buildup_workspace.pc_deferred_memberships;
         if deferred != 0
             || (!include_normalized_keys
@@ -6845,7 +6872,9 @@ impl WasmExactSearchSession {
         } else {
             Vec::new()
         };
-        let pc_score_problem_evidence = if score_objective_requested && scoring_batch.is_some() {
+        let pc_score_problem_evidence = if score_objective_requested
+            && (scoring_batch.is_some() || source == ScoringSource::VerifiedWorkers)
+        {
             let evidence = if self
                 .problem
                 .pc_chance_evidence_policy()

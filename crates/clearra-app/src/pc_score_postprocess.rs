@@ -218,7 +218,7 @@ fn apply_with_tile_size(
         result.postprocess_score_profile_id(),
         result.pc_score_distributed_merge_evidence(),
     ) {
-        (Some(_), Some(PcScoreDistributedMergeEvidence::WasmVerifiedMerger)) => true,
+        (Some(_), Some(_)) => true,
         (None, None) => false,
         _ => {
             return Err(CoreExecutionError::RuntimeUnavailable {
@@ -317,7 +317,10 @@ fn apply_with_tile_size(
 
     let compact_batch = result.exact_scoring_execution_batch();
     let full_batch = result.full_height_scoring_execution_batch();
-    if compact_batch.is_some() == full_batch.is_some()
+    let verified_summary = result.pc_score_distributed_merge_evidence()
+        == Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary);
+    if (verified_summary && (compact_batch.is_some() || full_batch.is_some()))
+        || (!verified_summary && compact_batch.is_some() == full_batch.is_some())
         || (distributed_score_available && full_batch.is_some())
     {
         return Err(CoreExecutionError::RuntimeUnavailable {
@@ -333,7 +336,7 @@ fn apply_with_tile_size(
             }
             let complete = result.postprocess_score_cells_complete()
                 && result.postprocess_execution_complete()
-                && compact_batch.is_some_and(|batch| batch.complete())
+                && (verified_summary || compact_batch.is_some_and(|batch| batch.complete()))
                 && search_objective_complete;
             let reduced = if complete
                 && score_policy.mode() == ScoreObjectiveMode::Summary

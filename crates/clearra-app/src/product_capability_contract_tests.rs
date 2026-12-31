@@ -2815,6 +2815,110 @@ fn distributed_pc_score_uses_guarded_local_cells_and_preserves_replay_evidence()
 }
 
 #[test]
+fn distributed_pc_score_summary_checks_workers_without_rebuilding_graphs() {
+    use clearra_core_executor::{
+        PcScoreDistributedMergeEvidence, WasmCandidateProducerAdvance, WasmCpuCandidateProducer,
+        WasmDistributedVerifier,
+    };
+    let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
+    let control = ExecutionControl::default();
+    let service = AppCoreExecutorService::wasm_cpu();
+    for piece in [PieceKind::I, PieceKind::O] {
+        let RawScoreExecution {
+            problem,
+            authority,
+            result: raw,
+        } = raw_score_execution(piece, srs_plus());
+        let expected = service
+            .materialize_pc_scoring_partition(raw, &control)
+            .unwrap();
+        let external = authority
+            .checked_external_retained_upper_bound_bytes(0)
+            .unwrap();
+        // This test reserves one compute slot. Repeat the tiny producer pass
+        // so the verifier and coordinator child leases never overlap.
+        let produce = || {
+            let mut producer = WasmCpuCandidateProducer::new_shared_under_terminal_authority(
+                Arc::clone(&problem),
+                external,
+                authority.terminal_resource_authority(),
+            )
+            .unwrap();
+            let mut packets = Vec::new();
+            let summary = loop {
+                match producer.advance(&control).unwrap() {
+                    WasmCandidateProducerAdvance::Pending => {}
+                    WasmCandidateProducerAdvance::Candidate(packet) => packets.push(packet),
+                    WasmCandidateProducerAdvance::Completed(summary) => break summary,
+                    WasmCandidateProducerAdvance::Cancelled => panic!("cancelled"),
+                }
+            };
+            (packets, summary, producer)
+        };
+        let (packets, _, _) = produce();
+        let mut verifier = WasmDistributedVerifier::new_shared_under_terminal_authority(
+            Arc::clone(&problem),
+            external,
+            authority.terminal_resource_authority(),
+        )
+        .unwrap();
+        for packet in &packets {
+            verifier.consume(packet, &control).unwrap();
+        }
+        let worker = service
+            .materialize_pc_scoring_partition(verifier.finish().unwrap(), &control)
+            .unwrap();
+        drop(verifier);
+        assert!(worker.exact_scoring_execution_batch().is_some());
+        let (_, summary, producer) = produce();
+        let mut merger = producer.into_merger().unwrap();
+        let foreign = worker.clone().with_replaced_fields(vec![(
+            "score_worker_board".to_owned(),
+            "foreign".to_owned(),
+        )]);
+        assert!(merger.absorb(&foreign).is_err());
+        if piece == PieceKind::I {
+            let missing = worker.clone().with_postprocess_score_cells(
+                vec![],
+                true,
+                worker.postprocess_score_profile_id().unwrap(),
+            );
+            assert!(merger.absorb(&missing).is_err());
+            assert!(merger
+                .absorb(&worker.clone().with_coverage_pattern_words(vec![0]))
+                .is_err());
+        }
+        let wire = worker
+            .with_exact_scoring_execution_batch(None)
+            .without_pc_score_problem_evidence();
+        assert!(authority
+            .validate_distributed_wasm_execution(&problem, &wire)
+            .is_err());
+        merger.absorb_owned(wire).unwrap();
+        let result = merger.finish(&summary, 1).unwrap();
+        assert_eq!(
+            result.pc_score_distributed_merge_evidence(),
+            Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary)
+        );
+        assert!(result.exact_scoring_execution_batches().is_empty());
+        assert_eq!(
+            result.postprocess_score_cells(),
+            expected.postprocess_score_cells()
+        );
+        authority
+            .validate_distributed_wasm_execution(&problem, &result)
+            .unwrap();
+        assert!(authority
+            .validate_raw_wasm_execution(&problem, &result)
+            .is_err());
+        let replaced = result.with_normalized_solution_identities(vec![]);
+        assert!(authority
+            .validate_distributed_wasm_execution(&problem, &replaced)
+            .is_err());
+    }
+}
+
+#[test]
 fn pc_score_raw_authority_rejects_foreign_problem_and_replay_profile_swaps() {
     let _resource_guard = crate::execution_resource_test_support::execution_resource_test_guard();
     let RawScoreExecution {
