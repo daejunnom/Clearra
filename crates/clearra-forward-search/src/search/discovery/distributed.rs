@@ -192,6 +192,9 @@ impl FieldPartitions {
                 return Err(ForwardSearchError::Cancelled);
             }
             if outcome.source_pattern_index() as usize != plan.seed_index
+                || !plan
+                    .budget
+                    .accepts(ForwardBoard::from_words(outcome.final_board()))
                 || outcome.source_queue() != job.seed.queue
                 || (plan.condition.all_locks && outcome.path().len() != job.seed.queue.len())
                 || outcome.path().last().map(ForwardPathStep::board_after)

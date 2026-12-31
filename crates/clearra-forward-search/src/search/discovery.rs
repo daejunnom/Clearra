@@ -2,6 +2,7 @@
 //! in any chosen seed sequence. Stream those witnesses and try to refute each
 //! one; never reject the descendants of a refuted intermediate board.
 pub(crate) mod distributed;
+mod line_budget;
 mod memo;
 mod one_bag;
 mod orders;
@@ -15,6 +16,7 @@ use crate::{
 #[cfg(test)]
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
+use line_budget::LineBudget;
 use one_bag::OneBag;
 use orders::Orders;
 use std::sync::{Arc, Mutex};
@@ -40,6 +42,7 @@ struct Plan {
     mirror: bool,
     total: usize,
     seed_index: usize,
+    budget: LineBudget,
 }
 impl Plan {
     fn new(
@@ -73,6 +76,7 @@ impl Plan {
             condition,
             mirror: false,
             total: query.piece_source().pattern_count(),
+            budget: LineBudget::new(query, config.board),
             seed_index: 0,
         };
         plan.mirror =
@@ -218,11 +222,21 @@ impl Engine {
         if plan.condition.kind == Kind::Build {
             config.mode = ForwardSearchMode::DamageAtLeast(0);
         }
-        // Five locks without a clear leave exactly the active piece
-        // and either the held piece or the last draw. Plan both orders.
-        // With six locks use the matching row of the same plan.
         let mut allowed = None;
-        if target.is_none() && key.cursor >= 6 {
+        let mut needs_lines = false;
+        if target.is_none() && !matches!(plan.budget, LineBudget::Any) {
+            let left = q.len() - key.cursor as usize + 1 + usize::from(key.hold.is_some());
+            let Some(need) = plan.budget.remaining(key.board, left) else {
+                return Ok(());
+            };
+            needs_lines = need > 0;
+            if needs_lines && !line_budget::possible(plan, key, q, left, need) {
+                return Ok(());
+            }
+        }
+        // The no-clear suffix table cannot certify outstanding lines.
+        // Once the budget is met we can reuse its normal two-lock plan.
+        if target.is_none() && !needs_lines && key.cursor >= 6 {
             if let Some(suffix) = self.suffix.as_mut() {
                 allowed = suffix.allowed(
                     key.board,
@@ -377,6 +391,7 @@ impl Walk {
             return Ok(Step::Pending);
         }
         let hit = plan.accepts(&step, self.path.len() + 1 == self.queue.len())
+            && plan.budget.accepts(board)
             && target.is_none_or(|t| t.pair.contains(&board));
         self.path.push(step);
         if hit && (target.is_some() || plan.config.representative_per_queue) {
@@ -1095,6 +1110,7 @@ impl Probe {
             },
             mirror: false,
             total: 1,
+            budget: LineBudget::Any,
             seed_index: 0,
         };
         let mut probe = Box::new(Self {

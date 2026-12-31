@@ -9,11 +9,18 @@ use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
 
 pub(super) fn encode_source(output: &mut Vec<u8>, query: &ForwardSearchQuery) {
     let condition = query.guarantee().expect("field query");
-    output.push(match condition.kind {
-        ForwardGuaranteeKind::Build => 0,
-        ForwardGuaranteeKind::Damage => 1,
-        ForwardGuaranteeKind::Spin => 2,
-    });
+    use crate::ForwardSpinLineRequirement as Lines;
+    // Unfiltered packets keep their old encoding. Old readers reject
+    // the new tags instead of silently dropping a total-line constraint.
+    match condition.kind {
+        ForwardGuaranteeKind::Build => match query.build_lines() {
+            Lines::Any => output.push(0),
+            Lines::Exact(n) => output.extend_from_slice(&[3, n]),
+            Lines::AtLeast(n) => output.extend_from_slice(&[4, n]),
+        },
+        ForwardGuaranteeKind::Damage => output.push(1),
+        ForwardGuaranteeKind::Spin => output.push(2),
+    }
     output.push(u8::from(condition.all_locks));
     match query.piece_source() {
         ForwardPieceSource::FixedQueue(queue) => {
@@ -35,7 +42,17 @@ pub(super) fn decode_source(
     c: ForwardSearchConfig,
 ) -> Result<ForwardSearchQuery, ForwardParallelError> {
     let invalid = ForwardParallelError::InvalidWire("forward_field_source_invalid");
+    use crate::ForwardSpinLineRequirement as Lines;
+    let mut lines = Lines::Any;
     let kind = match reader.u8()? {
+        3 => {
+            lines = Lines::Exact(reader.u8()?);
+            ForwardGuaranteeKind::Build
+        }
+        4 => {
+            lines = Lines::AtLeast(reader.u8()?);
+            ForwardGuaranteeKind::Build
+        }
         0 => ForwardGuaranteeKind::Build,
         1 => ForwardGuaranteeKind::Damage,
         2 => ForwardGuaranteeKind::Spin,
@@ -71,6 +88,7 @@ pub(super) fn decode_source(
         c.initial_back_to_back,
         c.mode,
     )
+    .with_build_lines(lines)
     .with_line_clear_policy(c.line_clear_policy)
     .with_guarantee(ForwardGuarantee { kind, all_locks });
     validate_query(&query)?;

@@ -217,6 +217,7 @@ pub struct ForwardSearchQuery {
     initial_back_to_back: Option<u16>,
     line_clear_policy: ForwardLineClearPolicy,
     mode: ForwardSearchMode,
+    build_lines: ForwardSpinLineRequirement,
     guarantee: Option<ForwardGuarantee>,
     representative_per_queue: bool,
 }
@@ -269,10 +270,20 @@ impl ForwardSearchQuery {
             initial_combo,
             initial_back_to_back,
             line_clear_policy: ForwardLineClearPolicy::Any,
+            build_lines: ForwardSpinLineRequirement::Any,
             guarantee: None,
             representative_per_queue: false,
             mode,
         }
+    }
+
+    /// Total lines across all locks of a completed common build.
+    pub const fn with_build_lines(mut self, lines: ForwardSpinLineRequirement) -> Self {
+        self.build_lines = lines;
+        self
+    }
+    pub const fn build_lines(&self) -> ForwardSpinLineRequirement {
+        self.build_lines
     }
 
     pub const fn with_guarantee(mut self, mut guarantee: ForwardGuarantee) -> Self {

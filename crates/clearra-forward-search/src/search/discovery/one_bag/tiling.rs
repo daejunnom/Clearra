@@ -28,11 +28,11 @@ use clearra_scoring::{
 use std::sync::OnceLock;
 
 pub(super) const PIECES: [PieceKind; 7] = PieceKind::STANDARD_TETROMINOES;
-pub(super) const FULL: u128 = 1023;
+pub(in crate::search::discovery) const FULL: u128 = 1023;
 // Pack complete ten-cell rows and a seven-identity supply into one
 // cache key. This is a representation limit, never a search limit.
-pub(super) const ROWS: usize = (u128::BITS as usize - 7) / 10;
-pub(super) const BITS: usize = ROWS * 10;
+pub(in crate::search::discovery) const ROWS: usize = (u128::BITS as usize - 7) / 10;
+pub(in crate::search::discovery) const BITS: usize = ROWS * 10;
 pub(super) const COLUMN: u128 = ((1 << BITS) - 1) / FULL;
 pub(super) const BAG: u8 = 127;
 
@@ -52,7 +52,7 @@ pub(in crate::search::discovery) fn frame(field: ForwardBoard, cells: usize) -> 
     (usize::from(field.occupied_height_10()) + reserve <= ROWS).then(|| packed(field))
 }
 
-pub(super) fn packed(field: ForwardBoard) -> u128 {
+pub(in crate::search::discovery) fn packed(field: ForwardBoard) -> u128 {
     debug_assert!(usize::from(field.occupied_height_10()) <= ROWS);
     let words = field.words();
     u128::from(words[0]) | (u128::from(words[1]) << 64)
@@ -68,8 +68,8 @@ pub(super) fn mirror(bits: u128) -> u128 {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Pose {
-    pub(super) cells: u128,
+pub(in crate::search::discovery) struct Pose {
+    pub(in crate::search::discovery) cells: u128,
     pub(super) offsets: [u32; 3],
     pub(super) anchors: u128,
 }
@@ -111,7 +111,7 @@ fn poses_in(piece: PieceKind, rows: usize) -> Vec<Pose> {
     result
 }
 
-pub(super) fn catalog() -> &'static [Vec<Pose>; 7] {
+pub(in crate::search::discovery) fn catalog() -> &'static [Vec<Pose>; 7] {
     static POSES: OnceLock<[Vec<Pose>; 7]> = OnceLock::new();
     POSES.get_or_init(|| PIECES.map(|piece| poses_in(piece, ROWS)))
 }
@@ -120,7 +120,7 @@ pub(super) fn has_line(bits: u128) -> bool {
     full_rows(bits) != 0
 }
 #[inline]
-pub(super) fn full_rows(bits: u128) -> u128 {
+pub(in crate::search::discovery) fn full_rows(bits: u128) -> u128 {
     let pairs = bits & (bits >> 1);
     let fours = pairs & (pairs >> 2);
     fours & (fours >> 4) & (pairs >> 8) & COLUMN
@@ -707,7 +707,7 @@ fn allows(
 // preserve. Kick rank affects which one is scored, never their union.
 // The first bit of every completed row gives the exact post-lock line
 // count and (by expanding it to ten bits) the perfect-clear predicate.
-pub(super) fn preservation(
+pub(in crate::search::discovery) fn preservation(
     profile: SpinProfileId,
     piece: PieceKind,
     before: u128,

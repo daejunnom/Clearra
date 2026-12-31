@@ -430,7 +430,7 @@ impl ClearIndex {
 }
 
 impl Section {
-    fn clears(&self, board: ForwardBoard, bottom: u8) -> Option<u8> {
+    pub(super) fn clears(&self, board: ForwardBoard, bottom: u8) -> Option<u8> {
         let mut lines = 0;
         let mut grounded = bottom == 0;
         for i in 0..self.span {

@@ -2229,6 +2229,15 @@ fn t_corners_affect_result(profile: SpinProfileId, piece: PieceKind) -> bool {
 }
 
 pub(crate) fn validate_query(query: &ForwardSearchQuery) -> Result<(), ForwardSearchError> {
+    if query.build_lines() != ForwardSpinLineRequirement::Any
+        && !query
+            .guarantee()
+            .is_some_and(|g| g.kind == crate::ForwardGuaranteeKind::Build)
+    {
+        return Err(ForwardSearchError::UnsupportedRuleProfile(
+            "line total requires a common build",
+        ));
+    }
     if query.piece_source().sequence_len() == 0 {
         return Err(ForwardSearchError::EmptyQueue);
     }

@@ -584,3 +584,33 @@ fn forward_recheck(
     )
     .unwrap();
 }
+
+// ctk3_w0kCMBigf7tgAgOp
+#[test]
+#[ignore = "full prefilled P7 under the benchmark supervisor"]
+fn prefilled_p7_two_plus() {
+    let q = query_on(RuleProfileId::SrsPlus, 0x260bb7fa)
+        .with_build_lines(ForwardSpinLineRequirement::AtLeast(2))
+        .with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+    let control = ExecutionControl::default().with_parallelism(9);
+    let t = Instant::now();
+    let r = discover_guaranteed_fields(q, &control).unwrap();
+    assert_eq!(r.outcomes().len(), 16);
+    let mut hash = 0u64;
+    for field in r.outcomes() {
+        assert_eq!(field.path().len(), 7);
+        assert!(field.path().iter().map(|s| s.cleared_lines()).sum::<u8>() >= 2);
+        assert!(cells(ForwardBoard::from_words(field.final_board())) <= 26);
+        for word in field.final_board() {
+            hash = hash.wrapping_mul(0x100000001b3) ^ word;
+        }
+    }
+    assert_eq!(hash, 0xf41af7ecbce64100);
+    eprintln!(
+        "elapsed={:?} fields={} hash={hash:x} states={} locks={}",
+        t.elapsed(),
+        r.outcomes().len(),
+        r.visited_states(),
+        r.generated_locks()
+    );
+}
