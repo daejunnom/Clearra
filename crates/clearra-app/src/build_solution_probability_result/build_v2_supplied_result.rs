@@ -961,9 +961,7 @@ pub(crate) fn validate_build_supplied_score_v1_result(
         }
     }
 
-    let mut score_rows = (0..supplied.identities().len())
-        .map(|_| PatternBitSet::new(replay.pattern_count))
-        .collect::<Vec<_>>();
+    let mut score_rows = empty_supplied_rows(supplied.identities().len(), replay.pattern_count);
     let mut winners = Vec::with_capacity(derivation.pattern_winners().len());
     for winner in derivation.pattern_winners() {
         if winner.pattern_id() >= replay.pattern_count {
@@ -1061,10 +1059,26 @@ pub(crate) fn validate_build_supplied_score_v1_result(
     })
 }
 
+// Share a single empty interval. The first producer row is adopted by
+// union_with without copying its bitmap. Overlaps and later inserts use
+// PatternBitSet's existing copy-on-write rules. Unreachable candidates
+// retain their ordinal without a private pattern-count-sized allocation.
+fn empty_supplied_rows(candidates: usize, patterns: usize) -> Vec<PatternBitSet> {
+    let empty = PatternBitSet::from_contiguous_range(patterns, 0..0)
+        .expect("the empty interval belongs to every pattern universe");
+    vec![empty; candidates]
+}
+
 fn coverage_union(
     rows: &[PatternBitSet],
     count: usize,
 ) -> Result<PatternBitSet, BuildSuppliedEvaluationResultError> {
+    if let [only] = rows {
+        if only.pattern_count() != count {
+            return Err(BuildSuppliedEvaluationResultError::PatternUniverseInvalid);
+        }
+        return Ok(only.clone());
+    }
     let mut union = PatternBitSet::new(count);
     for row in rows {
         union
@@ -1202,9 +1216,7 @@ fn validate_build_colored_replay_internal(
         return Err(BuildSuppliedEvaluationResultError::ReplayEvidenceInvalid);
     }
 
-    let mut rows = (0..source.identities().len())
-        .map(|_| PatternBitSet::new(pattern_count))
-        .collect::<Vec<_>>();
+    let mut rows = empty_supplied_rows(source.identities().len(), pattern_count);
     for ((key, identity), coverage) in producer_keys
         .iter()
         .zip(producer_identities)
@@ -1440,6 +1452,23 @@ mod tests {
             Vec::new(),
         )
         .with_coverage_pattern_words(vec![covered_word])
+    }
+
+    #[test]
+    fn supplied_rows_share_only_immutable_coverage() {
+        let mut rows = empty_supplied_rows(4, 130);
+        assert!(rows.iter().all(|row| row.stored_interval() == Some(0..0)));
+        let first = PatternBitSet::from_contiguous_range(130, 62..67).unwrap();
+        for row in &mut rows[..2] {
+            row.union_with(&first).unwrap();
+        }
+        rows[0].insert(PatternId::new(129)).unwrap();
+        rows[2].insert(PatternId::new(64)).unwrap();
+        assert_eq!(rows[1], first);
+        assert_eq!(rows[3].stored_interval(), Some(0..0));
+        assert_eq!(coverage_union(&rows, 130).unwrap().count_ones(), 6);
+        assert_eq!(coverage_union(&rows[1..2], 130).unwrap(), first);
+        assert!(coverage_union(&rows[1..2], 131).is_err());
     }
 
     #[test]

@@ -408,6 +408,11 @@ fn execute(
     let weights = canonical_weights.ok_or_else(|| {
         SetupScoreRunError::Rejected("setup score candidate set is empty".to_owned())
     })?;
+    reduced.sort_by(|left, right| {
+        f64::from_bits(right.continuation.expected_score_bits)
+            .total_cmp(&f64::from_bits(left.continuation.expected_score_bits))
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
     let average_priority_score =
         reduce_priority_score(&reduced, &weights, context.execution_control())?;
     if !average_priority_score.is_finite() || average_priority_score < 0.0 {
@@ -415,11 +420,6 @@ fn execute(
             "setup score reduction produced an invalid average".to_owned(),
         ));
     }
-    reduced.sort_by(|left, right| {
-        f64::from_bits(right.continuation.expected_score_bits)
-            .total_cmp(&f64::from_bits(left.continuation.expected_score_bits))
-            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
-    });
     let ordinal_identity = shared_ordinals
         .ok_or_else(|| {
             SetupScoreRunError::Rejected(
@@ -476,7 +476,9 @@ fn priority_reduction_window(patterns: usize, parallelism: usize) -> usize {
     patterns.min(parallelism.max(1).saturating_mul(256))
 }
 
-/// Candidate comparisons are independent by original pattern ordinal. Keep a
+/// The published ranking is already descending by validated finite score.
+/// In each coverage word, the first row containing an unassigned bit wins
+/// that queue. Ties have identical scores. Assign each bit once and keep a
 /// bounded scalar window, then add its values in the original order so thread
 /// completion order cannot change the public f64 result or evaluation proof.
 fn reduce_priority_score(
@@ -501,24 +503,43 @@ fn reduce_priority_score(
         let count = window_size.min(weights.len() - first);
         try_for_each_chunk(
             control,
-            count,
-            32,
+            count.div_ceil(64),
+            1,
             || Ok::<(), SetupScoreRunError>(()),
             |_, range| {
-                for offset in range {
-                    let pattern = PatternId::new(first + offset);
-                    let best = candidates
-                        .iter()
-                        .filter(|candidate| candidate.setup_row.contains(pattern))
-                        .map(|candidate| f64::from_bits(candidate.continuation.expected_score_bits))
-                        .reduce(f64::max)
-                        .unwrap_or(0.0);
-                    let weight = weights.weight(pattern).ok_or_else(|| {
-                        SetupScoreRunError::Rejected(
-                            "setup score pattern weight is missing".to_owned(),
-                        )
-                    })?;
-                    window[offset].store((weight.get() * best).to_bits(), Ordering::Relaxed);
+                for word in range {
+                    // All multi-window starts are multiples of 256. The
+                    // final partial word must ignore non-pattern tail bits.
+                    let offset = word * 64;
+                    let start = first + offset;
+                    let len = (count - offset).min(64);
+                    let mut left = u64::MAX >> (64 - len);
+                    for candidate in candidates {
+                        let mut won = left & candidate.setup_row.word_at(start / 64);
+                        left &= !won;
+                        while won != 0 {
+                            let bit = won.trailing_zeros() as usize;
+                            won &= won - 1;
+                            let weight =
+                                weights.weight(PatternId::new(start + bit)).ok_or_else(|| {
+                                    SetupScoreRunError::Rejected(
+                                        "setup score pattern weight is missing".to_owned(),
+                                    )
+                                })?;
+                            let score = f64::from_bits(candidate.continuation.expected_score_bits);
+                            window[offset + bit]
+                                .store((weight.get() * score).to_bits(), Ordering::Relaxed);
+                        }
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                    // Uncovered queues must overwrite any previous window.
+                    while left != 0 {
+                        let bit = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        window[offset + bit].store(0, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             },
@@ -736,6 +757,63 @@ mod tests {
             policy,
         )
         .expect("valid Setup-score command")
+    }
+
+    #[test]
+    fn setup_score_priority_words_match_scalar_for_ties_gaps_and_last_window() {
+        use clearra_core_domain::execution_cancellation::ExecutionControl;
+        use clearra_coverage::pattern::{
+            pattern_bitset::PatternBitSet, weighted_pattern_set::WeightedPatternSet,
+        };
+        for n in [1_usize, 63, 64, 65, 256, 257, 1037] {
+            let weights = WeightedPatternSet::uniform(n).unwrap();
+            let candidates = [99.25_f64, 99.25, 70.0, 0.125]
+                .into_iter()
+                .enumerate()
+                .map(|(i, score)| {
+                    let mut setup_row = PatternBitSet::new(n);
+                    for bit in 0..n {
+                        if bit % (i + 2) == 0 && bit % 19 != 18 {
+                            setup_row.insert(PatternId::new(bit)).unwrap();
+                        }
+                    }
+                    ReducedCandidate {
+                        candidate_id: i.to_string(),
+                        completed_board_mask: 0,
+                        setup_covered_pattern_count: setup_row.count_ones() as usize,
+                        setup_covered_probability: String::new(),
+                        setup_row,
+                        continuation: ValidatedContinuationScore {
+                            probability: String::new(),
+                            expected_score: score.to_string(),
+                            expected_score_bits: score.to_bits(),
+                        },
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expected: f64 = (0..n)
+                .map(|bit| {
+                    let pattern = PatternId::new(bit);
+                    let best = candidates
+                        .iter()
+                        .filter(|c| c.setup_row.contains(pattern))
+                        .map(|c| f64::from_bits(c.continuation.expected_score_bits))
+                        .reduce(f64::max)
+                        .unwrap_or(0.0);
+                    weights.weight(pattern).unwrap().get() * best
+                })
+                .sum();
+            for workers in [1, 3] {
+                let actual = reduce_priority_score(
+                    &candidates,
+                    &weights,
+                    &ExecutionControl::default().with_parallelism(workers),
+                )
+                .ok()
+                .unwrap();
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
     }
 
     #[test]
