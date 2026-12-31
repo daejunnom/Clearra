@@ -4118,34 +4118,58 @@ fn supplied_score_ties_export_one_selected_witness_per_pattern() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
     // Two distinct 4x6 colorings share some of their best-scoring queues.
-    let output = runtime
-        .run_command_text(
-            "clearra build evaluate score --solution-format ctk3 \
-             --solution-document ctk3_w0kEQAU__PDDvycAoMMVAgjBgh9--OHfW4rtRpjtH3Yf \
-             --patterns P7 --hold empty --rule srs-plus --objective max-score-cover \
-             --score-profile jstris-ultra --initial-b2b 7 --workers 1",
-        )
-        .expect("supplied score with tied candidates");
-    let payload = output
-        .app_response()
-        .product_result_payload()
-        .expect("canonical score portfolio");
-    let ProductResultPayloadContent::BuildV2(score) = payload.content() else {
-        panic!("expected Build v2 score portfolio");
+    let document = "ctk3_w0kEQAU__PDDvycAoMMVAgjBgh9--OHfW4rtRpjtH3Yf";
+    let evaluate = |text: &str| {
+        let output = runtime
+            .run_command_text(&format!(
+                "clearra build evaluate score --solution-format ctk3 \
+                 --solution-document {text} --patterns P7 --hold empty --rule srs-plus \
+                 --objective max-score-cover --score-profile jstris-ultra --initial-b2b 7 --workers 1"
+            ))
+            .expect("supplied score with tied candidates");
+        let payload = output
+            .app_response()
+            .product_result_payload()
+            .expect("canonical score portfolio");
+        let ProductResultPayloadContent::BuildV2(score) = payload.content() else {
+            panic!("expected Build v2 score portfolio");
+        };
+        score.clone()
     };
+    let score = evaluate(document);
     assert_eq!(score.required_pattern_count(), Some("1160"));
     assert_eq!(score.canonical_candidate_keys().len(), 2);
-    assert_eq!(score.winners().len(), 1160);
-    let mut previous = None;
-    for winner in score.winners() {
-        let id = winner.pattern_id().parse::<usize>().unwrap();
-        assert!(id < 5040 && previous.is_none_or(|prev| prev < id));
-        assert!(score
-            .canonical_candidate_keys()
-            .iter()
-            .any(|key| key == winner.candidate_key()));
-        previous = Some(id);
+    // Reconstruct the selected union from independent single-page
+    // evaluations. Equality checks the attack of the chosen trace too.
+    let mut expected = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    for page in decode_ctk3_exact(document).unwrap().pages {
+        let text = encode_ctk3_compact(&Ctk3Document::new(10, vec![page])).unwrap();
+        let single = evaluate(&text);
+        for winner in single.winners() {
+            let id = winner.pattern_id().parse::<usize>().unwrap();
+            assert!(id < 5040);
+            expected.entry(id).or_default().push(winner.clone());
+        }
     }
+    let mut ties = 0;
+    let expected: Vec<_> = expected
+        .into_values()
+        .map(|mut choices| {
+            choices.sort_by_key(|w| {
+                (
+                    std::cmp::Reverse(w.score().parse::<u64>().unwrap()),
+                    w.candidate_key().to_owned(),
+                )
+            });
+            if choices.len() > 1 && choices[0].score() == choices[1].score() {
+                ties += 1;
+            }
+            choices.remove(0)
+        })
+        .collect();
+    assert!(ties > 0);
+    assert_eq!(expected.len(), 1160);
+    assert_eq!(score.winners(), expected);
 }
 
 #[test]
