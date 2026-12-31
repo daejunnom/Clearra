@@ -18,6 +18,7 @@ import type {
   AcceleratorWorkerSynopsis,
   ClearraDistributedCoreProgress,
   ClearraDistributedPlan,
+  ClearraDistributedProducerResult,
   ClearraWasmHostCapabilities
 } from './clearraWasmRuntime';
 import { createWorkerHostYield } from './workerHostYield';
@@ -46,7 +47,7 @@ const TARGET_ROOT_BATCHES_PER_VERIFIER = 4;
 // that measured ceiling and still narrow the final tail below it.
 const MAX_ROOT_TASK_BATCH_SIZE = 5;
 const HOST_YIELD_BUDGET_MS = 8;
-const PROGRESS_REFRESH_MS = 50;
+export const PROGRESS_REFRESH_MS = 50;
 const SHARED_RESOURCE_WAIT_TIMEOUT_MS = 5_000;
 const MAX_MINIMUM_PROFILE_WAVES = 128;
 // Unlike remote compute-only verifiers, this worker owns the serialized durable
@@ -367,6 +368,11 @@ export class DistributedWasmJobRunner {
     let parallelCoordinatorComputes = true;
     const minimumWaves: MinimumWaveProfile[] = [];
     let minimumWaveCount = 0;
+    // Totals include waves beyond the bounded per-wave profile.
+    let minimumRemoteTasks = 0;
+    let minimumAssists = 0;
+    let minimumRedundancyChecks = 0;
+    let minimumSkippedScans = 0;
     let activeMinimumWave: MinimumWaveProfile | null = null;
     let previousMinimumWaveEnd: number | null = null;
     let lastVerifierProgress: ClearraVerifierPoolProgress = {
@@ -502,31 +508,43 @@ export class DistributedWasmJobRunner {
       emitProgress();
 
       while (!this.cancelled) {
-        const batchProgress = latestProducer = await this.wasm.distributed_progress();
-        this.requireActive();
-        // Compact PC roots report issued roots in geometryNodes and completed
-        // roots in coverageChecks. Tiling roots use coverageChecks for issued
-        // roots instead; do not apply either convention to streaming producers.
-        const issuedRootCount = plan.rootTaskParallel === true && !plan.tilingGeometryParallel
-          ? batchProgress.geometryNodes
-          : batchProgress.coverageChecks;
-        // Distribute the priority order across ready verifiers before
-        // grouping roots. Otherwise a few expensive seeds can sit behind
-        // each other in one transaction while the union is still partial.
-        const seedPcRoots = pcRoots && effectiveVerifierCount > 1 &&
-          dispatchedBatches < 2 * effectiveVerifierCount;
-        const candidateBatchSize = seedPcRoots ? 1 : distributedCandidateBatchSize(
-          batchProgress.candidateFamilyCount,
-          issuedRootCount,
-          effectiveVerifierCount,
-          dispatchedBatches,
-          plan.rootTaskParallel === true
-        );
         const produceStarted = captureSchedulingProfile ? performance.now() : 0;
-        const produced = await this.wasm.distributed_produce(
-          PRODUCER_WORK_BUDGET,
-          candidateBatchSize
-        );
+        let produced: ClearraDistributedProducerResult;
+        if (this.wasm.produceStream && plan.rootTaskParallel !== true) {
+          // The source reads progress and sizes the next packet without an
+          // intervening manager RPC. Root scheduling remains local below.
+          const step = await this.wasm.produceStream(
+            PRODUCER_WORK_BUDGET, effectiveVerifierCount, dispatchedBatches
+          );
+          this.requireActive();
+          if (step.progress) latestProducer = step.progress;
+          produced = step.produced;
+        } else {
+          const batchProgress = latestProducer = await this.wasm.distributed_progress();
+          this.requireActive();
+          // Compact PC roots report issued roots in geometryNodes and completed
+          // roots in coverageChecks. Tiling roots use coverageChecks for issued
+          // roots instead; do not apply either convention to streaming producers.
+          const issuedRootCount = plan.rootTaskParallel === true && !plan.tilingGeometryParallel
+            ? batchProgress.geometryNodes
+            : batchProgress.coverageChecks;
+          // Distribute the priority order across ready verifiers before
+          // grouping roots. Otherwise a few expensive seeds can sit behind
+          // each other in one transaction while the union is still partial.
+          const seedPcRoots = pcRoots && effectiveVerifierCount > 1 &&
+            dispatchedBatches < 2 * effectiveVerifierCount;
+          const candidateBatchSize = seedPcRoots ? 1 : distributedCandidateBatchSize(
+            batchProgress.candidateFamilyCount,
+            issuedRootCount,
+            effectiveVerifierCount,
+            dispatchedBatches,
+            plan.rootTaskParallel === true
+          );
+          produced = await this.wasm.distributed_produce(
+            PRODUCER_WORK_BUDGET,
+            candidateBatchSize
+          );
+        }
         if (captureSchedulingProfile) {
           hostTiming.source_produce_calls += 1;
           hostTiming.source_produce_ms += performance.now() - produceStarted;
@@ -719,18 +737,39 @@ export class DistributedWasmJobRunner {
               }, () => undefined);
               emitProgress();
               let proofCancellationRequested = false;
+              let assistanceIssued = false;
+              const requestAssistance = async () => {
+                const issued = await this.wasm.distributed_finish_parallel_assist!(this.jobId, 64);
+                if (issued) {
+                  assistanceIssued = true;
+                  if (captureSchedulingProfile) minimumAssists += 1;
+                }
+                return issued;
+              };
               let releaseLocalDrain!: () => void;
               const localDrained = new Promise<void>((resolve) => { releaseLocalDrain = resolve; });
               const cancelSatisfiedSiblings = async () => {
-                if (await this.wasm.distributed_finish_parallel_found?.(this.jobId)) {
+                const found = await this.wasm.distributed_finish_parallel_found?.(this.jobId);
+                if (found) {
                   if (!proofCancellationRequested) {
                     proofCancellationRequested = true;
                     this.pool.cancelExactTasks();
                   }
                   return;
                 }
-                if (idleAssistAvailable) await this.pool.cancelRedundantExactTasks((key) =>
-                  this.wasm.distributed_finish_parallel_redundant!(this.jobId, key));
+                // Without a positive witness only a closed assistance group
+                // can retire a sibling. Before this wave's first successful
+                // split there are no such groups. Keep every issued key and
+                // validate every receipt even when skipping the remote scan.
+                if (!idleAssistAvailable) return;
+                if (found === false && !assistanceIssued) {
+                  if (captureSchedulingProfile) minimumSkippedScans += 1;
+                  return;
+                }
+                await this.pool.cancelRedundantExactTasks((key) => {
+                  if (captureSchedulingProfile) minimumRedundancyChecks += 1;
+                  return this.wasm.distributed_finish_parallel_redundant!(this.jobId, key);
+                });
               };
               const dispatchRemoteTasks = async () => {
                 let retriedAfterDrain = false;
@@ -741,7 +780,11 @@ export class DistributedWasmJobRunner {
                   let issuedTaskKey: ArrayBuffer | null = null;
                   const takeExactTask = async () => {
                     if (this.wasm.takeExactTask) {
-                      const issued = await this.wasm.takeExactTask(this.jobId);
+                      const issued = await this.wasm.takeExactTask(this.jobId, idleAssistAvailable);
+                      if (issued.assisted) {
+                        assistanceIssued = true;
+                        if (captureSchedulingProfile) minimumAssists += 1;
+                      }
                       issuedTaskKey = issued.key;
                       return issued.task;
                     }
@@ -760,14 +803,22 @@ export class DistributedWasmJobRunner {
                     // The advisory cursor may validate a witness before the
                     // first remote becomes ready. Do not ask an already
                     // satisfied, unissued query to allocate another task.
-                    if (await this.wasm.distributed_finish_parallel_found?.(this.jobId)) return null;
+                    if (!this.wasm.takeExactTask && await this.wasm.distributed_finish_parallel_found?.(this.jobId)) return null;
                     this.requireActive();
                     let task = await takeExactTask();
-                    if (task === null && idleAssistAvailable &&
-                      await this.wasm.distributed_finish_parallel_assist!(this.jobId, 64)) {
-                      task = await takeExactTask();
-                      if (task === null) throw new Error('core committed assistance without an issued child');
+                    if (!this.wasm.takeExactTask && task === null && idleAssistAvailable) {
+                      // A synchronous local source must also claim before
+                      // yielding to any pending receipt in this realm.
+                      const pending = this.wasm.distributed_finish_parallel_assist!(this.jobId, 64);
+                      const assisted = typeof pending === 'boolean' ? pending : await pending;
+                      if (assisted) {
+                        assistanceIssued = true;
+                        if (captureSchedulingProfile) minimumAssists += 1;
+                        task = await takeExactTask();
+                        if (task === null) throw new Error('core committed assistance without an issued child');
+                      }
                     }
+                    if (captureSchedulingProfile && task !== null) minimumRemoteTasks += 1;
                     if (wave && task !== null) {
                       wave.remote_tasks += 1;
                       taskIssued = performance.now();
@@ -820,8 +871,7 @@ export class DistributedWasmJobRunner {
                     if (!parallelCoordinatorActive) {
                       const started = wave ? performance.now() : 0;
                       parallelCoordinatorActive = await this.wasm.distributed_finish_parallel_local_start!(this.jobId);
-                      if (!parallelCoordinatorActive && idleAssistAvailable &&
-                        await this.wasm.distributed_finish_parallel_assist!(this.jobId, 64)) {
+                      if (!parallelCoordinatorActive && idleAssistAvailable && await requestAssistance()) {
                         parallelCoordinatorActive = await this.wasm.distributed_finish_parallel_local_start!(this.jobId);
                       }
                       if (wave) {
@@ -902,6 +952,10 @@ export class DistributedWasmJobRunner {
             ? searchProfile : { core_profile: searchProfile }),
           minimum_parallel: {
             wave_count: minimumWaveCount,
+            remote_tasks: minimumRemoteTasks,
+            assistance_splits: minimumAssists,
+            redundancy_checks: minimumRedundancyChecks,
+            skipped_redundancy_scans: minimumSkippedScans,
             omitted_wave_count: minimumWaveCount - minimumWaves.length,
             waves: minimumWaves
           }
@@ -1073,7 +1127,7 @@ function distributedCoordinatorIsActive(
   return 0;
 }
 
-function distributedCandidateBatchSize(
+export function distributedCandidateBatchSize(
   candidateFamilyCount: string | null,
   emittedCandidateCount: number,
   verifierCount: number,

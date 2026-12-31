@@ -20,12 +20,17 @@ const text = localSearchProfileText({ event: 'final_response', search_profile: {
     'consume.prepare': { count: 2, failed: 0, total_ms: 1.23456, max_ms: 1, input: 'private' },
     'unknown': { count: 1 }, 'finish.completed': { count: Infinity, total_ms: -1 }
   } }, minimum_parallel: { wave_count: 200, omitted_wave_count: 72,
+    remote_tasks: 540, assistance_splits: 2, redundancy_checks: 12, skipped_redundancy_scans: 510,
     waves: Array.from({ length: 200 }, () => ({ wave: 1, first_receipt_ms: null, query_prepare_ms: NaN, input: 'private' })) }
 } });
 assert.ok(text);
 const parsed = JSON.parse(text!);
 assert.equal(parsed.verifier_transport['consume.prepare'].total_ms, 1.235);
 assert.deepEqual(parsed.verifier_transport['finish.completed'], {});
+assert.equal(parsed.minimum_parallel.remote_tasks, 540);
+assert.equal(parsed.minimum_parallel.assistance_splits, 2);
+assert.equal(parsed.minimum_parallel.redundancy_checks, 12);
+assert.equal(parsed.minimum_parallel.skipped_redundancy_scans, 510);
 assert.equal(parsed.minimum_parallel.waves.length, 128);
 assert.deepEqual(parsed.minimum_parallel.waves[0], { wave: 1, first_receipt_ms: null });
 assert.equal(text!.includes('private'), false);

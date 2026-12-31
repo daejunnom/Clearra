@@ -1625,6 +1625,74 @@ struct SoftmaxCutoffDensity {
     cutoff_row_incidences: u64,
 }
 
+// This approximation is private to the two proposal softmax loops. Never
+// use it for probabilities reported to users or for integer certification.
+#[inline]
+fn proposal_exp(delta: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        reduced_proposal_exp(delta)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        delta.exp()
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+#[inline]
+fn reduced_proposal_exp(delta: f64) -> f64 {
+    // Also supports diagnostics with the cutoff switched off. A comparison
+    // against both endpoints deliberately sends NaN to the ordinary path.
+    if !(PROPOSAL_LOG_CUTOFF..=0.0).contains(&delta) {
+        return delta.exp();
+    }
+    // Nearest binary64 values of 2^(-j/16), j = 0..15. Subtracting a
+    // whole exponent shifts the scale exactly, with no subnormals here.
+    const FRACTION: [u64; 16] = [
+        0x3ff0_0000_0000_0000,
+        0x3fee_a4af_a2a4_90da,
+        0x3fed_5818_dcfb_a487,
+        0x3fec_199b_dd85_529c,
+        0x3fea_e89f_995a_d3ad,
+        0x3fe9_c491_82a3_f090,
+        0x3fe8_ace5_422a_a0db,
+        0x3fe7_a114_73eb_0187,
+        0x3fe6_a09e_667f_3bcd,
+        0x3fe5_ab07_dd48_5429,
+        0x3fe4_bfda_d536_2a27,
+        0x3fe3_dea6_4c12_3422,
+        0x3fe3_06fe_0a31_b715,
+        0x3fe2_387a_6e75_6238,
+        0x3fe1_72b8_3c7d_517b,
+        0x3fe0_b558_6cf9_890f,
+    ];
+    // k = round(-delta * 16/ln(2)) in 0..=831. In [2^52,2^53) the
+    // binary64 spacing is one. The bias has zero low 32 bits, so the rounded
+    // integer is available both as an index and a float without conversion.
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    let biased = -delta * (16.0 * std::f64::consts::LOG2_E) + BIAS;
+    let k = biased - BIAS;
+    let index = biased.to_bits() as u32;
+    let scale = f64::from_bits(FRACTION[(index & 15) as usize] - (u64::from(index >> 4) << 52));
+    // Split ln(2) before scaling by 1/16. k * HI is exact and cancellation
+    // in delta + k * HI does not amplify the error in the low part.
+    const HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000) / 16.0;
+    const LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76) / 16.0;
+    let r = (delta + k * HI) + k * LO;
+    // |r| < 0.02167, even at a rounded cell boundary. The degree-seven
+    // Taylor remainder is below exp(0.02167)*0.02167^8/8! < 1.3e-18.
+    // With u = 2^-53, Horner and coefficient rounding contribute at most
+    // 15u/(1-15u)*exp(2*0.02167) relative. Including reduction, table
+    // rounding and final multiplication gives a conservative 4e-15 bound.
+    let p = 1.0 / 720.0 + r * (1.0 / 5040.0);
+    let p = 1.0 / 120.0 + r * p;
+    let p = 1.0 / 24.0 + r * p;
+    let p = 1.0 / 6.0 + r * p;
+    let p = 0.5 + r * p;
+    scale * (1.0 + r * (1.0 + r * p))
+}
+
 #[cfg(feature = "diagnostic-probes")]
 fn diagnostic_softmax_cutoff_density(
     log_values: &[f64],
@@ -1666,7 +1734,7 @@ fn diagnostic_softmax_cutoff_density(
         let value = if sparse_proposal_softmax && below_cutoff {
             0.0
         } else {
-            delta.exp()
+            proposal_exp(delta)
         };
         if !value.is_finite() || value < 0.0 {
             return (false, density);
@@ -1702,7 +1770,7 @@ fn softmax(log_values: &[f64], output: &mut [f64]) -> bool {
         let value = if delta <= PROPOSAL_LOG_CUTOFF {
             0.0
         } else {
-            delta.exp()
+            proposal_exp(delta)
         };
         if !value.is_finite() || value < 0.0 {
             return false;
@@ -2099,8 +2167,55 @@ mod tests {
         assert_eq!(canonical(true), canonical(false));
     }
 
-    // Frozen pre-optimization proposal loops: an oracle for byte-level float
-    // equivalence, not a second product solver or a relaxed exact certificate.
+    #[test]
+    fn reduced_proposal_exp_tracks_libm_and_cell_boundaries() {
+        let check = |delta: f64| {
+            let expected = delta.exp();
+            let actual = reduced_proposal_exp(delta);
+            assert!(actual.is_finite() && actual > 0.0 && actual <= 1.0);
+            assert!(
+                (actual - expected).abs() <= 4.0e-15 * expected,
+                "delta={delta:?}"
+            );
+            assert!(
+                actual.to_bits().abs_diff(expected.to_bits()) <= 4,
+                "delta={delta:?}"
+            );
+        };
+        for i in 0..=131_072 {
+            check(PROPOSAL_LOG_CUTOFF * f64::from(i) / 131_072.0);
+        }
+        for i in 0..=831 {
+            for offset in [0.0, 0.5] {
+                let x = -(f64::from(i) + offset) * (std::f64::consts::LN_2 / 16.0);
+                for delta in [x.next_down(), x, x.next_up()] {
+                    if (PROPOSAL_LOG_CUTOFF..=0.0).contains(&delta) {
+                        check(delta);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_proposal_exp_defers_unbounded_or_invalid_arguments() {
+        for delta in [
+            PROPOSAL_LOG_CUTOFF.next_down(),
+            -1000.0,
+            0.1,
+            10.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(reduced_proposal_exp(delta).to_bits(), delta.exp().to_bits());
+        }
+        assert!(reduced_proposal_exp(f64::NAN).is_nan());
+        assert_eq!(reduced_proposal_exp(-0.0), 1.0);
+    }
+
+    // Freeze the normalization and gradient loops for byte-level zero-skip
+    // parity. Both use the same platform proposal primitive. Its accuracy is
+    // checked independently above against the standard exponential.
     fn reference_softmax_before_positive_zero_skip(logs: &[f64], output: &mut [f64]) -> bool {
         if logs.is_empty() || logs.len() != output.len() {
             return false;
@@ -2115,7 +2230,7 @@ mod tests {
             let value = if delta <= PROPOSAL_LOG_CUTOFF {
                 0.0
             } else {
-                delta.exp()
+                proposal_exp(delta)
             };
             if !value.is_finite() || value < 0.0 {
                 return false;

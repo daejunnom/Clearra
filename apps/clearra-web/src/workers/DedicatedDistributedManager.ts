@@ -9,7 +9,7 @@ import {
   type ClearraWasmModule
 } from './clearraWasmRuntime';
 import { ClearraVerifierPool } from './ClearraVerifierPool';
-import { DistributedWasmJobRunner } from './DistributedWasmJobRunner';
+import { DistributedWasmJobRunner, distributedCandidateBatchSize, PROGRESS_REFRESH_MS } from './DistributedWasmJobRunner';
 import type { DistributedSourceRuntime, DistributedSourceTask } from './DistributedSourceRuntime';
 import {
   SharedExecutionAvailabilityError,
@@ -30,7 +30,7 @@ const SOURCE_METHODS = [
   'distributed_cancel', 'distributed_reset', 'profile_start', 'profile_finish'
 ] as const satisfies readonly (keyof ClearraWasmModule)[];
 type SourceMethod = typeof SOURCE_METHODS[number];
-type RpcMethod = SourceMethod | 'take_exact_task' | 'conditioned_queries';
+type RpcMethod = SourceMethod | 'produce_stream' | 'take_exact_task' | 'conditioned_queries';
 type Failure = { name: string; message: string } & (
   | { kind: 'wasm'; diagnosticCode: string; resourceReport: ClearraWasmRuntimeError['resourceReport'] }
   | { kind: 'availability'; availability: SharedExecutionAvailabilityError['availability'];
@@ -82,6 +82,7 @@ export class DedicatedDistributedManager {
   private cancelled = false;
   private sourceOwned = false;
   private rejectRun: ((error: Error) => void) | null = null;
+  private lastStreamSample = -Infinity;
   private sourceTail: Promise<void> = Promise.resolve();
 
   constructor(
@@ -185,13 +186,38 @@ export class DedicatedDistributedManager {
       if (request.method === 'conditioned_queries') {
         if (!conditionedPack || !(request.args[0] instanceof ArrayBuffer)) throw new Error('conditioned source query is unavailable');
         value = await conditionedPack.answerQueries(request.args[0]);
+      } else if (request.method === 'produce_stream') {
+        // A producer quantum and its scheduling counters have the same owner.
+        // Streaming size depends only on the live family count. Sample
+        // the other counters at the same cadence as the UI instead of
+        // querying and cloning the complete telemetry for every packet.
+        const [budget, verifiers, dispatched] = request.args as number[];
+        const now = performance.now();
+        const progress = !wasm.distributed_candidate_family_count ||
+          now - this.lastStreamSample >= PROGRESS_REFRESH_MS ? wasm.distributed_progress() : null;
+        if (progress) this.lastStreamSample = now;
+        const family = progress ? progress.candidateFamilyCount : wasm.distributed_candidate_family_count!();
+        const size = distributedCandidateBatchSize(family, 0, verifiers, dispatched, false);
+        const produced = wasm.distributed_produce(budget, size);
+        // Publish the last counters on drain, even for a sub-frame search.
+        value = { progress: produced.status === 'completed' ? wasm.distributed_progress() : progress, produced };
       } else if (request.method === 'take_exact_task') {
         const jobId = request.args[0] as number;
         if (jobId !== this.options.jobId || !wasm.distributed_finish_parallel_task) throw new Error('exact source task owner mismatch');
-        const task = wasm.distributed_finish_parallel_task(jobId);
+        // One source turn owns the entire decision. Between a positive
+        // assistance reply and a separate take RPC, the original shard can
+        // finish and retire every just-created child.
+        const found = wasm.distributed_finish_parallel_found?.(jobId) ?? false;
+        let task = found ? null : wasm.distributed_finish_parallel_task(jobId);
+        const assisted = !found && task === null && request.args[1] === true &&
+          wasm.distributed_finish_parallel_assist?.(jobId, 64) === true;
+        if (assisted) {
+          task = wasm.distributed_finish_parallel_task(jobId);
+          if (task === null) throw new Error('core committed assistance without an issued child');
+        }
         // Task identity is a single mutable core slot: capture the key in the
         // SAME source turn, before any merge, assistance or second issuance.
-        value = { task, key: task && wasm.distributed_finish_parallel_last_task_key
+        value = { task, assisted, key: task && wasm.distributed_finish_parallel_last_task_key
           ? wasm.distributed_finish_parallel_last_task_key(jobId) : null };
       } else {
         if (!SOURCE_METHODS.includes(request.method)) throw new Error('unknown distributed source operation');
@@ -269,8 +295,13 @@ export function installDedicatedDistributedManager(
     };
     const source: Record<string, unknown> = { compiled_module: () => start.compiledModule };
     for (const method of start.methods) source[method] = (...args: unknown[]) => call(method, args);
+    if (!start.plan.rootTaskParallel && start.methods.includes('distributed_produce') &&
+        start.methods.includes('distributed_progress')) {
+      source.produceStream = (budget: number, verifiers: number, dispatched: number) =>
+        call('produce_stream', [budget, verifiers, dispatched]);
+    }
     if (start.methods.includes('distributed_finish_parallel_task')) {
-      source.takeExactTask = (jobId: number) => call('take_exact_task', [jobId]) as Promise<DistributedSourceTask>;
+      source.takeExactTask = (jobId: number, allowAssist: boolean) => call('take_exact_task', [jobId, allowAssist]) as Promise<DistributedSourceTask>;
     }
     const relation = start.relation ? { ...start.relation,
       answerQueries: (wire: ArrayBuffer) => call('conditioned_queries', [wire]) as Promise<ArrayBuffer> } : null;

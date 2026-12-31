@@ -62,6 +62,7 @@ export type ClearraWasmModule = {
     batchCapacity: number
   ) => ClearraDistributedProducerResult;
   distributed_progress: () => ClearraDistributedCoreProgress;
+  distributed_candidate_family_count?: () => string | null;
   distributed_merge_partial: (partial: ArrayBuffer) => void;
   distributed_finish: (jobId: number, workersUsed: number) => string;
   distributed_finish_start?: (jobId: number, workersUsed: number) => string | null;
@@ -1228,6 +1229,10 @@ function wrapRawModule(
         status: 'pending',
         waitingForResults: raw.clearra_wasm_distributed_producer_waiting_for_results?.() === 1
       };
+    },
+    distributed_candidate_family_count() {
+      return raw.clearra_wasm_distributed_progress_candidate_family_count_available() !== 0
+        ? readCandidateFamilyCount(raw) : null;
     },
     distributed_progress() {
       const available = raw.clearra_wasm_distributed_progress_available() !== 0;

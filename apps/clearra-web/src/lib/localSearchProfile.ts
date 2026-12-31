@@ -58,7 +58,8 @@ export function localSearchProfileText(event: unknown): string | null {
   const minimum = record(profile.minimum_parallel);
   if (minimum) {
     result.minimum_parallel = {
-      ...numbers(minimum, ['wave_count', 'omitted_wave_count']),
+      ...numbers(minimum, ['wave_count', 'omitted_wave_count', 'remote_tasks',
+        'assistance_splits', 'redundancy_checks', 'skipped_redundancy_scans']),
       waves: Array.isArray(minimum.waves) ? minimum.waves.slice(0, 128).map((wave) => numbers(wave, waveKeys)) : []
     };
   }

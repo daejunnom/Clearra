@@ -70,7 +70,11 @@ class TestPool {
   }
   async completeAtomicTasks() { await this.waitForIdle(); return this.count; }
   cancelExactTasks() {}
-  async cancelRedundantExactTasks() {}
+  allowRedundancyChecks = false;
+  async cancelRedundantExactTasks() {
+    if (this.allowRedundancyChecks) return;
+    throw new Error('a negative receipt before a successful split cannot retire siblings');
+  }
   cancel() { this.cancelled += 1; }
   progressSnapshot() {
     const telemetry = { geometryNodes: true, candidatesVerified: true, buildNodes: true, coverageChecks: true };
@@ -140,6 +144,18 @@ function sourceFixture() {
   const { wasm, state } = sourceFixture();
   const authority = new SharedExecutionResourceAuthority(grant);
   const events: ClearraWasmWorkerEvent[] = [];
+  // The second packet sees a new family even if the UI frame has not
+  // advanced. The first production must receive size 1, the next size 10.
+  const sizes: number[] = [];
+  const produce = wasm.distributed_produce;
+  wasm.distributed_candidate_family_count = () => state.produced === 0 ? '2' : '80';
+  wasm.distributed_progress = () => ({
+    ...coreProgress, candidateFamilyCount: wasm.distributed_candidate_family_count!()
+  });
+  wasm.distributed_produce = (budget, size) => {
+    sizes.push(size);
+    return produce(budget, size);
+  };
   const seed = Uint8Array.of(10, 20).buffer;
   let relationCalls = 0;
   pool.initializeRelation = async value => {
@@ -170,6 +186,7 @@ function sourceFixture() {
       assert.deepEqual(authority.snapshot().used, { computeUnits: 0, memoryBytes: 0n });
     }
     assert.deepEqual(pool.sizes, [2, 2]);
+    assert.deepEqual(sizes, [1, 10, 1, 10], 'stream sizing always reads the live source');
     assert.equal(state.preparations, 2, 'the command is prepared once per source instance run');
     assert.equal(state.resets, 2, 'manager handoff does not duplicate source cleanup');
     assert.equal(state.completedWorkers, 3);
@@ -179,6 +196,11 @@ function sourceFixture() {
       'a stale previous-generation completion never publishes a second terminal');
     assert.ok(events.filter(event => event.event === 'progress' && event.progress.telemetry?.worker_count)
       .every(event => event.event === 'progress' && event.progress.telemetry!.worker_count === 3));
+    assert.equal(realm.sourceMethods.filter(method => method === 'produce_stream').length, 4,
+      'both runs issue a batch and EOF with one source call per quantum');
+    assert.equal(realm.sourceMethods.filter(method => method === 'distributed_progress').length, 4,
+      'only initial and final counters need separate snapshots');
+    assert.ok(!realm.sourceMethods.includes('distributed_produce'));
     assert.ok(realm.sourceMethods.includes('distributed_merge_partial'));
     assert.ok(realm.sourceMethods.includes('conditioned_queries'));
   } finally { realm.terminate(); }
@@ -187,7 +209,7 @@ function sourceFixture() {
 // Completion reuses the same source instance and inherited grant. Once source
 // production has drained, its proof work belongs to the full remote compute
 // pool; the source only publishes queries and merges source-bound receipts.
-{
+for (const split of [false, true]) {
   const pool = new TestPool();
   const realm = new ManagerRealm(pool);
   const { wasm, state } = sourceFixture();
@@ -219,7 +241,15 @@ function sourceFixture() {
     return Uint8Array.of(1).buffer;
   };
   wasm.distributed_finish_parallel_guarded_query = () => Uint8Array.of(2).buffer;
+  let unclaimedChild = false;
+  let yieldedBeforeClaim = false;
   wasm.distributed_finish_parallel_task = () => {
+    if (unclaimedChild) {
+      assert.equal(yieldedBeforeClaim, false, 'the child must be claimed before the next microtask');
+      unclaimedChild = false;
+      lastTask = 3;
+      return Uint8Array.of(3).buffer;
+    }
     lastTask = ++issued;
     return issued <= 2 ? Uint8Array.of(issued).buffer : null;
   };
@@ -229,12 +259,19 @@ function sourceFixture() {
     lastTask = 99;
     return key.buffer;
   };
-  wasm.distributed_finish_parallel_assist = () => false;
+  let assistCalls = 0;
+  wasm.distributed_finish_parallel_assist = () => {
+    if (++assistCalls !== 1 || !split) return false;
+    pool.allowRedundancyChecks = true;
+    unclaimedChild = true;
+    queueMicrotask(() => { yieldedBeforeClaim = unclaimedChild; });
+    return true;
+  };
   wasm.distributed_finish_parallel_found = () => false;
   wasm.distributed_finish_parallel_redundant = () => false;
   wasm.distributed_finish_parallel_merge = (_job, wire) => { proofs.push(new Uint8Array(wire)[0]); };
   wasm.distributed_finish_advance = job => {
-    assert.deepEqual(proofs, [1, 2]);
+    assert.deepEqual(proofs, split ? [1, 2, 3] : [1, 2]);
     return JSON.stringify([terminal(job)]);
   };
   const runner = new ClearraProductJobRunner(wasm, 5, '', host, authority, 100,
@@ -246,6 +283,11 @@ function sourceFixture() {
     assert.equal(admissions, 1);
     assert.equal(state.resets, 1);
     assert.ok(realm.sourceMethods.includes('take_exact_task'));
+    assert.ok(assistCalls > 0);
+    assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_assist'),
+      'a split and its child claim must not be separated by a reply turn');
+    assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_redundant'),
+      'a declined split never starts an individual routing-key scan');
     assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_last_task_key'),
       'task and key never travel as independently interleavable source requests');
     assert.deepEqual(authority.snapshot().used, { computeUnits: 0, memoryBytes: 0n });

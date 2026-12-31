@@ -1357,6 +1357,7 @@ for (const workerCount of [1, 2, 8, 32]) {
   let queryIssued = false;
   let lastIssued = 0;
   let assisted = false;
+  let redundancyScans = 0;
   let childrenMerged = 0;
   let parentDrained = false;
   const frontier = [1];
@@ -1410,6 +1411,8 @@ for (const workerCount of [1, 2, 8, 32]) {
       return true;
     },
     async cancelRedundantExactTasks(redundant: (key: ArrayBuffer) => boolean | Promise<boolean>) {
+      assert.ok(assisted, 'only a successful split starts selective cancellation');
+      redundancyScans += 1;
       for (const [id, owner] of pending) if (await redundant(owner.key)) {
         if (pending.get(id) !== owner) continue;
         pending.delete(id); await owner.merge(Uint8Array.of(id).buffer);
@@ -1418,6 +1421,7 @@ for (const workerCount of [1, 2, 8, 32]) {
     async completeAtomicTasks() { assert.equal(pending.size, 0); return 2; },
     cancelExactTasks() { throw new Error('a negative child closure must not cancel unrelated proof roots'); }
   } as never).run('clearra pc minimals --patterns P7', { ...plan, workerCount: 3 }, () => undefined);
+  assert.ok(redundancyScans >= 2, 'scans continue until the redundant parent drains');
   assert.deepEqual(merged, [2, 3, 1]);
 }
 
