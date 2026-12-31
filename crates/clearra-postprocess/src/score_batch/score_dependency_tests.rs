@@ -69,6 +69,25 @@ fn compare_route(
                 .unwrap(),
             expect_compiled
         );
+        let mut bands = vec![None; batch.patterns().len()];
+        if expect_compiled {
+            for (word, chunk) in bands.chunks_mut(64).enumerate() {
+                let eligible = plan.eligible(batch, word * 64, chunk.len());
+                let mut remaining = eligible;
+                let mut previous = u64::MAX;
+                plan.apply_bands(eligible, |mut lanes, score, attack| {
+                    assert_ne!(lanes, 0);
+                    assert_eq!(lanes & !remaining, 0);
+                    assert!(score <= previous);
+                    previous = score;
+                    remaining &= !lanes;
+                    while lanes != 0 {
+                        chunk[lanes.trailing_zeros() as usize] = Some((score, attack));
+                        lanes &= lanes - 1;
+                    }
+                });
+            }
+        }
         for (pattern_id, sequence) in batch.patterns().iter().enumerate() {
             let mut terminals = Vec::new();
             let mut best = None;
@@ -101,6 +120,9 @@ fn compare_route(
             )
             .unwrap();
             assert!(complete);
+            if expect_compiled {
+                assert_eq!(bands[pattern_id], best.map(|s| (s.score(), s.attack())));
+            }
             if let Some(state) = best {
                 expected.push(ExactScoredExecution {
                     source_ordinal: graph_id * batch.patterns().len() + pattern_id,

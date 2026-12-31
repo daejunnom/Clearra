@@ -179,49 +179,42 @@ pub(super) fn reduce(
         let external = checked_score_sum(&[best_bytes, reduced.retained_bytes()?], OVERFLOW)?;
         let peak = checked_score_sum(&[external, projection.required_peak_bytes], OVERFLOW)?;
         admit(peak)?;
-        let (tile, report) = ExactScoringExecutionMaterializer::materialize_score_cell_range_with_profile_and_memory_limit(
+        let (tile, report) = ExactScoringExecutionMaterializer::materialize_score_band_range_with_profile_and_memory_limit(
             batch, range.clone(), policy, profile, profile_bytes, &tile_control, external, peak,
         ).map_err(map_score_cell_materialization_error)?;
         if !tile.complete() {
             return Err(failed("pc_score_cell_materialization_incomplete"));
         }
-        let records = tile.scored_executions();
         reduced.successful_cells = reduced
             .successful_cells
-            .checked_add(records.len())
+            .checked_add(tile.successful_cells())
             .ok_or_else(|| failed(OVERFLOW))?;
-        // One record per successful ordinal. Graph-major traversal presents
-        // each field in increasing pattern order, preserving f64 addition.
+        // Weight in original source order, including zero-score successes.
         let mut previous = None;
-        for (index, execution) in records.iter().enumerate() {
+        for (index, (ordinal, score, _)) in tile.cells().enumerate() {
             if index % 1024 == 0 {
                 cancelled()?;
             }
-            let ordinal = execution.source_ordinal();
-            let pattern = execution.pattern_id();
-            if !range.contains(&ordinal)
-                || previous.is_some_and(|p| p >= ordinal)
-                || ordinal % patterns != pattern
-                || graphs[ordinal / patterns].identity() != execution.candidate_identity()
-            {
+            if !range.contains(&ordinal) || previous.is_some_and(|p| p >= ordinal) {
                 return Err(failed("pc_score_matrix_candidate_identity_missing"));
             }
             previous = Some(ordinal);
-            if !reduced.averages[ordinal / patterns]
-                .add_pattern_score(weights[pattern], execution.score())
-            {
+            let pattern = ordinal % patterns;
+            if !reduced.averages[ordinal / patterns].add_pattern_score(weights[pattern], score) {
                 return Err(failed(
                     "pc_score_solution_field_average_accumulation_invalid",
                 ));
             }
-            best[pattern] = best[pattern].max(execution.score());
         }
-
-        // Discard losing traces within this tile first. Older maxima are
-        // reclaimed before enlarging storage and once more at completion.
-        let incoming = records
-            .iter()
-            .filter(|r| r.score() == best[r.pattern_id()])
+        let maxima = tile.into_word_maxima(patterns);
+        cancelled()?;
+        for (ordinal, score, _) in maxima.cells() {
+            let entry = &mut best[ordinal % patterns];
+            *entry = (*entry).max(score);
+        }
+        let incoming = maxima
+            .cells()
+            .filter(|&(ordinal, score, _)| score == best[ordinal % patterns])
             .count();
         if incoming > reduced.winners.capacity() - reduced.winners.len() {
             reduced.compact(&best, profile)?;
@@ -237,6 +230,7 @@ pub(super) fn reduce(
                     profile_bytes,
                     best_bytes,
                     report.retained_bytes,
+                    projection.trace_identity_storage_bytes,
                     reduced.retained_bytes()?,
                 ],
                 OVERFLOW,
@@ -255,15 +249,19 @@ pub(super) fn reduce(
                 OVERFLOW,
             )?)?;
         }
-        for (index, execution) in tile.into_scored_executions().into_iter().enumerate() {
+        for (index, (ordinal, score, attack)) in maxima.cells().enumerate() {
             if index % 1024 == 0 {
                 cancelled()?;
             }
-            if execution.score() != best[execution.pattern_id()] {
+            let pattern = ordinal % patterns;
+            if score != best[pattern] {
                 continue;
             }
-            let candidate = (execution.source_ordinal() / patterns) as u64 + 1;
-            let (_, pattern, trace, score, attack) = execution.into_parts();
+            let candidate = graphs[ordinal / patterns].candidate_id();
+            let trace = clearra_postprocess::score_batch::compact_score_cell_trace_identity(
+                candidate, pattern,
+            )
+            .map_err(map_score_cell_materialization_error)?;
             reduced.trace_bytes = reduced
                 .trace_bytes
                 .checked_add(trace.capacity() as u128)

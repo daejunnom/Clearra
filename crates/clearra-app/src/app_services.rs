@@ -824,19 +824,20 @@ impl AppCoreExecutorService {
             ).ok_or_else(overflow)?;
             let peak = checked_score_sum(&[carried, projection.required_peak_bytes], OVERFLOW)?;
             memory_guard(&result, peak)?;
-            let (materialized, report) = ExactScoringExecutionMaterializer::materialize_score_cells_with_profile_and_memory_limit(
-                batch, score_policy, &profile, profile_bytes, control, carried, peak,
+            let (materialized, report) = ExactScoringExecutionMaterializer::materialize_score_band_range_with_profile_and_memory_limit(
+                batch, 0..projection.cell_capacity, score_policy, &profile, profile_bytes, control, carried, peak,
             ).map_err(map_score_cell_materialization_error)?;
             complete &= materialized.complete();
-            // During growth both outer vectors may coexist with the previous
-            // destination allocation. Move the strings so each is charged once.
-            let count = materialized.scored_executions().len();
+            // The source contains only masks. Charge for destination trace
+            // strings as well as both vector allocations during growth.
+            let count = materialized.successful_cells();
             let required = cells.len().checked_add(count).ok_or_else(overflow)?;
             if required > cells.capacity() {
                 let transfer_peak = checked_score_sum(
                     &[
                         carried,
                         profile_bytes,
+                        projection.trace_identity_storage_bytes,
                         report.retained_bytes,
                         outer_bytes(required)?,
                     ],
@@ -849,8 +850,18 @@ impl AppCoreExecutorService {
                     }
                 })?;
             }
-            for execution in materialized.into_scored_executions() {
-                let (identity, pattern, trace, score, attack) = execution.into_parts();
+            for (index, (ordinal, score, attack)) in materialized.cells().enumerate() {
+                if index % 1024 == 0 && control.is_cancelled() {
+                    return Err(CoreExecutionError::Cancelled);
+                }
+                let graph = &batch.graphs()[ordinal / projection.pattern_count];
+                let identity = graph.identity();
+                let pattern = ordinal % projection.pattern_count;
+                let trace = clearra_postprocess::score_batch::compact_score_cell_trace_identity(
+                    graph.candidate_id(),
+                    pattern,
+                )
+                .map_err(map_score_cell_materialization_error)?;
                 trace_bytes = trace_bytes
                     .checked_add(trace.capacity() as u128)
                     .ok_or_else(overflow)?;
@@ -872,7 +883,9 @@ impl AppCoreExecutorService {
             )?,
         )?;
         let profile_id = try_score_string(profile.id())?;
-        cells.sort_unstable();
+        if !cells.is_sorted() {
+            cells.sort_unstable();
+        }
         cells.dedup();
         Ok(result.with_postprocess_score_cells(cells, complete, profile_id))
     }

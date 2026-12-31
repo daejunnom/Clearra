@@ -25,10 +25,11 @@ pub use exact_replay_language::{
 #[cfg(feature = "stage-profiling")]
 pub use exact_scoring_execution_materializer::ExactScoringExecutionProfile;
 pub use exact_scoring_execution_materializer::{
-    ExactReplayMaterializationError, ExactReplayMaterializationLimits,
-    ExactReplayMaterializationReport, ExactScoreCellMaterialization,
-    ExactScoreCellMaterializationError, ExactScoreCellMemoryProjection, ExactScoreCellMemoryReport,
-    ExactScoredExecution, ExactScoringExecutionCancelled, ExactScoringExecutionMaterialization,
+    compact_score_cell_trace_identity, ExactReplayMaterializationError,
+    ExactReplayMaterializationLimits, ExactReplayMaterializationReport, ExactScoreBands,
+    ExactScoreCellMaterialization, ExactScoreCellMaterializationError,
+    ExactScoreCellMemoryProjection, ExactScoreCellMemoryReport, ExactScoredExecution,
+    ExactScoringExecutionCancelled, ExactScoringExecutionMaterialization,
     ExactScoringExecutionMaterializer,
 };
 pub use full_height_replay_language_domain::FullHeightCandidateExecution;

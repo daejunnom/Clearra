@@ -1,6 +1,7 @@
 //! Lift the success-queue supply product to ordered max-score reduction.
 //! One bit represents one source pattern. DFS order is preserved *per bit*,
 //! including ties whose attacks differ. Only compact scores use this quotient.
+use super::score_bands::Band;
 use super::score_combinations::Combinations;
 use super::*;
 use crate::score_batch::execution_supply::available_piece;
@@ -71,7 +72,8 @@ pub(super) struct WordWorkspace {
     draws: Vec<Draw>,
     word: (usize, usize),
     memo: Vec<Entry>,
-    pub(super) best: Vec<Option<ScoreCellBestExecution>>,
+    best: Vec<Option<ScoreCellBestExecution>>,
+    pub(super) bands: Vec<Band>,
 }
 
 fn slots(nodes: usize) -> usize {
@@ -98,7 +100,7 @@ fn scratch<T: Default + Clone>(len: usize) -> Result<Vec<T>, Error> {
 impl WordWorkspace {
     pub(super) fn scratch_bytes(nodes: usize, cells: usize, patterns: usize) -> (u128, u128) {
         let prefixes = slots(nodes) * size_of::<Entry>()
-            + cells.min(LANES) * size_of::<Option<ScoreCellBestExecution>>();
+            + cells.min(LANES) * (size_of::<Option<ScoreCellBestExecution>>() + size_of::<Band>());
         (
             prefixes as u128 + Combinations::scratch_bytes(nodes, patterns),
             (columns(nodes) * size_of::<Draw>()) as u128,
@@ -106,7 +108,12 @@ impl WordWorkspace {
     }
 
     pub(super) fn try_new(projection: ExactScoreCellMemoryProjection) -> Result<Self, Error> {
+        let mut bands = Vec::new();
+        bands
+            .try_reserve_exact(projection.cell_capacity.min(LANES))
+            .map_err(|_| Error::AllocationFailed)?;
         Ok(Self {
+            bands,
             plan: Combinations::try_new(
                 projection.max_path_len,
                 projection.pattern_count.min(projection.cell_capacity),
@@ -164,7 +171,8 @@ impl WordWorkspace {
     ) -> Result<bool, Error> {
         debug_assert!((1..=LANES).contains(&count));
         let graph = &batch.graphs()[graph_id];
-        self.best[..count].fill(None);
+        self.bands.clear();
+        let ordinal = graph_id * batch.patterns().len() + start;
         if self.compiled.map(|v| v.0) != Some(graph_id) {
             let ok = self.plan.compile(batch, graph, profile, initial, control)?;
             self.compiled = Some((graph_id, ok));
@@ -177,7 +185,14 @@ impl WordWorkspace {
             return Ok(true);
         }
         if self.compiled == Some((graph_id, true)) {
-            self.plan.apply(eligible, &mut self.best[..count]);
+            self.plan.apply_bands(eligible, |lanes, score, attack| {
+                self.bands.push(Band {
+                    start: ordinal,
+                    lanes,
+                    score,
+                    attack,
+                });
+            });
             return Ok(true);
         }
         if self.word != (start, count) {
@@ -185,7 +200,8 @@ impl WordWorkspace {
             self.draws.fill(Draw::default());
         }
         self.memo[..slots(graph.node_count())].fill(Entry::default());
-        self.visit(
+        self.best[..count].fill(None);
+        let complete = self.visit(
             batch,
             graph,
             profile,
@@ -195,7 +211,28 @@ impl WordWorkspace {
             batch.initial_hold().map_or(0, piece_tag),
             initial,
             eligible,
-        )
+        )?;
+        // Uncompiled graphs retain the general evidence traversal.
+        for (offset, value) in self.best[..count].iter().enumerate() {
+            if let Some(ScoreCellBestExecution { score, attack }) = *value {
+                let bit = 1u64 << offset;
+                if let Some(last) = self
+                    .bands
+                    .last_mut()
+                    .filter(|b| (b.score, b.attack) == (score, attack))
+                {
+                    last.lanes |= bit;
+                } else {
+                    self.bands.push(Band {
+                        start: ordinal,
+                        lanes: bit,
+                        score,
+                        attack,
+                    });
+                }
+            }
+        }
+        Ok(complete)
     }
 
     #[allow(clippy::too_many_arguments)]

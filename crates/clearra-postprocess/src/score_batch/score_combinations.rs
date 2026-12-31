@@ -5,8 +5,8 @@
 use super::{
     score_deadlines::{key, Deadlines},
     ExactScoreCellMaterializationError as Error, ExactScoringExecutionBatch,
-    ExactScoringExecutionGraph, ExecutionControl, ScoreCellBestExecution, ScoreModelEvaluator,
-    ScoreProfile, ScoreState, ScoringExecutionEdge, SpinDetector,
+    ExactScoringExecutionGraph, ExecutionControl, ScoreModelEvaluator, ScoreProfile, ScoreState,
+    ScoringExecutionEdge, SpinDetector,
 };
 use clearra_scoring::event::SpinEvent;
 use clearra_supply::execution_automaton::piece_tag;
@@ -153,6 +153,8 @@ struct Term {
     value: Form,
     first: u16,
     end: u16,
+    // Compile-time map from original term to compact Boolean support.
+    support: u16,
     lanes: u64,
 }
 
@@ -166,6 +168,7 @@ pub(super) struct Combinations {
     nodes: Vec<Node>,
     terms: Vec<Term>,
     gates: Vec<Gate>,
+    supports: Vec<u16>,
     deadlines: Deadlines,
     locks: usize,
     // Necessary supply conditions shared by every suffix expression.
@@ -174,6 +177,16 @@ pub(super) struct Combinations {
     final_counts: u32,
     roots: std::ops::Range<usize>,
     b2b: usize,
+}
+
+// One word evaluates each suffix just once. Factoring would add
+// another pass without any subsequent words to amortize it over.
+fn support_slots(nodes: usize, patterns: usize) -> usize {
+    if patterns <= 64 || nodes == 0 {
+        0
+    } else {
+        nodes.next_power_of_two() * 2
+    }
 }
 
 fn reserved<T>(count: usize) -> Result<Vec<T>, Error> {
@@ -189,7 +202,8 @@ impl Combinations {
         let bytes = n
             * (size_of::<Node>()
                 + FORMS_PER_NODE * size_of::<Term>()
-                + GATES_PER_NODE * size_of::<Gate>());
+                + GATES_PER_NODE * size_of::<Gate>())
+            + support_slots(n, patterns) * size_of::<u16>();
         bytes as u128 + Deadlines::scratch_bytes(n, patterns)
     }
 
@@ -199,6 +213,7 @@ impl Combinations {
             nodes: reserved(n)?,
             terms: reserved(n * FORMS_PER_NODE)?,
             gates: reserved(n * GATES_PER_NODE)?,
+            supports: reserved(support_slots(n, patterns))?,
             deadlines: Deadlines::try_new(n, patterns)?,
             locks: 0,
             opening: 0,
@@ -346,6 +361,7 @@ impl Combinations {
             value: Form::default(),
             first: 0,
             end: 0,
+            support: 0,
             lanes: 0,
         });
         // Reuse the two real B2B evaluations for equal classified locks
@@ -440,11 +456,57 @@ impl Combinations {
             self.nodes[i].end = self.terms.len() as u16;
         }
         self.roots = usize::from(self.nodes[root].first)..self.terms.len();
+        let slots = support_slots(n, batch.patterns().len());
+        if slots != 0 && slots <= self.supports.capacity() {
+            self.factor_supports(slots);
+        }
         // Root terms cannot be children. Order by score, then original DFS
         // position, never by attack. Keep the first success for each bit.
         self.terms[self.roots.clone()]
             .sort_unstable_by_key(|t| (Reverse(t.value.base[self.b2b].score), t.first));
         Ok(true)
+    }
+
+    // Once the rewards have propagated to the roots, the interior terms
+    // carry only Boolean languages. Identical ordered lists of (deadline,
+    // child language) agree on every queue. A table collision misses a
+    // merge and cannot change any result.
+    fn factor_supports(&mut self, slots: usize) {
+        self.supports.clear();
+        self.supports.resize(slots, 0);
+        let mut next = 1;
+        for i in 1..self.roots.start {
+            let (first, end) = (self.terms[i].first, self.terms[i].end);
+            let range = usize::from(first)..usize::from(end);
+            let mut hash = 0_u32;
+            for gate in &mut self.gates[range.clone()] {
+                gate.child = self.terms[usize::from(gate.child)].support;
+                let pair = (u32::from(gate.requirement) << 16) | u32::from(gate.child);
+                hash = (hash.rotate_left(7) ^ pair).wrapping_mul(0x9e37_79b9);
+            }
+            let slot = &mut self.supports[(hash >> (32 - slots.trailing_zeros())) as usize];
+            let prev = &self.terms[usize::from(*slot)];
+            if *slot == 0
+                || self.gates[usize::from(prev.first)..usize::from(prev.end)] != self.gates[range]
+            {
+                // Only rewrite gate bounds in the compact prefix. Original
+                // support IDs there are still needed by later parents.
+                self.terms[next].first = first;
+                self.terms[next].end = end;
+                *slot = next as u16;
+                next += 1;
+            }
+            self.terms[i].support = *slot;
+        }
+        // Keep every root and its DFS position, including ties with
+        // different attacks. Only its continuation IDs can change.
+        for root in &self.terms[self.roots.clone()] {
+            for gate in &mut self.gates[usize::from(root.first)..usize::from(root.end)] {
+                gate.child = self.terms[usize::from(gate.child)].support;
+            }
+        }
+        self.terms.drain(next..self.roots.start);
+        self.roots = next..self.terms.len();
     }
 
     fn push(&mut self, first: usize, value: Form, gate: Gate) -> bool {
@@ -477,6 +539,7 @@ impl Combinations {
             value,
             first,
             end: first + 1,
+            support: 0,
             lanes: 0,
         });
         true
@@ -517,11 +580,13 @@ impl Combinations {
         lanes
     }
 
-    pub(super) fn apply(
-        &mut self,
-        mut remaining: u64,
-        best: &mut [Option<ScoreCellBestExecution>],
-    ) {
+    /// Emit disjoint first-winning masks in descending score order.
+    /// A successful zero-score lane still belongs to a band.
+    pub(super) fn apply_bands(&mut self, eligible: u64, mut emit: impl FnMut(u64, u64, u32)) {
+        let mut remaining = eligible;
+        if remaining == 0 {
+            return;
+        }
         self.terms[0].lanes = remaining;
         for i in 1..self.terms.len() {
             let term = &self.terms[i];
@@ -534,20 +599,58 @@ impl Combinations {
                 self.terms[i].lanes = lanes;
             } else {
                 lanes &= remaining;
+                if lanes == 0 {
+                    continue;
+                }
                 remaining &= !lanes;
                 let gain = term.value.base[self.b2b];
-                while lanes != 0 {
-                    let lane = lanes.trailing_zeros() as usize;
-                    lanes &= lanes - 1;
-                    best[lane] = Some(ScoreCellBestExecution {
-                        score: gain.score,
-                        attack: gain.attack,
-                    });
-                }
+                emit(lanes, gain.score, gain.attack);
                 if remaining == 0 {
                     break;
                 }
             }
         }
     }
+}
+
+#[test]
+fn support_factoring_remaps_nested_languages_and_preserves_root_witnesses() {
+    let mut plan = Combinations::try_new(8, 65).unwrap();
+    plan.terms.push(Term {
+        value: Form::default(),
+        first: 0,
+        end: 0,
+        support: 0,
+        lanes: 0,
+    });
+    // Terms 1 and 2 have identical supply. Terms 3 and 4 become equal
+    // only once their children are remapped. Term 5 differs by deadline.
+    for (requirement, child) in [
+        (7, 0),
+        (7, 0),
+        (5, 1),
+        (5, 2),
+        (6, 2),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+    ] {
+        let first = plan.terms.len();
+        let mut value = Form::default();
+        value.base[0].attack = first as u32;
+        assert!(plan.push(first, value, Gate { requirement, child }));
+    }
+    plan.roots = 6..9;
+    plan.factor_supports(2);
+    assert_eq!(plan.roots, 4..7);
+    let roots: Vec<_> = plan.terms[plan.roots.clone()]
+        .iter()
+        .map(|t| {
+            (
+                plan.gates[usize::from(t.first)].child,
+                t.value.base[0].attack,
+            )
+        })
+        .collect();
+    assert_eq!(roots, [(2, 6), (2, 7), (3, 8)]);
 }

@@ -1,8 +1,5 @@
 // SRP rationale: this module has one change reason: materializing exact scoring executions from validated batches.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(all(feature = "stage-profiling", not(target_arch = "wasm32")))]
 use std::time::Instant;
@@ -35,6 +32,9 @@ use super::{
 
 #[path = "parallel_score_cells.rs"]
 mod parallel_score_cells;
+#[path = "score_bands.rs"]
+mod score_bands;
+pub use score_bands::ExactScoreBands;
 
 #[path = "score_combinations.rs"]
 mod score_combinations;
@@ -937,7 +937,7 @@ impl ExactScoringExecutionMaterializer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn materialize_score_cell_range_with_profile_and_memory_limit(
+    fn admit_score_cell_range_with_profile_and_memory_limit(
         batch: &ExactScoringExecutionBatch,
         range: std::ops::Range<usize>,
         score_policy: ScoreObjectivePolicy,
@@ -946,10 +946,7 @@ impl ExactScoringExecutionMaterializer {
         control: &ExecutionControl,
         already_retained_bytes: u128,
         max_memory_bytes: u128,
-    ) -> Result<
-        (ExactScoreCellMaterialization, ExactScoreCellMemoryReport),
-        ExactScoreCellMaterializationError,
-    > {
+    ) -> Result<ExactScoreCellMemoryProjection, ExactScoreCellMaterializationError> {
         if control.is_cancelled() {
             return Err(ExactScoreCellMaterializationError::Cancelled);
         }
@@ -972,6 +969,33 @@ impl ExactScoringExecutionMaterializer {
                 max_memory_bytes,
             });
         }
+        Ok(projection)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_score_cell_range_with_profile_and_memory_limit(
+        batch: &ExactScoringExecutionBatch,
+        range: std::ops::Range<usize>,
+        score_policy: ScoreObjectivePolicy,
+        profile: &ScoreProfile,
+        profile_storage_bytes: u128,
+        control: &ExecutionControl,
+        already_retained_bytes: u128,
+        max_memory_bytes: u128,
+    ) -> Result<
+        (ExactScoreCellMaterialization, ExactScoreCellMemoryReport),
+        ExactScoreCellMaterializationError,
+    > {
+        let projection = Self::admit_score_cell_range_with_profile_and_memory_limit(
+            batch,
+            range.clone(),
+            score_policy,
+            profile,
+            profile_storage_bytes,
+            control,
+            already_retained_bytes,
+            max_memory_bytes,
+        )?;
         parallel_score_cells::materialize(
             batch,
             score_policy,
@@ -981,6 +1005,38 @@ impl ExactScoringExecutionMaterializer {
             control,
             already_retained_bytes,
             max_memory_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_score_band_range_with_profile_and_memory_limit(
+        batch: &ExactScoringExecutionBatch,
+        range: std::ops::Range<usize>,
+        score_policy: ScoreObjectivePolicy,
+        profile: &ScoreProfile,
+        profile_storage_bytes: u128,
+        control: &ExecutionControl,
+        already_retained_bytes: u128,
+        max_memory_bytes: u128,
+    ) -> Result<(ExactScoreBands, ExactScoreCellMemoryReport), ExactScoreCellMaterializationError>
+    {
+        let projection = Self::admit_score_cell_range_with_profile_and_memory_limit(
+            batch,
+            range.clone(),
+            score_policy,
+            profile,
+            profile_storage_bytes,
+            control,
+            already_retained_bytes,
+            max_memory_bytes,
+        )?;
+        parallel_score_cells::bands(
+            batch,
+            score_policy,
+            profile,
+            projection,
+            range.start,
+            control,
         )
     }
 
@@ -1768,7 +1824,7 @@ fn checked_score_cell_memory_projection_for_capacity(
     })
 }
 
-pub(super) fn compact_score_cell_trace_identity(
+pub fn compact_score_cell_trace_identity(
     candidate_id: u64,
     pattern_id: usize,
 ) -> Result<String, ExactScoreCellMaterializationError> {
@@ -1776,12 +1832,20 @@ pub(super) fn compact_score_cell_trace_identity(
     identity
         .try_reserve_exact(COMPACT_SCORE_CELL_TRACE_ID_BYTES)
         .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
-    write!(
-        identity,
-        "score-cell-v1:{candidate_id:016x}:{:032x}",
-        pattern_id as u128
-    )
-    .map_err(|_| ExactScoreCellMaterializationError::AllocationFailed)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = *b"score-cell-v1:0000000000000000:00000000000000000000000000000000";
+    for (i, byte) in bytes[14..30].iter_mut().rev().enumerate() {
+        *byte = HEX[((candidate_id >> (i * 4)) & 15) as usize];
+    }
+    for (i, byte) in bytes[31..]
+        .iter_mut()
+        .rev()
+        .take(size_of::<usize>() * 2)
+        .enumerate()
+    {
+        *byte = HEX[(pattern_id >> (i * 4)) & 15];
+    }
+    identity.push_str(std::str::from_utf8(&bytes).expect("trace is ASCII"));
     debug_assert_eq!(identity.len(), COMPACT_SCORE_CELL_TRACE_ID_BYTES);
     Ok(identity)
 }

@@ -31,6 +31,117 @@ pub(super) fn materialize(
     (ExactScoreCellMaterialization, ExactScoreCellMemoryReport),
     ExactScoreCellMaterializationError,
 > {
+    let (mut scored_executions, complete) = collect(
+        batch,
+        policy,
+        profile,
+        projection,
+        source_start,
+        control,
+        |output, graph, patterns, bands| {
+            for band in bands {
+                let mut lanes = band.lanes;
+                while lanes != 0 {
+                    let source_ordinal = band.start + lanes.trailing_zeros() as usize;
+                    lanes &= lanes - 1;
+                    let pattern_id = source_ordinal % patterns;
+                    output.push(ExactScoredExecution {
+                        source_ordinal,
+                        candidate_identity: graph.identity(),
+                        pattern_id,
+                        trace_identity: compact_score_cell_trace_identity(
+                            graph.candidate_id(),
+                            pattern_id,
+                        )?,
+                        score: band.score,
+                        attack: band.attack,
+                    });
+                }
+            }
+            Ok(())
+        },
+    )?;
+    scored_executions.sort_unstable_by_key(|execution| execution.source_ordinal);
+    if control.is_cancelled() {
+        return Err(ExactScoreCellMaterializationError::Cancelled);
+    }
+    let materialized = ExactScoreCellMaterialization {
+        scored_executions,
+        complete,
+    };
+    let retained_bytes = materialized
+        .checked_retained_bytes()
+        .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
+    let required_memory_bytes = already_retained_bytes
+        .checked_add(retained_bytes)
+        .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
+    if required_memory_bytes > max_memory_bytes {
+        return Err(ExactScoreCellMaterializationError::LimitExceeded {
+            required_memory_bytes,
+            max_memory_bytes,
+        });
+    }
+    Ok((
+        materialized,
+        ExactScoreCellMemoryReport {
+            projection,
+            retained_bytes,
+        },
+    ))
+}
+
+pub(super) fn bands(
+    batch: &ExactScoringExecutionBatch,
+    policy: ScoreObjectivePolicy,
+    profile: &ScoreProfile,
+    projection: ExactScoreCellMemoryProjection,
+    source_start: usize,
+    control: &ExecutionControl,
+) -> Result<(ExactScoreBands, ExactScoreCellMemoryReport), ExactScoreCellMaterializationError> {
+    let (mut bands, complete) = collect(
+        batch,
+        policy,
+        profile,
+        projection,
+        source_start,
+        control,
+        |output, _, _, word| {
+            output.extend_from_slice(word);
+            Ok(())
+        },
+    )?;
+    bands.sort_unstable_by_key(|b| b.start);
+    if control.is_cancelled() {
+        return Err(ExactScoreCellMaterializationError::Cancelled);
+    }
+    let retained_bytes = (bands.capacity() as u128) * size_of::<score_bands::Band>() as u128;
+    if retained_bytes > projection.outer_storage_bytes {
+        return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
+    }
+    Ok((
+        ExactScoreBands { bands, complete },
+        ExactScoreCellMemoryReport {
+            projection,
+            retained_bytes,
+        },
+    ))
+}
+
+fn collect<T: Send>(
+    batch: &ExactScoringExecutionBatch,
+    policy: ScoreObjectivePolicy,
+    profile: &ScoreProfile,
+    projection: ExactScoreCellMemoryProjection,
+    source_start: usize,
+    control: &ExecutionControl,
+    append: impl Fn(
+            &mut Vec<T>,
+            &ExactScoringExecutionGraph,
+            usize,
+            &[score_bands::Band],
+        ) -> Result<(), ExactScoreCellMaterializationError>
+        + Sync,
+) -> Result<(Vec<T>, bool), ExactScoreCellMaterializationError> {
     let mut output = Vec::new();
     output
         .try_reserve_exact(projection.cell_capacity)
@@ -98,29 +209,16 @@ pub(super) fn materialize(
                 )? {
                     complete.store(false, Ordering::Relaxed);
                 }
-                let winners = &workspace.best[..n];
-                if winners.iter().any(Option::is_some) {
+                if !workspace.bands.is_empty() {
                     let mut output = output
                         .lock()
                         .map_err(|_| ExactScoreCellMaterializationError::ParallelWorkerFailed)?;
-                    for (offset, best) in winners.iter().enumerate() {
-                        let Some(best) = best else { continue };
-                        if output.len() == output.capacity() {
-                            return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
-                        }
-                        let pattern_id = start + offset;
-                        output.push(ExactScoredExecution {
-                            source_ordinal: ordinal + offset,
-                            candidate_identity: graph.identity(),
-                            pattern_id,
-                            trace_identity: compact_score_cell_trace_identity(
-                                graph.candidate_id(),
-                                pattern_id,
-                            )?,
-                            score: best.score,
-                            attack: best.attack,
-                        });
+                    // Words partition the range. Even the scalar sink emits at
+                    // most n elements from this word.
+                    if output.capacity() - output.len() < n {
+                        return Err(ExactScoreCellMaterializationError::ProjectionOverflow);
                     }
+                    append(&mut output, graph, patterns, &workspace.bands)?;
                 }
                 ordinal += n;
             }
@@ -143,34 +241,10 @@ pub(super) fn materialize(
             ExactScoreCellMaterializationError::ParallelWorkerFailed
         }
     })?;
-    let mut scored_executions = output
-        .into_inner()
-        .map_err(|_| ExactScoreCellMaterializationError::ParallelWorkerFailed)?;
-    scored_executions.sort_unstable_by_key(|execution| execution.source_ordinal);
-    if control.is_cancelled() {
-        return Err(ExactScoreCellMaterializationError::Cancelled);
-    }
-    let materialized = ExactScoreCellMaterialization {
-        scored_executions,
-        complete: complete.load(Ordering::Relaxed),
-    };
-    let retained_bytes = materialized
-        .checked_retained_bytes()
-        .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
-    let required_memory_bytes = already_retained_bytes
-        .checked_add(retained_bytes)
-        .ok_or(ExactScoreCellMaterializationError::ProjectionOverflow)?;
-    if required_memory_bytes > max_memory_bytes {
-        return Err(ExactScoreCellMaterializationError::LimitExceeded {
-            required_memory_bytes,
-            max_memory_bytes,
-        });
-    }
     Ok((
-        materialized,
-        ExactScoreCellMemoryReport {
-            projection,
-            retained_bytes,
-        },
+        output
+            .into_inner()
+            .map_err(|_| ExactScoreCellMaterializationError::ParallelWorkerFailed)?,
+        complete.load(Ordering::Relaxed),
     ))
 }
