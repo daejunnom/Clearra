@@ -46,7 +46,11 @@ Use `pc tiling` for geometry, `pc minimals` for minimum cover and
 Build probability accepts `--failed-count N` (1–1000) for its failed queues.
 Use `clearra build-100 --board-mask 0 --patterns '[IOSZ]!' --hold` for
 a common field across all permutations of one piece inventory. The board
-editor's row count never restricts this search.
+editor's row count never restricts this search. The optional `--lines` filter counts
+all lines cleared while consuming the complete supply. Select `any` (default),
+an exact count including `0`, or a positive minimum such as `2+`. A mid-queue
+PC contributes to the count and play continues. Combine it with
+`--preserve-b2b` to require preservation on every clearing lock.
 
 The [GUI option map](docs/research/gui-option-map.md) documents which
 settings each screen sends and the [solver guide](docs/research/gui-dependency-evaluation.md)

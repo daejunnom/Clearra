@@ -1,6 +1,6 @@
 # GUI에서 선택한 옵션이 계산 요청으로 전달되는 과정
 
-[웹 진입점](../../apps/clearra-web/src/routes/+page.svelte)은 메뉴에 PC, Setup, 구축 확률, 복구, 데미지, 스핀 탐색, CTK, 플레이어를 표시한다. [데스크톱 메뉴](../../packages/clearra-ui/src/lib/workspace/ProductModeTabs.svelte)와 [공통 도구 라우터](../../packages/clearra-ui/src/lib/workspace/WorkspaceToolRouter.svelte)는 19개 도구를 다룬다. 웹의 직접 링크도 공통 도구 목록에서 검사한다. 한 화면의 결과 종류나 도면 변환을 바꾸면 같은 화면에서 여러 명령을 호출할 수 있다.
+[웹 진입점](../../apps/clearra-web/src/routes/+page.svelte)은 메뉴에 PC, Setup, 구축 확률, 복구, 데미지, 스핀 탐색, 구축 100%, CTK, 플레이어를 표시한다. [데스크톱 메뉴](../../packages/clearra-ui/src/lib/workspace/ProductModeTabs.svelte)와 [공통 도구 라우터](../../packages/clearra-ui/src/lib/workspace/WorkspaceToolRouter.svelte)는 19개 도구를 다룬다. 웹의 직접 링크도 공통 도구 목록에서 검사한다. 한 화면의 결과 종류나 도면 변환을 바꾸면 같은 화면에서 여러 명령을 호출할 수 있다.
 
 ```mermaid
 flowchart TD
@@ -157,6 +157,7 @@ flowchart TD
 | `damage` | 고정 큐, 홀드, 규칙, 스핀 프로필, B2B 유지, 초기 콤보·B2B를 사용한다. 최댓값이면 하한을 생략하고 이상 조건이면 최소 데미지를 추가한다. |
 | `ren` | 고정 큐와 홀드 및 회전 규칙을 적용한다. 엔진이 사용하지 않는 스핀 선택을 화면에서 제거했다. |
 | `spin-finder` | 큐·패턴, 홀드, 규칙, B2B 유지와 스핀 프로필을 사용한다. T 전용이면 전체 분류로 고정한다. 그 외에는 전체·T·비T를 선택한다. |
+| `build-100` | 모든 순서에서 미노별 수량이 같은 공급을 끝까지 소모한다. 삭제 줄은 전체 배치의 누적값이다. 제한 없음은 옵션을 생략하고 정확히 0줄은 `--lines 0`, 2줄 이상은 `--lines 2+`로 보낸다. 삭제가 가능한 총 줄 수에 따라 4줄을 넘는 선택지도 표시한다. B2B 보존은 각 삭제 시점마다 독립적으로 검사한다. |
 | `spin-structure search` | 4~24줄 보드, 순서 없는 조각 재고, 채우는 줄 구간, 최대 배치 수, 규칙과 스핀, 부분집합 최소 또는 최소 조각 수를 사용한다. |
 | `spin-structure cover` | 구조 입력에 최소 집합 목적과 최대 패턴 수를 추가한다. |
 | `spin-structure guaranteed` | 구조 입력에 재고에 있는 마지막 조각과 최대 패턴 수를 추가한다. 의존성 보고서 켜기·끄기를 명시한다. T 전용 프로필은 마지막 조각도 T여야 한다. |
