@@ -541,8 +541,12 @@ impl WasmFullHeightPcResultMerger {
                 .map_err(|_| storage_error())?;
             for row in &partial.rows {
                 self.engine
-                    .distributed_solution_keys
-                    .insert(row.key.clone());
+                    .evidence_payload
+                    .insert_distributed_key(
+                        &mut self.engine.distributed_solution_keys,
+                        row.key.clone(),
+                    )
+                    .map_err(typed_error)?;
             }
         }
         if let Some(target) = self.engine.solution_coverage.as_mut() {
@@ -555,11 +559,17 @@ impl WasmFullHeightPcResultMerger {
                     .as_ref()
                     .ok_or_else(|| invalid("extended_pc_distributed_coverage_row_missing"))?;
                 if let Some(existing) = target.get_mut(&row.key) {
-                    existing
-                        .union_with(bits)
-                        .map_err(|_| invalid("extended_pc_distributed_coverage_mismatch"))?;
+                    self.engine
+                        .evidence_payload
+                        .union_row(existing, bits, "extended_pc_distributed_coverage_mismatch")
+                        .map_err(typed_error)?;
                 } else {
-                    target.insert(row.key.clone(), bits.clone());
+                    let key = row.key.clone();
+                    self.engine
+                        .evidence_payload
+                        .insert_row(key.capacity(), bits)
+                        .map_err(typed_error)?;
+                    target.insert(key, bits.clone());
                 }
             }
         }

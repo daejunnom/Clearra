@@ -230,7 +230,12 @@ impl Partial {
             engine.representative_pattern_id = self.representative_pattern;
             engine.representative_path = self.path;
         }
-        engine.spin_execution_graphs.extend(self.graphs);
+        for graph in self.graphs {
+            engine
+                .evidence_payload
+                .push_spin_graph(&mut engine.spin_execution_graphs, graph)
+                .map_err(super::typed_error)?;
+        }
         Ok(())
     }
 }

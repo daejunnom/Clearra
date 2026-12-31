@@ -53,10 +53,11 @@ pub(super) mod pc_distributed;
 use super::{
     build_probability::{
         build_pattern_coverage_aggregation, costed_finesse_language, exact_bool_field,
-        exact_solution_probabilities_requested, exact_usize_field, mark_build_constraints_filtered,
-        solution_coverage_union_matches_global, validate_distributed_coverage_aggregation_surface,
-        validate_distributed_coverage_authority, validate_worker_partial_probability_surface,
-        BuildConstraintEvidence, BuildProbabilityAdvance, FinesseSearchMaterial,
+        exact_solution_probabilities_requested, exact_usize_field, finesse_payload_bytes,
+        mark_build_constraints_filtered, solution_coverage_union_matches_global,
+        validate_distributed_coverage_aggregation_surface, validate_distributed_coverage_authority,
+        validate_worker_partial_probability_surface, BuildConstraintEvidence,
+        BuildProbabilityAdvance, FinesseSearchMaterial,
     },
     buildup::{representative_pattern_path, BuildOrderGraph, PreparedFinesseLanguage},
     coverage_product::CoverageProductEvaluator,
@@ -81,6 +82,90 @@ use super::{
     WasmExactSearchError,
 };
 
+// Table/vector capacity accounts for inline slots separately. Only charge the
+// nested owners here, at insertion and transfer. Memory admission runs many
+// times per candidate and must not walk the entire accepted family each time.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EvidencePayloadBytes {
+    coverage: u128,
+    distributed_keys: u128,
+    spin: u128,
+    finesse: u128,
+}
+
+fn charge_payload(counter: &mut u128, bytes: u128) -> Result<(), WasmExactSearchError> {
+    *counter = counter
+        .checked_add(bytes)
+        .ok_or(WasmExactSearchError::InvalidProblem(
+            "extended_pc_memory_projection_unavailable",
+        ))?;
+    Ok(())
+}
+
+impl EvidencePayloadBytes {
+    fn take_spin_graphs(
+        &mut self,
+        graphs: &mut Vec<SpinCoverageExecutionGraph>,
+    ) -> Vec<SpinCoverageExecutionGraph> {
+        self.spin = 0;
+        core::mem::take(graphs)
+    }
+
+    fn push_spin_graph(
+        &mut self,
+        graphs: &mut Vec<SpinCoverageExecutionGraph>,
+        graph: SpinCoverageExecutionGraph,
+    ) -> Result<(), WasmExactSearchError> {
+        charge_payload(&mut self.spin, graph.retained_bytes() as u128)?;
+        graphs.push(graph);
+        Ok(())
+    }
+
+    fn insert_distributed_key(
+        &mut self,
+        keys: &mut HashSet<String>,
+        key: String,
+    ) -> Result<(), WasmExactSearchError> {
+        let bytes = key.capacity() as u128;
+        if keys.insert(key) {
+            charge_payload(&mut self.distributed_keys, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn insert_row(
+        &mut self,
+        key_capacity: usize,
+        bits: &PatternBitSet,
+    ) -> Result<(), WasmExactSearchError> {
+        charge_payload(
+            &mut self.coverage,
+            key_capacity as u128 + bits.retained_bytes() as u128,
+        )
+    }
+
+    // Native and browser PC transfers preserve the worker representation.
+    // Sparse rows can grow or become dense when two shards share a key.
+    fn union_row(
+        &mut self,
+        row: &mut PatternBitSet,
+        incoming: &PatternBitSet,
+        mismatch: &'static str,
+    ) -> Result<(), WasmExactSearchError> {
+        let old = row.retained_bytes() as u128;
+        row.union_with(incoming)
+            .map_err(|_| WasmExactSearchError::InvalidProblem(mismatch))?;
+        self.coverage = self
+            .coverage
+            .checked_sub(old)
+            .and_then(|bytes| bytes.checked_add(row.retained_bytes() as u128))
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "extended_pc_memory_projection_unavailable",
+            ))?;
+        Ok(())
+    }
+}
+
 pub(super) struct ExtendedBuildProbabilitySession {
     problem: Arc<SearchProblem>,
     purpose: ExtendedFamilyPurpose,
@@ -102,6 +187,7 @@ pub(super) struct ExtendedBuildProbabilitySession {
     buildable_tilings: HashSet<ExtendedTilingKey>,
     // Variable placement allocations only. The table owns each inline key.
     tiling_placement_bytes: u128,
+    evidence_payload: EvidencePayloadBytes,
     solution_coverage: Option<HashMap<String, PatternBitSet>>,
     spin_execution_graphs: Vec<SpinCoverageExecutionGraph>,
     distributed_solution_keys: HashSet<String>,
@@ -570,6 +656,7 @@ impl ExtendedBuildProbabilitySession {
             covered_patterns: PatternBitSet::new(pattern_count),
             buildable_tilings: HashSet::new(),
             tiling_placement_bytes: 0,
+            evidence_payload: EvidencePayloadBytes::default(),
             solution_coverage: self.solution_coverage.as_ref().map(|_| HashMap::new()),
             spin_execution_graphs: Vec::new(),
             distributed_solution_keys: HashSet::new(),
@@ -759,6 +846,7 @@ impl ExtendedBuildProbabilitySession {
             covered_patterns: PatternBitSet::new(pattern_count),
             buildable_tilings: HashSet::new(),
             tiling_placement_bytes: 0,
+            evidence_payload: EvidencePayloadBytes::default(),
             solution_coverage: prepared.solution_coverage_requested.then(HashMap::new),
             spin_execution_graphs: Vec::new(),
             distributed_solution_keys: HashSet::new(),
@@ -1007,6 +1095,7 @@ impl ExtendedBuildProbabilitySession {
             covered_patterns,
             buildable_tilings: HashSet::new(),
             tiling_placement_bytes: 0,
+            evidence_payload: EvidencePayloadBytes::default(),
             solution_coverage: (problem.solution_probability_policy().requested()
                 || problem.objective().score().requested()
                 || ((purpose == ExtendedFamilyPurpose::Pc
@@ -1653,15 +1742,19 @@ impl ExtendedBuildProbabilitySession {
                             "wasm_extended_finesse_language_storage_unavailable",
                         )
                     })?;
-                    self.finesse_languages.push((
-                        candidate_key
-                            .as_ref()
-                            .ok_or(WasmExactSearchError::InvalidProblem(
-                                "wasm_extended_finesse_solution_key_missing",
-                            ))?
-                            .clone(),
-                        language,
-                    ));
+                    let key = candidate_key
+                        .as_ref()
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "wasm_extended_finesse_solution_key_missing",
+                        ))?
+                        .clone();
+                    let bytes = finesse_payload_bytes(&language)
+                        .and_then(|bytes| bytes.checked_add(key.capacity() as u128))
+                        .ok_or(WasmExactSearchError::InvalidProblem(
+                            "extended_pc_memory_projection_unavailable",
+                        ))?;
+                    charge_payload(&mut self.evidence_payload.finesse, bytes)?;
+                    self.finesse_languages.push((key, language));
                 }
                 self.retain_buildable_tiling(tiling.into_owned())?;
                 if let Some(spin_graph) = spin_graph.filter(|_| {
@@ -1687,7 +1780,8 @@ impl ExtendedBuildProbabilitySession {
                             "wasm_extended_spin_graph_storage_unavailable",
                         )
                     })?;
-                    self.spin_execution_graphs.push(spin_graph);
+                    self.evidence_payload
+                        .push_spin_graph(&mut self.spin_execution_graphs, spin_graph)?;
                 }
                 Ok(())
             }
@@ -1922,45 +2016,47 @@ impl ExtendedBuildProbabilitySession {
     ) -> Result<(), WasmExactSearchError> {
         let retained_map =
             self.solution_coverage
-                .as_ref()
-                .ok_or(WasmExactSearchError::InvalidProblem(
-                    "wasm_extended_solution_coverage_not_requested",
-                ))?;
-        if !retained_map.contains_key(candidate_key) {
-            let future = checked_hash_growth_future_bytes(
-                retained_map.capacity(),
-                retained_map.len(),
-                core::mem::size_of::<(String, PatternBitSet)>(),
-            )
-            .and_then(|bytes| bytes.checked_add(candidate_key.len() as u128))
-            .and_then(|bytes| bytes.checked_add(2 * coverage.retained_bytes() as u128))
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "extended_pc_memory_projection_unavailable",
-            ))?;
-            self.ensure_memory_bound(future)?;
-        }
-        let solution_coverage =
-            self.solution_coverage
                 .as_mut()
                 .ok_or(WasmExactSearchError::InvalidProblem(
                     "wasm_extended_solution_coverage_not_requested",
                 ))?;
-        if !solution_coverage.contains_key(candidate_key) {
-            solution_coverage.try_reserve(1).map_err(|_| {
-                WasmExactSearchError::InvalidProblem(
-                    "wasm_extended_solution_coverage_storage_unavailable",
-                )
-            })?;
+        if let Some(row) = retained_map.get_mut(candidate_key) {
+            return self.evidence_payload.union_row(
+                row,
+                coverage,
+                "wasm_extended_solution_coverage_universe_mismatch",
+            );
         }
-        solution_coverage
-            .entry(candidate_key.to_owned())
-            .or_insert_with(|| PatternBitSet::new(coverage.pattern_count()))
-            .union_with(coverage)
-            .map_err(|_| {
-                WasmExactSearchError::InvalidProblem(
-                    "wasm_extended_solution_coverage_universe_mismatch",
-                )
-            })
+        let future = checked_hash_growth_future_bytes(
+            retained_map.capacity(),
+            retained_map.len(),
+            core::mem::size_of::<(String, PatternBitSet)>(),
+        )
+        .and_then(|bytes| bytes.checked_add(candidate_key.len() as u128))
+        .and_then(|bytes| bytes.checked_add(2 * coverage.retained_bytes() as u128))
+        .ok_or(WasmExactSearchError::InvalidProblem(
+            "extended_pc_memory_projection_unavailable",
+        ))?;
+        self.ensure_memory_bound(future)?;
+        let solution_coverage = self
+            .solution_coverage
+            .as_mut()
+            .expect("the requested solution coverage map exists");
+        solution_coverage.try_reserve(1).map_err(|_| {
+            WasmExactSearchError::InvalidProblem(
+                "wasm_extended_solution_coverage_storage_unavailable",
+            )
+        })?;
+        let key = candidate_key.to_owned();
+        let mut row = PatternBitSet::new(coverage.pattern_count());
+        row.union_with(coverage).map_err(|_| {
+            WasmExactSearchError::InvalidProblem(
+                "wasm_extended_solution_coverage_universe_mismatch",
+            )
+        })?;
+        self.evidence_payload.insert_row(key.capacity(), &row)?;
+        solution_coverage.insert(key, row);
+        Ok(())
     }
 
     // The browser coordinator uses the external-memory-guard form so retained
@@ -2314,7 +2410,8 @@ impl ExtendedBuildProbabilitySession {
                 )
             })?;
             memory_guard(self, actual_key_bytes, 0)?;
-            self.distributed_solution_keys.insert(key);
+            self.evidence_payload
+                .insert_distributed_key(&mut self.distributed_solution_keys, key)?;
             memory_guard(self, 0, 0)?;
         }
         if self.solution_coverage.is_some() {
@@ -2478,23 +2575,26 @@ impl ExtendedBuildProbabilitySession {
                 })?;
             }
             memory_guard(self, actual_key_bytes, union_future)?;
+            let row = PatternBitSet::new(coverage.pattern_count());
+            self.evidence_payload
+                .insert_row(owned_key.capacity(), &row)?;
             self.solution_coverage
                 .as_mut()
                 .expect("the requested solution coverage map exists")
-                .insert(owned_key, PatternBitSet::new(coverage.pattern_count()));
+                .insert(owned_key, row);
             memory_guard(self, 0, union_future)?;
         }
-        self.solution_coverage
+        let row = self
+            .solution_coverage
             .as_mut()
             .expect("the requested solution coverage map exists")
             .get_mut(candidate_key)
-            .expect("the requested solution coverage entry exists")
-            .union_with(coverage)
-            .map_err(|_| {
-                WasmExactSearchError::InvalidProblem(
-                    "wasm_extended_solution_coverage_universe_mismatch",
-                )
-            })?;
+            .expect("the requested solution coverage entry exists");
+        self.evidence_payload.union_row(
+            row,
+            coverage,
+            "wasm_extended_solution_coverage_universe_mismatch",
+        )?;
         memory_guard(self, 0, 0)
     }
 
@@ -3152,6 +3252,7 @@ impl ExtendedBuildProbabilitySession {
         self.spin_execution_graphs.clear();
         self.distributed_solution_keys.clear();
         self.finesse_languages.clear();
+        self.evidence_payload = EvidencePayloadBytes::default();
         self.searched_build_nodes = 0;
         self.reachability_states = 0;
         self.coverage_product_states = 0;
@@ -3315,7 +3416,8 @@ impl ExtendedBuildProbabilitySession {
                 self.problem.supply().projects_standard_bag_lookahead(),
                 kick_table_id,
                 rule_profile_id,
-                core::mem::take(&mut self.spin_execution_graphs),
+                self.evidence_payload
+                    .take_spin_graphs(&mut self.spin_execution_graphs),
                 count_complete && probability_complete,
             ))
         } else {
@@ -3872,6 +3974,7 @@ impl ExtendedBuildProbabilitySession {
         keys.sort_unstable();
         keys.dedup();
         if let Some(rows) = self.solution_coverage.take() {
+            self.evidence_payload.coverage = 0;
             coverages.extend(
                 rows.into_iter()
                     .map(|(key, bits)| NormalizedSolutionCoverage::new(key, bits)),
@@ -4516,7 +4619,8 @@ impl ExtendedBuildProbabilitySession {
                 self.problem.supply().projects_standard_bag_lookahead(),
                 kick_table_id,
                 rule_profile_id,
-                core::mem::take(&mut self.spin_execution_graphs),
+                self.evidence_payload
+                    .take_spin_graphs(&mut self.spin_execution_graphs),
                 count_complete && probability_complete,
             );
             if score_source {
@@ -4848,26 +4952,15 @@ impl ExtendedBuildProbabilitySession {
                 coverage.capacity(),
                 core::mem::size_of::<(String, PatternBitSet)>(),
             )?)?;
-            for (key, patterns) in coverage {
-                total = total
-                    .checked_add(key.capacity() as u128)?
-                    .checked_add(patterns.retained_bytes() as u128)?;
-            }
         }
         total = total.checked_add(checked_hash_retained_bytes(
             self.distributed_solution_keys.capacity(),
             core::mem::size_of::<String>(),
         )?)?;
-        for key in &self.distributed_solution_keys {
-            total = total.checked_add(key.capacity() as u128)?;
-        }
         total = total.checked_add(
             (self.representative_path.capacity() as u128)
                 .checked_mul(core::mem::size_of::<CorePathStep>() as u128)?,
         )?;
-        for graph in &self.spin_execution_graphs {
-            total = total.checked_add(graph.retained_bytes() as u128)?;
-        }
         total = total.checked_add(
             (self.spin_execution_graphs.capacity() as u128)
                 .checked_mul(core::mem::size_of::<SpinCoverageExecutionGraph>() as u128)?,
@@ -4876,16 +4969,42 @@ impl ExtendedBuildProbabilitySession {
             (self.finesse_languages.capacity() as u128)
                 .checked_mul(core::mem::size_of::<(String, PreparedFinesseLanguage)>() as u128)?,
         )?;
-        for (key, language) in &self.finesse_languages {
-            total = total.checked_add(key.capacity() as u128)?;
-            total = total.checked_add((language.nodes.capacity() as u128).checked_mul(
-                core::mem::size_of::<super::buildup::PreparedFinesseNode>() as u128,
-            )?)?;
-            total = total.checked_add((language.edges.capacity() as u128).checked_mul(
-                core::mem::size_of::<super::buildup::PreparedFinesseEdge>() as u128,
-            )?)?;
+        #[cfg(test)]
+        debug_assert_eq!(self.evidence_payload, self.recount_evidence_payload());
+        total
+            .checked_add(self.evidence_payload.coverage)?
+            .checked_add(self.evidence_payload.distributed_keys)?
+            .checked_add(self.evidence_payload.spin)?
+            .checked_add(self.evidence_payload.finesse)
+    }
+
+    #[cfg(test)]
+    fn recount_evidence_payload(&self) -> EvidencePayloadBytes {
+        EvidencePayloadBytes {
+            coverage: self
+                .solution_coverage
+                .iter()
+                .flatten()
+                .map(|(key, row)| key.capacity() as u128 + row.retained_bytes() as u128)
+                .sum(),
+            distributed_keys: self
+                .distributed_solution_keys
+                .iter()
+                .map(|key| key.capacity() as u128)
+                .sum(),
+            spin: self
+                .spin_execution_graphs
+                .iter()
+                .map(|graph| graph.retained_bytes() as u128)
+                .sum(),
+            finesse: self
+                .finesse_languages
+                .iter()
+                .map(|(key, language)| {
+                    key.capacity() as u128 + finesse_payload_bytes(language).unwrap()
+                })
+                .sum(),
         }
-        Some(total)
     }
 
     pub(super) fn set_coexisting_retained_bytes(&mut self, bytes: u128) {
@@ -5289,6 +5408,87 @@ mod tests {
     use clearra_supply::queue::fixed_sequence::FixedSequence;
 
     use super::*;
+
+    #[test]
+    fn extended_payload_counts_local_and_worker_rows_at_each_memory_guard() {
+        let query = PcScenarioQuery::new(
+            PcScenarioBoard::standard_10(8, 0),
+            PcQueueInput::fixed_sequence(FixedSequence::new(vec![PieceKind::I])),
+            PieceWindow::new(1),
+        )
+        .with_exact_pieces(Some(1))
+        .with_allow_hold(false)
+        .with_solution_probability_policy(PcSolutionProbabilityPolicy::Include);
+        let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+        let field =
+            BuildProbabilityField::from_words_preserving_height(8, [0; 4], [0xf, 0, 0, 0]).unwrap();
+        let mut session = ExtendedBuildProbabilitySession::new(
+            &problem,
+            field,
+            BuildProbabilityAggregation::Buildability,
+        )
+        .unwrap();
+        let bits = PatternBitSet::all(session.covered_patterns.pattern_count());
+        session.merge_solution_coverage("local", &bits).unwrap();
+        let local_bytes = session.checked_retained_bytes().unwrap();
+        session.merge_solution_coverage("local", &bits).unwrap();
+        assert_eq!(session.checked_retained_bytes(), Some(local_bytes));
+
+        let mut guards = 0;
+        for key in ["worker", "local", "worker"] {
+            session
+                .merge_solution_coverage_with_memory_guard(key, &bits, &mut |session, _, _| {
+                    guards += 1;
+                    assert_eq!(session.evidence_payload, session.recount_evidence_payload());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(guards >= 3);
+        assert_eq!(session.solution_coverage.as_ref().unwrap().len(), 2);
+        assert!(session.checked_retained_bytes().unwrap() > local_bytes);
+        session.reset_distributed_evidence_aggregation(false);
+        assert_eq!(session.evidence_payload, EvidencePayloadBytes::default());
+        assert_eq!(session.evidence_payload, session.recount_evidence_payload());
+    }
+
+    #[test]
+    fn extended_payload_tracks_sparse_conversion_key_dedup_and_graph_transfer() {
+        let mut payload = EvidencePayloadBytes::default();
+        let mut row = PatternBitSet::from_pattern_indices(4096, vec![1]).unwrap();
+        let key = String::from("coverage");
+        payload.insert_row(key.capacity(), &row).unwrap();
+        let before = payload.coverage;
+        let all = PatternBitSet::all(row.pattern_count());
+        payload.union_row(&mut row, &all, "test_mismatch").unwrap();
+        assert_eq!(row, all);
+        assert_ne!(before, payload.coverage);
+        assert_eq!(
+            payload.coverage,
+            key.capacity() as u128 + row.retained_bytes() as u128
+        );
+        let mut keys = HashSet::new();
+        payload
+            .insert_distributed_key(&mut keys, key.clone())
+            .unwrap();
+        let mut duplicate = key.clone();
+        duplicate.reserve(257);
+        payload
+            .insert_distributed_key(&mut keys, duplicate)
+            .unwrap();
+        assert_eq!(
+            payload.distributed_keys,
+            keys.get(&key).unwrap().capacity() as u128
+        );
+        let mut graphs = Vec::new();
+        let graph = SpinCoverageExecutionGraph::new(1, key, 0, Vec::new(), Vec::new());
+        let bytes = graph.retained_bytes() as u128;
+        payload.push_spin_graph(&mut graphs, graph).unwrap();
+        assert_eq!(payload.spin, bytes);
+        assert_eq!(payload.take_spin_graphs(&mut graphs).len(), 1);
+        assert!(graphs.is_empty());
+        assert_eq!(payload.spin, 0);
+    }
 
     #[test]
     fn extended_filtered_b2b_worker_rejects_conflicting_constraint_authority() {

@@ -2380,6 +2380,16 @@ fn max_usize_field(results: &[&CoreExecutionResult], key: &str) -> usize {
         .unwrap_or(0)
 }
 
+// Only backing buffers. The outer vector's capacity accounts for inline values.
+pub(super) fn finesse_payload_bytes(language: &PreparedFinesseLanguage) -> Option<u128> {
+    (language.nodes.capacity() as u128)
+        .checked_mul(core::mem::size_of::<super::buildup::PreparedFinesseNode>() as u128)?
+        .checked_add(
+            (language.edges.capacity() as u128)
+                .checked_mul(core::mem::size_of::<super::buildup::PreparedFinesseEdge>() as u128)?,
+        )
+}
+
 pub(super) struct CompactBuildProbabilitySession {
     problem: SearchProblem,
     aggregation: BuildProbabilityAggregation,
@@ -2420,6 +2430,7 @@ pub(super) struct CompactBuildProbabilitySession {
     distributed_execution_constraint_materialized: bool,
     finesse_requested: bool,
     finesse_languages: Vec<(StandardBoard64TilingIdentity, PreparedFinesseLanguage)>,
+    finesse_payload_bytes: u128,
     memory_bound: ExecutionMemoryBound,
     coexisting_retained_bytes: u128,
     finished: bool,
@@ -2836,6 +2847,7 @@ impl CompactBuildProbabilitySession {
             distributed_execution_constraint_materialized: false,
             finesse_requested,
             finesse_languages: Vec::new(),
+            finesse_payload_bytes: 0,
             memory_bound,
             coexisting_retained_bytes,
             finished: false,
@@ -3037,6 +3049,11 @@ impl CompactBuildProbabilitySession {
                         "wasm_finesse_language_storage_unavailable",
                     )
                 })?;
+                self.finesse_payload_bytes = finesse_payload_bytes(&language)
+                    .and_then(|bytes| self.finesse_payload_bytes.checked_add(bytes))
+                    .ok_or(WasmExactSearchError::InvalidProblem(
+                        "wasm_finesse_language_projection_overflow",
+                    ))?;
                 self.finesse_languages.push((identity, language));
             }
             if retain_solution_coverage {
@@ -4043,6 +4060,7 @@ impl CompactBuildProbabilitySession {
             solution_coverage.clear();
         }
         self.finesse_languages.clear();
+        self.finesse_payload_bytes = 0;
         self.build_variant_count = 0;
         self.count_complete = self.truncated_reason.is_none();
         self.distributed_probability_complete = true;
@@ -4783,14 +4801,15 @@ impl CompactBuildProbabilitySession {
             core::mem::size_of::<(StandardBoard64TilingIdentity, PreparedFinesseLanguage)>()
                 as u128,
         )?)?;
-        for (_, language) in &self.finesse_languages {
-            total = total.checked_add((language.nodes.capacity() as u128).checked_mul(
-                core::mem::size_of::<super::buildup::PreparedFinesseNode>() as u128,
-            )?)?;
-            total = total.checked_add((language.edges.capacity() as u128).checked_mul(
-                core::mem::size_of::<super::buildup::PreparedFinesseEdge>() as u128,
-            )?)?;
-        }
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.finesse_payload_bytes,
+            self.finesse_languages
+                .iter()
+                .map(|(_, language)| finesse_payload_bytes(language).unwrap())
+                .sum::<u128>(),
+        );
+        total = total.checked_add(self.finesse_payload_bytes)?;
         Some(total)
     }
 

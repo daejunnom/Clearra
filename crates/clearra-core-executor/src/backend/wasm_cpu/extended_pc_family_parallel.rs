@@ -882,21 +882,33 @@ impl ExtendedBuildProbabilitySession {
         // Transfer concrete lock evidence, never a compact Board64 surrogate
         // or only the worker's representative path. Canonical IDs are rebound
         // once after the complete source family has been merged and sorted.
+        super::charge_payload(
+            &mut self.evidence_payload.spin,
+            core::mem::take(&mut worker.evidence_payload.spin),
+        )?;
+        super::charge_payload(
+            &mut self.evidence_payload.finesse,
+            core::mem::take(&mut worker.evidence_payload.finesse),
+        )?;
         self.spin_execution_graphs
             .append(&mut worker.spin_execution_graphs);
         self.finesse_languages.append(&mut worker.finesse_languages);
         if let Some(rows) = worker.solution_coverage.take() {
+            worker.evidence_payload.coverage = 0;
             let target = self.solution_coverage.as_mut().ok_or_else(contract_error)?;
             for (key, bits) in rows {
                 match target.entry(key) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
+                        self.evidence_payload
+                            .insert_row(entry.key().capacity(), &bits)?;
                         entry.insert(bits);
                     }
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry
-                            .get_mut()
-                            .union_with(&bits)
-                            .map_err(|_| contract_error())?;
+                        self.evidence_payload.union_row(
+                            entry.get_mut(),
+                            &bits,
+                            "extended_pc_family_parallel_contract_invalid",
+                        )?;
                     }
                 }
             }
