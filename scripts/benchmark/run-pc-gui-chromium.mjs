@@ -3,6 +3,7 @@
 //   node scripts/benchmark/run-pc-gui-chromium.mjs --site <pages> --base /Clearra --source <commit>
 // Open /?tool=pc&mode=gui&queue=IIOOO or /?tool=pc&mode=gui&queue=P7P4&rule=srs-plus&all=1
 // in a fresh local Chromium profile. Keep it in the foreground through the second page.
+// /?tool=pc&mode=gui&queue=P7P3&rule=srs-plus&all=1 exercises exact supply consumption.
 // /?tool=pc&mode=gui&queue=IIOOIIOOP3&rule=srs-plus exercises the smaller 4L control.
 // Only for this control, append &download=1 to time a manual CTK3 download request.
 // Keep the tab open and click the real download button when the probe asks. This
@@ -51,7 +52,13 @@ const control = {
   queue: 'IIOOIIOOP3', patterns: 7 * 6 * 5, covered: 62,
   counts: { srs: 10912, 'srs-plus': 10968, 'jstris-180': 10968, 'srs-x': 12147 }
 };
-const config = { identity, oracles, control, worker: base + '/_app/immutable/workers/' + workers[0] };
+// Pre-inventory product result at 88b8a48. This input uses all ten
+// original draws. Check the union as well as the distinct solution set.
+const bagCases = {
+  P7P4: oracles,
+  P7P3: { 'srs-plus': { count: 208437, hash: 'cts1:938c9254b965d33b', patterns: 5040 * 210 } }
+};
+const config = { identity, oracles, bagCases, control, worker: base + '/_app/immutable/workers/' + workers[0] };
 const origin = 'http://127.0.0.1:4195';
 // A worker started without a browser snapshot defaults to one logical processor.
 // Use the same snapshot/authority code as the UI, with real browser capabilities.

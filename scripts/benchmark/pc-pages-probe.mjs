@@ -10,6 +10,8 @@
   const workers = Number(params.get('workers') ?? 1);
   const all = params.get('all') === '1';
   const control = queue === probe.control.queue;
+  const bagCase = Object.hasOwn(probe.bagCases, queue) && Object.hasOwn(probe.bagCases[queue], rule)
+    ? probe.bagCases[queue][rule] : null;
   const download = params.get('download') === '1';
   const run = { source: probe.identity.source_commit, mode, queue, rule, height,
     logical: navigator.hardwareConcurrency, browser: navigator.userAgent, phases: [], progressCount: 0,
@@ -121,11 +123,14 @@
       'coverage_probability', 'coverage_calculated', 'solution_keys_complete'].map(key => [key, r[key]]));
     check(r.count_complete && r.solution_count_calculated && !r.resource_truncated &&
       !data.resource_report?.truncated && r.unique_solution_count > 0, 'Incomplete or empty response');
-    if (queue === 'P7P4') {
-      const { count, hash } = probe.oracles[rule];
-      // Count-unique runs do not require the separate coverage product.
+    if (bagCase) {
+      const { count, hash, patterns } = bagCase;
       check(r.unique_solution_count === count && r.normalized_solution_set_hash === hash,
-        'P7P4 oracle mismatch');
+        queue + ' oracle mismatch');
+      if (patterns !== undefined) {
+        check(Number(r.total_possible_pattern_count) === patterns &&
+          r.covered_pattern_count === patterns && r.probability_complete, queue + ' coverage mismatch');
+      }
     } else if (control) {
       check(r.unique_solution_count === probe.control.counts[rule] &&
         Number(r.total_possible_pattern_count) === probe.control.patterns &&
@@ -248,7 +253,7 @@
       'background:white;color:#132723;font:14px monospace;white-space:pre-wrap;max-width:65vw';
     document.body.prepend(display);
     check(Object.hasOwn(probe.oracles, rule) &&
-      ((queue === 'IIOOO' && height === 2) || (queue === 'P7P4' && height === 4) ||
+      ((queue === 'IIOOO' && height === 2) || (bagCase && height === 4) ||
         (control && height === 4 && Object.hasOwn(probe.control.counts, rule))), 'Invalid input');
     check(!download || (control && mode === 'gui'), 'Manual download timing requires the 4L GUI control');
     if (mode === 'worker') {
