@@ -3982,7 +3982,7 @@ fn verify_candidate_with_projection(
     )?;
     let feasibility_span =
         SearchStageSpan::begin_scaled(ExecutorSearchStage::WasmCandidateFeasibility, profile_scale);
-    let feasibility = workspace.realization_feasibility.analyze(
+    let mut feasibility = workspace.realization_feasibility.analyze(
         catalog,
         candidate,
         projection,
@@ -3990,6 +3990,22 @@ fn verify_candidate_with_projection(
         problem.backend_policy().precompute_build_dependencies(),
         control,
     )?;
+    // Only this queue-bound verification owns the supply restriction.
+    // The public scoring graph must retain slots for other queues, and
+    // finesse owns its own geometry ordinals before spawn validation.
+    if !finesse_requested && problem.objective().score().requested() {
+        if let Some(supply) =
+            pose_dependencies::ScoreSupply::for_verification(problem, catalog, candidate)
+        {
+            feasibility = workspace.realization_feasibility.with_grounded_suffixes(
+                feasibility,
+                catalog,
+                candidate,
+                |placed, pending| supply.permitted(placed, pending),
+                control,
+            )?;
+        }
+    }
     let feasibility_states = feasibility.explored_states();
     feasibility_span.finish(feasibility_states as u64);
     if feasibility.is_infeasible() {

@@ -52,13 +52,13 @@ pub(super) fn entry(width: u8, board: u64, cells: u64, mode: BuildReachabilityMo
 /// have been consumed. Subset membership fixes the counts, independent
 /// of the way the subset was reached. These are necessary conditions
 /// only. The product still counts every legal Hold and rotation history.
-struct ScoreSupply {
+pub(super) struct ScoreSupply {
     operations: [u16; 7],
     limits: [[u8; 7]; MAX_BOARD64_PIECES],
 }
 
 impl ScoreSupply {
-    fn for_verification(
+    pub(super) fn for_verification(
         problem: &SearchProblem,
         catalog: &GeometryCatalog,
         candidate: &GeometryCandidate,
@@ -72,7 +72,8 @@ impl ScoreSupply {
             || initial.cursor() != 0
             || !initial.hold_empty()
             || initial.hold_piece().is_some()
-            || supply.projects_unplaced_lookahead()
+            // A finite queue's terminal Hold release supplies no new kind.
+            // An inferred standard-bag lookahead can, so keep it unrestricted.
             || supply.projects_standard_bag_lookahead()
         {
             return None;
@@ -94,20 +95,44 @@ impl ScoreSupply {
             }
         } else {
             let universe = problem.piece_source().materialized_universe()?;
-            let (length, boundaries) = universe.canonical_bag_permutations()?;
-            for (depth, limit) in limits[..locks].iter_mut().enumerate() {
-                let draws = (depth + 1 + spare).min(length);
-                if draws == 0 {
-                    return None;
+            use clearra_supply::pattern_universe::materialized_pattern_universe::UniformCompactPatternSource;
+            if let Some(UniformCompactPatternSource::FactorizedExpression(shape)) =
+                universe.uniform_compact_source()
+            {
+                // Each ranked atom is a permutation without replacement.
+                // As soon as any draw of an atom is visible, each choice
+                // can occur at most once from that atom. Independent atoms
+                // contribute additively, including fixed singleton draws.
+                let mut atoms = shape.atoms();
+                let mut counts = [0; 7];
+                let mut available = 0;
+                for (depth, limit) in limits[..locks].iter_mut().enumerate() {
+                    let draws = (depth + 1 + spare).min(shape.visible_sequence_len());
+                    while available < draws {
+                        let atom = atoms.next()?;
+                        for &piece in atom.choices() {
+                            counts[piece_index(piece)] += 1;
+                        }
+                        available += atom.draw_count();
+                    }
+                    *limit = counts;
                 }
-                // A partial permutation also contains each kind at most
-                // once. The boundary at the last draw starts no new bag.
-                let bags = if boundaries == 0 {
-                    draws.div_ceil(7)
-                } else {
-                    1 + (boundaries & ((1 << (draws - 1)) - 1)).count_ones() as usize
-                };
-                *limit = [bags as u8; 7];
+            } else {
+                let (length, boundaries) = universe.canonical_bag_permutations()?;
+                for (depth, limit) in limits[..locks].iter_mut().enumerate() {
+                    let draws = (depth + 1 + spare).min(length);
+                    if draws == 0 {
+                        return None;
+                    }
+                    // A partial permutation also contains each kind at most
+                    // once. The boundary at the last draw starts no new bag.
+                    let bags = if boundaries == 0 {
+                        draws.div_ceil(7)
+                    } else {
+                        1 + (boundaries & ((1 << (draws - 1)) - 1)).count_ones() as usize
+                    };
+                    *limit = [bags as u8; 7];
+                }
             }
         }
         let mut operations = [0; 7];
@@ -118,7 +143,7 @@ impl ScoreSupply {
     }
 
     #[inline]
-    fn permitted(&self, placed: u16, pending: u16) -> u16 {
+    pub(super) fn permitted(&self, placed: u16, pending: u16) -> u16 {
         let limits = &self.limits[placed.count_ones() as usize];
         permitted_by_supply(&self.operations, limits, placed, pending)
     }
@@ -175,11 +200,12 @@ impl PoseDependencies {
         });
         // Only the coverage product owns this restriction. The exported
         // physical graph (feasibility = None) must work for other queues.
-        let supply = if feasibility.is_some() && mode == BuildReachabilityMode::Existing {
-            ScoreSupply::for_verification(problem, catalog, candidate)
-        } else {
-            None
-        };
+        let supply =
+            if !partial_graph && feasibility.is_some() && mode == BuildReachabilityMode::Existing {
+                ScoreSupply::for_verification(problem, catalog, candidate)
+            } else {
+                None
+            };
         let grounded = mode != BuildReachabilityMode::GeometryOnly;
         workspace.graph_subset_queue.clear();
         workspace

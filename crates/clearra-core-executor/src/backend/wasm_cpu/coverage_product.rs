@@ -77,6 +77,10 @@ impl<const SLOTS: usize> SupplyLayout<SLOTS> {
 }
 const PATTERNS_PER_WORD: usize = u64::BITS as usize;
 const CANCELLATION_POLL_MASK: u32 = 0xff;
+// The low bits identify the current word. CountAll uses the spare bit to
+// certify that every active lane shares a single counter in slot zero.
+const UNIFORM_COUNT: u32 = 1 << 31;
+const GENERATION_MASK: u32 = !UNIFORM_COUNT;
 
 /// A ranked frontier sees two adjacent source positions. Each word has its
 /// own owner, so a slot hit requires only the absolute position and kind.
@@ -495,8 +499,8 @@ pub(super) struct CoverageProductEvaluator {
     product_generation: u32,
     depth_queues: Vec<Vec<usize>>,
     coverage_words: Vec<u64>,
-    // A counter is initialized exactly when its state's current-generation
-    // mask contains that lane. Inactive slots can still hold an older word.
+    // Uniform states initialize only slot zero, even when lane zero is absent.
+    // Mixed states initialize every active lane. All other slots may be stale.
     path_counts: Vec<u128>,
     count_stride: usize,
     supply: SupplyLayout,
@@ -750,13 +754,12 @@ impl CoverageProductEvaluator {
                     if node.accepting {
                         covered_word |= active;
                         if count_paths {
-                            let source_base = state_index * self.count_stride;
-                            for bit in set_bits(active) {
-                                let next = total_path_count
-                                    .checked_add(self.path_counts[source_base + bit]);
-                                total_path_count = next.unwrap_or(u128::MAX);
-                                count_complete &= next.is_some();
-                            }
+                            self.add_accepting_paths(
+                                state_index,
+                                active,
+                                &mut total_path_count,
+                                &mut count_complete,
+                            );
                         }
                         continue;
                     }
@@ -1027,7 +1030,7 @@ impl CoverageProductEvaluator {
     }
 
     fn begin_generation(&mut self) {
-        if self.product_generation == u32::MAX {
+        if self.product_generation == GENERATION_MASK {
             self.product_stamps.fill(0);
             self.product_generation = 1;
         } else {
@@ -1050,12 +1053,28 @@ impl CoverageProductEvaluator {
             ))?;
         let (state_index, _) = self.activate_state(node_index, root.depth, hold_code, bits)?;
         if count_paths {
-            let base = state_index * self.count_stride;
-            for bit in set_bits(bits) {
-                self.path_counts[base + bit] = 1;
-            }
+            self.product_stamps[state_index] |= UNIFORM_COUNT;
+            self.path_counts[state_index * self.count_stride] = 1;
         }
         Ok(())
+    }
+
+    fn add_accepting_paths(
+        &self,
+        state: usize,
+        active: u64,
+        total: &mut u128,
+        complete: &mut bool,
+    ) {
+        let base = state * self.count_stride;
+        if self.product_stamps[state] & UNIFORM_COUNT != 0 {
+            let count = scale_paths(self.path_counts[base], active.count_ones() as u8, complete);
+            *total = add_paths(*total, count, complete);
+        } else {
+            for bit in set_bits(active) {
+                *total = add_paths(*total, self.path_counts[base + bit], complete);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1083,23 +1102,57 @@ impl CoverageProductEvaluator {
         }
         let destination_base = state_index * self.count_stride;
         let source_base = source_state_index * self.count_stride;
+        let destination_uniform = self.product_stamps[state_index] & UNIFORM_COUNT != 0;
+        let uniform_contribution = if self.product_stamps[source_state_index] & UNIFORM_COUNT != 0 {
+            let value = scale_paths(self.path_counts[source_base], multiplicity, count_complete);
+            if previous == 0 {
+                self.product_stamps[state_index] |= UNIFORM_COUNT;
+                self.path_counts[destination_base] = value;
+                return Ok(());
+            }
+            if destination_uniform {
+                let old = self.path_counts[destination_base];
+                if previous == bits {
+                    self.path_counts[destination_base] = add_paths(old, value, count_complete);
+                    return Ok(());
+                }
+                if previous & bits == 0 && old == value {
+                    return Ok(());
+                }
+            }
+            Some(value)
+        } else {
+            None
+        };
+
+        // Materialize the old mask before a new lane zero can overwrite the
+        // broadcast value. Partial overlaps can give three different counts.
+        if destination_uniform {
+            let old = self.path_counts[destination_base];
+            for bit in set_bits(previous) {
+                self.path_counts[destination_base + bit] = old;
+            }
+            self.product_stamps[state_index] = self.product_generation;
+        }
         for bit in set_bits(bits) {
-            let source = self.path_counts[source_base + bit];
-            let contribution = if multiplicity == 1 {
-                Some(source)
-            } else {
-                source.checked_mul(u128::from(multiplicity))
-            };
+            let contribution = uniform_contribution.unwrap_or_else(|| {
+                scale_paths(
+                    self.path_counts[source_base + bit],
+                    multiplicity,
+                    count_complete,
+                )
+            });
             // Current and Swap can reach the same state on the same lane.
             // Only such overlaps need to read and accumulate an earlier count.
-            let next = if previous & (1_u64 << bit) == 0 {
+            self.path_counts[destination_base + bit] = if previous & (1_u64 << bit) == 0 {
                 contribution
             } else {
-                contribution
-                    .and_then(|value| self.path_counts[destination_base + bit].checked_add(value))
+                add_paths(
+                    self.path_counts[destination_base + bit],
+                    contribution,
+                    count_complete,
+                )
             };
-            self.path_counts[destination_base + bit] = next.unwrap_or(u128::MAX);
-            *count_complete &= next.is_some();
         }
         Ok(())
     }
@@ -1118,13 +1171,14 @@ impl CoverageProductEvaluator {
             ));
         }
         let state_index = self.supply.index(node_index, hold_code);
-        let previous = if self.product_stamps[state_index] != self.product_generation {
-            self.product_stamps[state_index] = self.product_generation;
-            self.depth_queues[usize::from(depth)].push(state_index);
-            0
-        } else {
-            self.product_masks[state_index]
-        };
+        let previous =
+            if self.product_stamps[state_index] & GENERATION_MASK != self.product_generation {
+                self.product_stamps[state_index] = self.product_generation;
+                self.depth_queues[usize::from(depth)].push(state_index);
+                0
+            } else {
+                self.product_masks[state_index]
+            };
         self.product_masks[state_index] = previous | bits;
         Ok((state_index, previous))
     }
@@ -1161,6 +1215,25 @@ impl CoverageProductEvaluator {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn scale_paths(value: u128, factor: u8, complete: &mut bool) -> u128 {
+    if factor == 1 {
+        return value;
+    }
+    value.checked_mul(u128::from(factor)).unwrap_or_else(|| {
+        *complete = false;
+        u128::MAX
+    })
+}
+
+#[inline]
+fn add_paths(left: u128, right: u128, complete: &mut bool) -> u128 {
+    left.checked_add(right).unwrap_or_else(|| {
+        *complete = false;
+        u128::MAX
+    })
 }
 
 fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
@@ -1300,7 +1373,133 @@ mod resource_tests {
             .activate_transition(1, 1, 0, 2, 0, &language, true, 2, &mut complete)
             .unwrap();
         assert!(!complete);
-        assert_eq!(&evaluator.path_counts[2..4], &[u128::MAX; 2]);
+        // Both saturated values are equal, so the destination still broadcasts
+        // slot zero. The product overflow must be reported before coalescing.
+        assert_eq!(evaluator.product_masks[1], 3);
+        assert_ne!(evaluator.product_stamps[1] & UNIFORM_COUNT, 0);
+        assert_eq!(evaluator.path_counts[2], u128::MAX);
+    }
+
+    #[test]
+    fn count_all_broadcast_and_mixed_frontiers_match_independent_lanes() {
+        let graph = graph();
+        let language = BuildGraphLanguage::new(&graph);
+        let mut evaluator = CoverageProductEvaluator {
+            count_stride: 64,
+            ..Default::default()
+        };
+        // Exercise the transition kernel directly. Slots 1 and 2 belong to
+        // depth one, slots 3 and 4 to depth two, and slot 5 to depth three.
+        evaluator.ensure_capacity(6, 3, true).unwrap();
+        let high = 1_u64 << 63;
+        let root = high | 15;
+        for seed in [1, u128::MAX / 10, u128::MAX] {
+            for queue in &mut evaluator.depth_queues {
+                queue.clear();
+            }
+            evaluator.begin_generation();
+            evaluator.path_counts.fill(0xfeed);
+            evaluator
+                .activate_root(0, 0, root, &language, true)
+                .unwrap();
+            evaluator.path_counts[0] = seed;
+            let mut reference = [[0_u128; 64]; 6];
+            for lane in set_bits(root) {
+                reference[0][lane] = seed;
+            }
+            let mut complete = true;
+            let mut exact = true;
+            for (from, to, depth, bits, weight) in [
+                (0, 1, 1, high | 2, 2),
+                (0, 1, 1, high | 2, 1), // identical, still uniform
+                (0, 1, 1, 12, 3),       // disjoint and equal
+                (0, 2, 1, high | 6, 1),
+                (0, 2, 1, 5, 2), // old mask excludes lane zero
+                (1, 3, 2, high | 14, 1),
+                (2, 3, 2, high | 7, 2), // mixed into uniform
+                (2, 4, 2, high | 7, 1), // mixed into empty
+                (1, 4, 2, 10, 3),       // uniform into mixed
+                (3, 5, 3, high | 13, 4),
+                (4, 5, 3, 15, 1),
+            ] {
+                evaluator
+                    .activate_transition(
+                        to,
+                        depth,
+                        0,
+                        bits,
+                        from,
+                        &language,
+                        true,
+                        weight,
+                        &mut complete,
+                    )
+                    .unwrap();
+                for lane in set_bits(bits) {
+                    let value = reference[from][lane]
+                        .checked_mul(u128::from(weight))
+                        .and_then(|v| reference[to][lane].checked_add(v));
+                    exact &= value.is_some();
+                    reference[to][lane] = value.unwrap_or(u128::MAX);
+                }
+                assert_eq!(complete, exact);
+                let uniform = evaluator.product_stamps[to] & UNIFORM_COUNT != 0;
+                if to == 1 {
+                    assert!(uniform);
+                }
+                let mask = evaluator.product_masks[to];
+                for (lane, &expected) in reference[to].iter().enumerate() {
+                    assert_eq!(mask & (1 << lane) != 0, expected != 0);
+                    if expected != 0 {
+                        let slot = to * 64 + if uniform { 0 } else { lane };
+                        assert_eq!(evaluator.path_counts[slot], expected);
+                    }
+                }
+                // Check terminal reduction independently of earlier overflow.
+                let mut total = 7;
+                let mut sum_complete = true;
+                evaluator.add_accepting_paths(to, mask, &mut total, &mut sum_complete);
+                let sum = reference[to]
+                    .iter()
+                    .copied()
+                    .try_fold(7_u128, u128::checked_add);
+                assert_eq!(
+                    (total, sum_complete),
+                    (sum.unwrap_or(u128::MAX), sum.is_some())
+                );
+            }
+            assert_eq!(evaluator.depth_queues[1], [1, 2]);
+            assert_eq!(evaluator.depth_queues[2], [3, 4]);
+            assert_eq!(evaluator.depth_queues[3], [5]);
+        }
+    }
+
+    #[test]
+    fn uniform_stamps_do_not_survive_generation_wrap_or_boolean_reuse() {
+        let graph = graph();
+        let language = BuildGraphLanguage::new(&graph);
+        let mut evaluator = CoverageProductEvaluator {
+            count_stride: 3,
+            ..Default::default()
+        };
+        evaluator.ensure_capacity(2, 1, true).unwrap();
+        evaluator.begin_generation();
+        evaluator.activate_root(0, 0, 6, &language, true).unwrap();
+        evaluator.product_generation = GENERATION_MASK - 1;
+        evaluator.begin_generation();
+        evaluator.activate_root(1, 0, 4, &language, true).unwrap();
+        assert_eq!(evaluator.product_stamps[1], u32::MAX);
+        for queue in &mut evaluator.depth_queues {
+            queue.clear();
+        }
+        evaluator.begin_generation();
+        assert_eq!(evaluator.product_generation, 1);
+        assert_eq!(evaluator.product_stamps, [0, 0]);
+        evaluator.count_stride = 0;
+        evaluator.activate_root(0, 0, 1, &language, false).unwrap();
+        assert_eq!(evaluator.product_stamps[0], 1);
+        assert_eq!(evaluator.product_masks[0], 1);
+        assert_eq!(evaluator.depth_queues[0], [0]);
     }
 
     #[test]

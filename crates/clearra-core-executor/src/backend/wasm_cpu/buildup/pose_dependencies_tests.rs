@@ -117,6 +117,34 @@ fn pose_masks_match_every_concrete_edge_in_bfs_order_before_and_after_closure() 
                     &ExecutionControl::default(),
                 )
                 .unwrap();
+                // The original-coordinate recurrence must keep exactly the
+                // grounded live edges, including a split O and convergent paths.
+                let suffix = (mode == BuildReachabilityMode::GroundedGeometryOnly).then(|| {
+                    let control = ExecutionControl::default();
+                    let scratch = &mut next.realization_feasibility;
+                    let proof = scratch
+                        .analyze(
+                            &catalog,
+                            &candidate,
+                            &mut projection,
+                            completion,
+                            false,
+                            &control,
+                        )
+                        .unwrap();
+                    let proof = scratch
+                        .with_grounded_suffixes(
+                            proof,
+                            &catalog,
+                            &candidate,
+                            |_, pending| pending,
+                            &control,
+                        )
+                        .unwrap();
+                    assert!(scratch.has_current_partial_dependency_graph(proof));
+                    assert_eq!(!proof.is_infeasible(), graph.nodes[0].live);
+                    proof
+                });
                 let queue = &next.graph_subset_queue;
                 let ids = &next.graph_subset_node_ids;
                 assert_eq!(deps.len(), graph.nodes.len());
@@ -140,6 +168,16 @@ fn pose_masks_match_every_concrete_edge_in_bfs_order_before_and_after_closure() 
                         .filter(|edge| graph.nodes[edge.to as usize].live)
                         .collect();
                     assert_eq!(live, expected);
+                    if let Some(proof) = suffix {
+                        let ops = expected
+                            .iter()
+                            .fold(0_u16, |bits, edge| bits | (1 << edge.operation_index));
+                        assert_eq!(
+                            next.realization_feasibility
+                                .permitted_operation_mask(proof, usize::from(queue[index])),
+                            ops
+                        );
+                    }
                     for edge in live {
                         assert_eq!(
                             queue[edge.to as usize],
@@ -360,6 +398,54 @@ fn score_supply_respects_bag_boundaries_with_and_without_hold() {
         for (depth, &limit) in limits[..10].iter().enumerate() {
             let draws = depth + 1 + usize::from(hold);
             assert_eq!(limit, [1 + u8::from(draws > 1) + u8::from(draws > 8); 7]);
+        }
+    }
+}
+
+#[test]
+fn mixed_score_supply_bounds_match_exhaustive_draw_prefixes() {
+    use clearra_objectives::policy::objective_policy::ObjectivePolicy;
+    use clearra_pc_graph::request::SupplyWindowSize;
+    use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+    let (catalog, candidate, _) = fixture(
+        0,
+        &(0..10)
+            .map(|i| (O, 0xc03_u64 << (20 * (i / 5) + 2 * (i % 5))))
+            .collect::<Vec<_>>(),
+    );
+    for text in ["[IOTJSZL]!IOT", "[IOSZJL]4[IOT]2[JL]!II"] {
+        for hold in [false, true] {
+            let query = PcScenarioQuery::new(
+                PcScenarioBoard::standard_10(4, 0),
+                PcQueueInput::pattern_expression(
+                    QueuePatternExpression::parse(text, usize::MAX).unwrap(),
+                ),
+                PieceWindow::new(10),
+            )
+            .with_exact_pieces(Some(10))
+            .with_supply_window_size(SupplyWindowSize::new(10))
+            .with_min_remaining_queue(0)
+            .with_allow_hold(hold)
+            .with_rule(builtin_rules::srs_plus())
+            .with_objective(ObjectivePolicy::all().with_score_summary());
+            let problem = ProblemCompiler::compile_scenario_pc(&query).unwrap();
+            assert_eq!(problem.supply().projects_unplaced_lookahead(), hold);
+            let supply = ScoreSupply::for_verification(&problem, &catalog, &candidate)
+                .unwrap_or_else(|| panic!("missing supply proof for {text} hold={hold}"));
+            let universe = problem.piece_source().materialized_universe().unwrap();
+            let mut expected = [[0_u8; 7]; 10];
+            for rank in 0..universe.pattern_count() {
+                let pieces = universe.sequence_at(rank);
+                for (depth, limit) in expected.iter_mut().enumerate() {
+                    let mut counts = [0; 7];
+                    for &piece in pieces.iter().take(depth + 1 + usize::from(hold)) {
+                        let k = piece_index(piece);
+                        counts[k] += 1;
+                        limit[k] = limit[k].max(counts[k]);
+                    }
+                }
+            }
+            assert_eq!(supply.limits[..10], expected, "{text}, hold={hold}");
         }
     }
 }

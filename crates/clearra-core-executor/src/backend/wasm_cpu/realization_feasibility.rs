@@ -35,7 +35,7 @@ struct BuildPartialDependencyGraph {
     operation_count: u8,
 }
 
-/// Result produced only by the complete realization-feasibility engine.
+/// Result of exact feasibility or an upper bound on legal successors.
 /// Callers can inspect it but cannot manufacture an infeasible conclusion.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RealizationFeasibility {
@@ -206,6 +206,124 @@ impl RealizationFeasibilityWorkspace {
             operation_count: operation_count as u8,
             partial_dependency_graph: None,
         })
+    }
+
+    /// Intersect supply with grounded suffixes before any rotation searches.
+    /// The full subset is only a possible terminal. Never replace an existing proof.
+    pub(super) fn with_grounded_suffixes(
+        &mut self,
+        proof: RealizationFeasibility,
+        catalog: &GeometryCatalog,
+        candidate: &GeometryCandidate,
+        permitted: impl Fn(u16, u16) -> u16,
+        control: &ExecutionControl,
+    ) -> Result<RealizationFeasibility, WasmExactSearchError> {
+        use super::{grounded_cut::full_rows_10, prefix_dependency::DependencyCatalog};
+        let rows = candidate.row_ids();
+        let initial = catalog.initial_board();
+        if proof.generation != 0
+            || proof.kind != FeasibilityKind::Unknown
+            || rows.len() != usize::from(proof.operation_count)
+            || !(1..=MAX_BOARD64_PIECES).contains(&rows.len())
+            || catalog.width() != 10
+            || catalog.height() > 6
+            || full_rows_10(initial) != 0
+        {
+            return Ok(proof);
+        }
+        let mut filled = initial;
+        let mut operations = [(0_u64, 0_u16); MAX_BOARD64_PIECES];
+        for (slot, &id) in operations.iter_mut().zip(rows) {
+            let cells = catalog.skeleton(id).cells;
+            if filled & cells != 0 {
+                return Ok(proof);
+            }
+            filled |= cells;
+            *slot = (cells, catalog.deletion_edges(id).1 as u16);
+        }
+        // Reuse the prepass scratch already charged by the projection. Epochs
+        // avoid touching all 2^n masks on a sparse candidate.
+        let states = 1 << rows.len();
+        if !self.begin_generation(states)
+            || !reserve_storage(&mut self.live_generations, states, 0)
+            || !reserve_storage(&mut self.transition_masks, states, 0)
+        {
+            return Ok(proof);
+        }
+        self.explored_states = 0;
+        let live = self.grounded_suffix(
+            &operations,
+            (states - 1) as u16,
+            0,
+            initial,
+            &permitted,
+            control,
+        )?;
+        Ok(RealizationFeasibility {
+            kind: if live {
+                FeasibilityKind::Unknown
+            } else {
+                FeasibilityKind::Infeasible
+            },
+            generation: self.generation,
+            explored_states: self.explored_states,
+            partial_dependency_graph: Some(BuildPartialDependencyGraph {
+                generation: self.generation,
+                operation_count: proof.operation_count,
+            }),
+            ..proof
+        })
+    }
+
+    /// The placed subset determines both occupancy in original coordinates
+    /// and consumed inventory. A deleted row is exactly a full original row.
+    /// Keep all edges to a suffix, including diamonds and equal-kind choices.
+    fn grounded_suffix(
+        &mut self,
+        operations: &[(u64, u16)],
+        all: u16,
+        used: u16,
+        board: u64,
+        permitted: &impl Fn(u16, u16) -> u16,
+        control: &ExecutionControl,
+    ) -> Result<bool, WasmExactSearchError> {
+        use super::grounded_cut::{full_rows_10, original_row_support};
+        if used == all {
+            return Ok(true);
+        }
+        let slot = usize::from(used);
+        if self.live_generations[slot] == self.generation {
+            return Ok(self.transition_masks[slot] != 0);
+        }
+        if self.explored_states & 255 == 0 && control.is_cancelled() {
+            return Err(WasmExactSearchError::Cancelled);
+        }
+        self.explored_states += 1;
+        let deleted = full_rows_10(board);
+        let (support, _) = original_row_support(board, deleted, 10);
+        let mut pending = permitted(used, all & !used);
+        let mut live = 0;
+        while pending != 0 {
+            let bit = pending & pending.wrapping_neg();
+            pending ^= bit;
+            let (cells, gaps) = operations[bit.trailing_zeros() as usize];
+            if gaps & !deleted == 0
+                && cells & support != 0
+                && self.grounded_suffix(
+                    operations,
+                    all,
+                    used | bit,
+                    board | cells,
+                    permitted,
+                    control,
+                )?
+            {
+                live |= bit;
+            }
+        }
+        self.live_generations[slot] = self.generation;
+        self.transition_masks[slot] = live;
+        Ok(live != 0)
     }
 
     pub fn proves_subset_infeasible(&self, proof: RealizationFeasibility, subset: usize) -> bool {
