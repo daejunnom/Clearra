@@ -3899,9 +3899,54 @@ fn build_100_keeps_the_shared_forward_result_and_typed_field_report() {
         .forward_outcomes
         .iter()
         .any(|out| out.path[0].cleared_lines == 1 && out.path[1].piece == "O"));
+    // The line requirement is cumulative, including clears before the final O.
+    for (lines, total) in [("0", 0), ("1", 1), ("1+", 1)] {
+        let filtered = runtime
+            .run_command_text(&format!(
+                "clearra build-100 --board-mask 0x3f --queue IO --no-hold --rule srs-plus --spin-profile t-spins --workers 1 --lines {lines}"
+            ))
+            .unwrap();
+        let selected = filtered.search_report().unwrap();
+        let expected = report
+            .forward_outcomes
+            .iter()
+            .filter(|row| row.path.iter().map(|step| step.cleared_lines).sum::<u8>() == total)
+            .map(|row| &row.final_board_mask)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!expected.is_empty());
+        assert_eq!(
+            selected
+                .forward_outcomes
+                .iter()
+                .map(|row| &row.final_board_mask)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected,
+            "--lines {lines}"
+        );
+    }
     assert!(runtime
         .compile_command_text("clearra damage --queue I --guarantee build")
         .is_err());
+}
+
+#[test]
+fn build_100_distributed_workers_keep_cumulative_lines_with_b2b() {
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    let base =
+        "clearra build-100 --board-mask 0x3f --patterns [IO]!O --hold --preserve-b2b --lines 1+";
+    let serial = runtime
+        .run_command_text(&format!("{base} --workers 1"))
+        .unwrap();
+    let distributed = run_distributed_cpu(&runtime, &format!("{base} --workers 2"));
+    let expected = serial.search_report().unwrap();
+    let actual = distributed.search_report().unwrap();
+    assert_eq!(actual.forward_guarantee, expected.forward_guarantee);
+    assert_eq!(actual.forward_outcomes, expected.forward_outcomes);
+    assert!(!actual.forward_outcomes.is_empty());
+    assert!(actual.forward_outcomes.iter().all(|row| {
+        row.path.len() == 3 && row.path.iter().map(|step| step.cleared_lines).sum::<u8>() == 1
+    }));
 }
 
 #[test]

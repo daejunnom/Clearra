@@ -276,7 +276,7 @@
     on:change={(event) => setBoardMask(event.detail.existingMask, event.detail.height)}
     on:import={(event) => setBoardMask(event.detail.existingMask, Math.max(editorHeight, event.detail.height))}
   />
-  <ForwardSearchControls slot="controls" {request} {language} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
+  <ForwardSearchControls slot="controls" {request} {piecesNeeded} {language} {workerAuthority} on:change={(event) => updateRequest(event.detail)} />
   <ForwardSearchResult
     slot="result"
     report={runtimeView.searchReport}
@@ -295,6 +295,7 @@
     damageAggregation={resultRequest.damageAggregation}
     minimumDamage={resultRequest.minimumDamage}
     preserveB2B={resultRequest.preserveB2B}
+    buildLines={resultRequest.buildLines}
     representativePerQueue={useForwardRepresentative(resultRequest)}
     on:selectField={(event) => selectField(event.detail)}
     {tool}

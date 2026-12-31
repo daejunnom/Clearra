@@ -4,6 +4,7 @@ import { desktopJobState, updateDesktopRequest } from '../src/lib/stores/desktop
 import { runWasmCommand, updateWasmCommandText, wasmWorkerState } from '../src/lib/wasm/wasmWorkerStore';
 import { decodeInterchangeField } from '../src/lib/workspace/fumenFieldImport';
 import {
+  buildLineOptionLimit,
   buildForwardSearchCommand,
   buildForwardSearchCommandArguments,
   createDefaultForwardSearchRequest,
@@ -63,6 +64,13 @@ const common = createDefaultForwardSearchRequest('build-100');
 assert.ok(!('height' in common));
 assert.ok(common.tool === 'build-100');
 assert.equal(forwardEditorHeight(common), 8);
+assert.equal(common.buildLines, 'any');
+const benchmark = decodeInterchangeField('ctk3_w0kCMBigf7tgAgOp', 24);
+assert.equal(benchmark.boardMask, 0x260bb7fan);
+assert.equal(buildLineOptionLimit(benchmark.boardMask, 7, 'any'), 4);
+assert.equal(buildLineOptionLimit(benchmark.boardMask, 14, 'any'), 7);
+assert.equal(buildLineOptionLimit(0n, null, '7+'), 7);
+assert.equal(buildLineOptionLimit(0n, MAX_FORWARD_QUEUE_PIECES, 'any'), 255);
 
 // The same imported board and worker can be reused across runs. The B2B
 // filter must change independently of the initial B2B count and spin rule.
@@ -92,6 +100,25 @@ try {
       assert.ok(args.includes('--use-all-cpu-threads'));
       if (tool === 'damage') assert.equal(args[args.indexOf('--initial-b2b') + 1], '3');
       else assert.ok(!args.includes('--initial-b2b'));
+      updateWasmCommandText(buildForwardSearchCommand(request, 9));
+      runWasmCommand(worker as Worker, 9);
+      assert.equal(commands.pop(), args.join(' '));
+    }
+  }
+  // The filter is cumulative and independent of terminal spin controls.
+  // Alternate line and B2B settings without restarting the worker.
+  for (const preserveB2B of [false, true]) {
+    for (const buildLines of ['any', '0', '2+', '2', '1+', 'any'] as const) {
+      const request = { ...common, queue: 'P7', boardMask: benchmark.boardMask, buildLines,
+        preserveB2B, spinLines: '4+' as const, spinCategory: 'other' as const };
+      assert.deepEqual(forwardSearchValidationCodes(request), []);
+      updateDesktopRequest(forwardSearchRequestForDesktop(request, 'ko', 9));
+      const args = get(desktopJobState).request.arguments;
+      assert.equal(args.includes('--preserve-b2b'), preserveB2B);
+      assert.ok(!args.includes('--spin-category'));
+      assert.equal(args.filter(s => s === '--lines').length, Number(buildLines !== 'any'));
+      if (buildLines !== 'any') assert.equal(args[args.indexOf('--lines') + 1], buildLines);
+      assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), benchmark.boardMask);
       updateWasmCommandText(buildForwardSearchCommand(request, 9));
       runWasmCommand(worker as Worker, 9);
       assert.equal(commands.pop(), args.join(' '));

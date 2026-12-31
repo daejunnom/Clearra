@@ -6,6 +6,7 @@
 
   import {
     MAX_FORWARD_CHAIN,
+    buildLineOptionLimit,
     spinCategoryOptions,
     multipleForwardQueues,
     forwardToolLabel,
@@ -23,6 +24,7 @@
   import { workspaceMessage, type WorkspaceLanguage } from './workspaceI18n';
 
   export let request: ForwardSearchRequest;
+  export let piecesNeeded: number | null;
   export let language: WorkspaceLanguage;
   export let workerAuthority: WorkerAuthorityReport;
 
@@ -124,6 +126,10 @@
     <ForwardSpinFilters {language} lines={request.spinLines} category={request.spinCategory}
       showCategory={categoryOptions.length > 1}
       on:change={({ detail }) => update({ spinLines: detail.lines, spinCategory: detail.category })} />
+  {:else if request.tool === 'build-100'}
+    <ForwardSpinFilters {language} lines={request.buildLines}
+      maxLines={buildLineOptionLimit(request.boardMask, piecesNeeded, request.buildLines)}
+      on:change={({ detail }) => update({ buildLines: detail.lines })} />
   {:else if request.tool === 'ren'}
     <p class="ren-semantics">{label('renExactSemantics')}</p>
   {/if}

@@ -3,6 +3,7 @@ import {
   DEFAULT_FIELD_HEIGHT,
   trimBoardMask as trimForwardBoardMask,
   normalizeQueueInput,
+  occupiedCellCount,
   parseBrowserQueueInput,
   type RuleProfile,
   type SpinProfile
@@ -30,6 +31,7 @@ export const forwardToolLabel = {
 } as const satisfies Record<ForwardTool, string>;
 
 export type ForwardDamageAggregation = 'maximum' | 'at-least';
+export type ForwardLineFilter = 'any' | `${number}` | `${number}+`;
 export type ForwardSpinLines =
   | 'any'
   | '0'
@@ -58,6 +60,7 @@ export type ForwardSearchRequest = (
   initialCombo: number;
   initialB2B: number;
   preserveB2B: boolean;
+  buildLines: ForwardLineFilter;
   spinLines: ForwardSpinLines;
   spinCategory: ForwardSpinCategory;
   useAllLogicalProcessors: boolean;
@@ -87,6 +90,7 @@ export function createDefaultForwardSearchRequest(tool: ForwardTool): ForwardSea
     initialCombo: 0,
     initialB2B: 0,
     preserveB2B: false,
+    buildLines: 'any',
     spinLines: 'any',
     spinCategory: 'any',
     useAllLogicalProcessors: false
@@ -98,6 +102,14 @@ export function forwardEditorHeight(request: ForwardSearchRequest): number {
   return request.tool === 'build-100'
     ? Math.max(request.editorRows, forwardFieldRows(request.boardMask))
     : request.height;
+}
+
+// The build counts lines over all locks. Keep the spin menu's usual choices,
+// extend it to the available cell budget, and retain a selection across edits.
+export function buildLineOptionLimit(mask: bigint, pieces: number | null, selected: ForwardLineFilter): number {
+  const cells = occupiedCellCount(trimForwardBoardMask(mask, MAX_FORWARD_HEIGHT)) + 4 * (pieces ?? 0);
+  const current = selected === 'any' ? 0 : parseInt(selected, 10);
+  return Math.min(255, Math.max(4, current, Math.floor(cells / 10)));
 }
 
 export function normalizeForwardQueue(value: string): string {
@@ -188,6 +200,8 @@ export function buildForwardSearchCommandArguments(
   } else if (request.tool === 'spin-finder') {
     tokens.push('--lines', request.spinLines);
     tokens.push('--spin-category', request.spinCategory);
+  } else if (request.tool === 'build-100' && request.buildLines !== 'any') {
+    tokens.push('--lines', request.buildLines);
   }
   if (automaticWorkerLimit !== undefined) {
     tokens.push('--auto-workers', String(Math.max(1, Math.trunc(automaticWorkerLimit))));

@@ -337,6 +337,19 @@ function optionCases(check, field, target, finder) {
     has(tokens, '--preserve-b2b', request.preserveB2B);
     has(tokens, '--height', false);
   }
+  // Three O locks can clear three pairs in a two-column well. With B2B
+  // preservation, a six-column opening instead allows a two-line PC.
+  const well = Array.from({ length: 6 }, (_, row) => 255n << BigInt(row * 10))
+    .reduce((mask, bits) => mask | bits);
+  for (const [i, buildLines] of [...lineFilters, '6', '5+'].entries()) {
+    const request = { ...forward.createDefaultForwardSearchRequest('build-100'),
+      boardMask: buildLines === '2+' ? 0x3c0fn : well,
+      queue: 'OOO', buildLines, preserveB2B: i % 2 === 1 };
+    const tokens = check('build-100', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+    has(tokens, '--lines', buildLines === 'any' ? false : buildLines);
+    has(tokens, '--preserve-b2b', request.preserveB2B);
+    has(tokens, '--spin-category', false);
+  }
 
   for (const mode of ['search', 'cover', 'guaranteed']) {
     for (const [i, lines] of lineFilters.entries()) {

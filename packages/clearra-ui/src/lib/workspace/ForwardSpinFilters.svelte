@@ -1,13 +1,15 @@
-<script lang="ts">
+<script lang="ts" generics="Lines extends ForwardLineFilter">
   import { createEventDispatcher } from 'svelte';
-  import type { ForwardSpinCategory, ForwardSpinLines } from './forwardSearchModel';
+  import type { ForwardLineFilter, ForwardSpinCategory } from './forwardSearchModel';
   import { workspaceMessage, type WorkspaceLanguage } from './workspaceI18n';
 
   export let language: WorkspaceLanguage;
-  export let lines: ForwardSpinLines;
-  export let category: ForwardSpinCategory;
-  export let showCategory: boolean;
-  const dispatch = createEventDispatcher<{ change: { lines: ForwardSpinLines; category: ForwardSpinCategory } }>();
+  export let lines: Lines;
+  export let maxLines = 4;
+  export let category: ForwardSpinCategory = 'any';
+  export let showCategory = false;
+  const dispatch = createEventDispatcher<{ change: { lines: Lines; category: ForwardSpinCategory } }>();
+  $: counts = Array.from({ length: maxLines }, (_, i) => i + 1);
   $: label = (key: Parameters<typeof workspaceMessage>[1]) => workspaceMessage(language, key);
 </script>
 
@@ -15,13 +17,14 @@
   <label class="workspace-field">
     <span>{label('spinLines')}</span>
     <select value={lines} on:change={(event) => dispatch('change', {
-      lines: event.currentTarget.value as ForwardSpinLines, category
+      lines: event.currentTarget.value as Lines, category
     })}>
       <option value="any">{label('any')}</option>
-      {#each [0, 1, 2, 3, 4] as count}
+      <option value="0">0</option>
+      {#each counts as count}
         <option value={String(count)}>{count}</option>
       {/each}
-      {#each [1, 2, 3, 4] as count}
+      {#each counts as count}
         <option value={count + '+'}>{count} {label('orMoreLines')}</option>
       {/each}
     </select>

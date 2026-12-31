@@ -7,7 +7,7 @@
     ClearraSearchProgressTelemetry,
     ClearraWasmSearchReport
   } from '../wasm/wasmCommandClient';
-  import { forwardToolLabel, type ForwardDamageAggregation, type ForwardTool } from './forwardSearchModel';
+  import { forwardToolLabel, type ForwardDamageAggregation, type ForwardLineFilter, type ForwardTool } from './forwardSearchModel';
   import {
     forwardCommonFieldBoard,
     matchesForwardReport,
@@ -44,6 +44,7 @@
   export let damageAggregation: ForwardDamageAggregation = 'maximum';
   export let minimumDamage = 0;
   export let preserveB2B: boolean;
+  export let buildLines: ForwardLineFilter = 'any';
   export let representativePerQueue = false;
 
   const dispatch = createEventDispatcher<{ selectField: bigint }>();
@@ -284,6 +285,9 @@
           <div><dt>{label('preserveB2B')}</dt><dd>{label(preserveB2B ? 'enabled' : 'disabled')}</dd></div>
         {/if}
         {#if guarantee}
+          {#if tool === 'build-100' && buildLines !== 'any'}
+            <div><dt>{label('spinLines')}</dt><dd>{buildLines.endsWith('+') ? buildLines.slice(0, -1) + ' ' + label('orMoreLines') : buildLines}</dd></div>
+          {/if}
           <div><dt>{label('forwardPatterns')}</dt><dd>{guarantee.total_patterns.toLocaleString(language)}</dd></div>
           <div><dt>{label('forwardCommonFields')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>
         {:else if tool === 'damage'}

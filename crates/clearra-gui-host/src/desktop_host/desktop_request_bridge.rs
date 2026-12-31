@@ -255,7 +255,8 @@ mod cli_request_parser {
         #[test]
         fn build_guarantee_keeps_b2b_policy_independent_of_chain_and_editor_height() {
             use clearra_forward_search::{
-                ForwardGuaranteeKind, ForwardLineClearPolicy, FORWARD_BOARD_HEIGHT,
+                ForwardGuaranteeKind, ForwardLineClearPolicy, ForwardSpinLineRequirement,
+                FORWARD_BOARD_HEIGHT,
             };
             use clearra_scoring::profile::SpinProfileId;
 
@@ -269,7 +270,7 @@ mod cli_request_parser {
                 // Bit 80 is above the default eight visible rows.
                 let text = format!(
                     "clearra build-100 --board-mask 0x100000000000000000000 --patterns P7 \
-                     --hold --rule srs-plus --spin-profile t-spins-plus{flag}"
+                     --hold --rule srs-plus --spin-profile t-spins-plus --lines 2+{flag}"
                 );
                 let desktop = desktop_request_builds_app_request(
                     &json!({
@@ -295,6 +296,7 @@ mod cli_request_parser {
                 assert_eq!(query.guarantee().unwrap().kind, ForwardGuaranteeKind::Build);
                 assert!(query.guarantee().unwrap().all_locks);
                 assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
+                assert_eq!(query.build_lines(), ForwardSpinLineRequirement::AtLeast(2));
                 assert!(query.board().contains_index(80));
                 assert!(query.hold_enabled());
                 assert_eq!(query.spin_profile(), SpinProfileId::TSpinsPlus);
