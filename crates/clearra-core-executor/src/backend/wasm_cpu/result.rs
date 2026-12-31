@@ -2965,7 +2965,19 @@ impl WasmExactSearchSession {
                 "candidate_budget_exceeded",
             ));
         }
-        Ok(match self.geometry.advance(&self.catalog) {
+        // Keep every explicit stop point on its original cursor. A
+        // request-level resource lease alone is not a per-incidence budget.
+        let request = self.problem.backend_request();
+        let advance = if node_budget == 0
+            && candidate_budget == 0
+            && request.max_frontier_states() == 0
+            && request.max_memory_mib().is_none()
+        {
+            self.geometry.advance_stream(&self.catalog)
+        } else {
+            self.geometry.advance(&self.catalog)
+        };
+        Ok(match advance {
             GeometryAdvance::Pending => DistributedGeometryAdvance::Pending,
             GeometryAdvance::Candidate(candidate) => {
                 let failed_queue_rows = self

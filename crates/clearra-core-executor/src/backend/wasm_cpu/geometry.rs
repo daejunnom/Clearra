@@ -1476,6 +1476,10 @@ impl FamilyCompiler {
     }
 
     fn advance(&mut self, catalog: &GeometryCatalog) -> CompileAdvance {
+        self.advance_support(catalog, false)
+    }
+
+    fn advance_support(&mut self, catalog: &GeometryCatalog, stream: bool) -> CompileAdvance {
         if self.stack.is_empty() {
             return CompileAdvance::Complete;
         }
@@ -1745,7 +1749,7 @@ impl FamilyCompiler {
                         frame.feasible_piece_mask,
                     )
                 {
-                    if self.resource_authoritative {
+                    if self.resource_authoritative && !stream {
                         self.stack[top_index].support_cursor = cursor + 1;
                         return CompileAdvance::Pending;
                     }
@@ -1842,9 +1846,9 @@ impl FamilyCompiler {
             .finish(&mut self.family)
     }
 
-    fn prepare_fixed_parallel_cache(&mut self, extra_slots: usize) {
-        // In a parallel plan no explicit step budget or cooperative cursor
-        // is active. Keep the family interner even on cache hits: a direct
+    fn prepare_fixed_cache(&mut self, extra_slots: usize) {
+        // Parallel and streaming plans can share the bucket reservation.
+        // Keep the family interner even on cache hits: a direct
         // slot can be evicted and the family may then be rediscovered.
         let bytes = ResidualMemo::bucket_count(self.target_depth) * core::mem::size_of::<u32>();
         let mut slots = bytes / core::mem::size_of::<ResidualEntry>();
@@ -5017,7 +5021,7 @@ impl GeometrySearch {
     }
 
     pub fn advance(&mut self, catalog: &GeometryCatalog) -> GeometryAdvance {
-        self.advance_internal(catalog, None, None)
+        self.advance_internal(catalog, None, None, false)
     }
 
     pub fn advance_partitioned(
@@ -5033,7 +5037,7 @@ impl GeometrySearch {
             return GeometryAdvance::ResourceIncomplete("wasm_geometry_partition_state_invalid");
         }
         let mut counts = None;
-        let advance = self.advance_internal(catalog, None, Some(&mut counts));
+        let advance = self.advance_internal(catalog, None, Some(&mut counts), false);
         if self.target_preparation.is_none() && self.compiler.is_none() {
             if !matches!(advance, GeometryAdvance::Pending) {
                 return advance;
@@ -5060,7 +5064,14 @@ impl GeometrySearch {
         if !self.resource_authoritative {
             return GeometryAdvance::ResourceIncomplete("geometry_memory_authority_not_connected");
         }
-        self.advance_internal(catalog, Some(retained_limit_bytes), None)
+        self.advance_internal(catalog, Some(retained_limit_bytes), None, false)
+    }
+
+    /// A producer with no explicit search limits may finish scanning a
+    /// single immutable pivot before yielding. The host still checks its
+    /// clock between descents. No change to raw leaf order or rank.
+    pub(super) fn advance_stream(&mut self, catalog: &GeometryCatalog) -> GeometryAdvance {
+        self.advance_internal(catalog, None, None, true)
     }
 
     fn advance_internal(
@@ -5068,6 +5079,7 @@ impl GeometrySearch {
         catalog: &GeometryCatalog,
         retained_limit_bytes: Option<u128>,
         parallel_counts: Option<&mut Option<PathCounts>>,
+        stream: bool,
     ) -> GeometryAdvance {
         if let Some(mut preparation) = self.target_preparation.take() {
             if retained_limit_bytes
@@ -5155,12 +5167,15 @@ impl GeometrySearch {
         if let Some(compiler) = self.compiler.as_mut() {
             if compiler.expanded_nodes == 0
                 && compiler.resource_authoritative
-                && parallel_counts.is_some()
+                && (parallel_counts.is_some() || stream)
                 && internal_limit.is_none()
             {
                 if compiler.residual_memo.direct.is_empty() && compiler.next_piece_masks.is_empty()
                 {
-                    compiler.prepare_fixed_parallel_cache(0);
+                    // The parent already admitted the bucket bytes in
+                    // checked_target_group_build_peak_additional_bytes.
+                    // No growing memo or extra cache allowance is needed.
+                    compiler.prepare_fixed_cache(0);
                 }
             }
             if internal_limit.is_some_and(|limit| !compiler.set_retained_limit_bytes(limit)) {
@@ -5174,7 +5189,7 @@ impl GeometrySearch {
             {
                 compiler.select_node_index(catalog);
             }
-            let compile_advance = compiler.advance(catalog);
+            let compile_advance = compiler.advance_support(catalog, stream);
             if internal_limit.is_some_and(|limit| compiler.retained_bytes() as u128 > limit) {
                 return GeometryAdvance::ResourceIncomplete(
                     "geometry_solution_family_memory_capacity_exceeded",
@@ -5348,7 +5363,7 @@ impl GeometrySearch {
                 }
                 diagnostic_ticks = diagnostic_ticks.wrapping_add(1);
             }
-            match self.advance_internal(catalog, None, Some(&mut path_counts)) {
+            match self.advance_internal(catalog, None, Some(&mut path_counts), false) {
                 GeometryAdvance::Pending => {}
                 GeometryAdvance::ResourceIncomplete(reason) => {
                     return Err(WasmExactSearchError::InvalidProblem(reason));
@@ -5665,7 +5680,7 @@ impl GeometrySearch {
         self.prefix.mode = PhysicalPrefixMode::SkipSubtrees;
         let slots = admitted_cache_bytes / core::mem::size_of::<ResidualEntry>();
         if slots.is_power_of_two() {
-            compiler.prepare_fixed_parallel_cache(slots);
+            compiler.prepare_fixed_cache(slots);
         }
     }
 

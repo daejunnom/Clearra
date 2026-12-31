@@ -1147,3 +1147,59 @@ mod probe;
 ))]
 #[path = "geometry_parallel_probe.rs"]
 mod parallel_probe;
+
+#[test]
+fn stream_geometry_preserves_authorized_raw_ordinals_and_bounded_cache() {
+    for initial in [0x3c0f_03c0f, 0x90_747d_83e5] {
+        let (catalog, raw) = mixed_fixture(initial, PhysicalPrefixMode::Disabled);
+        let targets = raw.compiler.as_ref().unwrap().targets.clone();
+        let run = |stream: bool| {
+            let compiler =
+                FamilyCompiler::try_new(catalog.required_cells(), targets.clone()).unwrap();
+            let budget =
+                ResidualMemo::bucket_count(compiler.target_depth) * core::mem::size_of::<u32>();
+            let mut search = GeometrySearch {
+                compiler: Some(compiler),
+                resource_authoritative: true,
+                ..GeometrySearch::empty()
+            };
+            let mut rows = Vec::new();
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                let advance = if stream {
+                    search.advance_stream(&catalog)
+                } else {
+                    search.advance(&catalog)
+                };
+                if steps == 1 {
+                    let compiler = search.compiler.as_ref().unwrap();
+                    assert_eq!(!compiler.residual_memo.direct.is_empty(), stream);
+                    assert!(
+                        compiler.residual_memo.retained_bytes()
+                            + compiler.next_piece_masks.capacity()
+                            <= budget
+                    );
+                }
+                match advance {
+                    GeometryAdvance::Pending => {}
+                    GeometryAdvance::Candidate(candidate) => {
+                        rows.push(record(
+                            search.candidate_ordinal(rows.len()).unwrap(),
+                            &candidate,
+                        ));
+                    }
+                    GeometryAdvance::Complete => break,
+                    GeometryAdvance::ResourceIncomplete(reason) => panic!("{reason}"),
+                }
+            }
+            (rows, steps, search.expanded_nodes())
+        };
+        let (rows, steps, nodes) = run(false);
+        let (other, fast_steps, fast_nodes) = run(true);
+        assert!(!rows.is_empty());
+        assert_eq!(rows, other);
+        assert!(fast_steps < steps);
+        assert!(fast_nodes <= nodes);
+    }
+}
