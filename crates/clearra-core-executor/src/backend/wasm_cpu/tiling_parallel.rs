@@ -979,7 +979,7 @@ impl WasmPcRootProducer {
         // global producer path instead of silently turning a global cap into
         // one cap per root (or ignoring it altogether).
         (uses_order_independent_pc_candidate_digest(problem)
-            || super::supports_digest_free_p7p4(problem))
+            || super::supports_digest_free_pc_roots(problem))
             && problem.budget().max_nodes() == 0
             && problem.backend_request().max_candidates() == 0
             && problem.backend_request().max_frontier_states() == 0

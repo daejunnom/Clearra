@@ -1128,7 +1128,7 @@ fn run_branch(
     // saturate locally also repeats symbolic work across recycling epochs.
     #[cfg(feature = "placement-dependency-pc")]
     let publish_partial = shared_saturation_scope
-        && (super::supports_digest_free_p7p4(problem)
+        && (super::supports_digest_free_pc_roots(problem)
             // The root-receipt gate above only accepts explicit bag resets.
             // The continuous 7-bag source has the same partial final bag.
             || (!problem.retains_candidate_digest()

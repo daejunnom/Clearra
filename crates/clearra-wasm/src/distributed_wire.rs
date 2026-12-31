@@ -26,7 +26,10 @@ const PARTIAL_MAGIC: u32 = 0x5052_5431;
 const PARTIAL_BATCH_MAGIC: u32 = 0x5052_4231;
 const TILING_ROOT_CHUNK_MAGIC: u32 = 0x5452_4331;
 const PC_ROOT_SUMMARY_MAGIC: u32 = 0x5052_5331;
+// Candidate bytes are a public canonical stream shared with Core. Only
+// partial results changed format when score cells gained run references.
 const WIRE_VERSION: u32 = 8;
+const PARTIAL_WIRE_VERSION: u32 = 9;
 const MAX_WIRE_ITEMS: usize = 16_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -698,6 +701,92 @@ fn checked_put_bytes(
     output.extend_checked(value)
 }
 
+// Each score shard is independently decodable. Only an immediately
+// preceding candidate can be referenced. A compact trace carries its
+// original 16-byte candidate tag, never a recomputed candidate hash.
+const SCORE_TRACE_TEMPLATE: &[u8; 63] =
+    b"score-cell-v1:0000000000000000:00000000000000000000000000000000";
+const REPEAT_ID: u8 = 1;
+const COMPACT_TRACE: u8 = 2;
+
+fn set_trace_pattern(trace: &mut [u8; 63], pattern: usize) {
+    // The wire count always fits u32.
+    for (i, byte) in trace[55..].iter_mut().rev().enumerate() {
+        *byte = b"0123456789abcdef"[(pattern >> (4 * i)) & 15];
+    }
+}
+
+fn emit_score_cells(
+    output: &mut impl CheckedWireSink,
+    cells: &[CorePostProcessScoreCell],
+) -> Result<(), DistributedWireError> {
+    let mut previous = None;
+    let mut template = *SCORE_TRACE_TEMPLATE;
+    for cell in cells {
+        let id = cell.candidate_identity();
+        let repeat = previous.as_ref() == Some(&id);
+        let trace = cell.trace_identity().as_bytes();
+        let compact = trace.len() == template.len() && {
+            template[14..30].copy_from_slice(&trace[14..30]);
+            set_trace_pattern(&mut template, cell.pattern_id());
+            template == trace
+        };
+        checked_put_u8(output, u8::from(repeat) | (u8::from(compact) << 1))?;
+        if !repeat {
+            checked_encode_identity(output, id)?;
+            previous = Some(id);
+        }
+        checked_put_count(output, cell.pattern_id())?;
+        if compact {
+            output.extend_checked(&template[14..30])?;
+        } else {
+            checked_put_bytes(output, trace)?;
+        }
+        checked_put_u64(output, cell.score())?;
+        checked_put_u32(output, cell.attack())?;
+    }
+    Ok(())
+}
+
+// The validation pass, guarded decoder and single-result decoder use the
+// very same parser. Project and charge the full reconstructed trace length.
+#[derive(Default)]
+struct ScoreCellReader {
+    previous: Option<StandardBoard64TilingIdentity>,
+}
+
+impl ScoreCellReader {
+    fn read<'a, 'b: 'a>(
+        &mut self,
+        reader: &mut Reader<'b>,
+        scratch: &'a mut [u8; 63],
+    ) -> Result<(StandardBoard64TilingIdentity, usize, &'a str, u64, u32), DistributedWireError>
+    {
+        let flags = reader.u8()?;
+        if flags & !(REPEAT_ID | COMPACT_TRACE) != 0 {
+            return Err(DistributedWireError("partial_score_cell_flags_invalid"));
+        }
+        let id = if flags & REPEAT_ID != 0 {
+            self.previous
+                .ok_or(DistributedWireError("partial_score_cell_previous_missing"))?
+        } else {
+            let id = decode_identity(reader)?;
+            self.previous = Some(id);
+            id
+        };
+        let pattern = reader.count()?;
+        let trace = if flags & COMPACT_TRACE != 0 {
+            scratch[14..30].copy_from_slice(reader.take(16)?);
+            set_trace_pattern(scratch, pattern);
+            std::str::from_utf8(scratch)
+                .map_err(|_| DistributedWireError("partial_score_tag_invalid"))?
+        } else {
+            reader.borrowed_string()?
+        };
+        Ok((id, pattern, trace, reader.u64()?, reader.u32()?))
+    }
+}
+
 fn checked_encode_identity(
     output: &mut impl CheckedWireSink,
     identity: StandardBoard64TilingIdentity,
@@ -768,7 +857,7 @@ fn emit_partial_result(
     let score_cells = result.postprocess_score_cells();
     let spin_coverages = result.postprocess_spin_coverages();
     checked_put_u32(output, PARTIAL_MAGIC)?;
-    checked_put_u32(output, WIRE_VERSION)?;
+    checked_put_u32(output, PARTIAL_WIRE_VERSION)?;
     checked_put_count(output, fields.len())?;
     for (key, value) in fields {
         checked_put_bytes(output, key.as_bytes())?;
@@ -830,13 +919,7 @@ fn emit_partial_result(
             checked_put_bytes(output, profile_id.as_bytes())?;
             checked_put_u8(output, u8::from(result.postprocess_score_cells_complete()))?;
             checked_put_count(output, score_cells.len())?;
-            for cell in score_cells {
-                checked_encode_identity(output, cell.candidate_identity())?;
-                checked_put_count(output, cell.pattern_id())?;
-                checked_put_bytes(output, cell.trace_identity().as_bytes())?;
-                checked_put_u64(output, cell.score())?;
-                checked_put_u32(output, cell.attack())?;
-            }
+            emit_score_cells(output, score_cells)?;
         }
         None => checked_put_u8(output, 0)?,
     }
@@ -1013,7 +1096,8 @@ fn encode_partial_results_with_prefix<E, const PREFIX_LEN: usize>(
             .map_err(GuardedDistributedWireError::Wire)?;
         checked_put_u32(&mut sink, PARTIAL_BATCH_MAGIC)
             .map_err(GuardedDistributedWireError::Wire)?;
-        checked_put_u32(&mut sink, WIRE_VERSION).map_err(GuardedDistributedWireError::Wire)?;
+        checked_put_u32(&mut sink, PARTIAL_WIRE_VERSION)
+            .map_err(GuardedDistributedWireError::Wire)?;
         checked_put_u32(&mut sink, result_count).map_err(GuardedDistributedWireError::Wire)?;
         for result in results {
             let encoded_len =
@@ -1119,7 +1203,7 @@ pub(crate) mod scoped_compact_terminal {
         })
     }
 
-    /// Verify fixed framing and the single PRB1/v8 carrier before handing a
+    /// Verify fixed framing and the single PRB1/v9 carrier before handing a
     /// borrowed body to the existing guarded parser, which checks all rows.
     pub(crate) fn decode(input: &[u8]) -> Result<(TerminalScope, &[u8]), DistributedWireError> {
         if !(PREFIX_LEN..=MAX_FRAME_BYTES).contains(&input.len()) {
@@ -1362,13 +1446,11 @@ fn checked_partial_result_decode_projection_for_contract(
             }
             let cell_count = reader.count()?;
             checked_add_slots::<CorePostProcessScoreCell>(&mut nested_retained_bytes, cell_count)?;
+            let mut decoder = ScoreCellReader::default();
+            let mut scratch = *SCORE_TRACE_TEMPLATE;
             for _ in 0..cell_count {
-                decode_identity(&mut reader)?;
-                reader.count()?;
-                let trace_identity = reader.borrowed_string()?;
+                let (_, _, trace_identity, _, _) = decoder.read(&mut reader, &mut scratch)?;
                 checked_add_usize(&mut nested_retained_bytes, trace_identity.len())?;
-                reader.u64()?;
-                reader.u32()?;
             }
         }
         _ => return Err(DistributedWireError("partial_score_shard_flag_invalid")),
@@ -1668,6 +1750,22 @@ fn guarded_decode_string<E>(
     let value = reader
         .borrowed_string()
         .map_err(GuardedDistributedWireError::Wire)?;
+    guarded_copy_string(
+        value,
+        base_bytes,
+        local_bytes,
+        remaining_requested_bytes,
+        memory_guard,
+    )
+}
+
+fn guarded_copy_string<E>(
+    value: &str,
+    base_bytes: u128,
+    local_bytes: &mut u128,
+    remaining_requested_bytes: &mut u128,
+    memory_guard: &mut impl FnMut(u128) -> Result<(), E>,
+) -> Result<String, GuardedDistributedWireError<E>> {
     let remaining_after = remaining_requested_bytes
         .checked_sub(value.len() as u128)
         .ok_or_else(|| {
@@ -2058,19 +2156,19 @@ fn decode_partial_result_with_memory_guard<E>(
                 &mut remaining_requested_bytes,
                 memory_guard,
             )?;
+            let mut decoder = ScoreCellReader::default();
+            let mut scratch = *SCORE_TRACE_TEMPLATE;
             for _ in 0..cell_count {
-                let candidate_identity =
-                    decode_identity(&mut reader).map_err(GuardedDistributedWireError::Wire)?;
-                let pattern_id = reader.count().map_err(GuardedDistributedWireError::Wire)?;
-                let trace_identity = guarded_decode_string(
-                    &mut reader,
+                let (candidate_identity, pattern_id, trace, score, attack) = decoder
+                    .read(&mut reader, &mut scratch)
+                    .map_err(GuardedDistributedWireError::Wire)?;
+                let trace_identity = guarded_copy_string(
+                    trace,
                     base_bytes,
                     &mut local_bytes,
                     &mut remaining_requested_bytes,
                     memory_guard,
                 )?;
-                let score = reader.u64().map_err(GuardedDistributedWireError::Wire)?;
-                let attack = reader.u32().map_err(GuardedDistributedWireError::Wire)?;
                 cells.push(CorePostProcessScoreCell::new(
                     candidate_identity,
                     pattern_id,
@@ -2515,12 +2613,16 @@ pub fn decode_partial_result(input: &[u8]) -> Result<CoreExecutionResult, Distri
             cells
                 .try_reserve_exact(cell_count)
                 .map_err(|_| DistributedWireError("partial_score_cells_allocation_failed"))?;
+            let mut decoder = ScoreCellReader::default();
+            let mut scratch = *SCORE_TRACE_TEMPLATE;
             for _ in 0..cell_count {
-                let candidate_identity = decode_identity(&mut reader)?;
-                let pattern_id = reader.count()?;
-                let trace_identity = reader.string()?;
-                let score = reader.u64()?;
-                let attack = reader.u32()?;
+                let (candidate_identity, pattern_id, trace, score, attack) =
+                    decoder.read(&mut reader, &mut scratch)?;
+                let mut trace_identity = String::new();
+                trace_identity.try_reserve_exact(trace.len()).map_err(|_| {
+                    DistributedWireError("distributed_wire_string_allocation_failed")
+                })?;
+                trace_identity.push_str(trace);
                 cells.push(CorePostProcessScoreCell::new(
                     candidate_identity,
                     pattern_id,
@@ -2988,7 +3090,11 @@ impl<'a> Reader<'a> {
         if self.u32()? != magic {
             return Err(DistributedWireError("distributed_wire_magic_mismatch"));
         }
-        if self.u32()? != WIRE_VERSION {
+        let expected = match magic {
+            PARTIAL_BATCH_MAGIC | PARTIAL_MAGIC => PARTIAL_WIRE_VERSION,
+            _ => WIRE_VERSION,
+        };
+        if self.u32()? != expected {
             return Err(DistributedWireError("distributed_wire_version_unsupported"));
         }
         Ok(())
@@ -3260,6 +3366,51 @@ mod tests {
             count_reader.count(),
             Err(DistributedWireError("distributed_wire_count_exceeded"))
         );
+    }
+
+    #[test]
+    fn score_cell_wire_preserves_repeats_arbitrary_labels_and_guarded_size() {
+        let id = |n| StandardBoard64TilingIdentity::from_placements(n, std::iter::empty()).unwrap();
+        let mut cells = Vec::new();
+        for (index, board) in [0, 0, 5, 5, 0].into_iter().enumerate() {
+            let pattern = [0, 0x123ab, 2, 17, MAX_WIRE_ITEMS][index];
+            let label = match index {
+                1 => "original-한글".to_owned(),
+                2 => format!("score-cell-v1:deadbeef01234567:{:032x}", pattern + 1),
+                _ => format!("score-cell-v1:deadbeef01234567:{pattern:032x}"),
+            };
+            cells.push(CorePostProcessScoreCell::new(
+                id(board),
+                pattern,
+                label,
+                u64::MAX,
+                7,
+            ));
+        }
+        let mut result = CoreExecutionResult::new(Vec::new(), Vec::new());
+        result = result.with_postprocess_score_cells(cells.clone(), true, "tetrio");
+        let bytes = encode_partial_result(&result).unwrap();
+        assert_eq!(
+            decode_partial_result(&bytes)
+                .unwrap()
+                .postprocess_score_cells(),
+            cells
+        );
+        let bytes = encode_partial_results(&[result]).unwrap();
+        let mut peak = 0;
+        let guarded = decode_partial_results_with_memory_guard(&bytes, |n| {
+            peak = peak.max(n);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(guarded[0].postprocess_score_cells(), cells);
+        assert!(peak >= cells.iter().map(|c| c.trace_identity().len() as u128).sum());
+        let mut scratch = *SCORE_TRACE_TEMPLATE;
+        for flags in [REPEAT_ID, 4] {
+            assert!(ScoreCellReader::default()
+                .read(&mut Reader::new(&[flags]), &mut scratch)
+                .is_err());
+        }
     }
 
     #[test]
@@ -3834,11 +3985,11 @@ mod tests {
     fn guarded_partial_batch_decoder_rejects_malformed_and_oversized_counts_before_guarding() {
         let mut oversized = Vec::new();
         put_u32(&mut oversized, PARTIAL_BATCH_MAGIC);
-        put_u32(&mut oversized, WIRE_VERSION);
+        put_u32(&mut oversized, PARTIAL_WIRE_VERSION);
         put_u32(&mut oversized, 1);
         put_u32(&mut oversized, 12);
         put_u32(&mut oversized, PARTIAL_MAGIC);
-        put_u32(&mut oversized, WIRE_VERSION);
+        put_u32(&mut oversized, PARTIAL_WIRE_VERSION);
         put_u32(
             &mut oversized,
             u32::try_from(MAX_WIRE_ITEMS + 1).expect("oversized count fits the wire"),
@@ -3859,7 +4010,7 @@ mod tests {
 
         let mut truncated = Vec::new();
         put_u32(&mut truncated, PARTIAL_BATCH_MAGIC);
-        put_u32(&mut truncated, WIRE_VERSION);
+        put_u32(&mut truncated, PARTIAL_WIRE_VERSION);
         put_u32(&mut truncated, 1);
         put_u32(&mut truncated, u32::MAX);
         let mut guard_calls = 0_usize;

@@ -41,6 +41,14 @@ impl WasmSetupParallelCoordinator {
         self.inner.condition_count()
     }
 
+    pub fn waiting_for_results(&self) -> bool {
+        self.inner.waiting_for_results()
+    }
+
+    pub fn final_task_count(&self) -> Option<usize> {
+        self.inner.final_task_count()
+    }
+
     pub fn task_count(&self) -> usize {
         self.inner.task_count()
     }
@@ -116,6 +124,19 @@ impl WasmSetupParallelCoordinator {
         worker_count: usize,
         control: &ExecutionControl,
     ) -> Result<CoreExecutionResult, WasmCpuSearchError> {
+        // Native observation parallelism partitions whole targets and keeps
+        // one shared trie. The native word-only coordinator never drives the
+        // browser's second, wire-based observation phase.
+        if query
+            .queue_observation_policy()
+            .requires_observation_policy()
+        {
+            return super::WasmSetupSearchBackend::execute_with_observation_workers_and_control(
+                query,
+                worker_count,
+                control,
+            );
+        }
         super::wasm_cpu::execute_setup_parallel_native(query, worker_count, control)
             .map_err(map_error)
     }
@@ -127,6 +148,14 @@ impl WasmSetupParallelCoordinator {
         candidates: Arc<[StandardBoard64TilingIdentity]>,
         control: &ExecutionControl,
     ) -> Result<CoreExecutionResult, WasmCpuSearchError> {
+        if query
+            .queue_observation_policy()
+            .requires_observation_policy()
+        {
+            return super::WasmSetupSearchBackend::execute_with_complete_precomputed_pc_candidates_and_control(
+                query, candidates, worker_count, control,
+            );
+        }
         super::wasm_cpu::execute_setup_parallel_native_with_complete_candidates(
             query,
             worker_count,

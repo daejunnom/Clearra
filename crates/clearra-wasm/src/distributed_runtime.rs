@@ -1644,13 +1644,6 @@ impl WasmDistributedCoordinator {
                 }
                 DistributedSetupPreparation::Search(prepared) => prepared,
             };
-            if prepared
-                .query()
-                .queue_observation_policy()
-                .requires_observation_policy()
-            {
-                return Ok(WasmDistributedPreparation::Serial);
-            }
             let producer = WasmSetupParallelCoordinator::new(prepared.query(), requested_workers)
                 .map_err(|error| {
                 distributed_error("E_WASM_DISTRIBUTED_SETUP_START", error.reason())
@@ -2294,7 +2287,8 @@ impl WasmDistributedCoordinator {
     }
 
     pub fn producer_waiting_for_results(&self) -> bool {
-        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Forward(producer)) if producer.waiting_for_results())
+        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Setup(producer)) if producer.waiting_for_results())
+            || matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Forward(producer)) if producer.waiting_for_results())
             || matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Recovery(producer))
             if producer.waiting_for_results())
             || matches!(self.producer.as_ref(),Some(DistributedCandidateProducer::SpinStructure(producer)) if producer.waiting_for_results())
@@ -3841,7 +3835,7 @@ impl DistributedCandidateProducer {
                 WasmDistributedProgress {
                     geometry_nodes: producer.geometry_nodes(),
                     candidates: producer.dispatched_conditions(),
-                    candidate_family_count: Some(producer.task_count() as u128),
+                    candidate_family_count: producer.final_task_count().map(|n| n as u128),
                     build_nodes: producer.partial_build_nodes(),
                     coverage_checks: producer.received_conditions(),
                     pass_index,
@@ -5757,7 +5751,10 @@ mod build_probability_partial_ingress_tests {
              --queue-knowledge visible-7",
         )
         .unwrap();
-        assert!(matches!(observed, WasmDistributedPreparation::Serial));
+        assert!(matches!(
+            observed,
+            WasmDistributedPreparation::Coordinator(_)
+        ));
     }
 
     struct RecordingIngressAuthority {

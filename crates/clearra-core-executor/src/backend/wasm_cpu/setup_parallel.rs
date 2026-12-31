@@ -32,9 +32,9 @@ use super::{
     setup_finder::{
         compare_setup_candidates, finish_cached_setup_path_detail, finish_setup_result,
         include_setup_depth_range, retain_best_setup_state_per_board, setup_probability,
-        terminal_supply_target_word, CompletedSetupCoverage, SetupPatternIndexCompileAdvance,
-        SetupPatternIndexCompileSession, SetupSupplyStateLayout, SetupSupplyTransitionCatalog,
-        COVERAGE_WORD_LANES,
+        terminal_supply_target_word, CompletedSetupCoverage, SetupObservationWorker,
+        SetupPatternIndexCompileAdvance, SetupPatternIndexCompileSession, SetupSupplyStateLayout,
+        SetupSupplyTransitionCatalog, COVERAGE_WORD_LANES,
     },
     setup_graph_builder::{SetupGraphBuildAdvance, SetupGraphBuildSession, SetupSharedGraph},
     setup_parallel_segmented::{SegmentedArray, SegmentedGenerationArray},
@@ -52,6 +52,9 @@ use super::setup_graph_builder::replace_setup_graph_cache;
 
 const EMPTY_WORDS: [u64; COVERAGE_WORD_LANES] = [0; COVERAGE_WORD_LANES];
 const NO_WITNESS: u32 = u32::MAX;
+// At most u32::MAX original patterns fit the wire, hence at most 2^26
+// words. Reserve the high bit for a whole-policy task over one target.
+const OBSERVATION_TARGET: u32 = 1 << 31;
 
 pub(crate) enum WasmSetupParallelProduce {
     Pending,
@@ -84,6 +87,7 @@ pub(crate) struct WasmSetupParallelCoordinator {
     solution_paths: Vec<SetupSolutionPath>,
     worker_count: usize,
     task_count_hint: usize,
+    observation_pending: bool,
 }
 
 impl WasmSetupParallelCoordinator {
@@ -129,6 +133,7 @@ impl WasmSetupParallelCoordinator {
             solution_paths: Vec::new(),
             worker_count: worker_count.max(1),
             task_count_hint,
+            observation_pending: false,
         })
     }
 
@@ -146,6 +151,12 @@ impl WasmSetupParallelCoordinator {
             },
             SetupGraphBuildSession::condition_count,
         )
+    }
+
+    pub(crate) fn final_task_count(&self) -> Option<usize> {
+        // Word counts are only a hint until filtered observation targets
+        // have been appended. Do not publish 100% between the two stages.
+        (self.builder.is_none() && !self.observation_pending).then_some(self.tasks.len())
     }
 
     pub(crate) fn task_count(&self) -> usize {
@@ -216,13 +227,31 @@ impl WasmSetupParallelCoordinator {
                 }
             };
         }
+        if self.waiting_for_results() {
+            return Ok(WasmSetupParallelProduce::Pending);
+        }
+        if self.observation_pending && self.next_task == self.tasks.len() {
+            self.plan_observation_targets(control)?;
+        }
         if self.next_task == self.tasks.len() {
             return Ok(WasmSetupParallelProduce::Completed);
         }
         let count = batch_capacity
             .max(1)
             .min(self.tasks.len() - self.next_task)
-            .min(1);
+            .min(
+                if self.tasks[self.next_task].word_start & OBSERVATION_TARGET != 0 {
+                    // Each target owns an entire strategy. Amortize the
+                    // worker round trip over adjacent targets, keeping
+                    // enough packets in the tail for two full waves.
+                    let remaining = self.tasks.len() - self.next_task;
+                    remaining
+                        .div_ceil(self.worker_count.saturating_mul(2))
+                        .clamp(1, 32)
+                } else {
+                    1
+                },
+            );
         let start = self.next_task;
         self.next_task += count;
         Ok(WasmSetupParallelProduce::Batch(encode_tasks(
@@ -253,6 +282,10 @@ impl WasmSetupParallelCoordinator {
             return Ok(());
         }
         self.install_task_plan(&shared.condition_pattern_word_counts)?;
+        self.observation_pending = shared
+            .query
+            .queue_observation_policy()
+            .requires_observation_policy();
         self.solution_paths = shared
             .query
             .path_detail()
@@ -296,6 +329,93 @@ impl WasmSetupParallelCoordinator {
         self.shared = Some(shared);
         self.condition_merges = Some(condition_merges);
         self.builder = None;
+        Ok(())
+    }
+
+    pub(crate) fn waiting_for_results(&self) -> bool {
+        self.observation_pending
+            && self.next_task == self.tasks.len()
+            && self.next_merge_task < self.tasks.len()
+    }
+
+    // The first sweep is a necessary filter only: any strategy that succeeds
+    // under partial information also has a witness with full information.
+    // Replace all raw coverage before evaluating the complete observation
+    // language. Keep IDs monotone so late first-sweep receipts cannot replay.
+    fn plan_observation_targets(
+        &mut self,
+        control: &ExecutionControl,
+    ) -> Result<(), WasmExactSearchError> {
+        let shared = self
+            .shared
+            .as_ref()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "setup_parallel_graph_not_ready",
+            ))?;
+        let merges = self
+            .condition_merges
+            .as_mut()
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "setup_parallel_condition_merges_missing",
+            ))?;
+        let mut work = 0;
+        let invalid =
+            WasmExactSearchError::InvalidProblem("setup_parallel_observation_task_overflow");
+        for (condition, merge) in merges.iter_mut().enumerate() {
+            let start = self.tasks.len();
+            for &shape in &merge.covered_shapes {
+                check_cancel(control, &mut work)?;
+                if !merge.accumulators.get(shape).is_some_and(|a| {
+                    a.joint_covered_patterns != 0
+                        && a.min_covered_locks <= shared.query.max_setup_pieces()
+                }) {
+                    continue;
+                }
+                if shape >= (OBSERVATION_TARGET - 1) as usize
+                    || self.tasks.len() >= u32::MAX as usize
+                {
+                    return Err(invalid);
+                }
+                let word_start = OBSERVATION_TARGET | shape as u32;
+                self.tasks.try_reserve(1).map_err(|_| {
+                    WasmExactSearchError::InvalidProblem(
+                        "setup_parallel_observation_task_storage_unavailable",
+                    )
+                })?;
+                self.tasks.push(SetupParallelTask {
+                    task_index: self.tasks.len() as u32,
+                    condition_index: condition as u32,
+                    word_start,
+                    word_end: word_start + 1,
+                });
+            }
+            let peak = merge.peak_segment_pages;
+            *merge = SetupConditionMerge::new(
+                shared.graph.shapes.len(),
+                self.tasks.len() - start,
+                merge.global_pattern_count,
+                merge.probability_pattern_count,
+            )?;
+            merge.peak_segment_pages = peak;
+        }
+        let additional = self.tasks.len() - self.pending_results.len();
+        self.pending_results
+            .try_reserve_exact(additional)
+            .map_err(|_| {
+                WasmExactSearchError::InvalidProblem(
+                    "setup_parallel_observation_task_storage_unavailable",
+                )
+            })?;
+        self.received_task_flags
+            .try_reserve_exact(additional)
+            .map_err(|_| {
+                WasmExactSearchError::InvalidProblem(
+                    "setup_parallel_observation_task_storage_unavailable",
+                )
+            })?;
+        self.pending_results.resize_with(self.tasks.len(), || None);
+        self.received_task_flags.resize(self.tasks.len(), false);
+        self.observation_pending = false;
         Ok(())
     }
 
@@ -343,6 +463,15 @@ impl WasmSetupParallelCoordinator {
         {
             return Err(WasmExactSearchError::InvalidProblem(
                 "setup_parallel_result_task_mismatch",
+            ));
+        }
+        if expected.word_start & OBSERVATION_TARGET != 0
+            && (result.covered_shapes.len() != 1
+                || result.covered_shapes[0].shape_index
+                    != (expected.word_start & !OBSERVATION_TARGET))
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "setup_parallel_observation_target_mismatch",
             ));
         }
         let received = self.received_task_flags.get_mut(task_index).ok_or(
@@ -432,7 +561,8 @@ impl WasmSetupParallelCoordinator {
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "setup_parallel_graph_not_ready",
             ))?;
-        if self.next_task != self.tasks.len()
+        if self.observation_pending
+            || self.next_task != self.tasks.len()
             || self.received_tasks != self.tasks.len()
             || self.next_merge_task != self.tasks.len()
         {
@@ -577,7 +707,14 @@ impl WasmSetupParallelCoordinator {
                 1
             },
             parallel,
-            if parallel {
+            if parallel
+                && shared
+                    .query
+                    .queue_observation_policy()
+                    .requires_observation_policy()
+            {
+                "setup-observation-target-parallel"
+            } else if parallel {
                 "setup-family-quotient-segmented-task-multiworker"
             } else if self.tasks.is_empty() {
                 "setup-empty-pattern-task-plan"
@@ -599,7 +736,7 @@ impl WasmSetupParallelCoordinator {
     }
 
     pub(crate) fn producer_completed(&self) -> bool {
-        self.builder.is_none() && self.next_task == self.tasks.len()
+        self.builder.is_none() && !self.observation_pending && self.next_task == self.tasks.len()
     }
 
     pub(crate) fn dispatched_conditions(&self) -> usize {
@@ -1229,6 +1366,9 @@ pub(crate) struct WasmSetupParallelWorker {
     query: SetupSearchQuery,
     runtimes: Vec<Option<SetupParallelConditionRuntime>>,
     runtime_compilers: Vec<Option<SetupParallelConditionCompileSession>>,
+    observation: Option<(usize, SetupObservationWorker)>,
+    conditions: Vec<Option<SetupSearchCondition>>,
+    shape_count: usize,
     workspace: SegmentedCoverageWorkspace,
     pending_tasks: Vec<SetupParallelTask>,
     pending_task_cursor: usize,
@@ -1278,6 +1418,9 @@ impl WasmSetupParallelWorker {
             query,
             runtimes,
             runtime_compilers,
+            observation: None,
+            conditions: (0..condition_count).map(|_| None).collect(),
+            shape_count,
             workspace,
             pending_tasks: Vec::new(),
             pending_task_cursor: 0,
@@ -1380,7 +1523,16 @@ impl WasmSetupParallelWorker {
                 }
                 SetupParallelConditionCompileAdvance::Complete(runtime) => {
                     *runtime_slot = Some(runtime);
-                    *compiler_slot = None;
+                    if self
+                        .query
+                        .queue_observation_policy()
+                        .requires_observation_policy()
+                    {
+                        self.conditions[condition_index] =
+                            compiler_slot.take().map(|c| c.condition);
+                    } else {
+                        *compiler_slot = None;
+                    }
                     return Ok(WasmSetupParallelWorkerAdvance::Pending);
                 }
             }
@@ -1390,8 +1542,55 @@ impl WasmSetupParallelWorker {
             .ok_or(WasmExactSearchError::InvalidProblem(
                 "setup_parallel_worker_runtime_missing",
             ))?;
-        self.pending_results
-            .push(self.workspace.run_task(task, runtime, control)?);
+        let result = if task.word_start & OBSERVATION_TARGET != 0 {
+            let shape = task.word_start & !OBSERVATION_TARGET;
+            if shape as usize >= self.shape_count || task.word_end != task.word_start + 1 {
+                return Err(WasmExactSearchError::InvalidProblem(
+                    "setup_parallel_observation_target_invalid",
+                ));
+            }
+            if self.observation.as_ref().map(|(id, _)| *id) != Some(condition_index) {
+                let condition = self.conditions[condition_index].as_ref().ok_or(
+                    WasmExactSearchError::InvalidProblem(
+                        "setup_parallel_observation_condition_missing",
+                    ),
+                )?;
+                self.observation = None;
+                self.observation = Some((
+                    condition_index,
+                    SetupObservationWorker::new(
+                        &self.workspace.graph,
+                        condition,
+                        &runtime.pattern_index,
+                        self.query.queue_observation_policy(),
+                        control,
+                    )?,
+                ));
+            }
+            let worker = &mut self.observation.as_mut().expect("condition installed").1;
+            let row = worker.evaluate(
+                &self.workspace.graph,
+                &runtime.pattern_index,
+                runtime.probability_pattern_count,
+                shape,
+                control,
+            )?;
+            SetupParallelTaskResult {
+                task_index: task.task_index,
+                condition_index: task.condition_index,
+                word_start: task.word_start,
+                word_end: task.word_end,
+                global_pattern_count: u32::try_from(runtime.pattern_index.global_pattern_count())
+                    .map_err(|_| {
+                    WasmExactSearchError::InvalidProblem("setup_parallel_pattern_count_overflow")
+                })?,
+                covered_shapes: vec![row],
+                peak_segment_pages: 0,
+            }
+        } else {
+            self.workspace.run_task(task, runtime, control)?
+        };
+        self.pending_results.push(result);
         self.pending_task_cursor += 1;
         if self.has_pending_work() {
             Ok(WasmSetupParallelWorkerAdvance::Pending)

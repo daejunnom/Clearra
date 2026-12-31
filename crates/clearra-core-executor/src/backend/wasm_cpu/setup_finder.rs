@@ -2358,9 +2358,6 @@ impl SetupCoverageSession {
         control: &ExecutionControl,
     ) -> Result<Self, WasmExactSearchError> {
         let problem = condition.problem();
-        let universe = problem.piece_source().materialized_universe().ok_or(
-            WasmExactSearchError::InvalidProblem("setup_pattern_universe_not_materialized"),
-        )?;
         let state_layout = SetupSupplyStateLayout::for_condition(condition);
         let state_capacity = state_layout
             .state_capacity(coverage_graph.nodes.len())
@@ -2381,21 +2378,12 @@ impl SetupCoverageSession {
         } else {
             None
         };
-        let observation_evaluator = if queue_observation_policy.requires_observation_policy() {
-            Some(QueueObservationPolicyEvaluator::new(
-                universe,
-                &pattern_index,
-                queue_observation_policy,
-                problem.initial_hold().cursor(),
-                condition.initial_hold(),
-                problem.supply().hold_enabled(),
-                problem.supply().projects_unplaced_lookahead(),
-                problem.supply().projects_standard_bag_lookahead(),
-                None,
-            )?)
-        } else {
-            None
-        };
+        let observation_evaluator = queue_observation_policy
+            .requires_observation_policy()
+            .then(|| {
+                setup_observation_evaluator(condition, &pattern_index, queue_observation_policy)
+            })
+            .transpose()?;
         Ok(Self {
             condition: condition.clone(),
             condition_id: condition.condition_id().to_owned(),
@@ -2715,7 +2703,7 @@ impl SetupCoverageSession {
         let targets = ObservationTargets {
             graph,
             pattern_index: &self.pattern_index,
-            joint_seen: SetupJointSeenLanguageClasses::compile(graph, control)?,
+            joint_seen: &SetupJointSeenLanguageClasses::compile(graph, control)?,
             #[cfg(not(target_arch = "wasm32"))]
             diagnostics: std::env::var_os("CLEARRA_SETUP_POLICY_DIAGNOSTICS").is_some(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2927,13 +2915,114 @@ impl SetupCoverageSession {
     }
 }
 
+fn setup_observation_evaluator(
+    condition: &SetupSearchCondition,
+    pattern_index: &PatternPiecePositionIndex,
+    policy: clearra_supply::QueueObservationPolicy,
+) -> Result<QueueObservationPolicyEvaluator, WasmExactSearchError> {
+    let problem = condition.problem();
+    let universe = problem.piece_source().materialized_universe().ok_or(
+        WasmExactSearchError::InvalidProblem("setup_pattern_universe_not_materialized"),
+    )?;
+    QueueObservationPolicyEvaluator::new(
+        universe,
+        pattern_index,
+        policy,
+        problem.initial_hold().cursor(),
+        condition.initial_hold(),
+        problem.supply().hold_enabled(),
+        problem.supply().projects_unplaced_lookahead(),
+        problem.supply().projects_standard_bag_lookahead(),
+        None,
+    )
+}
+
+/// A browser verifier owns one whole observation trie and memo domain per
+/// active condition. Splitting a visible-window decision by queue would
+/// permit different moves for indistinguishable futures.
+pub(super) struct SetupObservationWorker {
+    evaluator: QueueObservationPolicyEvaluator,
+    domain: u64,
+    joint_seen: SetupJointSeenLanguageClasses,
+}
+
+impl SetupObservationWorker {
+    pub(super) fn new(
+        graph: &SetupCoverageGraph,
+        condition: &SetupSearchCondition,
+        pattern_index: &PatternPiecePositionIndex,
+        policy: clearra_supply::QueueObservationPolicy,
+        control: &ExecutionControl,
+    ) -> Result<Self, WasmExactSearchError> {
+        let mut evaluator = setup_observation_evaluator(condition, pattern_index, policy)?;
+        evaluator.prepare_trie(control)?;
+        evaluator.set_terminal_supply_target(condition.terminal_supply_target());
+        let domain = evaluator.begin_reusable_memo_domain();
+        Ok(Self {
+            evaluator,
+            domain,
+            joint_seen: SetupJointSeenLanguageClasses::compile(graph, control)?,
+        })
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        graph: &SetupCoverageGraph,
+        pattern_index: &PatternPiecePositionIndex,
+        denominator: usize,
+        shape: u32,
+        control: &ExecutionControl,
+    ) -> Result<super::setup_parallel_wire::SetupParallelShapeResult, WasmExactSearchError> {
+        use super::setup_parallel_wire::SetupParallelShapeResult;
+        let targets = ObservationTargets {
+            graph,
+            pattern_index,
+            joint_seen: &self.joint_seen,
+            #[cfg(not(target_arch = "wasm32"))]
+            diagnostics: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            count: 1,
+        };
+        let row = targets.evaluate(&mut self.evaluator, self.domain, 0, shape as usize, control)?;
+        let checked = |n| {
+            u32::try_from(n).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("setup_parallel_pattern_count_overflow")
+            })
+        };
+        let mut output = SetupParallelShapeResult {
+            shape_index: shape,
+            build_covered_patterns: checked(row.build_covered_patterns)?,
+            joint_covered_patterns: checked(row.joint_covered_patterns)?,
+            build_weight: row.build_covered_patterns as f64 / denominator as f64,
+            joint_weight: row.joint_covered_patterns as f64 / denominator as f64,
+            ..SetupParallelShapeResult::default()
+        };
+        if row.joint_covered_patterns != 0 {
+            let witness = row.witness.ok_or(WasmExactSearchError::InvalidProblem(
+                "setup_joint_coverage_missing_witness",
+            ))?;
+            output.witness_pattern_id = witness
+                .word_index
+                .checked_mul(64)
+                .and_then(|id| id.checked_add(witness.pattern_bit.trailing_zeros() as usize))
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "setup_witness_pattern_id_overflow",
+                ))?;
+            output.min_covered_locks = row.min_covered_locks;
+            output.max_covered_locks = row.max_covered_locks;
+        }
+        Ok(output)
+    }
+}
+
 // One target owns both evaluations. The reverse flags are valid for this
 // graph and shape only. Retain them through the joint decision, then drop
 // them before taking another target, independent of the number of workers.
 struct ObservationTargets<'a> {
     graph: &'a SetupCoverageGraph,
     pattern_index: &'a PatternPiecePositionIndex,
-    joint_seen: SetupJointSeenLanguageClasses,
+    joint_seen: &'a SetupJointSeenLanguageClasses,
     #[cfg(not(target_arch = "wasm32"))]
     diagnostics: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -2977,7 +3066,7 @@ impl ObservationTargets<'_> {
             self.graph,
             target,
             &reachable,
-            &self.joint_seen,
+            self.joint_seen,
             domain,
             control,
         )?;

@@ -628,27 +628,38 @@ fn mix_order_independent_candidate_digest(digest: u64, value: u64) -> u64 {
     digest.wrapping_add(contribution)
 }
 
-/// A root receipt has 32-bit local ordinals. The empty 4L P7P4 family has
-/// 29,856,840 raw candidates across all roots. Larger boards and different
-/// supplies do not inherit this bound. Keep their original producer, as
-/// well as any consumer of the expression's order-sensitive raw digest.
-fn supports_digest_free_p7p4(problem: &clearra_problem::SearchProblem) -> bool {
-    if problem.retains_candidate_digest()
-        || problem.initial_board().width() != 10
-        || problem.visible_height() != 4
-        || problem.initial_board().occupied_mask() != 0
-        || problem.exact_pieces() != Some(10)
-        || !problem.initial_hold().hold_empty()
-        || !problem.supply().hold_enabled()
-        || !supports_independent_pc_coverage(problem)
-    {
+/// A receipt contains a 32-bit root and a 32-bit local ordinal. In
+/// wasm32 every representable candidate index fits the low word. The
+/// digest transcript still adds raw counts with checked_add and requires
+/// exact agreement with verifier totals. No estimate of the number of
+/// tilings, or of the number of queues per inventory, is needed.
+///
+/// The native host test adapter also runs on 64-bit platforms, where this
+/// implication does not hold. Keep its previously verified small bound
+/// (29,856,840 leaves in total) until a wider receipt is available.
+fn supports_digest_free_pc_roots(problem: &clearra_problem::SearchProblem) -> bool {
+    if problem.retains_candidate_digest() || !supports_independent_pc_coverage(problem) {
         return false;
     }
-    problem
-        .piece_source()
-        .materialized_universe()
-        .and_then(|u| u.canonical_bag_permutations())
-        == Some((11, (1 << 6) | (1 << 10)))
+    if usize::BITS <= u32::BITS {
+        // Row evidence and filtered replays keep their global authority.
+        return !problem
+            .pc_chance_evidence_policy()
+            .retains_pc_coverage_evidence()
+            && !problem.build_replay_evidence_requested()
+            && problem.allowed_colored_solution_identities().is_none();
+    }
+    problem.initial_board().width() == 10
+        && problem.visible_height() == 4
+        && problem.initial_board().occupied_mask() == 0
+        && problem.exact_pieces() == Some(10)
+        && problem.initial_hold().hold_empty()
+        && problem.supply().hold_enabled()
+        && problem
+            .piece_source()
+            .materialized_universe()
+            .and_then(|u| u.canonical_bag_permutations())
+            == Some((11, (1 << 6) | (1 << 10)))
 }
 
 fn uses_order_independent_pc_candidate_digest(problem: &clearra_problem::SearchProblem) -> bool {

@@ -13,10 +13,9 @@ use clearra_core_domain::{
     execution_cancellation::ExecutionControl,
     piece::piece_kind::PieceKind,
     solution::normalized_tiling_solution::{
-        normalized_tiling_solution_key_set_hash_from_sorted_strings,
-        normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities,
-        NormalizedTilingSolutionKey, StandardBoard64TilingIdentity,
-        NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM, NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
+        normalized_tiling_solution_key_set_hash_from_sorted_strings, NormalizedTilingSolutionKey,
+        StandardBoard64TilingIdentity, NORMALIZED_TILING_SOLUTION_KEY_ALGORITHM,
+        NORMALIZED_TILING_SOLUTION_SET_HASH_ALGORITHM,
     },
 };
 use clearra_coverage::{
@@ -1453,24 +1452,34 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
         identities.dedup();
         identities
     };
-    let mut merged_solution_keys = if merged_page_store.is_some() || normalized_identities_complete
-    {
-        merged_identities
+    // cmp on compact identities uses the same fixed-width mask and ASCII
+    // piece order as the canonical keys. Preserve the store's page order.
+    let (merged_solution_keys, merged_solution_hash) = if let Some(store) = &merged_page_store {
+        let mut keys = merged_identities
             .iter()
             .copied()
             .map(NormalizedTilingSolutionKey::from_standard_board64_identity)
-            .map(|key| key.as_str().to_owned())
-            .collect::<Vec<_>>()
-    } else if normalized_keys_complete {
-        all_results
-            .iter()
-            .flat_map(|result| result.normalized_solution_keys().iter().cloned())
-            .collect::<Vec<_>>()
+            .map(NormalizedTilingSolutionKey::into_string)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        (keys, store.normalized_hash().to_owned())
+    } else if normalized_identities_complete {
+        super::result::materialize_sorted_keys_and_hash(&merged_identities)?
     } else {
-        Vec::new()
+        let mut keys = if normalized_keys_complete {
+            all_results
+                .iter()
+                .flat_map(|result| result.normalized_solution_keys().iter().cloned())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        keys.sort_unstable();
+        keys.dedup();
+        let hash = normalized_string_solution_set_hash(&keys);
+        (keys, hash)
     };
-    merged_solution_keys.sort_unstable();
-    merged_solution_keys.dedup();
     let normalized_solutions_complete =
         merged_page_store.is_some() || normalized_identities_complete || normalized_keys_complete;
     let solution_probability_keys_complete = merged_page_store
@@ -1500,15 +1509,6 @@ pub(super) fn merge_symmetry_results_with_memory_guard(
         .filter(|policy| matches!(*policy, "summary" | "trace" | "coverage-rows"))
         .unwrap_or("summary")
         .to_owned();
-    let merged_solution_hash = if let Some(store) = &merged_page_store {
-        store.normalized_hash().to_owned()
-    } else if normalized_identities_complete {
-        normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(
-            &merged_identities,
-        )
-    } else {
-        normalized_string_solution_set_hash(&merged_solution_keys)
-    };
     let mut replacements = vec![
         field(
             "build_symmetry_policy",
@@ -4260,16 +4260,8 @@ impl CompactBuildProbabilitySession {
         }
         identities.sort_unstable();
         identities.dedup();
-        let normalized_hash =
-            normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(
-                &identities,
-            );
-        let normalized_keys = identities
-            .iter()
-            .copied()
-            .map(NormalizedTilingSolutionKey::from_standard_board64_identity)
-            .map(|key| key.as_str().to_owned())
-            .collect::<Vec<_>>();
+        let (normalized_keys, normalized_hash) =
+            super::result::materialize_sorted_keys_and_hash(&identities)?;
         let mut solution_coverages = self
             .solution_coverage
             .as_ref()

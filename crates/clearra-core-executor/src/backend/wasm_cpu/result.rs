@@ -1056,6 +1056,26 @@ enum SearchProblemRetention {
     },
 }
 
+/// Both compact products already need the sorted keys. Feed their exact
+/// canonical bytes to the set hasher before moving the String to the result.
+/// This avoids a second placement decode and hexadecimal conversion.
+pub(super) fn materialize_sorted_keys_and_hash(
+    ids: &[StandardBoard64TilingIdentity],
+) -> Result<(Vec<String>, String), WasmExactSearchError> {
+    use clearra_core_domain::solution::normalized_tiling_solution::NormalizedTilingSolutionSetHasher;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(ids.len()).map_err(|_| {
+        WasmExactSearchError::InvalidProblem("wasm_result_normalized_key_storage_unavailable")
+    })?;
+    let mut hasher = NormalizedTilingSolutionSetHasher::default();
+    for &id in ids {
+        let key = NormalizedTilingSolutionKey::from_standard_board64_identity(id);
+        hasher.update_canonical_key(&key);
+        keys.push(key.into_string());
+    }
+    Ok((keys, hasher.finish()))
+}
+
 pub(super) fn physical_pc_prefix_mode(
     problem: &SearchProblem,
     catalog: &GeometryCatalog,
@@ -5701,47 +5721,45 @@ impl WasmExactSearchSession {
                 "minimum-cover-not-materialized"
             };
         }
-        let normalized_hash =
-            if !solution_set_materialized {
-                "not-calculated".to_owned()
-            } else {
-                tiling_solution_store.as_ref().or(pc_store.as_ref()).map_or_else(
-                || {
-                    normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(
-                        &identities,
-                    )
-                },
-                |store| store.normalized_hash().to_owned(),
-            )
-            };
-        let normalized_keys = if solution_set_materialized && include_normalized_keys {
+        let (normalized_keys, normalized_hash) = if !solution_set_materialized {
+            (Vec::new(), "not-calculated".to_owned())
+        } else if let Some(store) = tiling_solution_store.as_ref().or(pc_store.as_ref()) {
             let mut keys = Vec::new();
-            keys.try_reserve_exact(pc_store.as_ref().map_or(identities.len(), |p| p.len()))
-                .map_err(|_| {
-                    WasmExactSearchError::InvalidProblem(
-                        "wasm_result_normalized_key_storage_unavailable",
+            if include_normalized_keys {
+                keys.try_reserve_exact(pc_store.as_ref().map_or(identities.len(), |p| p.len()))
+                    .map_err(|_| {
+                        WasmExactSearchError::InvalidProblem(
+                            "wasm_result_normalized_key_storage_unavailable",
+                        )
+                    })?;
+                let mut append_key = |id| {
+                    keys.push(
+                        NormalizedTilingSolutionKey::from_standard_board64_identity(id)
+                            .into_string(),
                     )
-                })?;
-            let mut append_key = |id| {
-                keys.push(
-                    NormalizedTilingSolutionKey::from_standard_board64_identity(id).into_string(),
-                )
-            };
-            if let Some(store) = &pc_store {
-                for offset in (0..store.len()).step_by(1024) {
-                    if self.execution_control.is_cancelled() {
-                        return Err(WasmExactSearchError::Cancelled);
+                };
+                if let Some(pc) = &pc_store {
+                    for offset in (0..pc.len()).step_by(1024) {
+                        if self.execution_control.is_cancelled() {
+                            return Err(WasmExactSearchError::Cancelled);
+                        }
+                        pc.for_each_page_identity(offset, 1024, &mut append_key)
+                            .map_err(WasmExactSearchError::InvalidProblem)?;
                     }
-                    store
-                        .for_each_page_identity(offset, 1024, &mut append_key)
-                        .map_err(WasmExactSearchError::InvalidProblem)?;
+                } else {
+                    identities.iter().copied().for_each(append_key);
                 }
-            } else {
-                identities.iter().copied().for_each(append_key);
             }
-            keys
+            (keys, store.normalized_hash().to_owned())
+        } else if include_normalized_keys {
+            materialize_sorted_keys_and_hash(&identities)?
         } else {
-            Vec::new()
+            (
+                Vec::new(),
+                normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(
+                    &identities,
+                ),
+            )
         };
         let solution_probabilities_requested =
             !tiling_only && self.problem.solution_probability_policy().requested();
@@ -7188,6 +7206,43 @@ mod tests {
         let required = availability.required_memory_bytes().unwrap();
         assert!(required > 256 && required < u128::MAX);
         assert!(!report.execution_started());
+    }
+
+    #[test]
+    fn compact_keys_one_pass_matches_independent_sort_and_placement_hash() {
+        use PieceKind::{J, O, T};
+        let mut ids = Vec::new();
+        for base in [0x10000, 0, 0x8000000000000000] {
+            for piece in [T, O, J] {
+                for mask in [0x7100, 0x8e00, 0x33, 0xcc] {
+                    ids.push(
+                        StandardBoard64TilingIdentity::from_placements(
+                            base,
+                            [PiecePlacementMask::new(piece, mask)],
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+        ids.sort_unstable();
+        for group in [&ids[..0], &ids[..1], &ids[..]] {
+            let (actual, hash) = super::materialize_sorted_keys_and_hash(group).unwrap();
+            let mut expected = group
+                .iter()
+                .rev()
+                .map(|&id| {
+                    super::NormalizedTilingSolutionKey::from_standard_board64_identity(id)
+                        .into_string()
+                })
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                hash,
+                normalized_tiling_solution_set_hash_from_sorted_standard_board64_identities(group)
+            );
+        }
     }
 
     #[cfg(feature = "parallel")]

@@ -941,3 +941,154 @@ fn assert_exact_condition_ranges(condition_words: &[usize], tasks: &[SetupParall
         assert_eq!(cursor, word_count);
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visible_targets_reuse_a_whole_trie_and_preserve_wire_identity() {
+    use super::super::setup_coverage_graph::SetupCoverageEdge;
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z, PieceKind::J, PieceKind::L])
+        .with_hold_policy(SetupHoldPolicy::Disabled)
+        .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
+    let graph = SetupCoverageGraph::from_wire_parts(
+        vec![
+            SetupCoverageNode::from_wire(0, 2, u32::MAX, 0, 0).unwrap(),
+            SetupCoverageNode::from_wire(2, 0, 0, 1, 1).unwrap(),
+            SetupCoverageNode::from_wire(2, 0, 1, 1, 1).unwrap(),
+        ],
+        vec![
+            SetupCoverageEdge::new(1, PieceKind::I).unwrap(),
+            SetupCoverageEdge::new(2, PieceKind::O).unwrap(),
+        ],
+        0,
+    )
+    .unwrap();
+    let shapes = [SetupShape::new(1, 0, 0), SetupShape::new(2, 0, 0)];
+    let init = encode_initialization(&query, &graph, &shapes).unwrap();
+    let control = ExecutionControl::default();
+    let mut worker = WasmSetupParallelWorker::new(&init).unwrap();
+    for shape in [1, 0, 1] {
+        let task = SetupParallelTask {
+            task_index: shape,
+            condition_index: 0,
+            word_start: OBSERVATION_TARGET + shape,
+            word_end: OBSERVATION_TARGET + shape + 1,
+        };
+        let (count, response) = worker.consume(&encode_tasks(&[task]), &control).unwrap();
+        assert_eq!(count, 1);
+        let rows = decode_results(&response).unwrap();
+        assert_eq!(rows[0].covered_shapes[0].shape_index, shape);
+        let mut fresh = WasmSetupParallelWorker::new(&init).unwrap();
+        assert_eq!(
+            response,
+            fresh.consume(&encode_tasks(&[task]), &control).unwrap().1
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn native_visible_adapter_rejects_missing_precomputed_root() {
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z, PieceKind::J, PieceKind::L])
+        .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
+    // This query has valid candidates. Supplying no graph root is an
+    // invalid completeness claim. Both adapters must reject the same
+    // missing root, rather than silently running a fresh enumeration.
+    let control = ExecutionControl::default();
+    let direct =
+        crate::WasmSetupSearchBackend::execute_with_complete_precomputed_pc_candidates_and_control(
+            &query,
+            Arc::from([]),
+            3,
+            &control,
+        );
+    let result =
+        crate::WasmSetupParallelCoordinator::execute_native_with_complete_precomputed_pc_candidates(
+            &query,
+            3,
+            Arc::from([]),
+            &control,
+        );
+    for response in [direct, result] {
+        assert!(matches!(
+            response,
+            Err(crate::WasmCpuSearchError::InvalidProblem {
+                reason: "setup_coverage_graph_root_missing"
+            })
+        ));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "empty 4L full visible policy serial and distributed parity"]
+fn distributed_visible_setup_matches_serial_including_witnesses() {
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z, PieceKind::J, PieceKind::L])
+        .with_max_setup_pieces(1)
+        .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
+    let control = ExecutionControl::default();
+    let mut serial = super::super::WasmSetupSearchSession::new(&query).unwrap();
+    let expected = loop {
+        match serial.advance(8192, &control).unwrap() {
+            super::super::WasmSetupSearchAdvance::Pending => {}
+            super::super::WasmSetupSearchAdvance::Completed(result) => break result,
+            _ => panic!("unexpected cancellation"),
+        }
+    };
+    let native = crate::WasmSetupParallelCoordinator::execute_native(&query, 3, &control)
+        .expect("native adapter must run whole-target observation");
+    assert_eq!(
+        native.setup_finder_report().unwrap().hold_conditions(),
+        expected.setup_finder_report().unwrap().hold_conditions()
+    );
+    clear_setup_graph_cache_for_test();
+    let mut producer = WasmSetupParallelCoordinator::new(&query, 4).unwrap();
+    let mut workers = Vec::new();
+    let mut deferred = Vec::new();
+    assert_eq!(producer.final_task_count(), None);
+    let mut targets = 0;
+    let mut index = 0;
+    loop {
+        match producer.advance(8192, 4, &control).unwrap() {
+            WasmSetupParallelProduce::Initialization(init) => {
+                workers = (0..3)
+                    .map(|_| WasmSetupParallelWorker::new(&init).unwrap())
+                    .collect();
+            }
+            WasmSetupParallelProduce::Batch(packet) => {
+                if decode_tasks(&packet).unwrap()[0].word_start & OBSERVATION_TARGET != 0 {
+                    targets += 1;
+                }
+                let partial = workers[index % 3].consume(&packet, &control).unwrap().1;
+                index += 1;
+                deferred.push(partial);
+            }
+            WasmSetupParallelProduce::Pending => {
+                if producer.waiting_for_results() {
+                    assert_eq!(producer.final_task_count(), None);
+                    assert!(!producer.producer_completed());
+                    for partial in deferred.drain(..).rev() {
+                        producer.absorb(&partial).unwrap();
+                    }
+                }
+            }
+            WasmSetupParallelProduce::Completed => break,
+            WasmSetupParallelProduce::Cancelled => panic!("unexpected cancellation"),
+        }
+    }
+    for partial in deferred.drain(..).rev() {
+        producer.absorb(&partial).unwrap();
+    }
+    assert_eq!(producer.final_task_count(), Some(producer.task_count()));
+    assert!(targets > 1);
+    let actual = producer.finish_with_control(3, &control).unwrap();
+    assert_eq!(
+        actual.setup_finder_report().unwrap().hold_conditions(),
+        expected.setup_finder_report().unwrap().hold_conditions()
+    );
+}
