@@ -305,17 +305,11 @@ impl Source {
         self.first_counts = if same { first_counts } else { None };
         Ok(self)
     }
-    pub fn follow_first(&self, diagram: &Diagram, mut language: Id, queue: &[PieceKind]) -> Id {
-        for (level, &piece) in queue.iter().enumerate() {
-            language = diagram.follow(language, level as u16, piece_index(piece));
-        }
-        language
+    pub fn follow_first(&self, diagram: &Diagram, language: Id, queue: &[PieceKind]) -> Id {
+        diagram.follow_queue(language, 0, queue)
     }
-    pub fn accepts_second(&self, diagram: &Diagram, mut language: Id, queue: &[PieceKind]) -> bool {
-        for (level, &piece) in queue.iter().enumerate() {
-            language = diagram.follow(language, self.first_len + level as u16, piece_index(piece));
-        }
-        language == ALL
+    pub fn accepts_second(&self, diagram: &Diagram, language: Id, queue: &[PieceKind]) -> bool {
+        diagram.follow_queue(language, self.first_len, queue) == ALL
     }
 }
 fn inventory(queue: &[PieceKind]) -> Result<[u8; 7], Error> {

@@ -1,7 +1,8 @@
 //! Reduced ordered seven-way decision diagrams of INPUT queues. Alternatives
 //! of legal executions are ORed; drawing a piece is a disjoint input decision.
 //! A terminal accepts an entire unread suffix, not one representative queue.
-use super::super::RecoveryBuildError as Error;
+use super::super::{search::piece_index, RecoveryBuildError as Error};
+use clearra_core_domain::piece::piece_kind::PieceKind;
 use std::collections::HashMap;
 
 pub(in crate::recovery_build) type Id = u32;
@@ -73,6 +74,20 @@ impl Diagram {
             debug_assert!(self.level(id) > level);
             id
         }
+    }
+    // Reduction removes levels whose seven children are identical. At those
+    // levels follow() is the identity. Terminals also ignore the entire tail.
+    // Stop at the slice boundary so a second-stage decision remains available.
+    pub fn follow_queue(&self, mut id: Id, offset: u16, queue: &[PieceKind]) -> Id {
+        while id > ALL {
+            let node = &self.nodes[(id - 2) as usize];
+            debug_assert!(node.level >= offset);
+            let Some(&piece) = queue.get(usize::from(node.level - offset)) else {
+                break;
+            };
+            id = node.children[piece_index(piece)];
+        }
+        id
     }
     pub fn branch(&mut self, level: u16, children: [Id; 7]) -> Result<Id, Error> {
         if children.iter().all(|&id| id == children[0]) {

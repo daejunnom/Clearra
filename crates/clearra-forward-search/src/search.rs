@@ -11,14 +11,14 @@ use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_reg
 use clearra_replay::ScoringExecutionEdge;
 use clearra_rules::profile::rule_profile::RuleProfileId;
 use clearra_scoring::{
-    b2b_preservation::BackToBackPreservationPolicy,
+    b2b_preservation::{BackToBackPreservationPolicy, BeforeSpinEvidenceDecision},
     damage::{TetrioDamageAction, TetrioDamageProfile, TetrioDamageState},
     event::{SpinDetector, SpinEvent},
-    profile::{SpinProfile, SpinProfileId},
+    profile::{SpinProfile, SpinProfileId, TSpinRecognition},
 };
 
 use crate::{
-    board::{place_and_clear, ForwardBoard, ForwardBoardCatalog},
+    board::{clear_placed_10, place_and_clear, ForwardBoard, ForwardBoardCatalog},
     query::{
         ForwardLineClearPolicy, ForwardSearchMode, ForwardSearchQuery, ForwardSpinCategory,
         ForwardSpinLineRequirement, ForwardSpinTarget,
@@ -1776,6 +1776,29 @@ fn scoring_edge(
     .with_perfect_clear(perfect_clear)
 }
 
+// This is a necessary condition only. Simple T recognition does not need a
+// rotation. Every other spin needs one, and a non-T also needs immobility.
+#[inline]
+fn may_spin(
+    profile: SpinProfile,
+    piece: PieceKind,
+    lock: crate::reachability::ReachableLock,
+) -> bool {
+    if piece == PieceKind::T {
+        match profile.t_spin_recognition() {
+            TSpinRecognition::Disabled => false,
+            TSpinRecognition::Simple => true,
+            TSpinRecognition::ThreeCorner | TSpinRecognition::ThreeCornerOrImmobileMini => {
+                lock.evidence.last_action_was_rotation()
+            }
+        }
+    } else {
+        lock.immobile
+            && profile.recognizes_non_t_immobile_spins()
+            && lock.evidence.last_action_was_rotation()
+    }
+}
+
 // A discovery walk must continue after a matching spin: a later event
 // may produce a different common field, including on the last lock.
 #[allow(clippy::too_many_arguments)]
@@ -1954,9 +1977,11 @@ fn expand_locks<const DISCOVER: bool>(
                 continue;
             }
             let rotation = canonical_result_rotation(source.piece, lock.rotation);
-            // In a pure build probe the normalized mask alone determines
-            // the child, including clears. Collapse aliases before compaction.
-            if geometry_only && !seen_lock_outcomes.insert(rotation, lock.x, lock.y, None) {
+            // A non-spin arrival fixes the entire outcome for this footprint
+            // and source. Deduplicate before compaction, keeping the first pose.
+            // Potential spins still enter the regular/mini channels separately.
+            let check_spin = !geometry_only && may_spin(spin_profile, source.piece, lock);
+            if !check_spin && !seen_lock_outcomes.insert(rotation, lock.x, lock.y, None) {
                 continue;
             }
             let placed = key.board.union_for_height(lock.mask, config.height);
@@ -1965,7 +1990,7 @@ fn expand_locks<const DISCOVER: bool>(
             let (board_after, cleared_rows, cleared_lines) = if DISCOVER && no_more {
                 (placed, 0, 0)
             } else {
-                place_and_clear(10, config.height, placed)
+                clear_placed_10(config.height, placed)
             };
             if needs_clear && cleared_lines == 0 {
                 continue;
@@ -1983,40 +2008,43 @@ fn expand_locks<const DISCOVER: bool>(
                     continue;
                 }
             }
-            let needs_t_corners = !geometry_only
-                && t_spin_acceleration.map_or_else(
+            let perfect_clear = board_after.is_empty() && cleared_lines > 0;
+            let spin = if check_spin {
+                let needs_t_corners = t_spin_acceleration.map_or_else(
                     || t_corners_affect_result(config.spin_profile, source.piece),
                     |acceleration| acceleration.needs_corner_counts(source.piece, lock.evidence),
                 );
-            let perfect_clear = board_after.is_empty() && cleared_lines > 0;
-            let edge = scoring_edge(
-                key.board,
-                config.height,
-                source.piece,
-                lock,
-                cleared_lines,
-                perfect_clear,
-                needs_t_corners,
-            );
-            let preservation_requires_spin = matches!(
-                config.line_clear_policy,
-                ForwardLineClearPolicy::PreserveBackToBack
-            )
-                && BackToBackPreservationPolicy::requires_recognized_spin(edge);
-            let needs_exact_spin_confirmation = !geometry_only
-                && t_spin_acceleration.is_none_or(|acceleration| {
+                let edge = scoring_edge(
+                    key.board,
+                    config.height,
+                    source.piece,
+                    lock,
+                    cleared_lines,
+                    perfect_clear,
+                    needs_t_corners,
+                );
+                let needs_confirmation = t_spin_acceleration.is_none_or(|acceleration| {
                     acceleration.needs_exact_confirmation(
                         source.piece,
                         lock.evidence,
                         lock.immobile,
                         edge.blocked_t_corners(),
                     )
-                })
-                || preservation_requires_spin;
-            let spin = needs_exact_spin_confirmation
-                .then(|| SpinDetector::detect_scoring_edge_with_profile(edge, spin_profile))
-                .flatten();
-            if preservation_requires_spin && spin.is_none() {
+                });
+                needs_confirmation
+                    .then(|| SpinDetector::detect_scoring_edge_with_profile(edge, spin_profile))
+                    .flatten()
+            } else {
+                None
+            };
+            if spin.is_none()
+                && config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack
+                && BackToBackPreservationPolicy::new(spin_profile).before_spin_evidence(
+                    source.piece,
+                    cleared_lines,
+                    perfect_clear,
+                ) != BeforeSpinEvidenceDecision::Preserves
+            {
                 continue;
             }
             let matching_spin = match config.mode {
@@ -2034,7 +2062,7 @@ fn expand_locks<const DISCOVER: bool>(
                 continue;
             }
             debug_assert!(spin.is_none_or(|event| event.piece() == source.piece.as_ascii()));
-            if !geometry_only
+            if check_spin
                 && !seen_lock_outcomes.insert(
                     rotation,
                     lock.x,
@@ -2390,6 +2418,106 @@ mod tests {
 
     use super::*;
     use crate::query::ForwardPieceSource;
+
+    #[test]
+    fn early_alias_filter_matches_full_scoring_in_physical_order() {
+        use SpinProfileId::*;
+        let control = ExecutionControl::new(ExecutionCancellationToken::new());
+        let mut cfg = ForwardSearchConfig::from_query(&fixed_queue_query(1));
+        cfg.height = 8;
+        cfg.mode = ForwardSearchMode::DamageAtLeast(0);
+        let mut full = ReachabilityWorkspace::new(cfg.height, cfg.rule_profile).unwrap();
+        let mut fast = ReachabilityWorkspace::new(cfg.height, cfg.rule_profile).unwrap();
+        let mut actions = Vec::new();
+        for bits in [0, 0x100005, 0x3fcff, 0x300c0f03e1f8f, 0x280f8ffff8f] {
+            let board =
+                place_and_clear(10, cfg.height, ForwardBoard::from_words([bits, 0, 0, 0])).0;
+            cfg.board = board;
+            for piece in PieceKind::STANDARD_TETROMINOES {
+                let key = StateKey {
+                    board,
+                    active: piece,
+                    cursor: 1,
+                    hold: None,
+                    combo: None,
+                    back_to_back: None,
+                };
+                let locks = full.reachable_locks(board, piece, true, true);
+                for profile in [
+                    Disabled,
+                    TSpinSimple,
+                    TSpins,
+                    TSpinsPlus,
+                    AllSpin,
+                    AllSpinPlus,
+                    AllMini,
+                    AllMiniPlus,
+                ] {
+                    cfg.spin_profile = profile;
+                    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+                    for preserve in [false, true] {
+                        cfg.line_clear_policy = if preserve {
+                            ForwardLineClearPolicy::PreserveBackToBack
+                        } else {
+                            ForwardLineClearPolicy::Any
+                        };
+                        let mut seen = HashSet::new();
+                        let mut expected = Vec::new();
+                        for &lock in locks {
+                            let (after, rows, lines) =
+                                place_and_clear(10, cfg.height, board.union(lock.mask));
+                            let edge = scoring_edge(
+                                board,
+                                cfg.height,
+                                piece,
+                                lock,
+                                lines,
+                                lines > 0 && after.is_empty(),
+                                true,
+                            );
+                            if preserve && !policy.allows(edge) {
+                                continue;
+                            }
+                            let mini = SpinDetector::detect_scoring_edge(edge, profile)
+                                .map(|spin| spin.is_mini());
+                            if seen.insert((lock.mask, mini)) {
+                                expected.push((lock.mask.words(), lock.rotation, rows, mini));
+                            }
+                        }
+                        expand_search_node(
+                            cfg,
+                            &[piece],
+                            key,
+                            TetrioDamageState::default(),
+                            &control,
+                            &mut fast,
+                            &mut actions,
+                            &mut SeenLockOutcomes::default(),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = actions
+                            .iter()
+                            .map(|action| {
+                                let ExpandedAction::DamageTerminal { step, .. } = action else {
+                                    panic!("one lock must complete the queue")
+                                };
+                                (
+                                    step.placement_mask(),
+                                    step.placement_rotation(),
+                                    step.cleared_row_mask(),
+                                    step.spin().map(|(_, mini)| mini),
+                                )
+                            })
+                            .collect();
+                        assert_eq!(
+                            actual, expected,
+                            "{bits:x} {piece:?} {profile:?} {preserve}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dense_lock_identity_matches_mask_and_spin_for_every_standard_pose() {

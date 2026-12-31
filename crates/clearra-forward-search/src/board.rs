@@ -279,22 +279,67 @@ impl ForwardBoard {
     }
 }
 
-// Re-align each six-row group at bit zero, including rows spanning a
-// machine-word boundary. Only runs starting at a row boundary count.
+// Six ten-bit rows start at bits 10*i. The multiplier copies each full
+// row marker i to positions 10*i + 45 - 9*j. Only j == i lands in 45..51,
+// and the 36 sums are distinct, so there is no carry into another marker.
 #[inline]
-fn has_full_row_10([a, b, c, d]: [u64; 4], height: u8) -> bool {
-    #[inline]
-    fn full(bits: u64) -> bool {
-        const STARTS: u64 = 1 | 1 << 10 | 1 << 20 | 1 << 30 | 1 << 40 | 1 << 50;
-        let pairs = bits & (bits >> 1);
-        let fours = pairs & (pairs >> 2);
-        let eights = fours & (fours >> 4);
-        eights & (pairs >> 8) & STARTS != 0
+fn full_rows_6(bits: u64) -> u32 {
+    const STARTS: u64 = 1 | 1 << 10 | 1 << 20 | 1 << 30 | 1 << 40 | 1 << 50;
+    const GATHER: u64 = 1 | 1 << 9 | 1 << 18 | 1 << 27 | 1 << 36 | 1 << 45;
+    let pairs = bits & (bits >> 1);
+    let fours = pairs & (pairs >> 2);
+    let eights = fours & (fours >> 4);
+    let starts = eights & (pairs >> 8) & STARTS;
+    (starts.wrapping_mul(GATHER) >> 45) as u32 & 63
+}
+
+// Remove the highest full row first. Lower indices stay unchanged, including
+// when the removed row straddles two words. Read the next word before it moves.
+fn compact_rows<const WORDS: usize>(mut board: ForwardBoard, mut rows: u32) -> ForwardBoard {
+    while rows != 0 {
+        let y = 31 - rows.leading_zeros();
+        rows ^= 1 << y;
+        let bit = y as usize * 10;
+        let first = bit / 64;
+        let below = (1_u64 << (bit % 64)) - 1;
+        let keep = board.words[first] & below;
+        for i in first..WORDS {
+            let mut shifted = board.words[i] >> 10;
+            if i + 1 < WORDS {
+                shifted |= board.words[i + 1] << 54;
+            }
+            board.words[i] = shifted;
+        }
+        board.words[first] = keep | (board.words[first] & !below);
     }
-    full(a)
-        || (height > 6 && full((a >> 60) | (b << 4)))
-        || (height > 12 && full((b >> 56) | (c << 8)))
-        || (height > 18 && full((c >> 52) | (d << 12)))
+    board
+}
+
+// Movement already clipped every accepted footprint to the query height.
+// Re-align each six-row band once instead of rescanning rows on a hit.
+#[inline]
+pub(crate) fn clear_placed_10(height: u8, board: ForwardBoard) -> (ForwardBoard, u32, u8) {
+    debug_assert!(height <= 24 && board.occupied_height_10() <= height);
+    let [a, b, c, d] = board.words;
+    let mut rows = full_rows_6(a);
+    if height > 6 {
+        rows |= full_rows_6((a >> 60) | (b << 4)) << 6;
+    }
+    if height > 12 {
+        rows |= full_rows_6((b >> 56) | (c << 8)) << 12;
+    }
+    if height > 18 {
+        rows |= full_rows_6((c >> 52) | (d << 12)) << 18;
+    }
+    if rows == 0 {
+        return (board, 0, 0);
+    }
+    let compacted = match height {
+        0..=6 => compact_rows::<1>(board, rows),
+        7..=12 => compact_rows::<2>(board, rows),
+        _ => compact_rows::<4>(board, rows),
+    };
+    (compacted, rows, rows.count_ones() as u8)
 }
 
 pub(crate) fn place_and_clear(
@@ -302,65 +347,11 @@ pub(crate) fn place_and_clear(
     height: u8,
     board: ForwardBoard,
 ) -> (ForwardBoard, u32, u8) {
-    if width == 10 {
-        // Preserve clipping for inputs with cells outside the requested field.
-        if height <= 24
-            && !has_full_row_10(board.words, height)
-            && board.occupied_height_10() <= height
-        {
-            return (board, 0, 0);
-        }
-        return match height {
-            0..=6 => place_and_clear_10_u64(height, board),
-            7..=12 => place_and_clear_10_words::<2>(height, board),
-            _ => place_and_clear_10_words::<4>(height, board),
-        };
+    if width == 10 && height <= 24 && board.occupied_height_10() <= height {
+        return clear_placed_10(height, board);
     }
+    // Inputs still requiring clipping, and other field dimensions.
     place_and_clear_cells(width, height, board)
-}
-
-fn place_and_clear_10_u64(height: u8, board: ForwardBoard) -> (ForwardBoard, u32, u8) {
-    let source = board.words[0];
-    let mut compacted = 0_u64;
-    let mut cleared_rows = 0_u32;
-    let mut output_row = 0_u32;
-    for input_row in 0..u32::from(height) {
-        let row = (source >> (input_row * 10)) & 0x3ff;
-        if row == 0x3ff {
-            cleared_rows |= 1_u32 << input_row;
-        } else {
-            compacted |= row << (output_row * 10);
-            output_row += 1;
-        }
-    }
-    (
-        ForwardBoard::from_words([compacted, 0, 0, 0]),
-        cleared_rows,
-        cleared_rows.count_ones() as u8,
-    )
-}
-
-fn place_and_clear_10_words<const ACTIVE_WORDS: usize>(
-    height: u8,
-    board: ForwardBoard,
-) -> (ForwardBoard, u32, u8) {
-    let mut compacted = [0_u64; 4];
-    let mut cleared_rows = 0_u32;
-    let mut output_row = 0_u8;
-    for input_row in 0..height {
-        let row = read_packed_row_10::<ACTIVE_WORDS>(board.words, input_row);
-        if row == 0x3ff {
-            cleared_rows |= 1_u32 << input_row;
-        } else {
-            write_packed_row_10::<ACTIVE_WORDS>(&mut compacted, output_row, row);
-            output_row += 1;
-        }
-    }
-    (
-        ForwardBoard::from_words(compacted),
-        cleared_rows,
-        cleared_rows.count_ones() as u8,
-    )
 }
 
 #[inline]
@@ -473,6 +464,31 @@ mod tests {
                     };
                     assert_eq!(b.row_10(y), expected, "inverse row {r}, height {h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_clear_preserves_original_indices_for_simultaneous_rows() {
+        for height in 1..=24 {
+            for bits in 0..64_u32 {
+                let mut words = [0; 4];
+                for y in 0..height {
+                    // Exercise each marker pattern at every band, including
+                    // nonadjacent deletions and runs across word boundaries.
+                    let row = if bits & (1 << (y % 6)) != 0 {
+                        1023
+                    } else {
+                        1 + u16::from(y) * 37
+                    };
+                    write_packed_row_10::<4>(&mut words, y, row);
+                }
+                let board = ForwardBoard::from_words(words);
+                assert_eq!(
+                    clear_placed_10(height, board),
+                    place_and_clear_cells(10, height, board),
+                    "height={height}, bits={bits}"
+                );
             }
         }
     }

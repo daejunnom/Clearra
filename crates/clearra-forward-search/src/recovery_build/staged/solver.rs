@@ -2,8 +2,7 @@
 //! Middle completion delegates to a separate, unrestricted suffix memo. Repair
 //! explores only input cylinders not already covered by the normal stages.
 use super::super::{
-    search::piece_index, RecoveryBuildError as Error, RecoveryBuildFixedReport, RecoveryBuildQuery,
-    RecoveryBuildStatus,
+    RecoveryBuildError as Error, RecoveryBuildFixedReport, RecoveryBuildQuery, RecoveryBuildStatus,
 };
 use super::{
     diagram::{Diagram, Id, ALL, NONE},
@@ -700,11 +699,12 @@ impl Solver {
         self.chain_states.push(p);
         Ok(Some(id))
     }
-    fn accepts(&self, mut id: Id, depth: u16, queue: &[PieceKind]) -> bool {
-        for (level, &piece) in queue.iter().enumerate().skip(usize::from(depth)) {
-            id = self.diagram.follow(id, level as u16, piece_index(piece));
-        }
-        id == ALL
+    fn accepts(&self, id: Id, depth: u16, queue: &[PieceKind]) -> bool {
+        self.diagram.follow_queue(
+            id,
+            depth,
+            queue.get(usize::from(depth)..).unwrap_or_default(),
+        ) == ALL
     }
     /// Extract a real execution from the already proved language. No new
     /// fixed-pair coverage search is performed to manufacture a witness.

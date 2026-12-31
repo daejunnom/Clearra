@@ -303,6 +303,39 @@ fn recovery_build_staged_decision_diagram_exhaustive_set_algebra() {
     }
 }
 #[test]
+fn recovery_queue_skips_reduced_levels_across_every_supply_boundary() {
+    use super::super::search::piece_index;
+    let mut d = diagram::Diagram::default();
+    let suffix = d
+        .prepend(6, piece_index(PieceKind::I), diagram::ALL)
+        .unwrap();
+    let root = d.prepend(2, piece_index(PieceKind::O), suffix).unwrap();
+    for first in source::PIECES {
+        for last in source::PIECES {
+            let mut queue = [PieceKind::T; 9];
+            queue[2] = first;
+            queue[6] = last;
+            let mut scalar = root;
+            for boundary in 0..=queue.len() {
+                let prefix = d.follow_queue(root, 0, &queue[..boundary]);
+                assert_eq!(prefix, scalar);
+                assert_eq!(
+                    d.follow_queue(prefix, boundary as u16, &queue[boundary..]),
+                    if first == PieceKind::O && last == PieceKind::I {
+                        diagram::ALL
+                    } else {
+                        NONE
+                    }
+                );
+                if let Some(&piece) = queue.get(boundary) {
+                    scalar = d.follow(scalar, boundary as u16, piece_index(piece));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn recovery_second_blueprint_does_not_reuse_first_shard_membership() {
     let mut q = query();
     q.second_supply = "P7".into();
