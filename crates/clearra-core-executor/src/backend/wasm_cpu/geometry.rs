@@ -5689,6 +5689,31 @@ impl GeometrySearch {
         }
     }
 
+    /// A disjoint, single-inventory PC root may have no possible source
+    /// queue. Retain its exact family cardinality for the public raw count
+    /// and the ordinals of later roots. No digest, window or live cursor may
+    /// observe a shortened stream.
+    pub(super) fn skip_unsupplied_root(&mut self) {
+        let Some(total) = self
+            .candidate_family_count
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            return;
+        };
+        let Some(enumerator) = self.enumerator.as_mut() else {
+            return;
+        };
+        if enumerator.prefix.mode == PhysicalPrefixMode::SkipSubtrees
+            && enumerator.targets.len() == 1
+            && enumerator.candidate_window.is_none()
+            && enumerator.prefix.raw_candidates == 0
+        {
+            enumerator.tasks.clear();
+            enumerator.prefix.raw_candidates = total;
+            enumerator.prefix.stats.skipped_candidates = total;
+        }
+    }
+
     fn prefix_summary(&self) -> &PhysicalPrefixSummary {
         self.enumerator
             .as_ref()

@@ -3122,6 +3122,23 @@ impl WasmExactSearchSession {
                 WasmExactSearchError::InvalidProblem("wasm_pc_root_index_overflow")
             })?);
         }
+        // Give full verification work to available workers first. The
+        // remaining exact counts fill the tail. Preserve raw root ordinals.
+        if physical_pc_prefix_mode(&self.problem, &self.catalog) == PhysicalPrefixMode::SkipSubtrees
+        {
+            if let Some(limits) = super::tiling_parallel::terminal_bag_inventory(&self.problem) {
+                roots.sort_unstable_by_key(|&root| {
+                    (
+                        super::tiling_parallel::outside_inventory(
+                            limits,
+                            targets[root as usize].key.counts(),
+                        ),
+                        root,
+                    )
+                });
+                return Ok(roots);
+            }
+        }
         #[cfg(feature = "placement-dependency-pc")]
         {
             let problem = &self.problem;

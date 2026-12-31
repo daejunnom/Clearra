@@ -357,6 +357,8 @@ export class DistributedWasmJobRunner {
       plan.workerInitialization === null && !plan.deferredInitialization;
     let effectiveVerifierCount = verifierCount;
     let dispatchedBatches = 0;
+    let pcWaveStarted = 0;
+    let expensivePcWave = false;
     let finishedVerifierCount = 0;
     let lastHostYield = performance.now();
     let progressPhase: ClearraSearchProgressTelemetry['phase'] = 'initializing';
@@ -525,17 +527,17 @@ export class DistributedWasmJobRunner {
           // Compact PC roots report issued roots in geometryNodes and completed
           // roots in coverageChecks. Tiling roots use coverageChecks for issued
           // roots instead; do not apply either convention to streaming producers.
-          const issuedRootCount = plan.rootTaskParallel === true && !plan.tilingGeometryParallel
-            ? batchProgress.geometryNodes
-            : batchProgress.coverageChecks;
+          const issuedCount = plan.rootTaskParallel !== true
+            ? batchProgress.candidateCount
+            : plan.tilingGeometryParallel ? batchProgress.coverageChecks : batchProgress.geometryNodes;
           // Distribute the priority order across ready verifiers before
           // grouping roots. Otherwise a few expensive seeds can sit behind
           // each other in one transaction while the union is still partial.
           const seedPcRoots = pcRoots && effectiveVerifierCount > 1 &&
-            dispatchedBatches < 2 * effectiveVerifierCount;
+            (dispatchedBatches < 2 * effectiveVerifierCount || expensivePcWave);
           const candidateBatchSize = seedPcRoots ? 1 : distributedCandidateBatchSize(
             batchProgress.candidateFamilyCount,
-            issuedRootCount,
+            issuedCount,
             effectiveVerifierCount,
             dispatchedBatches,
             plan.rootTaskParallel === true
@@ -592,6 +594,16 @@ export class DistributedWasmJobRunner {
           await this.pool.enqueue(produced.batch, mergePartial);
           if (captureSchedulingProfile) hostTiming.source_enqueue_ms += performance.now() - enqueueStarted;
           dispatchedBatches += 1;
+          if (pcRoots && effectiveVerifierCount > 1 &&
+              dispatchedBatches % effectiveVerifierCount === 0) {
+            // Ignore startup. When filling one wave already waits for
+            // expensive roots, don't strand several behind one lease.
+            // Recheck every wave so cheap roots return to journal batching.
+            const now = performance.now();
+            expensivePcWave = dispatchedBatches > effectiveVerifierCount &&
+              now - pcWaveStarted >= 10 * PROGRESS_REFRESH_MS;
+            pcWaveStarted = now;
+          }
           if (performance.now() - lastHostYield >= HOST_YIELD_BUDGET_MS) {
             await yieldToWorkerHost();
             lastHostYield = performance.now();
@@ -1163,11 +1175,19 @@ export function distributedCandidateBatchSize(
     if (candidates <= 0n) return streamingBatchSize;
     const targetBatches = BigInt(verifierCount * TARGET_BATCHES_PER_VERIFIER);
     const balanced = (candidates + targetBatches - 1n) / targetBatches;
-    return Number(
-      balanced > BigInt(MAX_CANDIDATE_BATCH_SIZE)
-        ? BigInt(MAX_CANDIDATE_BATCH_SIZE)
-        : balanced
-    );
+    const cap = Number(balanced > BigInt(MAX_CANDIDATE_BATCH_SIZE)
+      ? BigInt(MAX_CANDIDATE_BATCH_SIZE) : balanced);
+    // Verification cost varies by candidate. An issued batch is indivisible.
+    // Near EOF, leave two waves to redistribute expensive work. Keep a
+    // journal floor for streams, whose candidates are cheaper than roots.
+    // Stale or non-comparable counts can only affect scheduling.
+    if (cap <= STREAMING_STARTUP_BATCH_SIZE ||
+        !Number.isSafeInteger(emittedCandidateCount) || emittedCandidateCount <= 0) return cap;
+    const remaining = candidates - BigInt(emittedCandidateCount);
+    if (remaining <= 0n) return cap;
+    const tailWaves = BigInt(verifierCount * 2);
+    const tail = (remaining + tailWaves - 1n) / tailWaves;
+    return Math.min(cap, Math.max(STREAMING_STARTUP_BATCH_SIZE, Number(tail)));
   } catch {
     return streamingBatchSize;
   }

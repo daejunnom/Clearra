@@ -83,6 +83,7 @@ export class DedicatedDistributedManager {
   private sourceOwned = false;
   private rejectRun: ((error: Error) => void) | null = null;
   private lastStreamSample = -Infinity;
+  private lastStreamCount = 0;
   private sourceTail: Promise<void> = Promise.resolve();
 
   constructor(
@@ -188,16 +189,18 @@ export class DedicatedDistributedManager {
         value = await conditionedPack.answerQueries(request.args[0]);
       } else if (request.method === 'produce_stream') {
         // A producer quantum and its scheduling counters have the same owner.
-        // Streaming size depends only on the live family count. Sample
-        // the other counters at the same cadence as the UI instead of
-        // querying and cloning the complete telemetry for every packet.
+        // The family is live. Sample the issued count with UI telemetry:
+        // a small delay only postpones narrowing the final batches.
         const [budget, verifiers, dispatched] = request.args as number[];
         const now = performance.now();
         const progress = !wasm.distributed_candidate_family_count ||
           now - this.lastStreamSample >= PROGRESS_REFRESH_MS ? wasm.distributed_progress() : null;
-        if (progress) this.lastStreamSample = now;
+        if (progress) {
+          this.lastStreamSample = now;
+          this.lastStreamCount = progress.candidateCount;
+        }
         const family = progress ? progress.candidateFamilyCount : wasm.distributed_candidate_family_count!();
-        const size = distributedCandidateBatchSize(family, 0, verifiers, dispatched, false);
+        const size = distributedCandidateBatchSize(family, this.lastStreamCount, verifiers, dispatched, false);
         const produced = wasm.distributed_produce(budget, size);
         // Publish the last counters on drain, even for a sub-frame search.
         value = { progress: produced.status === 'completed' ? wasm.distributed_progress() : progress, produced };

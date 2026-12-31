@@ -157,6 +157,32 @@ fn assert_coverage(
 }
 
 #[test]
+fn language_reuses_edges_across_words_without_reusing_hold_lanes() {
+    // T,O,T needs Store, I,T,J needs Current, J,O,T needs Store and
+    // J,J,T cannot start either branch. Cycle at a non-word boundary.
+    let cases = [[T, O, T], [I, T, J], [J, O, T], [J, J, T], [J, J, J]];
+    let universe = MaterializedPatternUniverse::from_sequences(
+        PatternUniverseId::new(91),
+        PatternWeightModelId::new(91),
+        (0..193).map(|i| cases[i % cases.len()].to_vec()).collect(),
+        vec![ProbabilityValue::new(1.0 / 193.0).unwrap(); 193],
+        193,
+        true,
+        None,
+    )
+    .unwrap();
+    let index = PatternPiecePositionIndex::compile(&universe).unwrap();
+    let expected = (0..193).filter(|i| i % 5 < 3).collect();
+    assert_coverage(
+        &shared_suffix_graph(),
+        &index,
+        initial_hold(0, None),
+        [true, false, false],
+        PatternBitSet::from_pattern_indices(193, expected).unwrap(),
+    );
+}
+
+#[test]
 fn language_product_preserves_nonfresh_hold_and_sparse_original_ordinals() {
     let tails = [[I, T], [O, T], [T, I], [T, O], [J, T], [J, J]];
     let universe = MaterializedPatternUniverse::from_sequences(

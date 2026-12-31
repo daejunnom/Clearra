@@ -9,7 +9,7 @@ import { workspaceProgressDetail } from '../../../packages/clearra-ui/src/lib/wo
 import { buildWorkspaceProgressModel } from '../../../packages/clearra-ui/src/lib/workspace/workspaceProgressModel.ts';
 
 import type { ClearraVerifierPoolProgress } from '../src/workers/ClearraVerifierPool.ts';
-import { DistributedWasmJobRunner, minimumManagerTopology, type MinimumManagerPolicy } from '../src/workers/DistributedWasmJobRunner.ts';
+import { DistributedWasmJobRunner, distributedCandidateBatchSize, minimumManagerTopology, type MinimumManagerPolicy } from '../src/workers/DistributedWasmJobRunner.ts';
 import { ClearraProductJobRunner } from '../src/workers/ClearraProductJobRunner.ts';
 import {
   SharedExecutionAvailabilityError,
@@ -428,6 +428,15 @@ for (const testCase of [
   assert.ok(lifecycleEvents.every((event) => event.event !== 'progress' ||
     event.progress.telemetry?.worker_count === 11), 'admitted maximum remains eleven across every phase');
 }
+
+// An exact long stream narrows only near EOF. Unknown or stale family
+// metadata cannot turn into zero work or suppress a candidate.
+for (const [emitted, expected] of [[0, 500], [5000, 500], [8000, 200], [9950, 64],
+    [10000, 500], [Number.NaN, 500]] as const) {
+  assert.equal(distributedCandidateBatchSize('10000', emitted, 5, 30, false), expected);
+}
+assert.equal(distributedCandidateBatchSize('10000', 9990, 1, 30, false), 2048);
+assert.equal(distributedCandidateBatchSize(null, 9990, 5, 30, false), 1024);
 
 const streamingProducerCalls: number[] = [];
 await new DistributedWasmJobRunner(

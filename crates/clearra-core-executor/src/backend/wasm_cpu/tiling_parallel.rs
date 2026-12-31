@@ -921,6 +921,38 @@ impl PcRootDigestAccumulator {
     }
 }
 
+/// If an empty Hold must place all original draws, each complete bag
+/// contributes exactly one of every kind. A partial last bag contributes
+/// at most one more. A six-draw remainder is deliberately excluded: the
+/// inferred seventh piece can enter play in place of a retained piece.
+pub(super) fn terminal_bag_inventory(problem: &SearchProblem) -> Option<(u8, u8)> {
+    let initial = problem.initial_hold();
+    if !problem.supply().projects_unplaced_lookahead()
+        || initial.cursor() != 0
+        || !initial.hold_empty()
+        || initial.hold_piece().is_some()
+    {
+        return None;
+    }
+    let universe = problem.piece_source().materialized_universe()?;
+    let (draws, ends) = universe.canonical_bag_permutations()?;
+    if problem.exact_pieces() != Some(draws)
+        || draws == 0
+        || draws > 64
+        || draws % 7 == 6
+        || !super::standard_bag_coverage::StandardBagCoverage::supports(universe, initial)
+        || (ends != 0
+            && (1..=draws).any(|n| (ends & (1 << (n - 1)) != 0) != (n == draws || n % 7 == 0)))
+    {
+        return None;
+    }
+    Some(((draws / 7) as u8, draws.div_ceil(7) as u8))
+}
+
+pub(super) fn outside_inventory((min, max): (u8, u8), counts: [u8; 7]) -> bool {
+    counts.into_iter().any(|count| count < min || count > max)
+}
+
 /// Prefer broad inventories that cover the fewest previously visited
 /// one-draw supersets. This only permutes independent tasks.
 #[cfg(feature = "placement-dependency-pc")]
@@ -1570,7 +1602,20 @@ impl WasmTilingRootWorker {
                 None => active.search.advance(&pass.catalog),
             };
             match advance {
-                GeometryAdvance::Pending => {}
+                GeometryAdvance::Pending => {
+                    if active.partition.is_none()
+                        && active.search.candidate_family_count().is_some()
+                        && active.search.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees
+                        && active.search.raw_candidate_progress() == Some(0)
+                        && terminal_bag_inventory(&self.problem).is_some_and(|limits| {
+                            active.search.target(0).is_some_and(|target| {
+                                outside_inventory(limits, target.key.counts())
+                            })
+                        })
+                    {
+                        active.search.skip_unsupplied_root();
+                    }
+                }
                 GeometryAdvance::ResourceIncomplete(reason) => return Err(reason),
                 GeometryAdvance::Candidate(candidate) => {
                     if let Some(verifier) = self.pc_verifier.as_mut() {
@@ -1972,6 +2017,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn terminal_inventory_preserves_spare_and_inferred_draws() {
+        use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
+        let compile = |expression, count, pieces, board| {
+            let query = PcScenarioQuery::new(
+                PcScenarioBoard::standard_10(4, board),
+                PcQueueInput::pattern_expression(
+                    QueuePatternExpression::parse(expression, count).unwrap(),
+                ),
+                PieceWindow::new(pieces),
+            )
+            .with_allow_hold(true)
+            .with_exact_pieces(Some(pieces))
+            .with_count_policy(PcCountPolicy::CountUnique);
+            ProblemCompiler::compile_scenario_pc(&query)
+                .unwrap()
+                .without_candidate_digest()
+        };
+        let exact = compile("P7P3", 1_058_400, 10, 0);
+        let limits = terminal_bag_inventory(&exact).expect("exact original draw inventory");
+        assert!(!outside_inventory(limits, [1, 1, 1, 1, 2, 2, 2]));
+        assert!(outside_inventory(limits, [0, 1, 1, 2, 2, 2, 2]));
+        assert!(terminal_bag_inventory(&compile("P7P4", 4_233_600, 10, 0)).is_none());
+        assert!(terminal_bag_inventory(&compile("P6", 5_040, 6, 0xffff)).is_none());
     }
 
     #[test]

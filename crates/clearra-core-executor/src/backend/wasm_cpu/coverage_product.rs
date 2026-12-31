@@ -85,6 +85,7 @@ const CANCELLATION_POLL_MASK: u32 = 0xff;
 struct DrawSlot {
     position: usize,
     known: u8,
+    present: u8,
     masks: [u64; 8],
 }
 
@@ -96,12 +97,27 @@ struct DrawWords<'a> {
 }
 
 impl DrawWords<'_> {
+    /// Store/Swap both put the current draw in Hold. Its partition is
+    /// shared by every visited state at this cursor. Intersecting each
+    /// piece mask with exchange below will restrict it to the active lanes.
+    #[inline]
+    fn present(&mut self, position: usize) -> u8 {
+        let slot = &self.slots[position & 1];
+        if slot.position != position || slot.known & 0xfe != 0xfe {
+            for code in 1..=7 {
+                self.mask(position, code);
+            }
+        }
+        self.slots[position & 1].present
+    }
+
     #[inline]
     fn mask(&mut self, position: usize, code: u8) -> u64 {
         let slot = &mut self.slots[position & 1];
         if slot.position != position {
             slot.position = position;
             slot.known = 0;
+            slot.present = 0;
         }
         let mask = &mut slot.masks[usize::from(code)];
         if slot.known & (1 << code) == 0 {
@@ -122,6 +138,9 @@ impl DrawWords<'_> {
                 )
             };
             slot.known |= 1 << code;
+            if code != 0 && *mask != 0 {
+                slot.present |= 1 << code;
+            }
         }
         *mask
     }
@@ -353,6 +372,11 @@ struct RootedPieceLanguage<'a> {
     cache: &'a PieceOrderLanguageCache,
     slots: &'a mut LanguageNodeSlots,
     root_depth: u8,
+    // Most active prefixes recur across many 64-queue words. Cache the
+    // checked local destination for the first few edges of early slots.
+    // Zero is unpopulated. Overflow/beyond-cache edges use the exact map.
+    // This bounded scratch belongs to one root, never to an arena epoch.
+    hot_edges: [[u32; 4]; 128],
 }
 
 impl CoverageLanguage for RootedPieceLanguage<'_> {
@@ -400,6 +424,17 @@ impl CoverageLanguage for RootedPieceLanguage<'_> {
         if count_paths {
             return Err(invalid());
         }
+        let cached = self
+            .hot_edges
+            .get_mut(slot)
+            .and_then(|row| row.get_mut(index));
+        if let Some(&packed) = cached.as_deref().filter(|&&packed| packed != 0) {
+            return Ok(CoverageEdge {
+                multiplicity: 1,
+                to: (packed >> 3) as usize,
+                piece_code: (packed & 7) as u8,
+            });
+        }
         let source = *self.slots.ids.get(slot).ok_or_else(invalid)?;
         let parent = self.cache.node(source).ok_or_else(invalid)?;
         let edge = self.cache.edge_at(source, index).ok_or_else(invalid)?;
@@ -409,9 +444,15 @@ impl CoverageLanguage for RootedPieceLanguage<'_> {
         {
             return Err(invalid());
         }
+        let to = self.slots.insert(edge.child())?;
+        if let Some(entry) = cached {
+            if to <= (u32::MAX >> 3) as usize {
+                *entry = ((to as u32) << 3) | u32::from(edge.piece_code());
+            }
+        }
         Ok(CoverageEdge {
             multiplicity: 1,
-            to: self.slots.insert(edge.child())?,
+            to,
             piece_code: edge.piece_code(),
         })
     }
@@ -592,6 +633,7 @@ impl CoverageProductEvaluator {
                     cache,
                     slots: &mut slots,
                     root_depth,
+                    hot_edges: [[0; 4]; 128],
                 },
                 pattern_index,
                 initial_hold,
@@ -796,6 +838,9 @@ impl CoverageProductEvaluator {
                             continue;
                         }
                         let eligible = *spawnable.get_or_insert_with(|| {
+                            if finesse_guard.is_none() {
+                                return draws.present(queue_position);
+                            }
                             let mut choices = 0_u8;
                             for code in 1..=7 {
                                 if active & draws.mask(queue_position, code) != 0
