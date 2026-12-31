@@ -16,7 +16,7 @@ import {
   requiresDiscordFieldModal,
 } from "./slash-command-input.mjs";
 import { translateJapaneseModalNode } from "./japanese-discord-localization.mjs";
-import { discordPcMaxRows } from "./field-limits.mjs";
+import { checkedLineRequirement, discordPcMaxRows } from "./field-limits.mjs";
 
 const APPLICATION_COMMAND_INTERACTION = 2;
 const MODAL_SUBMIT_INTERACTION = 5;
@@ -60,7 +60,7 @@ const INPUT_SCHEMAS = Object.freeze({
     ["field"],
   ),
   "forward-build-100-v1": schema(
-    ["field", "next", "hold", "spin-profile", "kicktable"],
+    ["field", "next", "lines", "preserve-b2b", "hold", "spin-profile", "kicktable"],
     ["field", "next"],
     ["field"],
   ),
@@ -140,8 +140,9 @@ export function buildCommandModalResponse(interaction, locale = "en") {
   const richTextBoard = inputSchema.boards.some((name) =>
     supplied.has(name) && requiresDiscordFieldModal(supplied.get(name))
   );
+  const order = modalOrder(inputSchema, supplied);
   const unrepresented = [...supplied.keys()].filter((name) =>
-    !inputSchema.order.includes(name) &&
+    !order.includes(name) &&
     !(
       [
         "operation-document-v1",
@@ -174,7 +175,7 @@ export function buildCommandModalResponse(interaction, locale = "en") {
   const optionsByName = new Map(
     command.registration.options.map((option) => [option.name, option]),
   );
-  const components = inputSchema.order.map((name) => {
+  const components = order.map((name) => {
     const option = optionsByName.get(name);
     if (!option) {
       throw new Error(`Clearra Modal schema references unknown option '${name}'.`);
@@ -230,7 +231,7 @@ export function readCommandModalOptions(interaction, command) {
     submitted.set(name, readSubmittedComponent(command, option, component));
   }
 
-  for (const name of inputSchema.order) {
+  for (const name of modalOrder(inputSchema, submitted)) {
     if (!submitted.has(name)) {
       throw new Error(`Discord command Modal omitted expected input '${name}'.`);
     }
@@ -281,6 +282,21 @@ function schema(order, required, boards, openWhenEmpty = false) {
   });
 }
 
+// Keep required inputs and every explicit option in the five slots. A
+// request that cannot fit is rejected by the existing unrepresented check.
+function modalOrder({ order, required }, supplied) {
+  if (order.length <= MODAL_COMPONENT_LIMIT) return order;
+  const selected = new Set(required);
+  for (const name of order) {
+    if (supplied.has(name) && selected.size < MODAL_COMPONENT_LIMIT) selected.add(name);
+  }
+  for (const name of order) {
+    if (selected.size === MODAL_COMPONENT_LIMIT) break;
+    selected.add(name);
+  }
+  return order.filter((name) => selected.has(name));
+}
+
 function modalCommandKey(command) {
   if (!command) return "";
   const root = command.rootName ?? command.name;
@@ -322,7 +338,12 @@ function commandModalRoute(interaction) {
 }
 
 function modalLabel(command, option, supplied, inputSchema, locale) {
-  const select = modalSelectSpec(command, option.name, locale);
+  let select = modalSelectSpec(command, option.name, locale);
+  if (command.input === "forward-build-100-v1" && option.name === "lines" && supplied.has("lines")) {
+    // A select cannot hold every cumulative count. Preserve larger slash
+    // values in an editable field instead of resetting the user's filter.
+    if (!select.options.some((choice) => choice.value === supplied.get("lines"))) select = null;
+  }
   const component = select
     ? selectComponent(command, option, supplied, select)
     : textComponent(command, option, supplied, inputSchema);
@@ -414,7 +435,10 @@ function readSlashValues(rawOptions, command) {
     if (values.has(name)) {
       throw new Error(`Discord supplied option '${name}' more than once.`);
     }
-    values.set(name, option.value);
+    const value = name === "lines" && command.input === "forward-build-100-v1"
+      ? checkedLineRequirement(String(option.value).trim().toLowerCase(), 255)
+      : option.value;
+    values.set(name, value);
   }
   return values;
 }
@@ -567,10 +591,20 @@ function modalSelectSpec(command, name, locale = "en") {
       { label: korean ? "사용 안 함" : "Off", value: "off" },
     ]);
   }
-  if (input === "forward-spin-v2" && name === "lines") {
+  if (input === "forward-build-100-v1" && name === "preserve-b2b") {
+    return selectSpec("off", korean ? "B2B 보존 여부 선택" : "Choose B2B preservation", [
+      { label: korean ? "사용 안 함 (기본값)" : "Off (default)", value: "off" },
+      { label: korean ? "사용" : "On", value: "on" },
+    ]);
+  }
+  if (name === "lines" &&
+      (input === "forward-spin-v2" || input === "forward-build-100-v1" || input.startsWith("spin-structure-"))) {
+    const total = input === "forward-build-100-v1";
     return selectSpec(
-      "any",
-      korean ? "마지막 스핀의 줄 수 선택" : "Choose terminal-spin line count",
+      input.startsWith("spin-structure-") ? "1+" : "any",
+      total
+        ? (korean ? "전체 삭제 줄 수 선택" : "Choose total lines cleared")
+        : (korean ? "마지막 스핀의 줄 수 선택" : "Choose terminal-spin line count"),
       [
         { label: korean ? "모든 줄 수" : "Any line count", value: "any" },
         ...Array.from({ length: 5 }, (_, value) => ({
@@ -578,40 +612,9 @@ function modalSelectSpec(command, name, locale = "en") {
           value: String(value),
         })),
         ...Array.from({ length: 4 }, (_, index) => ({
-          label: korean ? `최소 ${index + 1}줄` : `At least ${index + 1} lines`,
+          label: korean ? `최소 ${index + 1}줄` : `At least ${index + 1} line${index ? "s" : ""}`,
           value: `${index + 1}+`,
         })),
-      ],
-    );
-  }
-  if ([
-    "spin-structure-v2",
-    "spin-structure-cover-v1",
-    "spin-structure-guaranteed-v1",
-  ].includes(input) && name === "lines") {
-    return selectSpec(
-      "1+",
-      korean ? "마지막 스핀의 줄 수 선택" : "Choose terminal-spin line count",
-      [
-        { label: korean ? "모든 줄 수" : "Any line count", value: "any" },
-        ...Array.from(
-          { length: 5 },
-          (_, index) => index,
-        ).map((value) => ({
-          label: korean
-            ? `정확히 ${value}줄`
-            : `Exactly ${value} line${value === 1 ? "" : "s"}`,
-          value: String(value),
-        })),
-        ...Array.from({ length: 4 }, (_, index) => {
-          const value = index + 1;
-          return {
-            label: korean
-              ? `최소 ${value}줄`
-              : `At least ${value} line${value === 1 ? "" : "s"}`,
-            value: `${value}+`,
-          };
-        }),
       ],
     );
   }
@@ -730,6 +733,9 @@ function modalMaximum(option) {
 
 function modalLabelText(input, name, locale = "en") {
   const maximum = maximumBoardRows(input);
+  if (input === "forward-build-100-v1" && name === "lines") {
+    return normalizeDiscordLocale(locale) === "ko" ? "전체 삭제 줄 수" : "Total lines cleared";
+  }
   if (normalizeDiscordLocale(locale) === "ko") {
     return ({
       field: `필드 — 10열, 1–${maximum}줄`,
@@ -752,6 +758,7 @@ function modalLabelText(input, name, locale = "en") {
       "kick-profile": "회전 킥 프로필",
       "timeout-seconds": "제한시간 (초)",
       hold: "초기 홀드",
+      "preserve-b2b": "B2B 보존",
     })[name] ?? name;
   }
   return ({
@@ -775,6 +782,7 @@ function modalLabelText(input, name, locale = "en") {
     "kick-profile": "Rotation kick profile",
     "timeout-seconds": "Timeout (seconds)",
     hold: "Initial hold",
+    "preserve-b2b": "Preserve B2B",
   })[name] ?? name;
 }
 
@@ -801,6 +809,7 @@ function modalDescription(input, name, locale = "en") {
     if (name === "kick-profile") return "회전 도달성의 내장 킥 프로필이며 기본값은 SRS+입니다.";
     if (name === "timeout-seconds") return "정확 분석 제한시간은 1–900초이며 기본값은 900초입니다.";
     if (name === "lines") {
+      if (input === "forward-build-100-v1") return "큐 전체에서 지운 줄 수입니다. 5줄 이상도 슬래시 명령의 lines에 직접 입력할 수 있습니다.";
       if (input === "forward-spin-v2") return "마지막 스핀이 지우는 줄 수입니다. 기본은 제한 없음입니다.";
       if (input.startsWith("spin-structure-")) return "마지막 스핀이 지우는 줄 수이며 기본값은 최소 1줄입니다.";
       if (["pc-tiling-v2", "pc-failed-v2"].includes(input)) return "PC 목표 높이는 기본 4줄입니다.";
@@ -810,6 +819,7 @@ function modalDescription(input, name, locale = "en") {
     if (name === "remaining") return "IOTSZJL 미노 1–7개를 입력하며 한 종류만 두 번 사용할 수 있습니다.";
     if (name === "max-setup-pieces") return "1–10개이며 기본값은 9개입니다. 10개는 완성된 PC도 포함합니다.";
     if (name === "queue-knowledge") return "전체 미래 큐 또는 실제로 공개되는 7개만 사용합니다.";
+    if (name === "preserve-b2b") return "B2B를 보존하는 경로만 허용합니다.";
     if (name === "hold") return "홀드 사용 여부를 선택합니다.";
     return "이 명령의 입력 값을 제공합니다.";
   }
@@ -834,12 +844,14 @@ function modalDescription(input, name, locale = "en") {
   if (name === "kick-profile") return "Built-in rotation kicks for reachability; defaults to SRS+.";
   if (name === "timeout-seconds") return "Exact-analysis timeout from 1 through 900 seconds; defaults to 900.";
   if (name === "lines") {
+    if (input === "forward-build-100-v1") return "Total across all locks. Enter counts above four in the slash command.";
     if (input === "forward-spin-v2") return "Lines cleared by the terminal spin. The default is any.";
     if (input.startsWith("spin-structure-")) return "Lines cleared by the terminal spin; the default is at least one.";
     if (["pc-tiling-v2", "pc-failed-v2"].includes(input)) return "PC target height defaults to 4 rows.";
     return `Auto chooses the largest feasible target from rows 1–${discordPcMaxRows(input)}.`;
   }
   if (name === "kicktable") return "Built-in profiles only; custom kick JSON remains intentionally unavailable.";
+  if (name === "preserve-b2b") return "Require the selected result to preserve back-to-back";
   if (name === "hold") return "Choose whether to use hold.";
   if (name === "remaining") return "Use 1–7 IOTSZJL pieces; at most one piece kind may occur twice.";
   if (name === "max-setup-pieces") return "Choose 1–10; the default is 9, while 10 includes complete PCs.";

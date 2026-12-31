@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { parseQueuePatternSource } from "../discord/queue-pattern-source.mjs";
-import { failedQueueSupportsB2b } from "../discord/field-limits.mjs";
+import { checkedLineRequirement, failedQueueSupportsB2b } from "../discord/field-limits.mjs";
 import { activeDiscordSearchCapabilities, BUILD_V2_OBJECTIVES, isBuildScoreCapability } from "../discord/capability-registry.mjs";
 
 import {
@@ -209,7 +209,7 @@ const JOB_OPTIONS = new Map(Object.entries({
   "build-cover": `base-mask target-mask height ${supply} ${policy} source-pieces aggregate solution-probabilities finesse pattern-knowledge result-mode ${score} failed-count`,
   "forward-spin-v2": `${forward} spin-profile preserve-b2b lines spin-category`,
   "forward-damage-v2": `${forward} spin-profile preserve-b2b minimum-damage initial-b2b initial-combo`,
-  "forward-build-100-v1": `board-mask ${supply} ${policy}`,
+  "forward-build-100-v1": `board-mask ${supply} ${policy} lines`,
   "forward-ren-v1": forward,
   "setup-v2": "remaining mode qb queue-knowledge next-cycle-remaining allow-post-cycle-borrow setup-length max-setup-pieces rule",
   "setup-score-v1": `document document-format setup-queue setup-patterns solution-queue solution-patterns clear hold no-hold ${score} rule max-patterns ${cpu}`,
@@ -251,6 +251,7 @@ function requireRegisteredOptions(tokens, capability) {
     fields.set(name, value);
   }
   if (input === "forward-build-100-v1") {
+    if (fields.has("--lines")) checkedLineRequirement(fields.get("--lines"), 255);
     if (fields.has("--queue") === fields.has("--patterns")) {
       throw new Error("The registered build-100 command requires one queue or pattern.");
     }

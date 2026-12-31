@@ -148,6 +148,16 @@ test("retired names cannot open a modal, classify or reach a worker", () => {
   }
 });
 
+test("build-100 job ingress checks cumulative lines even for direct argv", () => {
+  const base = ["build-100", "--patterns", "P7"];
+  for (const value of ["0", "any", "2+", "5", "255+"]) {
+    assert.equal(requireDiscordCapability([...base, "--lines", value]).id, "forward.build-100");
+  }
+  for (const value of ["0+", "-1", "2++", "256", "256+"]) {
+    assert.throws(() => requireDiscordCapability([...base, "--lines", value]), /lines/);
+  }
+});
+
 test("all registered on/off controls have identical slash and text semantics", () => {
   let checked = 0;
   for (const command of commands) {

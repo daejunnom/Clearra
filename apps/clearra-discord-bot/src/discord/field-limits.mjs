@@ -14,6 +14,16 @@ export function failedQueueSupportsB2b(lines) {
   return Number.isInteger(lines) && lines > DISCORD_PC_FIELD_MAX_ROWS && lines <= DISCORD_WIDE_FIELD_MAX_ROWS;
 }
 
+// A spin clears at most four lines. A build sums clears across all locks.
+export function checkedLineRequirement(value, maximum = 4) {
+  if (value === "any" || value === "0" ||
+      (typeof value === "string" && /^[1-9]\d{0,2}\+?$/u.test(value) &&
+        Number.parseInt(value, 10) <= maximum)) {
+    return value;
+  }
+  throw new Error(`lines must be any, 0 through ${maximum}, or 1+ through ${maximum}+.`);
+}
+
 export function mirrorMask(mask, height) {
   let mirrored = 0n;
   for (let y = 0; y < height; y += 1) {

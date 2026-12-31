@@ -13,7 +13,7 @@ import {
   isStandardBagQueue,
   parseQueuePatternSource,
 } from "./queue-pattern-source.mjs";
-import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows, failedQueueSupportsB2b } from "./field-limits.mjs";
+import { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS, discordPcMaxRows, checkedLineRequirement, failedQueueSupportsB2b } from "./field-limits.mjs";
 export { DISCORD_PC_FIELD_MAX_ROWS, DISCORD_WIDE_FIELD_MAX_ROWS } from "./field-limits.mjs";
 // SRP rationale: this module has one behavior-level change reason: decoding every
 // Discord search input surface into the canonical typed Clearra argv contract.
@@ -44,9 +44,6 @@ const SPIN_STRUCTURE_PROFILES = new Set([
   "all-mini-plus",
   "all-spin",
   "all-spin-plus",
-]);
-const FORWARD_SPIN_LINES = new Set([
-  "any", "0", "1", "2", "3", "4", "1+", "2+", "3+", "4+",
 ]);
 const FORWARD_SPIN_CATEGORIES = new Set(["any", "t", "other"]);
 const PC_SCORE_PROFILES = new Set(["tetrio", "guideline", "jstris-ultra"]);
@@ -698,12 +695,13 @@ function forwardSearchArguments(command, values) {
     "--spin-profile", profile,
     ...(onOffValue(values, "preserve-b2b", false) ? ["--preserve-b2b"] : []),
   ];
-  if (build100) return common;
-  if (spinFinder) {
-    const lines = normalizedChoice(optionalText(values, "lines", 8) ?? "any");
-    if (!FORWARD_SPIN_LINES.has(lines)) {
-      throw new Error("lines must be any, 0 through 4, or 1+ through 4+.");
-    }
+  if (build100 || spinFinder) {
+    const lines = checkedLineRequirement(
+      normalizedChoice(optionalText(values, "lines", 8) ?? "any"),
+      build100 ? 255 : 4,
+    );
+    common.push("--lines", lines);
+    if (build100) return common;
     const category = normalizedChoice(optionalText(values, "spin-category", 16) ?? "any");
     if (!FORWARD_SPIN_CATEGORIES.has(category)) {
       throw new Error("spin-category must be any, t, or other.");
@@ -711,7 +709,7 @@ function forwardSearchArguments(command, values) {
     if (category !== "any" && !profile.startsWith("all-")) {
       throw new Error(`spin-category ${category} requires an All-Spin or All-Mini spin-profile.`);
     }
-    return [...common, "--lines", lines, "--spin-category", category];
+    return [...common, "--spin-category", category];
   }
 
   const initialCombo = optionalInteger(values, "initial-combo", 0, 65_535);
@@ -1370,10 +1368,7 @@ function spinStructureArguments(command, values) {
   if (height < field.height) {
     throw new Error("height must include every occupied row in field.");
   }
-  const lines = (optionalText(values, "lines", 8) ?? "1+").toLowerCase();
-  if (!/^(?:any|[0-4]|[1-4]\+)$/.test(lines)) {
-    throw new Error("lines must be any, 0 through 4, or 1+ through 4+.");
-  }
+  const lines = checkedLineRequirement((optionalText(values, "lines", 8) ?? "1+").toLowerCase());
   const profile = (optionalText(
     values,
     "spin-profile",

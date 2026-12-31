@@ -34,7 +34,7 @@ $pc solutions grid:__________ P7P4
 >pc path --field grid:######____ --next I --lines 1
 $pc score --field grid:######____ --next I --lines 1 --score-profile guideline
 $build probability --base grid:__________ --target grid:####______ --next I --finesse inputs
-/forward build-100 field:grid:__________ next:[IOSZ]! hold:on preserve-b2b:on
+/forward build-100 field:ctk3_w0kCMBigf7tgAgOp next:P7 lines:2+ hold:on preserve-b2b:on
 ```
 
 Use `pc solutions` for distinct executable solutions and optional per-solution
@@ -48,7 +48,9 @@ initial piece.
 Use `forward build-100` to find common fields for every ordering in the supplied
 queue set. All orders must have the same counts of each piece. This includes
 `P7` and `[IOSZ]!` but excludes `P6` and `P5`. The supply is required. The command
-uses the entire board, with optional B2B preservation. Recovery, pinned solutions
+uses the entire board, with optional B2B preservation. `lines` counts all rows
+cleared over the full queue. Omit it or use `any` for no filter, `0` for no clears,
+`2` for exactly two or `2+` for at least two. Recovery, pinned solutions
 and detailed setup paths are unavailable on Discord.
 
 Each result must match its declared engine contract.

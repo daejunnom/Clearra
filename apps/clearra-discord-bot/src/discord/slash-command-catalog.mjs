@@ -578,6 +578,7 @@ function registrationOptions(input, capabilityId = null) {
         onOffOption("hold", "Whether hold is available during the ordered search", "on"),
         kicktableOption(),
         spinProfileOption(),
+        stringOption("lines", "Total lines cleared over the whole queue (any, 0–255 or 1+ to 255+)", false, 4),
         onOffOption("preserve-b2b", "Require the selected result to preserve back-to-back", "off"),
       ]);
     case "forward-ren-v1":
@@ -1313,7 +1314,7 @@ function syntax(entry, locale = "en") {
       case "forward-damage-v2":
         return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
       case "forward-build-100-v1":
-        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
+        return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [hold:<on|off>] [kicktable:<내장 프로필>] [spin-profile:<프로필>] [lines:<any|0..255|1+..255+>] [preserve-b2b:<on|off>]`;
       case "forward-ren-v1":
         return `/${path} next:<큐|패턴> field:<격자|CTK3|v115 Fumen|URL> [height:1..24] [hold:<on|off>] [kicktable:<내장 프로필>] [representative-per-queue:<on|off>]`;
       case "setup-v2":
@@ -1366,7 +1367,7 @@ function syntax(entry, locale = "en") {
     case "forward-damage-v2":
       return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [damage-mode:<maximum|at-least>] [minimum-damage:<0..4294967295>] [initial-combo:<0..65535>] [initial-b2b:<0..65535>] [preserve-b2b:<on|off>] [representative-per-queue:<on|off>]`;
     case "forward-build-100-v1":
-      return `/${path} next:<queue|pattern> field:<grid|document|URL> [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [preserve-b2b:<on|off>]`;
+      return `/${path} next:<queue|pattern> field:<grid|document|URL> [hold:<on|off>] [kicktable:<built-in>] [spin-profile:<profile>] [lines:<any|0..255|1+..255+>] [preserve-b2b:<on|off>]`;
     case "forward-ren-v1":
       return `/${path} next:<queue|pattern> field:<grid|document|URL> [height:1..24] [hold:<on|off>] [kicktable:<built-in>] [representative-per-queue:<on|off>]`;
     case "setup-v2":
@@ -1499,6 +1500,7 @@ function inputHelp(entry, locale = "en") {
     case "forward-build-100-v1":
       return [
         "All queues must contain the same pieces with the same counts. Use P7 or [IOSZ]! for all orders.",
+        "`lines` counts all clears across the queue. Use 2 for exactly two, 2+ for at least two, or any for no limit.",
         kickHelp,
       ];
     case "forward-ren-v1":
@@ -1679,6 +1681,7 @@ function koreanInputHelp(entry) {
     case "forward-build-100-v1":
       return [
         "모든 큐에서 미노별 개수가 같아야 합니다. P7 또는 [IOSZ]!로 모든 순서를 평가할 수 있습니다.",
+        "`lines`는 큐 전체에서 지운 줄 수입니다. 2는 정확히 2줄, 2+는 2줄 이상이며 기본값 any는 제한이 없습니다.",
         kickHelp,
       ];
     case "forward-ren-v1":
@@ -2584,6 +2587,7 @@ const KOREAN_OPTION_DESCRIPTIONS = Object.freeze({
   "utility.mirror": "필드와 operation 조각·회전을 함께 좌우 반전합니다",
   "forward.damage.height": "탐색 높이입니다",
   "forward.spin.height": "탐색 높이입니다",
+  "forward.build-100.lines": "큐 전체에서 지운 줄 수입니다. any, 0–255 또는 1+부터 255+까지 입력하세요",
   "forward.spin.lines": "선택한 마지막 스핀이 지울 줄 수이며 기본값은 제한 없음입니다",
   arguments: "설명을 볼 명령어이며 생략하면 전체 명령어 그룹을 표시합니다",
   hold: "탐색 시작 시 사용할 홀드 상태 또는 홀드 사용 여부입니다",

@@ -532,6 +532,17 @@ test("real build-100 result reaches the Discord runner and common-field attachme
     maxArtifactBytes: 4 * 1024 * 1024, terminationGraceMs: 1_000,
   });
   const bot = new Clearrabot({}, {}, { executor, gifRenderer: { stop() {} } });
+  const filtered = parseClearraTextRequest(
+    "$forward build-100 grid:XXXXXX____ [IO]!O --hold on --preserve-b2b on --lines 1+", "$",
+  );
+  const withLines = await executor.execute(filtered.arguments_);
+  assert.equal(withLines.exitCode, 0, withLines.stderr);
+  const rows = JSON.parse(withLines.stdout).contract.artifacts.forward.outcomes;
+  assert.ok(rows.length > 0);
+  for (const row of rows) {
+    assert.equal(row.path.length, 3);
+    assert.equal(BigInt(row.final_board).toString(2).replaceAll("0", "").length, 8);
+  }
   const request = parseClearraTextRequest("$forward build-100 grid:__________ [IO]! --hold on", "$");
   const result = await executor.execute(request.arguments_);
   assert.equal(result.exitCode, 0, result.stderr);

@@ -111,6 +111,7 @@ export const JAPANESE_DESCRIPTIONS = Object.freeze({
   "Field (1–24 rows): CTK3/Fumen/URL or grid:row/row; omit for multiline form": "盤面（1〜24行）: CTK3/Fumen/URLまたはgrid:行/行。複数行入力はフォームで行います",
   "Visible search height; defaults to at least 8 and includes the supplied field": "探索盤面の高さ。既定値は8以上で、指定した盤面をすべて含めます",
   "Whether hold is available during the ordered search": "順序付き検索でホールドを使用するか",
+  "Total lines cleared over the whole queue (any, 0–255 or 1+ to 255+)": "キュー全体で消す合計ライン数。any、0〜255または1+〜255+を指定します",
   "Lines cleared by the selected terminal spin; defaults to any": "最後のスピンで消すライン数。既定値は制限なしです",
   "Terminal piece category; T and Other require an All-Spin or All-Mini profile": "最後のミノの種類を限定するにはAll-SpinまたはAll-Miniの判定が必要です",
   "Initial combo chain; zero means no active combo": "初期コンボ数。0はコンボなしを表します",
@@ -449,6 +450,7 @@ export const JAPANESE_HELP_TEXT = Object.freeze({
   "Perfect clears: `/pc solutions|path|minimals|score|score-minimals|tiling|failed-queue|score-finder`": "パーフェクトクリア: `/pc solutions|path|minimals|score|score-minimals|tiling|failed-queue|score-finder`",
   "Build: `/build cover|probability|evaluate-cover-percent|evaluate-cover|evaluate-minimals|evaluate-score|evaluate-b2b-cover`": "構築: `/build cover|probability|evaluate-cover-percent|evaluate-cover|evaluate-minimals|evaluate-score|evaluate-b2b-cover`",
   "Setup ranking and scoring: `/setup joint|build|pc|score`": "セットアップの順位付けとスコア計算: `/setup joint|build|pc|score`",
+  "`lines` counts all clears across the queue. Use 2 for exactly two, 2+ for at least two, or any for no limit.": "`lines`はキュー全体で消す合計ライン数です。2はちょうど2ライン、2+は2ライン以上、anyは制限なしです。",
   "All queues must contain the same pieces with the same counts. Use P7 or [IOSZ]! for all orders.": "全キューで各ミノの個数が一致する必要があります。P7 または [IOSZ]! で全順を調べます。",
   "Forward search: `/forward spin|damage|build-100|ren`": "前方検索: `/forward spin|damage|build-100|ren`",
   "Note: Use spin-structure search for unordered pieces.": "注意: 順序のないミノにはスピン構造検索を使用してください。",
@@ -551,6 +553,11 @@ export const JAPANESE_HELP_TEXT = Object.freeze({
 
 export const JAPANESE_MODAL_TEXT = Object.freeze({
   "P7 or [IOSZ]!": "P7 または [IOSZ]!",
+  "Total lines cleared": "合計消去ライン数",
+  "Total across all locks. Enter counts above four in the slash command.": "全配置で消した合計ライン数です。5以上はスラッシュコマンドで指定できます。",
+  "Choose total lines cleared": "合計消去ライン数を選択",
+  "Preserve B2B": "B2B維持",
+  "Choose B2B preservation": "B2B維持を選択",
   "Terminal-spin line count": "最後のスピンのライン数",
   "Lines cleared by the terminal spin. The default is any.": "最後のスピンで消すライン数。既定では制限しません。",
   "Lines cleared by the terminal spin; the default is at least one.": "最後のスピンで消すライン数。既定では1行以上です。",

@@ -355,6 +355,21 @@ test("forward pattern and common-field choices share slash and text lowering", (
       assert.throws(() => argumentsFor("build-100", { next, [flag.slice(2)]: 1 }), /unsupported option/);
     }
   }
+  const base = argumentsFor("build-100", { next: "P7" });
+  assert.equal(base[base.indexOf("--lines") + 1], "any");
+  for (const lines of ["any", "0", "1", "2", "2+", "4+", "5", "5+", "255", "255+"]) {
+    const args = argumentsFor("build-100", {
+      field: "ctk3_w0kCMBigf7tgAgOp", next: "P7", lines, "preserve-b2b": "on",
+    });
+    assert.equal(args[args.indexOf("--lines") + 1], lines);
+    assert.equal(args[args.indexOf("--board-mask") + 1], "0x260bb7fa");
+    assert.ok(args.includes("--preserve-b2b"));
+    assert.ok(!args.includes("--spin-category"));
+  }
+  for (const lines of ["0+", "256", "256+", "-1", "invalid", "1.5", "2++"]) {
+    assert.throws(() => argumentsFor("build-100", { next: "P7", lines }), /lines/);
+  }
+  assert.throws(() => argumentsFor("spin", { next: "T", lines: "5+" }), /lines/);
   assert.throws(() => argumentsFor("build-100", {}), /required/);
   for (const next of ["P6", "P5", "*", "P7P1", "[IOSZ]3", "[^TJL]2", "OII;OOI"]) {
     assert.throws(() => argumentsFor("build-100", { next }), /same count/);

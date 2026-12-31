@@ -77,9 +77,41 @@ test("build-100 requires an explicit supply and refuses retired modal versions",
       { type: 3, name: "field", value: "__________" },
     ] }]), "en",
   );
-  assert.deepEqual(componentNames(response), ["field", "next", "hold", "spin-profile", "kicktable"]);
+  assert.deepEqual(componentNames(response), ["field", "next", "lines", "preserve-b2b", "hold"]);
   for (const prefix of ["board:v1", "search:v2", "search:v3"]) {
     assert.equal(findCommandModalCommand(modalInteraction(`clearra:${prefix}:pc~path`, [])), null);
+  }
+});
+
+test("build-100 shares the spin filter and keeps explicit options in five modal slots", () => {
+  for (const locale of ["en", "ko", "ja"]) {
+    const modal = modalForSubcommand("forward", "build-100", [
+      { type: 3, name: "next", value: "P7" },
+      { type: 3, name: "lines", value: "2+" },
+      { type: 3, name: "preserve-b2b", value: "on" },
+    ], locale);
+    const spin = modalForSubcommand("forward", "spin", [], locale);
+    const values = component(spin, "lines").options.map(({ value }) => value);
+    assertStringSelect(component(modal, "lines"), values, "2+");
+    assertStringSelect(component(modal, "preserve-b2b"), ["off", "on"], "on");
+    const interaction = modalInteraction(modal.data.custom_id, [
+      textLabel("field", EMPTY_EIGHT_ROWS), textLabel("next", "P7"),
+      selectLabel("lines", ["2+"]), selectLabel("preserve-b2b", ["on"]),
+      selectLabel("hold", ["on"]),
+    ]);
+    const command = findCommandModalCommand(interaction);
+    assert.deepEqual(optionsByName(readCommandModalOptions(interaction, command)), {
+      field: EMPTY_EIGHT_ROWS, next: "P7", lines: "2+", "preserve-b2b": "on", hold: "on",
+    });
+    const large = modalForSubcommand("forward", "build-100", [
+      { type: 3, name: "lines", value: "5+" },
+      { type: 3, name: "spin-profile", value: "all-spin" },
+      { type: 3, name: "kicktable", value: "srs" },
+    ], locale);
+    assert.deepEqual(componentNames(large), ["field", "next", "lines", "spin-profile", "kicktable"]);
+    assert.equal(component(large, "lines").value, "5+");
+    assert.equal(component(large, "spin-profile").options.find(c => c.default).value, "all-spin");
+    assert.equal(component(large, "kicktable").options.find(c => c.default).value, "srs");
   }
 });
 
