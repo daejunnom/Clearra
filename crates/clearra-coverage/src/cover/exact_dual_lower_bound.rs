@@ -1160,7 +1160,7 @@ impl DualProposalWorkspace {
             {
                 #[cfg(feature = "diagnostic-probes")]
                 let certificate_started = Instant::now();
-                let certified = self.certify_average_proposal();
+                let certified = self.certify_average_proposal(support_by_pattern, row_limit);
                 #[cfg(feature = "diagnostic-probes")]
                 {
                     self.diagnostic_hot_cost.certificate_calls =
@@ -1467,6 +1467,8 @@ impl DualProposalWorkspace {
         // hidden behind this otherwise ungoverned hot-path method.
         resize_and_fill(&mut self.exact_row_loads, selected_rows.len(), 0);
         let mut numerator = 0_u128;
+        // Both streams are strictly increasing in original pattern ID.
+        let mut cached = 0;
         let mut constraints = 0_usize;
         let mut incidences = 0_usize;
         for (word_index, (target, covered)) in target_words.iter().zip(covered_words).enumerate() {
@@ -1481,11 +1483,18 @@ impl DualProposalWorkspace {
                 if constraints > self.max_constraints {
                     return None;
                 }
-                let weight = self
+                while self
                     .cached_patterns
-                    .binary_search(&pattern)
-                    .ok()
-                    .map_or(0, |index| self.cached_weights[index]);
+                    .get(cached)
+                    .is_some_and(|id| *id < pattern)
+                {
+                    cached += 1;
+                }
+                let weight = if self.cached_patterns.get(cached) == Some(&pattern) {
+                    self.cached_weights[cached]
+                } else {
+                    0
+                };
                 numerator = numerator.checked_add(weight)?;
                 let mut eligible = false;
                 for &row in support {
@@ -1542,7 +1551,7 @@ impl DualProposalWorkspace {
         }
     }
 
-    fn certify_average_proposal(&mut self) -> Option<usize> {
+    fn certify_average_proposal(&mut self, supports: &[Vec<usize>], k: usize) -> Option<usize> {
         self.floating_row_loads.fill(0.0);
         for row in 0..self.eligible_rows.len() {
             let mut load = 0.0;
@@ -1607,7 +1616,61 @@ impl DualProposalWorkspace {
             self.best_numerator = numerator;
             self.remember_best_certificate();
         }
+        // Keep root exports and cross-node warm seeds unchanged.
+        if k != usize::MAX && bound <= k {
+            if let Some(stronger) = self.fill_certificate_slack(supports, numerator, denominator, k)
+            {
+                return Some(stronger);
+            }
+        }
         Some(bound)
+    }
+
+    /// Add the smallest unused capacity of any eligible supporter to the
+    /// weight of one uncovered constraint at a time. Every containing row
+    /// receives the same increment. Loads stay <= D even when increasing a
+    /// previously zero weight. Only freshly certified row scratch changes.
+    fn fill_certificate_slack(
+        &mut self,
+        supports: &[Vec<usize>],
+        mut numerator: u128,
+        denominator: u128,
+        k: usize,
+    ) -> Option<usize> {
+        let limit = denominator.checked_mul(k as u128)?;
+        for &pattern in &self.patterns {
+            let support = supports.get(pattern)?;
+            let mut max_load = None;
+            for &source in support {
+                let row = *self.source_to_eligible.get(source)?;
+                if row != UNUSED_ROW {
+                    let load = *self.exact_row_loads.get(row)?;
+                    max_load = Some(max_load.unwrap_or(0_u128).max(load));
+                    if load == denominator {
+                        break;
+                    }
+                }
+            }
+            let increase = denominator.checked_sub(max_load?)?;
+            if increase == 0 {
+                continue;
+            }
+            for &source in support {
+                let row = *self.source_to_eligible.get(source)?;
+                if row != UNUSED_ROW {
+                    let load = self.exact_row_loads.get_mut(row)?;
+                    *load = load.checked_add(increase)?;
+                    if *load > denominator {
+                        return None;
+                    }
+                }
+            }
+            numerator = numerator.checked_add(increase)?;
+            if numerator > limit {
+                return usize::try_from(numerator.div_ceil(denominator)).ok();
+            }
+        }
+        None
     }
 
     #[cfg(any(test, feature = "diagnostic-probes"))]
@@ -2557,6 +2620,27 @@ mod tests {
     }
 
     #[test]
+    fn slack_can_prove_a_residual_without_changing_the_warm_start() {
+        let supports = vec![vec![0, 3], vec![1, 3], vec![2, 3]];
+        let mut ws = workspace(4, 3, 6);
+        assert!(ws.prepare_residual(&supports, &[7], &[0], &[false; 4], &[8], false));
+        ws.reset_proposal_state();
+        ws.average_p.copy_from_slice(&[1.0, 0.125, 0.0]);
+        assert_eq!(ws.certify_average_proposal(&supports, 2), Some(3));
+        assert_eq!(ws.cached_patterns, [0, 1]);
+        assert_eq!(
+            ws.cached_weights,
+            [CERTIFICATE_SCALE, CERTIFICATE_SCALE / 8]
+        );
+        assert_eq!(ws.certify_average_proposal(&supports, usize::MAX), Some(2));
+        // Restoring the all-covering row prevents any bound above one.
+        assert!(ws.prepare_residual(&supports, &[7], &[0], &[false; 4], &[0], false));
+        ws.reset_proposal_state();
+        ws.average_p.copy_from_slice(&[1.0, 0.125, 0.0]);
+        assert_eq!(ws.certify_average_proposal(&supports, 1), Some(1));
+    }
+
+    #[test]
     fn residual_warm_seed_certificates_remain_admissible_for_all_small_residuals() {
         let mut evaluated = 0usize;
         for masks in (1usize..8)
@@ -3078,9 +3162,9 @@ mod tests {
         resize_and_fill(&mut workspace.best_weights, 2, 0);
         resize_and_fill(&mut workspace.exact_row_loads, 1, 0);
         resize_and_fill(&mut workspace.floating_row_loads, 1, 0.0);
-        assert_eq!(workspace.certify_average_proposal(), None);
+        assert_eq!(workspace.certify_average_proposal(&[], usize::MAX), None);
         workspace.average_p.fill(f64::MAX);
-        assert_eq!(workspace.certify_average_proposal(), None);
+        assert_eq!(workspace.certify_average_proposal(&[], usize::MAX), None);
     }
 
     #[test]
