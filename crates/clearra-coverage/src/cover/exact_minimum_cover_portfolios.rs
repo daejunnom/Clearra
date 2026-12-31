@@ -2941,6 +2941,53 @@ impl ExactMinimumCoverPortfolioEnumerator {
         })
     }
 
+    /// Given a replayed minimum cover, can the least allowed original ID
+    /// replace a suffix row? Only columns covered exactly once can be lost
+    /// by removing a single row. Eliminate their owners unless the new row
+    /// covers the column too. A miss is *not* an infeasibility proof.
+    fn exchange_for_first_id(
+        &self,
+        witness: &[usize],
+        prefix_len: usize,
+        first: usize,
+    ) -> Option<usize> {
+        debug_assert!(first < witness[prefix_len]);
+        // Keep just one machine word of candidates. Earlier witness IDs
+        // are preferable to retain, so try the last suffix rows first.
+        let base = prefix_len.max(witness.len().saturating_sub(u64::BITS as usize));
+        let mut removable = u64::MAX >> (u64::BITS as usize - (witness.len() - base));
+        let rows = &self.input.row_words;
+        for (word, &target) in self.input.target_words.iter().enumerate() {
+            let missing = target & !rows[first][word];
+            if missing == 0 {
+                continue;
+            }
+            let mut seen = 0;
+            let mut repeated = 0;
+            for &row in witness {
+                let bits = rows[row][word];
+                repeated |= seen & bits;
+                seen |= bits;
+            }
+            let unique_missing = missing & !repeated;
+            if unique_missing == 0 {
+                continue;
+            }
+            let mut pending = removable;
+            while pending != 0 {
+                let bit = pending.trailing_zeros() as usize;
+                if rows[witness[base + bit]][word] & unique_missing != 0 {
+                    removable &= !(1_u64 << bit);
+                }
+                pending &= pending - 1;
+            }
+            if removable == 0 {
+                return None;
+            }
+        }
+        Some(base + removable.ilog2() as usize)
+    }
+
     fn witness_from_query_proof(
         &self,
         prefix: &[usize],
@@ -3392,7 +3439,7 @@ impl PendingLexSearch {
                 PendingLexPhase::Canonicalize {
                     mut prefix,
                     mut start_floor,
-                    witness,
+                    mut witness,
                     mut assisted_query_available,
                 } => {
                     if !enumerator.valid_witness(&witness)
@@ -3412,9 +3459,22 @@ impl PendingLexSearch {
                     let start = prefix
                         .last()
                         .map_or(start_floor, |row| row.saturating_add(1).max(start_floor));
-                    let witness_next = witness[prefix.len()];
+                    let mut witness_next = witness[prefix.len()];
                     if witness_next < start {
                         return Err(ExactMinimumCoverPortfolioError::InvalidMinimumCoverProof);
+                    }
+                    // Before constructing a selector matrix, try one exact
+                    // exchange on the original rows. Leave small tails to
+                    // their existing bounded direct enumeration. The next
+                    // canonicalization step replays the new witness.
+                    if start < witness_next && witness.len() - prefix.len() > 2 {
+                        if let Some(remove) =
+                            enumerator.exchange_for_first_id(&witness, prefix.len(), start)
+                        {
+                            witness[prefix.len()..=remove].rotate_right(1);
+                            witness[prefix.len()] = start;
+                            witness_next = start;
+                        }
                     }
                     if start == witness_next {
                         prefix.push(witness_next);
@@ -4887,6 +4947,32 @@ mod tests {
             .iter()
             .map(|portfolio| portfolio.row_indices().to_vec())
             .collect()
+    }
+
+    #[test]
+    fn canonical_exchange_reuses_shared_columns_and_keeps_lazy_alternatives() {
+        let required = bitset(130, &[0, 3, 64, 129]);
+        let rows = vec![
+            bitset(130, &[0]),
+            bitset(130, &[3, 64]),
+            bitset(130, &[3]),
+            bitset(130, &[0, 3]),
+            bitset(130, &[129]),
+        ];
+        let mut enumerator = ExactMinimumCoverPortfolioEnumerator::new(&required, &rows).unwrap();
+        let hint = vec![1, 3, 4];
+        assert!(enumerator.valid_witness(&hint));
+        // The removable row owns 0 but shares 3 with the retained row.
+        assert_eq!(enumerator.exchange_for_first_id(&hint, 0, 0), Some(1));
+        assert_eq!(enumerator.exchange_for_first_id(&hint, 1, 2), None);
+        enumerator.witness_hint = Some(hint);
+        let first = enumerator.next_page(1, u64::MAX).unwrap();
+        assert_eq!(row_vectors(&first), vec![vec![0, 1, 4]]);
+        assert_eq!(first.known_alternative_count_decimal(), "1");
+        assert!(!first.enumeration_complete());
+        let rest = enumerator.next_page(10, u64::MAX).unwrap();
+        assert_eq!(row_vectors(&rest), vec![vec![1, 3, 4]]);
+        assert_eq!(rest.total_alternative_count_decimal(), Some("2"));
     }
 
     #[test]

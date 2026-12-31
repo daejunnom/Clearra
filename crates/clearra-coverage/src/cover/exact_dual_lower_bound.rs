@@ -878,12 +878,13 @@ impl DualProposalWorkspace {
         // proposal/certificate path. A weaker cached bound must not replace
         // the existing Mirror-Prox proposal or consume any of its budget.
         if row_limit != usize::MAX {
-            if let Some(bound) = self.recertify_cached_residual_bound(
+            if let Some(bound) = self.recertify_cached_residual_for_limit(
                 support_by_pattern,
                 target_words,
                 covered_words,
                 selected_rows,
                 excluded_row_words,
+                row_limit,
             ) {
                 if bound > row_limit {
                     return Some(bound);
@@ -1431,11 +1432,7 @@ impl DualProposalWorkspace {
         Some(matched)
     }
 
-    /// Reuse is a new certificate, not authority inherited from a sibling.
-    /// Cached weights absent from the current residual contribute zero; current
-    /// constraints absent from the cache receive zero weight. A malformed
-    /// identity, missing support, or arithmetic overflow omits this optional
-    /// prune and leaves the ordinary proposal path available.
+    #[cfg(test)]
     fn recertify_cached_residual_bound(
         &mut self,
         support_by_pattern: &[Vec<usize>],
@@ -1443,6 +1440,30 @@ impl DualProposalWorkspace {
         covered_words: &[u64],
         selected_rows: &[bool],
         excluded_row_words: &[u64],
+    ) -> Option<usize> {
+        self.recertify_cached_residual_for_limit(
+            support_by_pattern,
+            target_words,
+            covered_words,
+            selected_rows,
+            excluded_row_words,
+            usize::MAX,
+        )
+    }
+
+    /// Reuse is a new certificate, not authority inherited from a sibling.
+    /// Cached weights absent from the current residual contribute zero; current
+    /// constraints absent from the cache receive zero weight. A malformed
+    /// identity, missing support, or arithmetic overflow omits this optional
+    /// prune and leaves the ordinary proposal path available.
+    fn recertify_cached_residual_for_limit(
+        &mut self,
+        support_by_pattern: &[Vec<usize>],
+        target_words: &[u64],
+        covered_words: &[u64],
+        selected_rows: &[bool],
+        excluded_row_words: &[u64],
+        row_limit: usize,
     ) -> Option<usize> {
         if self.cached_patterns.is_empty()
             || self.cached_patterns.len() != self.cached_weights.len()
@@ -1466,6 +1487,17 @@ impl DualProposalWorkspace {
         // and candidate vectors. No allocation or old/new-owner overlap is
         // hidden behind this otherwise ungoverned hot-path method.
         resize_and_fill(&mut self.exact_row_loads, selected_rows.len(), 0);
+        // Retain the current uncovered IDs and eligible row map in the
+        // existing proposal scratch. Cached replay indexes loads by source
+        // row directly. A later proposal rebuilds its own compact row map.
+        self.patterns.clear();
+        self.source_to_eligible.fill(UNUSED_ROW);
+        for (row, &selected) in selected_rows.iter().enumerate() {
+            if !selected && !row_is_excluded(excluded_row_words, row) {
+                self.source_to_eligible[row] = row;
+            }
+        }
+        let live = &self.source_to_eligible[..selected_rows.len()];
         let mut numerator = 0_u128;
         // Both streams are strictly increasing in original pattern ID.
         let mut cached = 0;
@@ -1483,6 +1515,7 @@ impl DualProposalWorkspace {
                 if constraints > self.max_constraints {
                     return None;
                 }
+                self.patterns.push(pattern);
                 while self
                     .cached_patterns
                     .get(cached)
@@ -1498,8 +1531,7 @@ impl DualProposalWorkspace {
                 numerator = numerator.checked_add(weight)?;
                 let mut eligible = false;
                 for &row in support {
-                    let selected = *selected_rows.get(row)?;
-                    if selected || row_is_excluded(excluded_row_words, row) {
+                    if *live.get(row)? == UNUSED_ROW {
                         continue;
                     }
                     eligible = true;
@@ -1524,9 +1556,27 @@ impl DualProposalWorkspace {
         // Restored sibling rows participate in this maximum even if they were
         // absent when the weights were cached. Reusing the old denominator
         // here would make a previously valid lower bound unsound.
-        let denominator =
-            CERTIFICATE_SCALE.max(self.exact_row_loads.iter().copied().max().unwrap_or(0));
-        usize::try_from(numerator.div_ceil(denominator)).ok()
+        // The previous normalization has no meaning after restricting to
+        // the live columns. A positive numerator with verified support
+        // implies positive maximum load. This is the tight denominator.
+        let denominator = self
+            .exact_row_loads
+            .iter()
+            .copied()
+            .max()
+            .filter(|&x| x != 0)?;
+        let bound = usize::try_from(numerator.div_ceil(denominator)).ok()?;
+        if row_limit != usize::MAX && bound <= row_limit {
+            // A sibling can expose new, zero-weight columns. Spend spare
+            // row capacity on these before running another Mirror-Prox
+            // iteration. Only success skips the ordinary proposal loop.
+            if let Some(stronger) =
+                self.fill_certificate_slack(support_by_pattern, numerator, denominator, row_limit)
+            {
+                return Some(stronger);
+            }
+        }
+        Some(bound)
     }
 
     fn remember_best_certificate(&mut self) {
@@ -2698,6 +2748,31 @@ mod tests {
     }
 
     #[test]
+    fn sibling_slack_can_close_a_proof_before_any_new_iterations() {
+        let supports = vec![vec![0, 3], vec![1, 3], vec![2, 3]];
+        let mut ws = workspace(4, 3, 6);
+        let bytes = ws.actual_retained_bytes();
+        seed_cached_weights(&mut ws, &[(0, 7), (1, 7)]);
+        ws.set_remaining_iterations_for_test(0);
+        // With the joint row excluded, the residual maximum is seven.
+        // The previously unseen third column consumes seven more units.
+        for excluded in [8, 0, 8] {
+            let bound = ws.certified_residual_lower_bound(
+                &supports,
+                &[7],
+                &[0],
+                &[false; 4],
+                &[excluded],
+                2,
+            );
+            assert_eq!(bound, (excluded == 8).then_some(3));
+        }
+        assert_eq!(ws.cached_patterns, [0, 1]);
+        assert_eq!(ws.cached_weights, [7, 7]);
+        assert_eq!(ws.actual_retained_bytes(), bytes);
+    }
+
+    #[test]
     fn residual_cache_recertifies_rows_restored_after_sibling_exclusion() {
         let supports = vec![vec![0, 2], vec![1, 2]];
         let selected = [false; 3];
@@ -2928,12 +3003,13 @@ mod tests {
                                 })
                                 .map(|chosen| chosen.count_ones() as usize)
                                 .min();
-                            let bound = workspace.recertify_cached_residual_bound(
+                            let bound = workspace.recertify_cached_residual_for_limit(
                                 &supports,
                                 &[7],
                                 &[covered],
                                 &selected,
                                 &[excluded],
+                                2,
                             );
                             if let (Some(bound), Some(optimum)) = (bound, optimum) {
                                 assert!(bound <= optimum, "cached certificate must not over-prune");
