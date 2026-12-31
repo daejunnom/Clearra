@@ -2,7 +2,7 @@
 //! Coordinator metrics count original pairs; neither worker enumerates pairs.
 use super::{
     population::{PopulationAccumulator, PreparedPopulation},
-    staged::{Block, BlockResult, Geometry},
+    staged::{Block, BlockResult, Geometry, SecondBlueprint},
     RecoveryBuildError, RecoveryBuildExample, RecoveryBuildFixedReport, RecoveryBuildPopulation,
     RecoveryBuildQuery, RecoveryBuildStatus,
 };
@@ -442,6 +442,7 @@ pub struct RecoveryBuildParallelWorker {
     source: Arc<PreparedPopulation>,
     initialization: Arc<[u8]>,
     geometry: Option<Geometry>,
+    blueprint: SecondBlueprint,
     pending: Option<PendingBatch>,
     progress: RecoveryBuildParallelProgress,
 }
@@ -478,6 +479,7 @@ impl RecoveryBuildParallelWorker {
             source,
             initialization,
             geometry: None,
+            blueprint: SecondBlueprint::default(),
             pending: None,
             progress: RecoveryBuildParallelProgress {
                 possible,
@@ -534,6 +536,7 @@ impl RecoveryBuildParallelWorker {
         let block = Block::new(
             &self.source,
             geometry,
+            &mut self.blueprint,
             task.start as usize,
             task.count,
             task.examples,

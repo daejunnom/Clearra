@@ -1046,6 +1046,7 @@ pub struct WasmBuildProbabilityDistributedVerifier {
     shared_extended_preparation: Option<ExtendedBuildSharedPreparation>,
     active_pass: Option<(u8, DistributedBuildProbabilitySession)>,
     completed_results: Vec<CoreExecutionResult>,
+    completed_nested_bytes: u128,
     completed_progress: WasmDistributedProgress,
     _execution_admission: ExecutionAdmission,
     memory_bound: ExecutionMemoryBound,
@@ -1128,6 +1129,7 @@ impl WasmBuildProbabilityDistributedVerifier {
             shared_extended_preparation: None,
             active_pass: None,
             completed_results: Vec::with_capacity(pass_count),
+            completed_nested_bytes: 0,
             completed_progress: WasmDistributedProgress::default(),
             _execution_admission: execution_admission,
             memory_bound,
@@ -1195,9 +1197,14 @@ impl WasmBuildProbabilityDistributedVerifier {
         }
         self.ensure_memory_bound_with_future(external_retained_bytes)
             .map_err(WasmCpuSearchError::resource_admission)?;
-        self.activate_pass(candidate.pass_index(), external_retained_bytes)?;
-        self.ensure_memory_bound_with_future(external_retained_bytes)
-            .map_err(WasmCpuSearchError::resource_admission)?;
+        // Recompute the preflight total only if switching passes changed
+        // ownership. The incoming packet and post-verification checks still
+        // run for every candidate, including changes in external retention.
+        if self.active_pass.as_ref().map(|(index, _)| *index) != Some(candidate.pass_index()) {
+            self.activate_pass(candidate.pass_index(), external_retained_bytes)?;
+            self.ensure_memory_bound_with_future(external_retained_bytes)
+                .map_err(WasmCpuSearchError::resource_admission)?;
+        }
         let coexisting = self
             .checked_active_coexisting_retained_bytes()
             .and_then(|bytes| bytes.checked_add(external_retained_bytes))
@@ -1229,6 +1236,7 @@ impl WasmBuildProbabilityDistributedVerifier {
         self.ensure_memory_bound()
             .map_err(|_| "wasm_build_probability_aggregate_memory_budget_exceeded")?;
         self.finished = true;
+        self.completed_nested_bytes = 0;
         Ok(core::mem::take(&mut self.completed_results))
     }
 
@@ -1389,7 +1397,7 @@ impl WasmBuildProbabilityDistributedVerifier {
                 ) => error,
             }
             })?;
-        self.completed_results.push(result);
+        self.retain_completed_result(result)?;
         self.ensure_memory_bound_with_future(external_retained_bytes)
             .map_err(WasmCpuSearchError::resource_admission)
     }
@@ -1497,43 +1505,40 @@ impl WasmBuildProbabilityDistributedVerifier {
         self.memory_bound.ensure(observed, checked_future_bytes)
     }
 
-    fn checked_retained_bytes(&self) -> Option<u128> {
-        let mut observed = (self.pass_fields.capacity() as u128)
-            .checked_mul(core::mem::size_of::<BuildProbabilityField>() as u128)
+    fn retain_completed_result(
+        &mut self,
+        result: CoreExecutionResult,
+    ) -> Result<(), WasmCpuSearchError> {
+        // A finished pass is immutable until finish() transfers all results.
+        // Count nested keys, coverage and reports once, not per candidate of
+        // the mirrored pass. Vec capacity is still read live below.
+        self.completed_nested_bytes = result
+            .checked_resource_retained_bytes()
             .and_then(|bytes| {
-                bytes.checked_add(
-                    (self.completed_results.capacity() as u128)
-                        .checked_mul(core::mem::size_of::<CoreExecutionResult>() as u128)?,
-                )
-            })?;
-        if let Some((_, active)) = &self.active_pass {
-            observed = observed.checked_add(active.checked_retained_bytes()?)?;
+                bytes.checked_sub(core::mem::size_of::<CoreExecutionResult>() as u128)
+            })
+            .and_then(|bytes| self.completed_nested_bytes.checked_add(bytes))
+            .ok_or_else(|| self.verifier_memory_projection_error())?;
+        self.completed_results.push(result);
+        Ok(())
+    }
+
+    fn checked_retained_bytes(&self) -> Option<u128> {
+        let coexisting = self.checked_active_coexisting_retained_bytes()?;
+        match &self.active_pass {
+            Some((_, active)) => coexisting.checked_add(active.checked_retained_bytes()?),
+            None => Some(coexisting),
         }
-        for result in &self.completed_results {
-            let nested = result.checked_resource_retained_bytes()?;
-            let nested_without_inline =
-                nested.checked_sub(core::mem::size_of::<CoreExecutionResult>() as u128)?;
-            observed = observed.checked_add(nested_without_inline)?;
-        }
-        Some(observed)
     }
 
     fn checked_active_coexisting_retained_bytes(&self) -> Option<u128> {
-        let mut retained = (self.pass_fields.capacity() as u128)
+        (self.pass_fields.capacity() as u128)
             .checked_mul(core::mem::size_of::<BuildProbabilityField>() as u128)?
             .checked_add(
                 (self.completed_results.capacity() as u128)
                     .checked_mul(core::mem::size_of::<CoreExecutionResult>() as u128)?,
-            )?;
-        let result_inline = core::mem::size_of::<CoreExecutionResult>() as u128;
-        for result in &self.completed_results {
-            retained = retained.checked_add(
-                result
-                    .checked_resource_retained_bytes()?
-                    .checked_sub(result_inline)?,
-            )?;
-        }
-        Some(retained)
+            )?
+            .checked_add(self.completed_nested_bytes)
     }
 }
 
@@ -2802,14 +2807,16 @@ mod tests {
             BuildProbabilityAggregation::Buildability,
         )
         .expect("verifier");
-        verifier.completed_results.push(
-            CoreExecutionResult::default()
-                .with_additional_fields(vec![(
-                    "resource_peak_cpu_bytes".to_owned(),
-                    "0".to_owned(),
-                )])
-                .with_normalized_solution_keys(vec!["x".repeat(4_096)]),
-        );
+        verifier
+            .retain_completed_result(
+                CoreExecutionResult::default()
+                    .with_additional_fields(vec![(
+                        "resource_peak_cpu_bytes".to_owned(),
+                        "0".to_owned(),
+                    )])
+                    .with_normalized_solution_keys(vec!["x".repeat(4_096)]),
+            )
+            .expect("retained result");
 
         let retained = verifier
             .checked_retained_bytes()
@@ -2819,6 +2826,15 @@ mod tests {
             + (verifier.completed_results.capacity() as u128)
                 * core::mem::size_of::<CoreExecutionResult>() as u128;
         assert!(retained >= shallow + 4_096);
+        let independently_counted = verifier.completed_results[0]
+            .checked_resource_retained_bytes()
+            .unwrap()
+            - core::mem::size_of::<CoreExecutionResult>() as u128;
+        assert_eq!(retained - shallow, independently_counted);
+        assert_eq!(
+            verifier.checked_active_coexisting_retained_bytes(),
+            Some(retained)
+        );
 
         let unbounded =
             ExecutionMemoryBound::unbounded_for_problem(&problem).expect("test memory authority");
@@ -2832,6 +2848,10 @@ mod tests {
         verifier
             .ensure_memory_bound()
             .expect_err("one byte below actual nested ownership must fail closed");
+
+        verifier.memory_bound = unbounded;
+        assert_eq!(verifier.finish().unwrap().len(), 1);
+        assert_eq!(verifier.completed_nested_bytes, 0);
     }
 
     #[test]

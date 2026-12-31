@@ -434,3 +434,71 @@ fn graph_and_dependency_share_only_the_same_indexed_ordinals() {
         2 * core::mem::size_of::<u64>()
     );
 }
+
+#[test]
+fn pc_root_snapshot_preserves_tail_bits_and_requires_a_real_local_union() {
+    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let mut worker = BuildUpWorkspace::default();
+    worker.pc_coverage_hint();
+    assert!(!worker.pc_union_hint);
+    let language = worker
+        .piece_order_languages
+        .canonicalize(&all_one_bag_words())
+        .unwrap();
+    let answer = worker
+        .cover_standard_bag_language(&problem, language, None, &ExecutionControl::default())
+        .unwrap()
+        .unwrap();
+    worker.merge_standard_bag_coverage(answer.root).unwrap();
+    let wire = worker.pc_coverage_snapshot(&problem).unwrap().unwrap();
+    assert_eq!(&wire[..4], &5040u32.to_le_bytes());
+    assert_eq!(wire.len(), 4 + 5040usize.div_ceil(32) * 4);
+    assert!(wire[4..634].iter().all(|&b| b == 255));
+    assert_eq!(&wire[634..], &[0, 0]);
+    worker.pc_coverage_hint();
+    assert!(worker.pc_union_hint);
+    assert!(worker.pc_coverage_snapshot(&problem).unwrap().is_none());
+    assert_eq!(
+        worker.materialize_standard_bag_coverage().unwrap().unwrap(),
+        PatternBitSet::all(5040)
+    );
+}
+
+#[test]
+fn pc_root_peer_union_defers_only_certified_non_representatives() {
+    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let mut worker = BuildUpWorkspace::default();
+    let universe = problem.piece_source().materialized_universe().unwrap();
+    let owner = StandardBagCoverage::for_universe(
+        universe,
+        problem.initial_hold(),
+        problem.supply().hold_enabled(),
+        problem.supply().projects_unplaced_lookahead(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!owner.global_is_complete());
+    worker.standard_bag_coverage = Some(owner);
+    // The local owner has not saturated. Simulate a dispatched snapshot
+    // and a notification from the remaining peers.
+    worker.pc_snapshot_after = 128;
+    worker.pc_coverage_hint();
+    let control = ExecutionControl::default();
+    let mut verify = |trace, proof| {
+        worker
+            .accept_certified_membership(
+                &problem,
+                CandidateWitnessMode::Disabled,
+                trace,
+                &control,
+                || proof,
+            )
+            .unwrap()
+            .is_some()
+    };
+    assert!(!verify(true, true));
+    assert!(!verify(false, false));
+    assert!(verify(false, true));
+    assert_eq!(worker.pc_deferred_memberships, 1);
+    assert!(!worker.standard_bag_coverage_complete());
+}

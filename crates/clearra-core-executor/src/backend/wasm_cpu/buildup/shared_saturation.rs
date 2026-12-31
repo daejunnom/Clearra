@@ -55,24 +55,6 @@ impl BuildUpWorkspace {
         })
     }
 
-    pub fn shared_saturation_request_eligible(
-        problem: &SearchProblem,
-        exact_candidate_coverage: bool,
-    ) -> bool {
-        !exact_candidate_coverage
-            && Self::bulk_membership_output(problem)
-            && problem.count_policy() == PcCountPolicy::CountUnique
-            && !problem.solution_probability_policy().requested()
-            && !problem
-                .pc_chance_evidence_policy()
-                .retains_pc_coverage_evidence()
-            && !problem.objective().execution_constraints().requested()
-            && !problem
-                .queue_observation_policy()
-                .requires_observation_policy()
-            && super::super::uses_pc_placement_dependency(problem)
-    }
-
     /// Ordinary bulk consumers can write exact canonical blocks straight to
     /// this request's result instead of maintaining one bitmap per worker.
     pub fn merge_worker_coverage(

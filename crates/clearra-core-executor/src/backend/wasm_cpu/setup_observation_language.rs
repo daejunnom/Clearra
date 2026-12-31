@@ -15,6 +15,50 @@ use super::{
 
 const SETUP_JOINT_SHARED_MEMO_MIN_DEPTH: u8 = 7;
 
+/// All targets and all three language passes use the same graph. Rank its
+/// nodes once with a stable counting sort: children first and original ID
+/// order within a depth. Only the traversal changes, never raw edge indices,
+/// classes or the ordering of equal-policy witnesses. Cancelled attempts do
+/// not publish a partial order.
+fn observation_depths<'a>(
+    graph: &'a SetupCoverageGraph,
+    control: &ExecutionControl,
+) -> Result<impl Iterator<Item = (u8, &'a [u32])> + 'a, WasmExactSearchError> {
+    if control.is_cancelled() {
+        return Err(WasmExactSearchError::Cancelled);
+    }
+    let order = if let Some(order) = graph.observation_order.get() {
+        order
+    } else {
+        let mut work = 0;
+        let mut offsets = [0usize; 256];
+        for node in &graph.nodes {
+            poll_target_reachability_cancellation(control, &mut work)?;
+            offsets[node.depth as usize] += 1;
+        }
+        let mut cursor = 0;
+        for count in offsets.iter_mut().rev() {
+            let start = cursor;
+            cursor += *count;
+            *count = start;
+        }
+        let mut order = target_language_class_storage(graph.nodes.len())?;
+        for (id, node) in graph.nodes.iter().enumerate() {
+            poll_target_reachability_cancellation(control, &mut work)?;
+            let offset = &mut offsets[node.depth as usize];
+            order[*offset] = u32::try_from(id).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("setup_observation_graph_index_overflow")
+            })?;
+            *offset += 1;
+        }
+        graph.observation_order.get_or_init(|| order)
+    };
+    let depth = move |id: u32| graph.nodes[id as usize].depth;
+    Ok(order
+        .chunk_by(move |a, b| depth(*a) == depth(*b))
+        .map(move |nodes| (depth(nodes[0]), nodes)))
+}
+
 // A complete observed class can be materialized without replay only
 // when its reported depth is unambiguous. Compute this from the actual
 // graph, independently for target hits and for PC acceptance.
@@ -52,12 +96,11 @@ impl<'a> SetupTargetBuildLanguage<'a> {
         let mut depths = AcceptingDepth::default();
         let mut edge_scratch = Vec::new();
         let mut work = 0_usize;
-        for depth in (0..=reachability.max_depth).rev() {
+        for (depth, nodes) in observation_depths(graph, control)? {
             let mut dead_class = None;
-            for (node_index, node) in graph.nodes.iter().copied().enumerate() {
-                if node.depth != depth {
-                    continue;
-                }
+            for &id in nodes {
+                let node_index = id as usize;
+                let node = graph.nodes[node_index];
                 poll_target_reachability_cancellation(control, &mut work)?;
                 edge_scratch.clear();
                 // The reverse pass proved that no edge can lead to the
@@ -189,7 +232,6 @@ fn visit_setup_choices(
 /// product with the observation trie.
 pub(super) struct SetupTargetLanguageReachability {
     flags: Vec<u8>,
-    max_depth: u8,
 }
 
 impl SetupTargetLanguageReachability {
@@ -206,17 +248,15 @@ impl SetupTargetLanguageReachability {
             WasmExactSearchError::InvalidProblem("setup_target_reachability_storage_unavailable")
         })?;
         flags.resize(graph.nodes.len(), 0);
-        let max_depth = graph.nodes.iter().map(|node| node.depth).max().unwrap_or(0);
         let mut work = 0_usize;
 
         // Node references are interned and need not be ordered by index. Depth
         // is the stable topological rank, so descendants are complete before
         // their parents regardless of compilation or wire origin.
-        for depth in (0..=max_depth).rev() {
-            for (node_index, node) in graph.nodes.iter().copied().enumerate() {
-                if node.depth != depth {
-                    continue;
-                }
+        for (_, nodes) in observation_depths(graph, control)? {
+            for &id in nodes {
+                let node_index = id as usize;
+                let node = graph.nodes[node_index];
                 poll_target_reachability_cancellation(control, &mut work)?;
                 let mut descendant_flags = 0_u8;
                 for edge in graph.edges_for_node(node) {
@@ -249,7 +289,7 @@ impl SetupTargetLanguageReachability {
                 flags[node_index] = node_flags;
             }
         }
-        Ok(Self { flags, max_depth })
+        Ok(Self { flags })
     }
 
     fn has(&self, node: usize, flag: u8) -> bool {
@@ -307,13 +347,11 @@ impl SetupJointSeenLanguageClasses {
             })?;
         can_accept_from.resize(graph.nodes.len(), false);
         let mut edge_scratch = Vec::new();
-        let max_depth = graph.nodes.iter().map(|node| node.depth).max().unwrap_or(0);
         let mut work = 0_usize;
-        for depth in (0..=max_depth).rev() {
-            for (node_index, node) in graph.nodes.iter().copied().enumerate() {
-                if node.depth != depth {
-                    continue;
-                }
+        for (_, nodes) in observation_depths(graph, control)? {
+            for &id in nodes {
+                let node_index = id as usize;
+                let node = graph.nodes[node_index];
                 poll_target_reachability_cancellation(control, &mut work)?;
                 edge_scratch.clear();
                 let mut can_accept = node.accepting();
@@ -406,12 +444,11 @@ impl<'a> SetupTargetJointLanguage<'a> {
         let mut unseen_classes = target_language_class_storage(graph.nodes.len())?;
         let mut edge_scratch = Vec::new();
         let mut work = 0_usize;
-        for depth in (0..=reachability.max_depth).rev() {
+        for (depth, nodes) in observation_depths(graph, control)? {
             let mut dead_class = None;
-            for (node_index, node) in graph.nodes.iter().copied().enumerate() {
-                if node.depth != depth {
-                    continue;
-                }
+            for &id in nodes {
+                let node_index = id as usize;
+                let node = graph.nodes[node_index];
                 poll_target_reachability_cancellation(control, &mut work)?;
 
                 edge_scratch.clear();
@@ -615,6 +652,24 @@ mod tests {
             SetupCoverageNode::from_wire(6, 0, 8, 2, 0).expect("dead target"),
         ];
         SetupCoverageGraph::from_wire_parts(nodes, edges, 0).expect("coverage graph")
+    }
+
+    #[test]
+    fn observation_ranks_are_stable_shared_and_ignore_gaps() {
+        let nodes = [3, 8, 1, 3, 8]
+            .into_iter()
+            .map(|depth| SetupCoverageNode::from_wire(0, 0, u32::MAX, depth, 0).unwrap())
+            .collect();
+        let graph = SetupCoverageGraph::from_wire_parts(nodes, vec![], 0).unwrap();
+        assert!(graph.observation_order.get().is_none());
+        let control = ExecutionControl::default();
+        for _ in 0..2 {
+            let groups: Vec<_> = super::observation_depths(&graph, &control)
+                .unwrap()
+                .collect();
+            assert_eq!(groups, [(8, &[1, 4][..]), (3, &[0, 3][..]), (1, &[2][..])]);
+            assert!(graph.observation_order.get().is_some());
+        }
     }
 
     #[test]

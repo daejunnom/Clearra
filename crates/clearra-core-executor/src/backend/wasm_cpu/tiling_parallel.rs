@@ -921,6 +921,56 @@ impl PcRootDigestAccumulator {
     }
 }
 
+/// Prefer broad inventories that cover the fewest previously visited
+/// one-draw supersets. This only permutes independent tasks.
+#[cfg(feature = "placement-dependency-pc")]
+pub(super) fn prioritize_pc_roots(
+    roots: &mut [u32],
+    draws: usize,
+    counts: impl Fn(u32) -> [u8; 7],
+) {
+    let rem = draws % 7;
+    if rem == 0 {
+        return;
+    }
+    let q = (draws / 7) as u8;
+    let broad = |root| {
+        let mut mask = 0usize;
+        for (i, n) in counts(root).into_iter().enumerate() {
+            if n == q + 1 {
+                mask |= 1 << i;
+            } else if n != q {
+                return None;
+            }
+        }
+        (mask.count_ones() as usize + 1 == rem).then_some(mask)
+    };
+    let supersets = |mask: usize| {
+        (0..7)
+            .map(move |i| mask | (1 << i))
+            .filter(move |&m| m != mask)
+    };
+    let mut visits = [0usize; 128];
+    for head in 0..roots.len() {
+        let Some((offset, mask)) = roots[head..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| Some((i, broad(r)?)))
+            .min_by_key(|&(_, mask)| {
+                supersets(mask).fold((0usize, 0usize), |(n, t), m| {
+                    (n + usize::from(visits[m] != 0), t + visits[m])
+                })
+            })
+        else {
+            break;
+        };
+        roots[head..=head + offset].rotate_right(1);
+        for m in supersets(mask) {
+            visits[m] += 1;
+        }
+    }
+}
+
 impl WasmPcRootProducer {
     pub fn supports(problem: &SearchProblem) -> bool {
         // A root worker owns only one natural multiset search, so it cannot
@@ -989,7 +1039,9 @@ impl WasmPcRootProducer {
             .get(self.next_root / self.partition_count as usize)
             .copied()
         {
-            let ordinal = self.next_root;
+            // Scheduling never renumbers roots, receipts or witnesses.
+            let stride = self.partition_count as usize;
+            let ordinal = family_index as usize * stride + self.next_root % stride;
             self.next_root += 1;
             return Ok(WasmCandidateProducerAdvance::Candidate(root_packet(
                 ordinal,
@@ -1105,7 +1157,16 @@ impl WasmPcRootResultMerger {
         // The underlying merger validates the complete worker scalar and
         // identity evidence before this compact cross-transcript total is
         // committed.
+        let deferred = result
+            .unique_field("pc_deferred_memberships")
+            .and_then(|v| {
+                v.parse::<usize>()
+                    .ok()
+                    .filter(|n| *n <= count && n.to_string() == v)
+            })
+            .ok_or("wasm_pc_root_deferred_count_invalid")?;
         self.merger.absorb(result)?;
+        self.merger.record_pc_root_deferred(deferred)?;
         self.worker_candidate_count = self
             .worker_candidate_count
             .checked_add(count)
@@ -1203,14 +1264,40 @@ pub struct WasmTilingRootWorker {
     peak_frontier: usize,
 }
 
+enum WorkerRootFamily {
+    Pc(super::geometry::SharedTargetGroups),
+    Tiling(PackingMultisetFamily),
+}
+
+impl WorkerRootFamily {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pc(groups) => groups.targets().len(),
+            Self::Tiling(family) => family.len(),
+        }
+    }
+}
+
 struct TilingRootWorkerPass {
     catalog: Arc<GeometryCatalog>,
     canonical_rank_by_source: Vec<u32>,
-    family: PackingMultisetFamily,
-    mark_pc_prefixes: bool,
+    family: WorkerRootFamily,
+    pc_prefix_mode: PhysicalPrefixMode,
 }
 
 impl WasmTilingRootWorker {
+    pub fn coverage_snapshot(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+        match self.pc_verifier.as_mut() {
+            Some(v) => v.pc_coverage_snapshot(),
+            None => Ok(None),
+        }
+    }
+    pub fn coverage_hint(&mut self) {
+        if let Some(v) = self.pc_verifier.as_mut() {
+            v.pc_coverage_hint();
+        }
+    }
+
     pub fn new(problem: &SearchProblem) -> Result<Self, &'static str> {
         if problem.objective().kind()
             != clearra_core_domain::objective::objective_kind::ObjectiveKind::Tiling
@@ -1293,23 +1380,33 @@ impl WasmTilingRootWorker {
             } else {
                 canonical_tiling_rank_by_source(&catalog).map_err(super::distributed::map_error)?
             };
-            let mark_pc_prefixes = pc_verifier.is_some()
-                && physical_pc_prefix_mode(problem, &catalog) != PhysicalPrefixMode::Disabled;
-            let target_piece_count = catalog.required_cells().count_ones() as usize / 4;
-            let family = universe.packing_multiset_family_for_execution(
-                target_piece_count,
-                problem.initial_hold(),
-                problem.supply().hold_enabled(),
-                super::packing_hold_projection(problem),
-            );
-            if family.is_empty() {
+            let pc_prefix_mode = if pc_verifier.is_some() {
+                physical_pc_prefix_mode(problem, &catalog)
+            } else {
+                PhysicalPrefixMode::Disabled
+            };
+            let family = if let Some(groups) = pc_verifier
+                .as_ref()
+                .and_then(WasmDistributedVerifier::pc_root_targets)
+            {
+                WorkerRootFamily::Pc(groups)
+            } else {
+                let target_piece_count = catalog.required_cells().count_ones() as usize / 4;
+                WorkerRootFamily::Tiling(universe.packing_multiset_family_for_execution(
+                    target_piece_count,
+                    problem.initial_hold(),
+                    problem.supply().hold_enabled(),
+                    super::packing_hold_projection(problem),
+                ))
+            };
+            if family.len() == 0 {
                 return Err("wasm_supply_has_no_reachable_piece_multiset");
             }
             passes.push(TilingRootWorkerPass {
                 catalog,
                 canonical_rank_by_source,
                 family,
-                mark_pc_prefixes,
+                pc_prefix_mode,
             });
         }
         Ok(Self {
@@ -1420,25 +1517,28 @@ impl WasmTilingRootWorker {
                     .passes
                     .get(usize::from(task.pass_index))
                     .ok_or("wasm_tiling_root_pass_invalid")?;
-                let family = pass
-                    .family
-                    .single_group(task.family_index as usize)
-                    .ok_or("wasm_tiling_root_index_invalid")?;
-                let universe = self
-                    .problem
-                    .piece_source()
-                    .materialized_universe()
-                    .ok_or("wasm_piece_source_not_materialized")?;
-                let mut search =
-                    GeometrySearch::new(universe, &family, pass.catalog.required_cells(), false)
-                        .map_err(super::distributed::map_error)?;
-                let partition = if task.partition_count == 1 {
-                    // A PC root receipt counts every raw leaf, even without a
-                    // digest. Windows own their own skip/take state and do
-                    // not support physical prefixes.
-                    if pass.mark_pc_prefixes {
-                        search.enable_physical_prefix_pruning(PhysicalPrefixMode::MarkCandidates);
+                let mut search = match &pass.family {
+                    WorkerRootFamily::Pc(groups) => GeometrySearch::new_shared(
+                        pass.catalog.required_cells(),
+                        &groups.single_root(task.family_index as usize)?,
+                    ),
+                    WorkerRootFamily::Tiling(family) => {
+                        let group = family
+                            .single_group(task.family_index as usize)
+                            .ok_or("wasm_tiling_root_index_invalid")?;
+                        let universe = self
+                            .problem
+                            .piece_source()
+                            .materialized_universe()
+                            .ok_or("wasm_piece_source_not_materialized")?;
+                        GeometrySearch::new(universe, &group, pass.catalog.required_cells(), false)
+                            .map_err(super::distributed::map_error)?
                     }
+                };
+                let partition = if task.partition_count == 1 {
+                    // Whole roots can account for skipped leaves exactly. A
+                    // window still uses its own raw skip/take cursor.
+                    search.enable_physical_prefix_pruning(pass.pc_prefix_mode);
                     None
                 } else {
                     Some(GeometryCandidatePartition::new(
@@ -1479,7 +1579,11 @@ impl WasmTilingRootWorker {
                         if !self.problem.allows_solution_identity(&candidate.identity) {
                             continue;
                         }
-                        let local_ordinal = u32::try_from(active.pc_candidate_count)
+                        let rank = active
+                            .search
+                            .candidate_ordinal(active.pc_candidate_count)
+                            .map_err(super::distributed::map_error)?;
+                        let local_ordinal = u32::try_from(rank)
                             .map_err(|_| "wasm_pc_root_local_ordinal_overflow")?;
                         active.pc_candidate_count = active
                             .pc_candidate_count
@@ -1537,7 +1641,26 @@ impl WasmTilingRootWorker {
                         .active_root
                         .take()
                         .ok_or("wasm_tiling_root_search_missing")?;
-                    if !pc_root {
+                    if active.search.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
+                        let stats = active.search.physical_prefix_stats();
+                        let raw = active
+                            .pc_candidate_count
+                            .checked_add(stats.skipped_candidates)
+                            .ok_or("wasm_pc_root_candidate_count_overflow")?;
+                        if active.search.raw_candidate_progress() != Some(raw)
+                            || active.search.candidate_family_count() != Some(raw as u128)
+                        {
+                            return Err("wasm_pc_root_candidate_count_mismatch");
+                        }
+                        self.pc_verifier
+                            .as_mut()
+                            .ok_or("wasm_pc_root_verifier_missing")?
+                            .account_pc_root_skips(stats)?;
+                        self.candidate_count = self
+                            .candidate_count
+                            .saturating_add(stats.skipped_candidates);
+                        active.pc_candidate_count = raw;
+                    } else if !pc_root {
                         active
                             .identities
                             .sort_unstable_by_key(|identity| identity.packed_rows());
@@ -1880,7 +2003,10 @@ mod tests {
         // Browser realms do not contend for a single process-local lease.
         drop(producer);
         let verifier = WasmTilingRootWorker::new_for_pc_unique(&product).unwrap();
-        assert!(verifier.passes[0].mark_pc_prefixes);
+        assert_eq!(
+            verifier.passes[0].pc_prefix_mode,
+            PhysicalPrefixMode::SkipSubtrees
+        );
     }
 
     #[test]
@@ -1896,7 +2022,7 @@ mod tests {
         let control = ExecutionControl::default();
         let mut worker = WasmTilingRootWorker::new_for_pc_unique(&problem).unwrap();
         let pass = &worker.passes[0];
-        assert!(pass.mark_pc_prefixes);
+        assert_eq!(pass.pc_prefix_mode, PhysicalPrefixMode::MarkCandidates);
         assert!(Arc::ptr_eq(
             &pass.catalog,
             worker.pc_verifier.as_ref().unwrap().pc_root_catalog()
@@ -1904,13 +2030,10 @@ mod tests {
 
         // Find the one O cavity in the full family, independently of the
         // single-group enumerator's remapping of its local target zero.
-        let mut geometry = GeometrySearch::new(
-            problem.piece_source().materialized_universe().unwrap(),
-            &pass.family,
-            pass.catalog.required_cells(),
-            false,
-        )
-        .unwrap();
+        let WorkerRootFamily::Pc(groups) = &pass.family else {
+            panic!("expected shared PC targets")
+        };
+        let mut geometry = GeometrySearch::new_shared(pass.catalog.required_cells(), groups);
         geometry.enable_physical_prefix_pruning(PhysicalPrefixMode::MarkCandidates);
         let mut leaf = loop {
             match geometry.advance(&pass.catalog) {
@@ -1978,6 +2101,58 @@ mod tests {
                 Some(1)
             );
         }
+    }
+
+    #[test]
+    fn pc_root_incomplete_union_cannot_publish_a_deferred_result() {
+        let problem = pc_root_problem(
+            PcExecutionPolicy::mvp_default()
+                .with_workers(1)
+                .with_worker_hardware_limit(1),
+            false,
+        )
+        .without_candidate_digest();
+        let control = ExecutionControl::default();
+        let mut producer = WasmPcRootProducer::new_with_workers(&problem, 1).unwrap();
+        let mut worker = WasmTilingRootWorker::new_for_pc_unique(&problem).unwrap();
+        let summary = loop {
+            match producer.advance(&control).unwrap() {
+                WasmCandidateProducerAdvance::Candidate(packet) => {
+                    worker.enqueue_packets(&[packet]).unwrap()
+                }
+                WasmCandidateProducerAdvance::Completed(summary) => break summary,
+                _ => panic!("root production is control-only"),
+            }
+        };
+        for chunk in drain_worker(&mut worker) {
+            producer.absorb(&chunk).unwrap();
+        }
+        let result = worker
+            .finish_pc()
+            .unwrap()
+            .with_replaced_fields(vec![("pc_deferred_memberships".into(), "1".into())]);
+        let mut merger = producer.into_merger().unwrap();
+        merger.absorb(&result).unwrap();
+        assert!(matches!(
+            merger.finish(&summary, 1),
+            Err("wasm_pc_root_incomplete_union")
+        ));
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    #[test]
+    fn pc_root_priority_permutations_do_not_drop_an_inventory() {
+        let counts = [
+            [0, 2, 2, 2, 2, 1, 1],
+            [2, 2, 2, 1, 1, 1, 1],
+            [2, 2, 1, 2, 1, 1, 1],
+            [1, 1, 1, 2, 2, 2, 1],
+        ];
+        let mut roots = [0, 1, 2, 3];
+        prioritize_pc_roots(&mut roots, 11, |i| counts[i as usize]);
+        assert_eq!(roots, [1, 3, 2, 0]);
+        roots.sort_unstable();
+        assert_eq!(roots, [0, 1, 2, 3]);
     }
 
     #[test]

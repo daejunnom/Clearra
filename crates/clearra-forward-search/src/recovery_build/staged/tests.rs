@@ -142,7 +142,16 @@ fn compare(q: RecoveryBuildQuery) {
     let p = PreparedPopulation::new(q.clone()).unwrap();
     assert!(p.first.pattern_count() <= 32);
     let geometry = Geometry::new(&p, &control).unwrap();
-    let mut block = Block::new(&p, geometry, 0, p.first.pattern_count(), 3, &control).unwrap();
+    let mut block = Block::new(
+        &p,
+        geometry,
+        &mut SecondBlueprint::default(),
+        0,
+        p.first.pattern_count(),
+        3,
+        &control,
+    )
+    .unwrap();
     while !block.advance(&control).unwrap() {}
     let overlap = block
         .solver
@@ -294,6 +303,37 @@ fn recovery_build_staged_decision_diagram_exhaustive_set_algebra() {
     }
 }
 #[test]
+fn recovery_second_blueprint_does_not_reuse_first_shard_membership() {
+    let mut q = query();
+    q.second_supply = "P7".into();
+    let p = PreparedPopulation::new(q).unwrap();
+    let control = ExecutionControl::default();
+    let mut blueprint = SecondBlueprint::default();
+    for start in [1, 0, 1] {
+        let (source, mut d) = blueprint.shard(&p, start, 1, &control).unwrap();
+        assert!(blueprint.0.is_some());
+        assert_eq!(d.count(source.universe, 0, source.end).unwrap(), 5040);
+        let mut fresh = diagram::Diagram::default();
+        let reference =
+            Source::compile(&mut fresh, &p.first, &p.second, start, 1, &control).unwrap();
+        assert_eq!(source.first_counts, reference.first_counts);
+        assert_eq!(source.second_counts, reference.second_counts);
+        for i in 0..2 {
+            let queue = p.first.sequence_at(i);
+            let suffix = source.follow_first(&d, source.universe, &queue);
+            assert_eq!(
+                suffix,
+                if i == start {
+                    source.second
+                } else {
+                    diagram::NONE
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn recovery_build_staged_p7_remainder_is_not_reexpanded_as_fresh_bag() {
     let mut q = query();
     q.first_supply = "I".into();
@@ -435,7 +475,16 @@ fn recovery_build_staged_fixture_benchmark() {
                 ]
             })
             .collect::<Vec<_>>();
-        let mut b = Block::new(&p, geometry, 0, rows, 3, &control).unwrap();
+        let mut b = Block::new(
+            &p,
+            geometry,
+            &mut SecondBlueprint::default(),
+            0,
+            rows,
+            3,
+            &control,
+        )
+        .unwrap();
         while !b.advance(&control).unwrap() {}
         eprintln!("stage_benchmark exchange={exchange} first_rows={rows} represented_pairs={} elapsed_ms={} states={} middle={} tail={} repair={} tail_hits={} geometry_queries={} geometry_hits={} diagram_nodes={} catalogs={catalogs:?}",
             rows*5040,now.elapsed().as_millis(),b.solver.states,b.solver.middle_states,b.solver.tail_states,b.solver.repair_states,b.solver.suffix_hits,b.solver.geometry.lock_queries,b.solver.geometry.cache_hits,b.solver.diagram.node_count());

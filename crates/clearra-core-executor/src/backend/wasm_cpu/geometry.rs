@@ -78,7 +78,6 @@ pub(super) struct PhysicalPrefixStats {
 }
 
 impl PhysicalPrefixStats {
-    #[cfg(feature = "parallel")]
     fn add(&mut self, other: Self) {
         self.dependency_checks = self
             .dependency_checks
@@ -103,6 +102,7 @@ impl PhysicalPrefixStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhysicalPrefixSummary {
+    distributed_skip_stats: bool,
     dependencies: prefix_pruning::Dependencies,
     mode: PhysicalPrefixMode,
     stats: PhysicalPrefixStats,
@@ -1208,14 +1208,19 @@ impl GeometryCompletionOracle {
 pub(super) struct TargetGroup {
     pub key: PieceMultisetKey,
     pub pattern_index_id: u32,
-    // First target with this membership Arc in the immutable sorted family.
-    // It also owns the position index when one is compiled.
+    // Immutable sorted family. An alias points back to its first owner.
+    // An owner stores the inclusive end of the following run of aliases
+    // (possibly itself). No extra allocation or per-target field is needed.
     pub membership_owner: u32,
     pub possible_patterns: Arc<PatternBitSet>,
     pub pattern_index: Option<Arc<PatternPiecePositionIndex>>,
 }
 
 impl TargetGroup {
+    fn membership_owner_index(&self) -> usize {
+        self.membership_owner.min(self.pattern_index_id) as usize
+    }
+
     /// Witness-only verification preserves candidate membership only when the
     /// target group contains one concrete queue language.
     pub fn single_pattern_witness_is_exact(&self) -> bool {
@@ -4161,7 +4166,7 @@ impl TargetGroupCompileSession {
                             group_pattern_index_bytes: target_nested_bytes,
                         }));
                     }
-                    let owner = self.targets[self.next_target].membership_owner as usize;
+                    let owner = self.targets[self.next_target].membership_owner_index();
                     if owner != self.next_target {
                         self.targets[self.next_target].pattern_index =
                             self.targets[owner].pattern_index.clone();
@@ -4301,17 +4306,41 @@ fn target_groups_without_pattern_indexes(
     Ok(targets)
 }
 
+// Yield first owners only. Even non-contiguous aliases are skipped: the
+// run links describe the next *new* owner, not equal adjacent memberships.
+fn target_owners(targets: &[TargetGroup]) -> impl Iterator<Item = &TargetGroup> {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        while let Some(target) = targets.get(next) {
+            if target.membership_owner < target.pattern_index_id {
+                next += 1;
+                continue;
+            }
+            next = (target.membership_owner as usize).max(next) + 1;
+            return Some(target);
+        }
+        None
+    })
+}
+
 fn assign_target_owners(targets: &mut [TargetGroup]) -> Result<(), WasmExactSearchError> {
+    let mut last_owner = 0;
     for index in 0..targets.len() {
         let (prior, rest) = targets.split_at_mut(index);
         let target = &mut rest[0];
         target.pattern_index_id = u32::try_from(index).map_err(|_| {
             WasmExactSearchError::InvalidProblem("wasm_pattern_index_identity_overflow")
         })?;
-        target.membership_owner = prior
-            .iter()
+        let owner = target_owners(prior)
             .find(|other| Arc::ptr_eq(&other.possible_patterns, &target.possible_patterns))
-            .map_or(target.pattern_index_id, |other| other.pattern_index_id);
+            .map(|other| other.pattern_index_id);
+        if let Some(owner) = owner {
+            target.membership_owner = owner;
+            prior[last_owner].membership_owner = target.pattern_index_id;
+        } else {
+            last_owner = index;
+            target.membership_owner = target.pattern_index_id;
+        }
     }
     Ok(())
 }
@@ -4331,6 +4360,24 @@ impl SharedTargetGroups {
             compile_target_groups(universe, family, compile_pattern_indexes)?;
         Ok(Self {
             targets: targets.into(),
+            group_pattern_index_bytes,
+        })
+    }
+
+    pub(super) fn single_root(&self, index: usize) -> Result<Self, &'static str> {
+        let mut group = self
+            .targets
+            .get(index)
+            .cloned()
+            .ok_or("wasm_tiling_root_index_invalid")?;
+        group.pattern_index_id = 0;
+        group.membership_owner = 0;
+        let targets = Arc::<[TargetGroup]>::from([group]);
+        let group_pattern_index_bytes = checked_target_nested_retained_bytes(&targets)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("wasm_pattern_index_retained_projection_overflow")?;
+        Ok(Self {
+            targets,
             group_pattern_index_bytes,
         })
     }
@@ -4370,7 +4417,7 @@ pub(super) fn compile_target_groups(
     let mut targets = target_groups_without_pattern_indexes(family)?;
     if compile_pattern_indexes {
         for index in 0..targets.len() {
-            let owner = targets[index].membership_owner as usize;
+            let owner = targets[index].membership_owner_index();
             targets[index].pattern_index = if owner == index {
                 Some(Arc::new(
                     PatternPiecePositionIndex::compile_subset_before(
@@ -4627,6 +4674,32 @@ mod target_group_memory_admission_tests {
             Some(retained_bytes as u128)
         );
 
+        let mut aliases = vec![
+            targets[0].clone(),
+            targets[0].clone(),
+            targets[1].clone(),
+            targets[0].clone(),
+            targets[1].clone(),
+        ];
+        super::assign_target_owners(&mut aliases).unwrap();
+        assert_eq!(
+            aliases
+                .iter()
+                .map(|t| t.membership_owner_index())
+                .collect::<Vec<_>>(),
+            [0, 0, 2, 0, 2]
+        );
+        assert_eq!(
+            super::target_owners(&aliases)
+                .map(|t| t.pattern_index_id)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(
+            super::checked_target_nested_retained_bytes(&aliases),
+            Some(retained_bytes as u128)
+        );
+
         let shared =
             std::sync::Arc::new(PatternBitSet::from_pattern_indices(16_385, vec![2]).unwrap());
         mixed[0].possible_patterns = shared.clone();
@@ -4756,10 +4829,7 @@ fn checked_target_nested_retained_bytes(targets: &[TargetGroup]) -> Option<u128>
     let mut bytes = 0_u128;
     // Cache ownership only. Sparse bitsets can still materialize their
     // dense words through another Arc after this family was compiled.
-    for target in targets {
-        if target.membership_owner != target.pattern_index_id {
-            continue;
-        }
+    for target in target_owners(targets) {
         bytes = bytes.checked_add(target.possible_patterns.checked_shared_retained_bytes()?)?;
         let Some(pattern_index) = target.pattern_index.as_ref() else {
             continue;
@@ -5625,6 +5695,42 @@ impl GeometrySearch {
             .map_or(&self.prefix, |enumerator| &enumerator.prefix)
     }
 
+    pub(super) fn candidate_ordinal(
+        &self,
+        emitted_count: usize,
+    ) -> Result<usize, WasmExactSearchError> {
+        if self.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
+            self.last_original_candidate_ordinal()
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "physical_prefix_candidate_ordinal_missing",
+                ))
+        } else {
+            Ok(emitted_count)
+        }
+    }
+
+    // External progress is supplied by validated receipts. Keep this
+    // reporting mode separate from a local enumerator's raw cursor.
+    pub(super) fn record_pc_root_skip_stats(&mut self, stats: PhysicalPrefixStats) {
+        self.prefix.distributed_skip_stats = true;
+        self.prefix.stats.add(stats);
+    }
+
+    pub(super) fn reported_prefix_mode(&self) -> PhysicalPrefixMode {
+        if self.prefix.distributed_skip_stats {
+            PhysicalPrefixMode::SkipSubtrees
+        } else {
+            self.physical_prefix_mode()
+        }
+    }
+
+    fn finish_pc_root_skips(&mut self, raw: usize) {
+        if self.prefix.distributed_skip_stats {
+            self.prefix.stats.emitted_candidates =
+                raw.saturating_sub(self.prefix.stats.skipped_candidates);
+        }
+    }
+
     pub fn physical_prefix_mode(&self) -> PhysicalPrefixMode {
         self.prefix_summary().mode
     }
@@ -5672,6 +5778,13 @@ impl GeometrySearch {
             .get(target_index as usize)
     }
 
+    pub(super) fn external_root_targets(&self) -> Option<SharedTargetGroups> {
+        Some(SharedTargetGroups {
+            targets: Arc::clone(self.external_targets.as_ref()?),
+            group_pattern_index_bytes: self.group_pattern_index_bytes,
+        })
+    }
+
     pub fn targets(&self) -> Option<&[TargetGroup]> {
         self.enumerator
             .as_ref()
@@ -5709,6 +5822,7 @@ impl GeometrySearch {
         // cursor while preserving the same empty worker result.
         self.target_preparation = None;
         self.target_preparation_mode = None;
+        self.finish_pc_root_skips(candidate_count);
         self.candidate_family_count = Some(candidate_count as u128);
         self.expanded_nodes = expanded_nodes;
         self.peak_frontier = peak_frontier;
@@ -5718,6 +5832,7 @@ impl GeometrySearch {
         &mut self,
         summary: &super::distributed::WasmDistributedGeometrySummary,
     ) {
+        self.finish_pc_root_skips(summary.candidate_count);
         self.candidate_family_count = summary.candidate_family_count;
         self.expanded_nodes = summary.expanded_nodes;
         self.peak_frontier = summary.peak_frontier;

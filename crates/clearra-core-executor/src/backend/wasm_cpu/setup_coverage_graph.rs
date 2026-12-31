@@ -129,6 +129,8 @@ pub(super) struct SetupCoverageGraph {
     pub(super) nodes: Vec<SetupCoverageNode>,
     pub(super) edges: Vec<SetupCoverageEdge>,
     pub(super) root: u32,
+    // Lazily populated by the observation policy. Never serialized.
+    pub(super) observation_order: std::sync::OnceLock<Vec<u32>>,
     source_classes: Vec<u32>,
 }
 
@@ -172,6 +174,7 @@ impl SetupCoverageGraph {
             nodes,
             edges,
             root,
+            observation_order: std::sync::OnceLock::new(),
             source_classes: Vec::new(),
         })
     }
@@ -531,6 +534,7 @@ impl SetupCoverageGraphCompiler {
             nodes: self.interner.nodes,
             edges: self.interner.edges,
             root,
+            observation_order: std::sync::OnceLock::new(),
             source_classes: self.source_classes,
         })
     }

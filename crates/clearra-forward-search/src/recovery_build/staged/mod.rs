@@ -39,6 +39,44 @@ impl Sum {
         self.value = next;
     }
 }
+/// Lives on one worker for one immutable request, just like the catalog
+/// worker's blueprint. A second-source node is keyed by absolute draw level,
+/// so it is only reusable when the first queue length also agrees.
+#[derive(Default)]
+pub(super) struct SecondBlueprint(Option<(Source, diagram::Diagram)>);
+
+impl SecondBlueprint {
+    fn shard(
+        &mut self,
+        prepared: &PreparedPopulation,
+        start: usize,
+        count: usize,
+        control: &ExecutionControl,
+    ) -> Result<(Source, diagram::Diagram), Error> {
+        cancelled(control)?;
+        let first_len = u16::try_from(prepared.first.sequence_len_at(start))
+            .map_err(|_| Error::CounterOverflow)?;
+        let (source, mut diagram) = match self.0.as_ref() {
+            Some((source, diagram)) if source.first_len == first_len => {
+                (source.clone(), diagram.clone())
+            }
+            _ => {
+                let mut diagram = diagram::Diagram::default();
+                let source =
+                    Source::compile_second(&mut diagram, first_len, &prepared.second, control)?;
+                // Keep only the read-only suffix. No queue prefix, solver
+                // state, geometry ID or probability can leak across shards.
+                if count < prepared.first.pattern_count() && diagram.small_blueprint() {
+                    self.0 = Some((source.clone(), diagram.clone()));
+                }
+                (source, diagram)
+            }
+        };
+        let source = source.with_first(&mut diagram, &prepared.first, start, count, control)?;
+        Ok((source, diagram))
+    }
+}
+
 pub(super) struct Block {
     solver: Solver,
     start: usize,
@@ -49,20 +87,13 @@ impl Block {
     pub fn new(
         prepared: &PreparedPopulation,
         geometry: Geometry,
+        blueprint: &mut SecondBlueprint,
         start: usize,
         count: usize,
         wanted: u8,
         control: &ExecutionControl,
     ) -> Result<Self, Error> {
-        let mut diagram = diagram::Diagram::default();
-        let source = Source::compile(
-            &mut diagram,
-            &prepared.first,
-            &prepared.second,
-            start,
-            count,
-            control,
-        )?;
+        let (source, diagram) = blueprint.shard(prepared, start, count, control)?;
         let solver = Solver::new(prepared.query.clone(), source, diagram, geometry);
         Ok(Self {
             solver,

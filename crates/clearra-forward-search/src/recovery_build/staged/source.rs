@@ -192,6 +192,16 @@ impl Source {
         cancelled(control)?;
         let first_len =
             u16::try_from(first.sequence_len_at(start)).map_err(|_| Error::CounterOverflow)?;
+        Self::compile_second(diagram, first_len, second, control)?
+            .with_first(diagram, first, start, count, control)
+    }
+
+    pub(super) fn compile_second(
+        diagram: &mut Diagram,
+        first_len: u16,
+        second: &MaterializedPatternUniverse,
+        control: &ExecutionControl,
+    ) -> Result<Self, Error> {
         let second_len =
             u16::try_from(second.sequence_len_at(0)).map_err(|_| Error::CounterOverflow)?;
         let end = first_len
@@ -244,6 +254,27 @@ impl Source {
             }
             (root, false, if same { counts } else { None })
         };
+        Ok(Self {
+            first_len,
+            end,
+            universe: NONE,
+            second: second_root,
+            first_counts: None,
+            second_counts,
+            compact_second,
+        })
+    }
+
+    pub(super) fn with_first(
+        mut self,
+        diagram: &mut Diagram,
+        first: &MaterializedPatternUniverse,
+        start: usize,
+        count: usize,
+        control: &ExecutionControl,
+    ) -> Result<Self, Error> {
+        let first_len = self.first_len;
+        let second_root = self.second;
         let mut universe = NONE;
         let mut first_counts = None;
         let mut same = true;
@@ -262,15 +293,9 @@ impl Source {
                 first_counts = Some(counts);
             }
         }
-        Ok(Self {
-            first_len,
-            end,
-            universe,
-            second: second_root,
-            first_counts: if same { first_counts } else { None },
-            second_counts,
-            compact_second,
-        })
+        self.universe = universe;
+        self.first_counts = if same { first_counts } else { None };
+        Ok(self)
     }
     pub fn follow_first(&self, diagram: &Diagram, mut language: Id, queue: &[PieceKind]) -> Id {
         for (level, &piece) in queue.iter().enumerate() {

@@ -337,6 +337,34 @@ for (const testCase of [
   assert.deepEqual(sizes, [testCase.expected], testCase.name);
 }
 
+// Give ready PC verifiers individual priority roots for two waves. After
+// that the steady-state journal ceiling and tail policy still apply.
+{
+  const sizes: number[] = [];
+  const workers = 3;
+  await new DistributedWasmJobRunner({
+    ...wasm,
+    distributed_progress: () => ({
+      ...wasm.distributed_progress(), geometryNodes: sizes.length, candidateFamilyCount: '80'
+    }),
+    distributed_produce: (_budget: number, size: number) => {
+      sizes.push(size);
+      return sizes.length <= workers * 2
+        ? { status: 'batch' as const, batch: new ArrayBuffer(0) }
+        : { status: 'completed' as const };
+    }
+  } as ClearraWasmModule, 417, 'pc-root-priority', {
+    logicalProcessorCount: workers, webGpuAvailable: false, crossOriginIsolated: false,
+    transferByteCap: 32 * 1024 * 1024
+  }, {
+    ...pool,
+    async finish() { return workers; }
+  } as never).run('clearra pc --count unique', {
+    ...plan, workerCount: workers, rootTaskParallel: true, workerInitialization: null
+  }, () => undefined);
+  assert.deepEqual(sizes, [1, 1, 1, 1, 1, 1, 5]);
+}
+
 // Draining and finalizing are distinct worker tasks: a finalizer wave can
 // legitimately become busy after all candidate-consume leases have drained.
 // Preserve that transition, and never count stale verifiers in coordinator merge.

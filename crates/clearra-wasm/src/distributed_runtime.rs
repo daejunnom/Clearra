@@ -2294,7 +2294,7 @@ impl WasmDistributedCoordinator {
     }
 
     pub fn producer_waiting_for_results(&self) -> bool {
-        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Forward(producer)) if producer.waiting_for_field_results())
+        matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Forward(producer)) if producer.waiting_for_results())
             || matches!(self.producer.as_ref(), Some(DistributedCandidateProducer::Recovery(producer))
             if producer.waiting_for_results())
             || matches!(self.producer.as_ref(),Some(DistributedCandidateProducer::SpinStructure(producer)) if producer.waiting_for_results())
@@ -4045,6 +4045,21 @@ impl DistributedResultMerger {
 }
 
 impl WasmDistributedVerifierRuntime {
+    pub fn coverage_snapshot(&mut self) -> Result<Option<Vec<u8>>, WasmCommandRuntimeError> {
+        match &mut self.verifier {
+            DistributedVerifier::PcRoots(worker) => worker
+                .coverage_snapshot()
+                .map_err(|reason| distributed_error("E_WASM_PC_COVERAGE_SNAPSHOT", reason)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn coverage_hint(&mut self) {
+        if let DistributedVerifier::PcRoots(worker) = &mut self.verifier {
+            worker.coverage_hint();
+        }
+    }
+
     pub fn prepare(
         runtime: &WasmCommandRuntime,
         command_text: &str,

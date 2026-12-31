@@ -3209,6 +3209,47 @@ pub extern "C" fn clearra_wasm_distributed_verifier_last_candidate_count_exact()
     })
 }
 
+/// Optional summary between candidate transactions. Status 1 leases a
+/// little-endian bit count and the corresponding packed u32 words.
+#[no_mangle]
+pub extern "C" fn clearra_wasm_distributed_verifier_coverage_snapshot() -> i32 {
+    ABI_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Err(status) = state.require_mutation_admission() {
+            return status;
+        }
+        let Some(verifier) = state.distributed_verifier.as_mut() else {
+            return ABI_OK;
+        };
+        match verifier.coverage_snapshot() {
+            Ok(Some(bytes)) => {
+                state.set_output_bytes(bytes);
+                1
+            }
+            Ok(None) => ABI_OK,
+            Err(error) => {
+                state.set_error(error.code(), error.message());
+                ABI_ERROR
+            }
+        }
+    })
+}
+
+/// No incoming bitmap can contribute evidence to the authoritative result.
+#[no_mangle]
+pub extern "C" fn clearra_wasm_distributed_verifier_coverage_hint() -> i32 {
+    ABI_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Err(status) = state.require_mutation_admission() {
+            return status;
+        }
+        if let Some(verifier) = state.distributed_verifier.as_mut() {
+            verifier.coverage_hint();
+        }
+        ABI_OK
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn clearra_wasm_distributed_verifier_continue() -> i32 {
     ABI_STATE.with(|state| {
@@ -5722,6 +5763,14 @@ mod tests {
         );
         assert_eq!(
             clearra_wasm_distributed_verifier_continue(),
+            ABI_OUTPUT_NOT_RELEASED
+        );
+        assert_eq!(
+            clearra_wasm_distributed_verifier_coverage_snapshot(),
+            ABI_OUTPUT_NOT_RELEASED
+        );
+        assert_eq!(
+            clearra_wasm_distributed_verifier_coverage_hint(),
             ABI_OUTPUT_NOT_RELEASED
         );
         assert_eq!(

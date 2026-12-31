@@ -151,6 +151,9 @@ pub(super) fn verify_product(
                     None
                 };
             }
+            if workspace.pc_union_hint {
+                return Some(c);
+            }
             (BuildUpWorkspace::bulk_membership_output(problem)
                 && BuildUpWorkspace::membership_consumer(problem, witness_mode)
                 && workspace

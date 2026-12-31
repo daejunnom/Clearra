@@ -6,6 +6,7 @@ import { mock } from 'node:test';
 // and drain. Fake workers and timing controls exercise that pool contract;
 // they do not implement search or replace the durable journal's authority.
 
+import { VerifierCoverageUnion } from '../src/workers/VerifierCoverageUnion.ts';
 import { ClearraVerifierPool } from '../src/workers/ClearraVerifierPool.ts';
 import { ClearraWasmRuntimeError } from '../src/workers/clearraWasmRuntime.ts';
 import { VerifierTransportProfile } from '../src/workers/VerifierTransportProfile.ts';
@@ -32,6 +33,7 @@ async function bounded<T>(label: string, operation: Promise<T>): Promise<T> {
 }
 
 type WorkerMessage = {
+  initializationTaskId?: string;
   type: string;
   profile?: number | null;
   wire?: ArrayBuffer | null;
@@ -164,6 +166,81 @@ class FakeVerifierWorker {
     for (const listener of this.listeners.get('message') ?? []) listener(event);
     this.onmessage?.(event);
   }
+}
+
+function coverageWire(count: number, ...words: number[]): ArrayBuffer {
+  const wire = new ArrayBuffer(4 + words.length * 4);
+  const view = new DataView(wire);
+  view.setUint32(0, count, true);
+  words.forEach((word, i) => view.setUint32(4 + i * 4, word, true));
+  return wire;
+}
+
+// Invalid dimensions and bits outside the final word cannot saturate a union.
+// Successful union notifies contributors once, including late participants.
+{
+  const union = new VerifierCoverageUnion();
+  const hints: string[] = [];
+  const peer = (name: string) => ({ hintCoverage() { hints.push(name); } });
+  const a = peer('a'), b = peer('b'), c = peer('c');
+  union.add(a, coverageWire(0, 0));
+  union.add(a, coverageWire(33, 0xffffffff));
+  union.add(a, coverageWire(33, 0xffffffff, 3));
+  union.add(a, coverageWire(33, 0xfffffffe, 0));
+  union.add(b, coverageWire(32, 0xffffffff));
+  union.add(b, coverageWire(33, 1, 0));
+  assert.deepEqual(hints, []);
+  union.add(a, coverageWire(33, 0, 1));
+  assert.deepEqual(hints, ['a', 'b']);
+  union.add(a, coverageWire(33, 0, 1));
+  union.add(c, coverageWire(33, 0, 1));
+  assert.deepEqual(hints, ['a', 'b', 'c']);
+}
+
+// Reused workers cannot apply stale snapshots to a subsequent consume or run.
+{
+  class CoverageWorker extends FakeVerifierWorker {
+    initialization = '';
+    hints: string[] = [];
+    previousConsume = 0;
+    override postMessage(message: WorkerMessage) {
+      if (message.type === 'coverage-hint') this.hints.push(message.initializationTaskId!);
+      else super.postMessage(message);
+    }
+    protected override handleExecutable(message: WorkerMessage) {
+      if (message.type === 'initialize') this.initialization = message.delegation!.taskId;
+      if (message.type === 'consume') {
+        this.emit({ type: 'coverage-snapshot', requestId: this.previousConsume,
+          wire: coverageWire(32, 0xffffffff) });
+        this.previousConsume = message.requestId!;
+        this.emit({ type: 'coverage-snapshot', requestId: message.requestId,
+          wire: coverageWire(32, new Uint8Array(message.batch!)[0] === 1 ? 1 : 0xfffffffe) });
+      }
+      super.handleExecutable(message);
+    }
+  }
+  const worker = new CoverageWorker(false);
+  const pool = new ClearraVerifierPool(() => worker as unknown as Worker);
+  const enqueue = async (value: number) => {
+    await pool.enqueue(Uint8Array.of(value).buffer, () => { throw new Error('unexpected partial'); });
+    await pool.waitForIdle();
+  };
+  try {
+    await pool.initialize('first', 1);
+    await enqueue(1);
+    assert.deepEqual(worker.hints, []);
+    await enqueue(2);
+    const first = worker.initialization;
+    assert.deepEqual(worker.hints, [first]);
+    await pool.finish(() => undefined);
+    await pool.initialize('second', 1);
+    await enqueue(2);
+    assert.deepEqual(worker.hints, [first]);
+    await enqueue(1);
+    assert.notEqual(worker.initialization, first);
+    assert.deepEqual(worker.hints, [first, worker.initialization]);
+    await pool.finish(() => undefined);
+  } finally { pool.cancel(); }
 }
 
 const workers: FakeVerifierWorker[] = [];

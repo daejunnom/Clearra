@@ -19,6 +19,7 @@ import {
 } from './DurableDelegationJournal';
 
 type VerifierRequest =
+  | { type: 'coverage-hint'; initializationTaskId: string }
   | { type: 'accelerator-pack'; profile: number | null; seed: ArrayBuffer | null; reservedBytes: number; session: number }
   | { type: 'conditioned-reply'; profile: number; session: number; wire: ArrayBuffer }
   | { type: 'accelerator-synopsis'; profile: number | null; wire: ArrayBuffer | null }
@@ -56,6 +57,7 @@ type VerifierRequest =
   | { type: 'dispose' };
 
 type VerifierResponse =
+  | { type: 'coverage-snapshot'; requestId: number; wire: ArrayBuffer }
   | { type: 'prewarmed' }
   | { type: 'accelerator-pack-ready'; applied: boolean }
   | { type: 'conditioned-queries'; profile: number; session: number; wire: ArrayBuffer }
@@ -110,6 +112,9 @@ let activeConditionedProfile: number | null = null;
 let activeConditionedSession = 0;
 let activeSynopsisProfile: number | null = null;
 const VERIFIER_HOST_QUANTUM_MS = 8;
+const COVERAGE_POLL_MS = 16;
+let coverageInitialization: string | null = null;
+let lastCoveragePollAt = 0;
 const yieldToHost = createWorkerHostYield();
 
 self.onmessage = (event: MessageEvent<VerifierRequest>) => {
@@ -122,6 +127,14 @@ async function handleRequest(request: VerifierRequest) {
   // pending transaction instead of being reported as an initializer failure.
   let failureRequest: VerifierRequest = request;
   try {
+    if (request.type === 'coverage-hint') {
+      if (initialized && coverageInitialization !== null &&
+          request.initializationTaskId === coverageInitialization) {
+        coverageInitialization = null;
+        wasm?.distributed_verifier_coverage_hint?.();
+      }
+      return;
+    }
     if (request.type === 'cancel-exact-task') {
       if (executionKind === 'exact-at-most') cancelledExactRequests.add(request.requestId);
       return;
@@ -293,6 +306,7 @@ async function executeAuthorized(request: ExecutableVerifierRequest): Promise<vo
   if (request.type === 'initialize') {
     wasm ??= await loadClearraWasmModule(undefined, request.hostCapabilities);
     executionKind = request.executionKind ?? 'geometry-verifier';
+    coverageInitialization = null;
     cancelledExactRequests.clear();
     if (executionKind === 'exact-at-most') {
       if (!(request.initialization instanceof ArrayBuffer) ||
@@ -305,6 +319,11 @@ async function executeAuthorized(request: ExecutableVerifierRequest): Promise<vo
       wasm.distributed_finish_parallel_worker_init(request.initialization);
     } else {
       wasm.distributed_verifier_start(request.initialization);
+      if (typeof request.initialization === 'string' && wasm.distributed_verifier_coverage_snapshot &&
+          wasm.distributed_verifier_coverage_hint) {
+        coverageInitialization = request.delegation.taskId;
+        lastCoveragePollAt = 0;
+      }
     }
     initialized = true;
     post({ type: 'ready' });
@@ -367,6 +386,9 @@ async function executeAuthorized(request: ExecutableVerifierRequest): Promise<vo
         // quantum. Yielding a nested setTimeout(0) after every tiny candidate
         // adds timer-clamping latency and leaves CPU workers mostly asleep.
         if (now - lastHostYieldAt >= VERIFIER_HOST_QUANTUM_MS) {
+          if (now - lastCoveragePollAt >= COVERAGE_POLL_MS) {
+            publishCoverage(request.requestId, now);
+          }
           flushConditionedQueries();
           await yieldToHost();
           if (!initialized) throw new Error('verifier relation result was invalidated during a host yield');
@@ -390,6 +412,7 @@ async function executeAuthorized(request: ExecutableVerifierRequest): Promise<vo
         partial: consumed.partial,
         progress: wasm.distributed_verifier_progress()
       };
+      publishCoverage(request.requestId, performance.now());
       flushConditionedQueries();
       post(response, consumed.partial ? [consumed.partial] : []);
       return;
@@ -398,6 +421,13 @@ async function executeAuthorized(request: ExecutableVerifierRequest): Promise<vo
   const partial = wasm.distributed_verifier_finish();
   initialized = false;
   post({ type: 'finished', requestId: request.requestId, partial }, [partial]);
+}
+
+function publishCoverage(requestId: number, now: number) {
+  if (coverageInitialization === null) return;
+  lastCoveragePollAt = now;
+  const wire = wasm?.distributed_verifier_coverage_snapshot?.();
+  if (wire) post({ type: 'coverage-snapshot', requestId, wire }, [wire]);
 }
 
 function flushConditionedQueries() {
@@ -535,6 +565,7 @@ function bindLifecycleOwner(ownerId: string) {
 }
 
 function disposeVerifierRuntime() {
+  coverageInitialization = null;
   initialized = false;
   activeConditionedProfile = null;
   activeSynopsisProfile = null;

@@ -942,6 +942,11 @@ pub(super) struct BuildUpWorkspace {
     piece_order_languages: PieceOrderLanguageCache,
     standard_bag_coverage: Option<StandardBagCoverage>,
     standard_bag_coverage_initialized: bool,
+    #[cfg(feature = "placement-dependency-pc")]
+    pc_union_hint: bool,
+    #[cfg(feature = "placement-dependency-pc")]
+    pc_snapshot_after: usize,
+    pub(super) pc_deferred_memberships: usize,
     shared_symbolic_workers: usize,
     shared_standard_bag_request: Option<Arc<SharedStandardBagRequest>>,
     observation_language_roots: Vec<u32>,
@@ -1502,12 +1507,9 @@ impl BuildUpWorkspace {
             // after saving the exact union in the original rank space.
             if self.shared_standard_bag_request.is_some() && self.standard_bag_coverage.is_some() {
                 self.shared_symbolic_workers = control.parallelism();
-            } else if !self
-                .standard_bag_coverage
-                .as_ref()
-                .is_some_and(StandardBagCoverage::independent_permutations)
-            {
-                self.shared_symbolic_workers = 1;
+            } else {
+                // Isolated Web Workers also share one request's memory budget.
+                self.shared_symbolic_workers = self.shared_symbolic_workers.max(1);
             }
             self.standard_bag_coverage_initialized = true;
         }
@@ -1562,6 +1564,45 @@ impl BuildUpWorkspace {
     }
 
     #[cfg(feature = "placement-dependency-pc")]
+    pub fn shared_saturation_request_eligible(
+        problem: &SearchProblem,
+        exact_candidate_coverage: bool,
+    ) -> bool {
+        !exact_candidate_coverage
+            && Self::bulk_membership_output(problem)
+            && problem.count_policy() == PcCountPolicy::CountUnique
+            && !problem.solution_probability_policy().requested()
+            && !problem
+                .pc_chance_evidence_policy()
+                .retains_pc_coverage_evidence()
+            && !problem.objective().execution_constraints().requested()
+            && !problem
+                .queue_observation_policy()
+                .requires_observation_policy()
+            && super::uses_pc_placement_dependency(problem)
+    }
+
+    pub(super) fn pc_coverage_snapshot(
+        &mut self,
+        _problem: &SearchProblem,
+    ) -> Result<Option<Vec<u8>>, WasmExactSearchError> {
+        #[cfg(feature = "placement-dependency-pc")]
+        if !self.pc_union_hint && Self::shared_saturation_request_eligible(_problem, false) {
+            if let Some(owner) = self.standard_bag_coverage.as_mut() {
+                return owner.pc_coverage_snapshot(&mut self.pc_snapshot_after);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn pc_coverage_hint(&mut self) {
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            self.pc_union_hint = self.pc_snapshot_after != 0;
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
     fn accept_certified_membership(
         &mut self,
         problem: &SearchProblem,
@@ -1570,8 +1611,28 @@ impl BuildUpWorkspace {
         control: &ExecutionControl,
         certifies_nonempty_language: impl FnOnce() -> bool,
     ) -> Result<Option<CandidateBuildResult>, WasmExactSearchError> {
-        if retain_trace
-            || !Self::bulk_membership_output(problem)
+        if retain_trace {
+            return Ok(None);
+        }
+        // A worker can have incomplete local coverage after the other
+        // workers have completed the union. The local witness mode is
+        // Disabled in that case. A snapshot is issued only for eligible
+        // consumers and the actual worker union must pass final validation.
+        if self.pc_union_hint {
+            if control.is_cancelled() {
+                return Err(WasmExactSearchError::Cancelled);
+            }
+            if !certifies_nonempty_language() {
+                return Ok(None);
+            }
+            self.pc_deferred_memberships = self.pc_deferred_memberships.checked_add(1).ok_or(
+                WasmExactSearchError::InvalidProblem("wasm_pc_root_deferred_overflow"),
+            )?;
+            let mut result = certified_language_result(None);
+            result.buildable = true;
+            return Ok(Some(result));
+        }
+        if !Self::bulk_membership_output(problem)
             || !Self::membership_consumer(problem, witness_mode)
         {
             return Ok(None);

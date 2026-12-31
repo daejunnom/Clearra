@@ -97,6 +97,8 @@ export type ClearraWasmModule = {
   distributed_cancel: () => void;
   distributed_reset: () => void;
   distributed_verifier_start: (initialization: string | ArrayBuffer) => void;
+  distributed_verifier_coverage_snapshot?: () => ArrayBuffer | null;
+  distributed_verifier_coverage_hint?: () => void;
   distributed_verifier_consume: (batch: ArrayBuffer) => ClearraDistributedVerifierConsume;
   distributed_verifier_continue: () => ClearraDistributedVerifierConsume;
   distributed_verifier_progress: () => ClearraDistributedVerifierProgress;
@@ -308,6 +310,8 @@ type ClearraRawWasmExports = {
   clearra_wasm_distributed_reset: () => number;
   clearra_wasm_distributed_verifier_start: () => number;
   clearra_wasm_distributed_forward_verifier_start: () => number;
+  clearra_wasm_distributed_verifier_coverage_snapshot?: () => number;
+  clearra_wasm_distributed_verifier_coverage_hint?: () => number;
   clearra_wasm_distributed_verifier_consume: () => number;
   clearra_wasm_distributed_verifier_partial_available: () => number;
   clearra_wasm_distributed_verifier_pending_work: () => number;
@@ -1510,6 +1514,17 @@ function wrapRawModule(
         requireOk(raw.clearra_wasm_distributed_forward_verifier_start());
       }
     },
+    ...(typeof raw.clearra_wasm_distributed_verifier_coverage_snapshot === 'function' &&
+      typeof raw.clearra_wasm_distributed_verifier_coverage_hint === 'function' ? {
+        distributed_verifier_coverage_snapshot() {
+          const status = raw.clearra_wasm_distributed_verifier_coverage_snapshot!();
+          requireOk(status);
+          return status === 0 ? null : outputBytes();
+        },
+        distributed_verifier_coverage_hint() {
+          requireOk(raw.clearra_wasm_distributed_verifier_coverage_hint!());
+        }
+      } : {}),
     distributed_verifier_consume(batch) {
       setTransfer(batch);
       const consumed = raw.clearra_wasm_distributed_verifier_consume();

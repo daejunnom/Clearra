@@ -26,6 +26,15 @@ pub(in crate::recovery_build) struct Diagram {
     count_memo: HashMap<(Id, u16, u16), u128>,
 }
 impl Diagram {
+    /// Bound the extra copy retained per worker, including memo storage.
+    /// Large explicit languages stay on the single-owner path.
+    pub(super) fn small_blueprint(&self) -> bool {
+        self.nodes.capacity() <= 1024
+            && self.unique.capacity() <= 2048
+            && self.apply_memo.capacity() <= 2048
+            && self.count_memo.capacity() <= 2048
+    }
+
     #[cfg(test)]
     pub fn node_count(&self) -> usize {
         self.nodes.len()

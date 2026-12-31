@@ -1502,10 +1502,55 @@ impl StandardBagCoverage {
         })
     }
 
+    /// Cumulative canonical words with the exact bit length. Only unbounded
+    /// boolean consumers may use this optional, bounded transport.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn pc_coverage_snapshot(
+        &mut self,
+        next: &mut usize,
+    ) -> Result<Option<Vec<u8>>, WasmExactSearchError> {
+        let bits = self.materialized_pattern_count;
+        if self.resource_boundary.is_some()
+            || self.resource_owner.is_some()
+            || bits == 0
+            || bits > 64 * 1024 * 1024
+            || self.tail.slots != 0
+            || !self.boolean_membership_enabled()
+            || *next == usize::MAX
+            || self.global_merge_calls == 0
+        {
+            return Ok(None);
+        }
+        let complete = self.global_is_complete();
+        let stride = bits.div_ceil(64 * 512).max(128).next_power_of_two();
+        let calls = self.global_merge_calls;
+        if !complete && calls < (*next).max(stride) {
+            return Ok(None);
+        }
+        let (_, Some(words)) = self.flushed_global_words()? else {
+            return Ok(None);
+        };
+        let n = bits.div_ceil(32) * 4;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(4 + n).is_err() {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&(bits as u32).to_le_bytes());
+        for (i, &word) in words.iter().enumerate() {
+            bytes.extend_from_slice(&word.to_le_bytes()[..(n - i * 8).min(8)]);
+        }
+        *next = if complete {
+            usize::MAX
+        } else {
+            calls.saturating_add(calls.min(stride * 4).max(calls / 8))
+        };
+        Ok(Some(bytes))
+    }
+
     /// Native workers publish this finalized coverage before dropping their
     /// workspace. Borrowing retains only the existing epoch-merge allocation.
     /// None denotes an exact empty set, not an unexecuted or failed flush.
-    #[cfg(feature = "parallel")]
+    #[cfg(any(feature = "parallel", feature = "placement-dependency-pc"))]
     pub(super) fn flushed_global_words(
         &mut self,
     ) -> Result<(usize, Option<&[u64]>), WasmExactSearchError> {

@@ -1222,13 +1222,7 @@ fn run_branch(
                 break;
             }
             GeometryAdvance::Candidate(candidate) => {
-                if search.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
-                    local_ordinal = search.last_original_candidate_ordinal().ok_or(
-                        WasmExactSearchError::InvalidProblem(
-                            "physical_prefix_candidate_ordinal_missing",
-                        ),
-                    )?;
-                }
+                local_ordinal = search.candidate_ordinal(local_ordinal)?;
                 if !problem.allows_solution_identity(&candidate.identity) {
                     continue;
                 }

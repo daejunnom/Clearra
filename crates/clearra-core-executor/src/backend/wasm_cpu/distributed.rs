@@ -435,6 +435,13 @@ pub struct WasmDistributedVerifier {
 }
 
 impl WasmDistributedVerifier {
+    pub(super) fn pc_coverage_snapshot(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+        self.session.pc_coverage_snapshot().map_err(map_error)
+    }
+    pub(super) fn pc_coverage_hint(&mut self) {
+        self.session.pc_coverage_hint();
+    }
+
     pub fn new(problem: &SearchProblem) -> Result<Self, &'static str> {
         Ok(Self {
             session: WasmExactSearchSession::new_external_geometry(problem).map_err(map_error)?,
@@ -471,6 +478,16 @@ impl WasmDistributedVerifier {
                 control,
             )
         })
+    }
+
+    pub(super) fn account_pc_root_skips(
+        &mut self,
+        stats: super::geometry::PhysicalPrefixStats,
+    ) -> Result<(), &'static str> {
+        self.session.account_pc_root_skips(stats)
+    }
+    pub(super) fn pc_root_targets(&self) -> Option<super::geometry::SharedTargetGroups> {
+        self.session.pc_root_targets()
     }
 
     pub(super) fn pc_root_catalog(&self) -> &Arc<GeometryCatalog> {
@@ -608,6 +625,10 @@ pub struct WasmDistributedResultMerger {
 }
 
 impl WasmDistributedResultMerger {
+    pub(super) fn record_pc_root_deferred(&mut self, count: usize) -> Result<(), &'static str> {
+        self.session.record_pc_root_deferred(count)
+    }
+
     pub(super) fn from_session(session: WasmExactSearchSession) -> Self {
         Self {
             session,

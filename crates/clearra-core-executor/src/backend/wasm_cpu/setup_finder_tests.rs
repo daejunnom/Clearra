@@ -1285,7 +1285,7 @@ fn setup_backward_words_match_all_direct_supply_transitions() {
         ] {
             let graph = backward_fixture(depth);
             let layout = SetupSupplyStateLayout::new(enabled, initial);
-            let catalog = super::SetupSupplyTransitionCatalog::compile(
+            let mut catalog = super::SetupSupplyTransitionCatalog::compile(
                 &index, 0, enabled, true, false, start, root, lanes, initial,
             )
             .unwrap();
@@ -1338,7 +1338,7 @@ fn setup_backward_words_stop_at_saturation_and_respect_cancellation() {
     let layout = SetupSupplyStateLayout::new(false, 0);
     let graph = backward_fixture(0);
     let root = [index.active_word(0), index.active_word(1)];
-    let catalog =
+    let mut catalog =
         super::SetupSupplyTransitionCatalog::compile(&index, 0, false, false, false, 0, root, 2, 0)
             .unwrap();
     let state = layout.encode(0, 0, 0);
@@ -1365,6 +1365,12 @@ fn setup_backward_words_stop_at_saturation_and_respect_cancellation() {
         .unwrap();
     assert_eq!(result, Some(active));
     assert_eq!((reads, polls), (1, 1));
+    // No speculative work for the other pieces, depths or inactive lane.
+    assert_eq!(catalog.sets.len(), 1);
+    let piece = graph.edges[0].piece_code();
+    let again = catalog.get(0, piece, 0, 0, true, 0);
+    assert_eq!(again[0].mask, active[0]);
+    assert_eq!(catalog.sets.len(), 1);
     let terminal = layout.encode(2, 0, 0);
     assert_eq!(
         catalog

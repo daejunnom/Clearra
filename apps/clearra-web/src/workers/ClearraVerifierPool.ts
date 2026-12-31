@@ -18,10 +18,12 @@ import {
   type DelegationToken,
   type ExecutableDelegationPermit
 } from './DurableDelegationJournal';
+import { VerifierCoverageUnion } from './VerifierCoverageUnion';
 import { VerifierTransportProfile, type TransportOperation } from './VerifierTransportProfile';
 import { createWorkerHostYield } from './workerHostYield';
 
 type VerifierResponse =
+  | { type: 'coverage-snapshot'; requestId: number; wire: ArrayBuffer }
   | { type: 'prewarmed' }
   | { type: 'accelerator-pack-ready'; applied: boolean }
   | { type: 'conditioned-queries'; session: number; profile: number; wire: ArrayBuffer }
@@ -208,6 +210,7 @@ class VerifierClient {
   private progress: ClearraDistributedVerifierProgress = emptyVerifierProgress();
   private batchStartedAt: number | null = null;
   private initialized = false;
+  private initializationTaskId = '';
   // Query-scoped latch: Found may arrive while another consume is still
   // obtaining its durable delegation and is not in `pending` yet.
   private exactCancellationRequested = false;
@@ -230,6 +233,7 @@ class VerifierClient {
     private readonly jobId: string,
     private readonly transportProfile: VerifierTransportProfile,
     private readonly onFirstWork: (client: VerifierClient) => void,
+    private readonly onCoverage: (client: VerifierClient, wire: ArrayBuffer) => void,
     private readonly onFatalWorkerError: (error: Error) => void
   ) {
     this.requestWatchdogScanIntervalMs = watchdogScanInterval(
@@ -623,6 +627,12 @@ class VerifierClient {
     return this.initialized;
   }
 
+  hintCoverage(): void {
+    if (this.initialized) {
+      this.worker?.postMessage({ type: 'coverage-hint', initializationTaskId: this.initializationTaskId });
+    }
+  }
+
   cancelExactTasks(): void {
     this.exactCancellationRequested = true;
     this.cancelCurrentExactTask();
@@ -768,6 +778,10 @@ class VerifierClient {
       if (requestId === undefined) return;
       const pending = this.pending.get(requestId);
       if (!pending) return;
+      if (response.type === 'coverage-snapshot') {
+        if (this.executing && pending.operation === 'consume') this.onCoverage(this, response.wire);
+        return;
+      }
       if (response.type === 'heartbeat') {
         this.progress = response.progress;
         pending.stallDeadlineAt = this.requestStallDeadline(pending.operation);
@@ -993,6 +1007,7 @@ class VerifierClient {
     if (this.initializationDelegation !== delegation || !this.worker) {
       throw new VerifierRetiredError();
     }
+    this.initializationTaskId = delegation.token.taskId;
     this.initialized = true;
   }
 
@@ -1118,6 +1133,7 @@ export class ClearraVerifierPool {
   private inFlight = new Set<Promise<void>>();
   private sourceAdmissions = new Set<Promise<void>>();
   private resultCommitTail: Promise<void> = Promise.resolve();
+  private coverage: VerifierCoverageUnion | null = null;
   private leasedClients = new Set<VerifierClient>();
   private exactTaskKeys = new Map<VerifierClient, { key: ArrayBuffer; cancelled: boolean }>();
   private targetWorkerCount = 0;
@@ -1209,6 +1225,7 @@ export class ClearraVerifierPool {
     const generation = ++this.generation;
     this.readySubsetFinalization = null;
     this.active = true;
+    this.coverage = executionKind === 'geometry-verifier' ? new VerifierCoverageUnion() : null;
     this.issuanceClosed = false;
     this.failure = null;
     this.resultCommitTail = Promise.resolve();
@@ -1384,6 +1401,7 @@ export class ClearraVerifierPool {
     );
     this.assertActive(generation);
     this.active = false;
+    this.coverage = null;
     return finished.length;
   }
 
@@ -1417,6 +1435,7 @@ export class ClearraVerifierPool {
     await this.retainReadySubset(generation);
     this.assertActive(generation);
     this.active = false;
+    this.coverage = null;
     return this.clients.length;
   }
 
@@ -1507,6 +1526,7 @@ export class ClearraVerifierPool {
 
   cancel() {
     this.active = false;
+    this.coverage = null;
     this.issuanceClosed = true;
     this.failure = null;
     this.generation++;
@@ -1637,6 +1657,7 @@ export class ClearraVerifierPool {
     if (this.failure) return;
     this.failure = error instanceof Error ? error : new Error(String(error));
     this.active = false;
+    this.coverage = null;
     this.issuanceClosed = true;
     this.generation++;
     this.readySubsetFinalization = null;
@@ -1701,6 +1722,9 @@ export class ClearraVerifierPool {
       this.jobId,
       this.transportProfile,
       client => this.firstWork?.(client),
+      (client, wire) => {
+        if (this.active && this.leasedClients.has(client)) this.coverage?.add(client, wire);
+      },
       (error) => { if (this.active) this.fail(error); }
     );
   }

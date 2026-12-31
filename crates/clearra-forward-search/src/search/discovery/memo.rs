@@ -1,7 +1,7 @@
 //! A target's verdict depends on the complete request and its canonical
 //! post-clear board. The representative depends on the packet's DFS order.
-//! Keep only verdicts in the shared proof. Every successful packet records
-//! its own first witness and the ordinary rank reduction stays authoritative.
+//! Share verdicts and the prior existence of a better-ranked witness.
+//! Only the ordinary rank reduction decides which witness to publish.
 use super::{cells, ForwardBoard, Kind, Plan};
 use std::sync::{Mutex, OnceLock};
 
@@ -23,6 +23,7 @@ enum Entry {
     Vacant,
     Checking(ForwardBoard, usize),
     Done(ForwardBoard, bool),
+    RetiredBefore(ForwardBoard, usize),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -78,6 +79,12 @@ impl Memo {
             .get_or_init(|| (0..BUCKETS).map(|_| Mutex::default()).collect())[index]
     }
 
+    // A worker may receive a delayed lower-ranked task after seeing the
+    // hint. It can reuse the proof, but must emit its own witness then.
+    pub(super) fn retired_before(&self, board: ForwardBoard, rank: usize) {
+        *self.slot(Self::bucket(board)).lock().unwrap() = Entry::RetiredBefore(board, rank);
+    }
+
     // The lock protects one table entry, never the search itself. A later
     // native packet can pass an earlier owner's stop: either that owner
     // supplies a better witness, it refutes the field, or the whole request
@@ -87,6 +94,13 @@ impl Memo {
         let mut slot = self.slot(index).lock().unwrap();
         match *slot {
             Entry::Done(key, verdict) if key == board => Decision::Known(verdict),
+            Entry::RetiredBefore(key, cutoff) if key == board => {
+                if rank >= cutoff {
+                    Decision::EarlierPacket
+                } else {
+                    Decision::Known(true)
+                }
+            }
             Entry::Checking(key, owner) if key == board && owner < rank => Decision::EarlierPacket,
             _ => {
                 *slot = Entry::Checking(board, rank);
@@ -146,6 +160,19 @@ mod tests {
         }
         assert_eq!(memo.other.get().unwrap().len(), BUCKETS);
         assert_eq!(memo.lookup(pc, 0), Decision::Known(true));
+    }
+
+    #[test]
+    fn retired_witness_does_not_hide_a_delayed_earlier_rank_or_a_colliding_board() {
+        let memo = Memo::default();
+        let low = ForwardBoard::from_words([1 << 47, 0, 0, 0]);
+        let high = ForwardBoard::from_words([0, 0, 0, 1]);
+        memo.retired_before(low, 42);
+        assert_eq!(memo.lookup(low, 42), Decision::EarlierPacket);
+        assert_eq!(memo.lookup(low, 43), Decision::EarlierPacket);
+        assert_eq!(memo.lookup(low, 41), Decision::Known(true));
+        check(&memo, high, 43);
+        check(&memo, low, 44);
     }
 
     #[test]

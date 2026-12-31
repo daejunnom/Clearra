@@ -2,6 +2,7 @@
 //! The task body is a complete first step plus child state (if any), not
 //! the lossy compact action used when a parent can reconstruct the board.
 use super::*;
+use crate::search::discovery::distributed::MAX_RETIRED;
 use crate::{ForwardGuarantee, ForwardGuaranteeKind, ForwardPieceSource};
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
@@ -77,7 +78,10 @@ pub(super) fn decode_source(
 }
 
 pub(super) fn encode_root(output: &mut Vec<u8>, task: &FieldTask) {
-    output.extend_from_slice(&[task.part, task.parts]);
+    output.extend_from_slice(&[task.part, task.parts, task.retired.len() as u8]);
+    for &board in &task.retired {
+        encode_board(output, board);
+    }
     match &task.action {
         ExpandedAction::Child {
             key,
@@ -100,6 +104,16 @@ pub(super) fn encode_root(output: &mut Vec<u8>, task: &FieldTask) {
 pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<FieldTask, ForwardParallelError> {
     let part = reader.u8()?;
     let parts = reader.u8()?;
+    let count = usize::from(reader.u8()?);
+    if count > MAX_RETIRED {
+        return Err(ForwardParallelError::InvalidWire(
+            "forward_field_retired_count_invalid",
+        ));
+    }
+    let mut retired = Vec::with_capacity(count);
+    for _ in 0..count {
+        retired.push(decode_board(reader)?);
+    }
     let child = reader.bool()?;
     if part >= parts || (!child && parts != 1) {
         return Err(ForwardParallelError::InvalidWire(
@@ -130,6 +144,7 @@ pub(super) fn decode_root(reader: &mut Reader<'_>) -> Result<FieldTask, ForwardP
         }
     };
     Ok(FieldTask {
+        retired,
         action,
         part,
         parts,

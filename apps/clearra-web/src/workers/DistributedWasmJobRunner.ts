@@ -350,6 +350,10 @@ export class DistributedWasmJobRunner {
     const verifierCount = plan.verificationRequired
       ? Math.max(1, plan.workerCount - Number(sourceCoordinatorComputes))
       : 0;
+    // Only PC roots use the command as their initializer without a Tiling
+    // plan. Forward and spin roots have dedicated binary initializers.
+    const pcRoots = plan.rootTaskParallel === true && !plan.tilingGeometryParallel &&
+      plan.workerInitialization === null && !plan.deferredInitialization;
     let effectiveVerifierCount = verifierCount;
     let dispatchedBatches = 0;
     let finishedVerifierCount = 0;
@@ -506,7 +510,12 @@ export class DistributedWasmJobRunner {
         const issuedRootCount = plan.rootTaskParallel === true && !plan.tilingGeometryParallel
           ? batchProgress.geometryNodes
           : batchProgress.coverageChecks;
-        const candidateBatchSize = distributedCandidateBatchSize(
+        // Distribute the priority order across ready verifiers before
+        // grouping roots. Otherwise a few expensive seeds can sit behind
+        // each other in one transaction while the union is still partial.
+        const seedPcRoots = pcRoots && effectiveVerifierCount > 1 &&
+          dispatchedBatches < 2 * effectiveVerifierCount;
+        const candidateBatchSize = seedPcRoots ? 1 : distributedCandidateBatchSize(
           batchProgress.candidateFamilyCount,
           issuedRootCount,
           effectiveVerifierCount,

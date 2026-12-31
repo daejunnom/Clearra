@@ -774,19 +774,28 @@ impl SetupSupplyTransitionSet {
     }
 }
 
-pub(super) struct SetupSupplyTransitionCatalog {
+pub(super) struct SetupSupplyTransitionCatalog<'a> {
+    pattern_index: &'a PatternPiecePositionIndex,
+    initial_cursor: u16,
+    hold_enabled: bool,
+    projects_unplaced_lookahead: bool,
+    projects_standard_bag_lookahead: bool,
+    word_start: usize,
+    root_bits: [u64; COVERAGE_WORD_LANES],
+    // Zero is absent. The largest possible index is 11 * 7 * 8 * 2.
+    slots: Vec<u16>,
     sets: Vec<SetupSupplyTransitionSet>,
     supply: SupplyLayout,
     lanes: usize,
 }
 
-impl SetupSupplyTransitionCatalog {
+impl<'a> SetupSupplyTransitionCatalog<'a> {
     const DEPTH_COUNT: usize = 11;
     const PIECE_COUNT: usize = 7;
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
-        pattern_index: &PatternPiecePositionIndex,
+        pattern_index: &'a PatternPiecePositionIndex,
         initial_cursor: u16,
         hold_enabled: bool,
         projects_unplaced_lookahead: bool,
@@ -804,38 +813,31 @@ impl SetupSupplyTransitionCatalog {
                 "setup_supply_transition_catalog_storage_unavailable",
             )
         })?;
-        // An accepting child adds at most one leading held-piece release.
-        // Store the common suffix once. Terminal-used states have no children.
-        for state in 0..states {
-            let (key, extra_draw, hold_code) = supply.decode(state);
-            let depth = (key / Self::PIECE_COUNT) as u8;
-            let desired_piece = (key % Self::PIECE_COUNT) as u8 + 1;
-            for (lane, root) in root_bits[..lane_count].iter().copied().enumerate() {
-                sets.push(setup_supply_transitions(
-                    pattern_index,
-                    initial_cursor,
-                    hold_enabled,
-                    projects_unplaced_lookahead,
-                    projects_standard_bag_lookahead,
-                    depth,
-                    desired_piece,
-                    extra_draw as u8,
-                    hold_code,
-                    root,
-                    word_start + lane,
-                    true,
-                ));
-            }
-        }
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(states * lane_count).map_err(|_| {
+            WasmExactSearchError::InvalidProblem(
+                "setup_supply_transition_catalog_storage_unavailable",
+            )
+        })?;
+        slots.resize(states * lane_count, 0);
         Ok(Self {
+            pattern_index,
+            initial_cursor,
+            hold_enabled,
+            projects_unplaced_lookahead,
+            projects_standard_bag_lookahead,
+            word_start,
+            root_bits,
+            slots,
             sets,
             supply,
             lanes: lane_count,
         })
     }
 
+    #[inline]
     pub(super) fn get(
-        &self,
+        &mut self,
         depth: u8,
         desired_piece: u8,
         extra_draw: u8,
@@ -852,7 +854,29 @@ impl SetupSupplyTransitionCatalog {
             self.supply.decode(slot),
             (key, usize::from(extra_draw), hold_code)
         );
-        let set = &self.sets[slot * self.lanes + lane];
+        // The graph may use only a small subset of the depth/piece/Hold
+        // product. Cache a transition on the first live edge in each lane.
+        // Build it against the *whole* lane, not the requesting state's
+        // alpha bits: later siblings and the beta pass may need other bits.
+        let index = &mut self.slots[slot * self.lanes + lane];
+        if *index == 0 {
+            self.sets.push(setup_supply_transitions(
+                self.pattern_index,
+                self.initial_cursor,
+                self.hold_enabled,
+                self.projects_unplaced_lookahead,
+                self.projects_standard_bag_lookahead,
+                depth,
+                desired_piece,
+                extra_draw,
+                hold_code,
+                self.root_bits[lane],
+                self.word_start + lane,
+                true,
+            ));
+            *index = u16::try_from(self.sets.len()).expect("bounded setup supply product");
+        }
+        let set = &self.sets[usize::from(*index) - 1];
         let skip = !terminal
             && set.len != 0
             && set.entries[0].hold_action == SetupHoldAction::UseHeldTerminal;
@@ -865,7 +889,7 @@ impl SetupSupplyTransitionCatalog {
     /// receive its own complete build coverage, even when siblings overlap.
     #[inline]
     pub(super) fn backward_words(
-        &self,
+        &mut self,
         graph: &SetupCoverageGraph,
         layout: SetupSupplyStateLayout,
         state: usize,
@@ -2456,8 +2480,9 @@ impl SetupCoverageSession {
         for (lane, bits) in root_bits.iter_mut().enumerate().take(lane_count) {
             *bits = self.pattern_index.active_word(word_start + lane);
         }
-        let transition_catalog = SetupSupplyTransitionCatalog::compile(
-            &self.pattern_index,
+        let index = Arc::clone(&self.pattern_index);
+        let mut transition_catalog = SetupSupplyTransitionCatalog::compile(
+            &index,
             self.initial_cursor,
             self.hold_enabled,
             self.projects_unplaced_lookahead,

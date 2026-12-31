@@ -1560,7 +1560,7 @@ struct SegmentedCoverageWorkspace {
     shape_words: SegmentedGenerationArray<ShapeWords>,
     accumulators: SegmentedGenerationArray<ShapeAccumulator>,
     depth_states: Vec<Vec<usize>>,
-    touched_states: Vec<usize>,
+    terminal_states: Vec<usize>,
     touched_shapes: Vec<usize>,
     covered_shapes: Vec<usize>,
     peak_segment_pages: usize,
@@ -1582,7 +1582,7 @@ impl SegmentedCoverageWorkspace {
             shape_words: SegmentedGenerationArray::new(shape_count)?,
             accumulators: SegmentedGenerationArray::new(shape_count)?,
             depth_states: (0..=10).map(|_| Vec::new()).collect(),
-            touched_states: Vec::new(),
+            terminal_states: Vec::new(),
             touched_shapes: Vec::new(),
             covered_shapes: Vec::new(),
             peak_segment_pages: 0,
@@ -1634,7 +1634,7 @@ impl SegmentedCoverageWorkspace {
     ) -> Result<(), WasmExactSearchError> {
         self.state_values.begin_generation();
         self.shape_words.begin_generation();
-        self.touched_states.clear();
+        self.terminal_states.clear();
         self.touched_shapes.clear();
         for queue in &mut self.depth_states {
             queue.clear();
@@ -1643,7 +1643,7 @@ impl SegmentedCoverageWorkspace {
         for (lane, bits) in root_bits.iter_mut().enumerate().take(lane_count) {
             *bits = runtime.pattern_index.active_word(word_start + lane);
         }
-        let transition_catalog = SetupSupplyTransitionCatalog::compile(
+        let mut transition_catalog = SetupSupplyTransitionCatalog::compile(
             &runtime.pattern_index,
             runtime.initial_cursor,
             runtime.hold_enabled,
@@ -1674,9 +1674,7 @@ impl SegmentedCoverageWorkspace {
                     .map_or(EMPTY_WORDS, |state| state.words);
                 let (node_index, extra_draw, hold_code) = runtime.state_layout.decode(state_index);
                 let node = self.graph.nodes[node_index];
-                if node.accepting() {
-                    continue;
-                }
+                debug_assert!(!node.accepting());
                 let edge_start = node.edge_start as usize;
                 let edge_end = edge_start + node.edge_count as usize;
                 for edge_index in edge_start..edge_end {
@@ -1710,39 +1708,39 @@ impl SegmentedCoverageWorkspace {
             }
         }
 
-        for cursor in 0..self.touched_states.len() {
-            let state_index = self.touched_states[cursor];
+        for cursor in 0..self.terminal_states.len() {
+            check_cancel(control, &mut cancellation_work)?;
+            let state_index = self.terminal_states[cursor];
             let (node_index, extra_draw, hold_code) = runtime.state_layout.decode(state_index);
-            if self.graph.nodes[node_index].accepting() {
-                let alpha = self
-                    .state_values
-                    .get(state_index)
-                    .map_or(EMPTY_WORDS, |state| state.words);
-                let mut beta = alpha;
-                if let Some(target) = runtime.terminal_supply_target {
-                    for lane in 0..lane_count {
-                        beta[lane] &= terminal_supply_target_word(
-                            &runtime.pattern_index,
-                            target,
-                            runtime.initial_cursor,
-                            self.graph.nodes[node_index].depth,
-                            extra_draw,
-                            hold_code,
-                            word_start + lane,
-                            alpha[lane],
-                        );
-                    }
+            debug_assert!(self.graph.nodes[node_index].accepting());
+            let alpha = self
+                .state_values
+                .get(state_index)
+                .map_or(EMPTY_WORDS, |state| state.words);
+            let mut beta = alpha;
+            if let Some(target) = runtime.terminal_supply_target {
+                for lane in 0..lane_count {
+                    beta[lane] &= terminal_supply_target_word(
+                        &runtime.pattern_index,
+                        target,
+                        runtime.initial_cursor,
+                        self.graph.nodes[node_index].depth,
+                        extra_draw,
+                        hold_code,
+                        word_start + lane,
+                        alpha[lane],
+                    );
                 }
-                self.accumulate_shape_state(
-                    state_index,
-                    alpha,
-                    beta,
-                    root_bits,
-                    lane_count,
-                    runtime.max_setup_pieces,
-                )?;
-                self.replace_with_beta(state_index, beta)?;
             }
+            self.accumulate_shape_state(
+                state_index,
+                alpha,
+                beta,
+                root_bits,
+                lane_count,
+                runtime.max_setup_pieces,
+            )?;
+            self.replace_with_beta(state_index, beta)?;
         }
         for depth in (0..self.depth_states.len()).rev() {
             for cursor in 0..self.depth_states[depth].len() {
@@ -1846,9 +1844,7 @@ impl SegmentedCoverageWorkspace {
             *state_word |= mask_word;
         }
         if was_empty {
-            let (node, _, _) = self.state_layout.decode(state_index);
-            self.depth_states[self.graph.nodes[node].depth as usize].push(state_index);
-            self.touched_states.push(state_index);
+            self.enqueue_state(state_index);
         }
         Ok(())
     }
@@ -1866,11 +1862,22 @@ impl SegmentedCoverageWorkspace {
         let was_empty = first || state.words == EMPTY_WORDS;
         state.words[lane] |= mask;
         if was_empty {
-            let (node, _, _) = self.state_layout.decode(state_index);
-            self.depth_states[self.graph.nodes[node].depth as usize].push(state_index);
-            self.touched_states.push(state_index);
+            self.enqueue_state(state_index);
         }
         Ok(())
+    }
+
+    // Accepting states have no outgoing transitions. They still need the
+    // union from every parent before terminal inventory is filtered, but
+    // never need to be queued in either of the two graph traversals.
+    fn enqueue_state(&mut self, state_index: usize) {
+        let (node, _, _) = self.state_layout.decode(state_index);
+        let node = self.graph.nodes[node];
+        if node.accepting() {
+            self.terminal_states.push(state_index);
+        } else {
+            self.depth_states[node.depth as usize].push(state_index);
+        }
     }
 
     fn replace_with_beta(

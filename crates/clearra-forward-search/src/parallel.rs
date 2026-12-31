@@ -33,9 +33,13 @@ mod field_wire;
 const INIT_MAGIC: u32 = u32::from_le_bytes(*b"FWIN");
 const TASK_MAGIC: u32 = u32::from_le_bytes(*b"FWTK");
 const RESULT_MAGIC: u32 = u32::from_le_bytes(*b"FWRS");
-// v14 partitions a field root by second-lock DFS range. A rank belongs
-// to exactly one range and no longer depends on the order of completion.
-const WIRE_VERSION: u32 = 14;
+// v15 carries folded terminal counts and omits zero board words. Both
+// transports reduce the same ordered packet before handing it off.
+const WIRE_VERSION: u32 = 15;
+// Minimum wire sizes with an empty board (one mask byte) and no spin.
+const MIN_ACTION_BYTES: usize = 1 + 1 + 1 + 11; // REN tag, board, REN, action step
+const MIN_OUTCOME_BYTES: usize = 4 + 4 + 1 + 1 + 4 + 4 + 5 + 1 + 4;
+const MIN_STEP_BYTES: usize = 8 + 8 + 1 + 4 + 1;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
@@ -233,7 +237,7 @@ enum WireResult {
     Expansion {
         id: u64,
         generated_locks: u64,
-        // Native workers can count empty fused tails without shipping a trace.
+        // Workers can count empty fused tails without shipping a trace.
         folded_terminal_states: u64,
         actions: Vec<ExpandedAction>,
     },
@@ -374,9 +378,33 @@ impl ForwardParallelCoordinator {
         matches!(self.state, CoordinatorState::Fields { .. })
     }
 
+    /// The host may sleep only when a dispatched result is required for
+    /// further production. A pass restart with no pending work must run
+    /// locally. An out-of-order reply still leaves the oldest task live.
+    pub fn waiting_for_results(&self) -> bool {
+        let outstanding = self.outstanding_tasks();
+        if outstanding == 0 {
+            return false;
+        }
+        if outstanding >= self.max_outstanding_tasks {
+            return true;
+        }
+        let drained =
+            |session: &ForwardQueueSession| session.current_cursor >= session.current.len();
+        match &self.state {
+            CoordinatorState::Fields { partitions, .. } => partitions.remaining() == 0,
+            CoordinatorState::Fixed(fixed) => drained(&fixed.session),
+            CoordinatorState::Pattern(pattern) if pattern.layered => {
+                pattern.active_session.as_ref().is_some_and(drained)
+            }
+            CoordinatorState::Pattern(pattern) => {
+                pattern.next_pattern >= pattern.query.piece_source().pattern_count()
+            }
+        }
+    }
+
     pub fn waiting_for_field_results(&self) -> bool {
-        matches!(&self.state, CoordinatorState::Fields { partitions, pending, .. }
-            if !pending.is_empty() && (partitions.remaining() == 0 || pending.len() >= self.max_outstanding_tasks))
+        self.field_roots() && self.waiting_for_results()
     }
 
     fn field_source(&self) -> Option<&Arc<ForwardSearchQuery>> {
@@ -465,8 +493,7 @@ impl ForwardParallelCoordinator {
         capacity: usize,
         control: &ExecutionControl,
     ) -> Result<(ForwardParallelProduce, Vec<u8>), ForwardParallelError> {
-        let (status, batch) =
-            self.produce_batch(capacity.min(MAX_FIXED_TASKS_PER_BATCH), control)?;
+        let (status, batch) = self.produce_batch(capacity, control)?;
         let bytes = if status == ForwardParallelProduce::Batch {
             encode_tasks(&batch.0)
         } else {
@@ -906,8 +933,8 @@ impl ForwardParallelCoordinator {
         if self.batch_policy == ForwardParallelBatchPolicy::Fixed {
             return requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH);
         }
-        // Native packets can use up to half the per-worker reorder budget.
-        // Keep two waves in flight and retain the smaller wire batch limit.
+        // Both transports can use up to half the per-worker reorder budget,
+        // keeping two waves in flight. Small frontiers still shrink below it.
         let maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * 2);
         let counts = |session: &ForwardQueueSession| {
             let size = session.current.len();
@@ -1011,7 +1038,10 @@ impl ForwardParallelWorker {
         if self.fields.is_none() {
             self.fields = Some(Box::new(FieldPartitions::worker(query, control)?));
         }
-        self.fields.as_mut().unwrap().start(query, task, control)?;
+        self.fields
+            .as_mut()
+            .unwrap()
+            .start(query, id, task, control)?;
         self.pending_field = Some(id);
         Ok(())
     }
@@ -1085,7 +1115,7 @@ impl ForwardParallelWorker {
         control: &ExecutionControl,
     ) -> Result<(usize, Vec<u8>), ForwardParallelError> {
         let (count, ForwardParallelResult(results)) =
-            self.consume_inner(ForwardParallelBatch(decode_tasks(input)?), control, false)?;
+            self.consume_batch(ForwardParallelBatch(decode_tasks(input)?), control)?;
         let output = encode_results(&results);
         for result in results {
             if let WireResult::Expansion { mut actions, .. } = result {
@@ -1100,17 +1130,8 @@ impl ForwardParallelWorker {
 
     pub fn consume_batch(
         &mut self,
-        batch: ForwardParallelBatch,
-        control: &ExecutionControl,
-    ) -> Result<(usize, ForwardParallelResult), ForwardParallelError> {
-        self.consume_inner(batch, control, true)
-    }
-
-    fn consume_inner(
-        &mut self,
         ForwardParallelBatch(tasks): ForwardParallelBatch,
         control: &ExecutionControl,
-        native: bool,
     ) -> Result<(usize, ForwardParallelResult), ForwardParallelError> {
         self.require_idle()?;
         let config = self.initialization.config;
@@ -1230,10 +1251,8 @@ impl ForwardParallelWorker {
                 .saturating_add(terminal_locks);
             let mut generated_locks = generated_locks;
             let mut folded_terminal_states = 0;
-            if native
-                && (terminal_states != 0 || matches!(config.mode, ForwardSearchMode::MaximumDamage))
-            {
-                folded_terminal_states = fold_native_terminals(
+            if terminal_states != 0 || matches!(config.mode, ForwardSearchMode::MaximumDamage) {
+                folded_terminal_states = fold_packet_terminals(
                     &mut self.actions,
                     config.mode,
                     key,
@@ -1283,7 +1302,7 @@ impl ForwardParallelWorker {
 // packet rules out only strictly smaller final candidates, never continuations
 // or ties. Prefixes can score at the root or when the lock adds damage.
 // Empty fused actions then carry only the two counters used by the reducer.
-fn fold_native_terminals(
+fn fold_packet_terminals(
     actions: &mut Vec<ExpandedAction>,
     mode: ForwardSearchMode,
     parent: StateKey,
@@ -1703,10 +1722,12 @@ fn encode_results(results: &[WireResult]) -> Vec<u8> {
                 folded_terminal_states,
                 actions,
             } => {
-                debug_assert_eq!(*folded_terminal_states, 0);
-                output.push(0);
+                output.push(if *folded_terminal_states == 0 { 0 } else { 3 });
                 put_u64(&mut output, *id);
                 put_u64(&mut output, *generated_locks);
+                if *folded_terminal_states != 0 {
+                    put_u32(&mut output, *folded_terminal_states as u32);
+                }
                 put_u32(&mut output, actions.len() as u32);
                 for action in actions {
                     encode_action(&mut output, action);
@@ -1738,9 +1759,14 @@ fn decode_results(
                 id,
                 report: decode_report(&mut reader, false, true)?,
             },
-            0 => {
+            0 | 3 => {
                 let generated_locks = reader.u64()?;
-                let action_count = reader.collection_count(45)?;
+                let folded_terminal_states = if tag == 3 {
+                    u64::from(reader.u32()?)
+                } else {
+                    0
+                };
+                let action_count = reader.collection_count(MIN_ACTION_BYTES)?;
                 let mut actions = Vec::with_capacity(action_count);
                 for _ in 0..action_count {
                     actions.push(decode_action(&mut reader)?);
@@ -1748,7 +1774,7 @@ fn decode_results(
                 WireResult::Expansion {
                     id,
                     generated_locks,
-                    folded_terminal_states: 0,
+                    folded_terminal_states,
                     actions,
                 }
             }
@@ -2023,7 +2049,7 @@ fn decode_action_level(
             let (key, damage_state) = decode_state(reader)?;
             let step = decode_action_step(reader)?;
             let generated_locks = reader.u64()?;
-            let count = reader.collection_count(45)?;
+            let count = reader.collection_count(MIN_ACTION_BYTES)?;
             let mut actions = Vec::with_capacity(count);
             for _ in 0..count {
                 actions.push(decode_action_level(reader, false)?);
@@ -2043,9 +2069,7 @@ fn decode_action_level(
 }
 
 fn encode_report(output: &mut Vec<u8>, report: &ForwardSearchReport) {
-    for word in report.initial_board() {
-        put_u64(output, word);
-    }
+    encode_board(output, ForwardBoard::from_words(report.initial_board()));
     put_u64(output, report.visited_states());
     put_u64(output, report.generated_locks());
     put_u32(output, report.peak_frontier() as u32);
@@ -2059,9 +2083,7 @@ fn encode_report(output: &mut Vec<u8>, report: &ForwardSearchReport) {
             Some(ForwardSpinGroup::Other) => 2,
             Some(ForwardSpinGroup::Integrated) => 3,
         });
-        for word in outcome.final_board() {
-            put_u64(output, word);
-        }
+        encode_board(output, ForwardBoard::from_words(outcome.final_board()));
         output.push(outcome.spin_piece().map_or(u8::MAX, piece_code));
         output.push(u8::from(outcome.spin_mini()));
         output.push(outcome.spin_lines());
@@ -2081,14 +2103,11 @@ fn decode_report(
     representative: bool,
     fields: bool,
 ) -> Result<ForwardSearchReport, ForwardParallelError> {
-    let mut initial_board = [0_u64; 4];
-    for word in &mut initial_board {
-        *word = reader.u64()?;
-    }
+    let initial_board = decode_board(reader)?.words();
     let visited_states = reader.u64()?;
     let generated_locks = reader.u64()?;
     let peak_frontier = reader.count()?;
-    let outcome_count = reader.collection_count(55)?;
+    let outcome_count = reader.collection_count(MIN_OUTCOME_BYTES)?;
     let mut outcomes = Vec::with_capacity(outcome_count);
     for _ in 0..outcome_count {
         let source_pattern_index = reader.u32()?;
@@ -2104,10 +2123,7 @@ fn decode_report(
                 ))
             }
         };
-        let mut final_board = [0_u64; 4];
-        for word in &mut final_board {
-            *word = reader.u64()?;
-        }
+        let final_board = decode_board(reader)?.words();
         let spin_piece = match reader.u8()? {
             u8::MAX => None,
             code => Some(piece_from_code(code)?),
@@ -2128,7 +2144,7 @@ fn decode_report(
                 "forward_evidence_incomplete",
             ));
         }
-        let path_count = reader.collection_count(83)?;
+        let path_count = reader.collection_count(MIN_STEP_BYTES)?;
         let mut path = Vec::with_capacity(path_count);
         for _ in 0..path_count {
             path.push(decode_step(reader)?);
@@ -2188,13 +2204,9 @@ fn encode_step(output: &mut Vec<u8>, step: &ForwardPathStep) {
     }
     put_u32(output, step.damage());
     put_u32(output, step.total_damage());
-    for word in step.placement_mask() {
-        put_u64(output, word);
-    }
+    encode_board(output, ForwardBoard::from_words(step.placement_mask()));
     put_u32(output, step.cleared_row_mask());
-    for word in step.board_after() {
-        put_u64(output, word);
-    }
+    encode_board(output, ForwardBoard::from_words(step.board_after()));
 }
 
 fn encode_action_step(output: &mut Vec<u8>, step: &ForwardPathStep) {
@@ -2248,15 +2260,9 @@ fn decode_step(reader: &mut Reader<'_>) -> Result<ForwardPathStep, ForwardParall
     };
     let damage = reader.u32()?;
     let total_damage = reader.u32()?;
-    let mut placement_mask = [0_u64; 4];
-    for word in &mut placement_mask {
-        *word = reader.u64()?;
-    }
+    let placement_mask = decode_board(reader)?.words();
     let cleared_row_mask = reader.u32()?;
-    let mut board_after = [0_u64; 4];
-    for word in &mut board_after {
-        *word = reader.u64()?;
-    }
+    let board_after = decode_board(reader)?.words();
     Ok(ForwardPathStep::new(
         piece,
         rotation,
@@ -2314,19 +2320,43 @@ fn decode_action_step(reader: &mut Reader<'_>) -> Result<ForwardPathStep, Forwar
     ))
 }
 
+// Shallow locks usually occupy only word zero. Encode the actual nonzero
+// words, not the configured height. This also handles floating and wide
+// placements without truncation or reconstructing any lock at the receiver.
 fn encode_board(output: &mut Vec<u8>, board: ForwardBoard) {
-    for word in board.words() {
-        put_u64(output, word);
+    let [low, b, c, d] = board.words();
+    if (b | c | d) == 0 {
+        output.push(u8::from(low != 0));
+        if low != 0 {
+            put_u64(output, low);
+        }
+        return;
+    }
+    let mask = u8::from(low != 0)
+        | (u8::from(b != 0) << 1)
+        | (u8::from(c != 0) << 2)
+        | (u8::from(d != 0) << 3);
+    output.push(mask);
+    for word in [low, b, c, d] {
+        if word != 0 {
+            put_u64(output, word);
+        }
     }
 }
 
 fn decode_board(reader: &mut Reader<'_>) -> Result<ForwardBoard, ForwardParallelError> {
-    Ok(ForwardBoard::from_words([
-        reader.u64()?,
-        reader.u64()?,
-        reader.u64()?,
-        reader.u64()?,
-    ]))
+    let mut mask = reader.u8()?;
+    if mask > 15 {
+        return Err(ForwardParallelError::InvalidWire(
+            "forward_board_mask_invalid",
+        ));
+    }
+    let mut words = [0; 4];
+    while mask != 0 {
+        words[mask.trailing_zeros() as usize] = reader.u64()?;
+        mask &= mask - 1;
+    }
+    Ok(ForwardBoard::from_words(words))
 }
 
 fn encode_piece_slice(output: &mut Vec<u8>, pieces: &[PieceKind]) {
@@ -2592,6 +2622,7 @@ mod tests {
     #[test]
     fn fused_worker_tail_matches_serial_terminal_oracle_including_evidence() {
         let control = ExecutionControl::default();
+        let mut saw_folded = false;
         for mode in [
             ForwardSearchMode::MaximumDamage,
             ForwardSearchMode::DamageAtLeast(0),
@@ -2676,18 +2707,22 @@ mod tests {
                 .unwrap();
             let WireResult::Expansion {
                 generated_locks,
+                folded_terminal_states,
                 actions,
                 ..
             } = decode_results(&bytes, false).unwrap().pop().unwrap()
             else {
                 panic!("expansion");
             };
-            assert_eq!(generated_locks, generated);
+            saw_folded |= folded_terminal_states > 0;
+            parallel.visited_states += folded_terminal_states;
+            parallel.generated_locks += generated_locks - generated;
             assert_eq!(
-                actions
-                    .iter()
-                    .filter(|action| matches!(action, ExpandedAction::TerminalExpansion { .. }))
-                    .count(),
+                folded_terminal_states as usize
+                    + actions
+                        .iter()
+                        .filter(|action| matches!(action, ExpandedAction::TerminalExpansion { .. }))
+                        .count(),
                 expected_fused
             );
             for action in actions {
@@ -2696,8 +2731,7 @@ mod tests {
             let oracle = serial.build_report(&control).unwrap();
             assert_eq!(parallel.build_report(&control).unwrap(), oracle);
 
-            // The move-only transport may omit empty terminal expansions.
-            // Reconcile the folded counters against the same serial oracle.
+            // Typed and wire transports must emit exactly the same packet.
             let mut native = ForwardQueueSession::new(config, queue, 0);
             let (_, mut result) = worker
                 .consume_batch(
@@ -2711,6 +2745,7 @@ mod tests {
                     &control,
                 )
                 .unwrap();
+            assert_eq!(encode_results(&result.0), bytes);
             let WireResult::Expansion {
                 generated_locks,
                 folded_terminal_states,
@@ -2727,6 +2762,29 @@ mod tests {
             }
             assert_eq!(native.build_report(&control).unwrap(), oracle);
         }
+        assert!(saw_folded);
+    }
+
+    #[test]
+    fn wire_omits_only_zero_words_and_checks_bounds() {
+        for mask in 0_u8..16 {
+            let words = std::array::from_fn(|i| {
+                if mask & (1 << i) == 0 {
+                    0
+                } else {
+                    u64::MAX - i as u64
+                }
+            });
+            let mut bytes = Vec::new();
+            encode_board(&mut bytes, ForwardBoard::from_words(words));
+            assert_eq!(bytes.len(), 1 + 8 * mask.count_ones() as usize);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(decode_board(&mut reader).unwrap().words(), words);
+            reader.finish().unwrap();
+            bytes.pop();
+            assert!(decode_board(&mut Reader::new(&bytes)).is_err());
+        }
+        assert!(decode_board(&mut Reader::new(&[16])).is_err());
     }
 
     #[test]
@@ -2797,6 +2855,56 @@ mod tests {
             kind: crate::ForwardGuaranteeKind::Build,
             all_locks: false,
         })
+    }
+
+    #[test]
+    fn retired_field_proof_crosses_isolates_without_losing_the_first_witness() {
+        // Both I then O and O then I empty the field. Each root goes to a
+        // fresh worker, so only the wire can prevent duplicate PC proofs.
+        let q = field_query(
+            ForwardPieceSource::pattern(QueuePatternExpression::parse("[IO]!", 2).unwrap()),
+            true,
+            0xff | (0xf0 << 10),
+        )
+        .with_guarantee(crate::ForwardGuarantee {
+            kind: crate::ForwardGuaranteeKind::Build,
+            all_locks: true,
+        });
+        let oracle = run_serial(q.clone());
+        assert!(oracle.outcomes().iter().any(|o| o.final_board() == [0; 4]));
+        let mut coordinator = ForwardParallelCoordinator::new(q, 3).unwrap();
+        let init = coordinator.worker_initialization();
+        let control = ExecutionControl::default();
+        let mut saved = false;
+        loop {
+            let (status, bytes) = coordinator.produce(1, &control).unwrap();
+            if status == ForwardParallelProduce::Completed {
+                break;
+            }
+            assert_eq!(status, ForwardParallelProduce::Batch);
+            let execute = |input: &[u8]| {
+                ForwardParallelWorker::new(&init)
+                    .unwrap()
+                    .consume(input, &control)
+                    .unwrap()
+                    .1
+            };
+            let partial = execute(&bytes);
+            let mut tasks = decode_tasks(&bytes).unwrap();
+            let WireTask::Field { task, .. } = &mut tasks[0] else {
+                panic!("field task")
+            };
+            if task.retired.contains(&ForwardBoard::EMPTY) {
+                task.retired.clear();
+                let reference = execute(&encode_tasks(&tasks));
+                if partial.len() < reference.len() {
+                    saved = true;
+                }
+            }
+            coordinator.absorb(&partial, &control).unwrap();
+        }
+        assert!(saved, "the second PC witness was already covered");
+        assert_eq!(coordinator.finish(3).unwrap().outcomes(), oracle.outcomes());
     }
 
     #[test]
@@ -3663,6 +3771,48 @@ mod tests {
     }
 
     #[test]
+    fn host_waits_for_fixed_layered_and_independent_results_only_when_drained() {
+        let ctl = ExecutionControl::default();
+        let pattern = |s| ForwardPieceSource::pattern(QueuePatternExpression::parse(s, 8).unwrap());
+        for (source, initial_batches) in [
+            (ForwardPieceSource::fixed_queue(vec![PieceKind::O; 4]), 1),
+            (pattern("OOOOOO"), 1),
+            (pattern("[IO]!T"), 2),
+        ] {
+            let q = ForwardSearchQuery::new_with_source(
+                Board256Mask::EMPTY,
+                4,
+                source,
+                false,
+                RuleProfileId::SrsPlus,
+                SpinProfileId::TSpins,
+                None,
+                None,
+                ForwardSearchMode::DamageAtLeast(0),
+            );
+            let mut coordinator = ForwardParallelCoordinator::new(q, 4).unwrap();
+            let mut worker =
+                ForwardParallelWorker::new(&coordinator.worker_initialization()).unwrap();
+            let mut replies = Vec::new();
+            for _ in 0..initial_batches {
+                assert!(!coordinator.waiting_for_results());
+                let (status, bytes) = coordinator.produce(64, &ctl).unwrap();
+                assert_eq!(status, ForwardParallelProduce::Batch);
+                replies.push(worker.consume(&bytes, &ctl).unwrap().1);
+            }
+            assert_eq!(
+                coordinator.produce(64, &ctl).unwrap().0,
+                ForwardParallelProduce::Pending
+            );
+            for reply in replies.into_iter().rev() {
+                assert!(coordinator.waiting_for_results());
+                coordinator.absorb(&reply, &ctl).unwrap();
+            }
+            assert!(!coordinator.waiting_for_results());
+        }
+    }
+
+    #[test]
     fn coordinator_backpressures_a_full_reorder_window() {
         let query = ForwardSearchQuery::new(
             Board256Mask::EMPTY,
@@ -3690,6 +3840,7 @@ mod tests {
             .produce(256, &control)
             .expect("backpressure result");
         assert_eq!(status, ForwardParallelProduce::Pending);
+        assert!(coordinator.waiting_for_results());
         assert!(batch.is_empty());
     }
 

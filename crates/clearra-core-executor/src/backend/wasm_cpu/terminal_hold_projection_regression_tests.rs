@@ -434,11 +434,11 @@ fn setup_catalog_respects_each_original_end_and_inferred_seventh_draw() {
         let source = universe(vec![vec![I, O, T, S, Z, J], vec![I, O]]);
         let index = PatternPiecePositionIndex::compile(&source).unwrap();
         // Start with L in Hold. The last standard-bag piece is also L.
-        let catalog =
+        let mut catalog =
             SetupSupplyTransitionCatalog::compile(&index, 0, true, true, project, 0, [3, 0], 1, 7)
                 .unwrap();
         for (depth, expected) in [(2, 2), (6, if project { 0 } else { 1 })] {
-            let release = |terminal| {
+            let mut release = |terminal| {
                 catalog
                     .get(depth, 7, 0, 7, terminal, 0)
                     .iter()

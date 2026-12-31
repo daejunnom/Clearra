@@ -330,6 +330,7 @@ fn exact_optional_static_influence_diagnostics(
 
 #[derive(Clone, Copy)]
 struct DistributedWorkerScalarEvidence {
+    pc_root_skip_stats: Option<super::geometry::PhysicalPrefixStats>,
     packing_candidate_count: usize,
     coverage_row_count: usize,
     pattern_verified_execution_count: usize,
@@ -383,8 +384,50 @@ struct DistributedWorkerScalarEvidence {
 fn exact_distributed_worker_scalar_evidence(
     result: &CoreExecutionResult,
 ) -> Option<DistributedWorkerScalarEvidence> {
+    let packing_candidate_count = exact_canonical_usize_field(result, "packing_candidate_count")?;
+    let pc_root_skip_stats = if result.unique_field("physical_prefix_pruning_mode")
+        == Some(PhysicalPrefixMode::SkipSubtrees.label())
+    {
+        let stats = super::geometry::PhysicalPrefixStats {
+            dependency_checks: exact_canonical_usize_field(
+                result,
+                "physical_prefix_dependency_checks",
+            )?,
+            first_clear_checks: exact_canonical_usize_field(
+                result,
+                "physical_prefix_first_clear_checks",
+            )?,
+            negative_prefixes: exact_canonical_usize_field(
+                result,
+                "physical_prefix_negative_prefixes",
+            )?,
+            certified_candidates: exact_canonical_usize_field(
+                result,
+                "physical_prefix_certified_candidate_count",
+            )?,
+            skipped_candidates: exact_canonical_usize_field(
+                result,
+                "physical_prefix_skipped_candidate_count",
+            )?,
+            emitted_candidates: exact_canonical_usize_field(
+                result,
+                "physical_prefix_emitted_candidate_count",
+            )?,
+        };
+        if stats
+            .skipped_candidates
+            .checked_add(stats.emitted_candidates)?
+            != packing_candidate_count
+        {
+            return None;
+        }
+        Some(stats)
+    } else {
+        None
+    };
     Some(DistributedWorkerScalarEvidence {
-        packing_candidate_count: exact_canonical_usize_field(result, "packing_candidate_count")?,
+        pc_root_skip_stats,
+        packing_candidate_count,
         coverage_row_count: exact_canonical_usize_field(result, "coverage_row_count")?,
         pattern_verified_execution_count: exact_canonical_usize_field(
             result,
@@ -2863,13 +2906,7 @@ impl WasmExactSearchSession {
         &self,
         emitted_count: usize,
     ) -> Result<usize, WasmExactSearchError> {
-        if self.geometry.physical_prefix_mode() == PhysicalPrefixMode::SkipSubtrees {
-            self.geometry.last_original_candidate_ordinal().ok_or(
-                WasmExactSearchError::InvalidProblem("physical_prefix_candidate_ordinal_missing"),
-            )
-        } else {
-            Ok(emitted_count)
-        }
+        self.geometry.candidate_ordinal(emitted_count)
     }
 
     pub(super) fn advance_distributed_geometry(
@@ -3033,6 +3070,22 @@ impl WasmExactSearchSession {
         Ok(roots)
     }
 
+    pub(super) fn pc_coverage_snapshot(&mut self) -> Result<Option<Vec<u8>>, WasmExactSearchError> {
+        self.buildup_workspace.pc_coverage_snapshot(&self.problem)
+    }
+
+    pub(super) fn pc_coverage_hint(&mut self) {
+        self.buildup_workspace.pc_coverage_hint();
+    }
+
+    pub(super) fn record_pc_root_deferred(&mut self, count: usize) -> Result<(), &'static str> {
+        let total = &mut self.buildup_workspace.pc_deferred_memberships;
+        *total = total
+            .checked_add(count)
+            .ok_or("wasm_pc_root_deferred_overflow")?;
+        Ok(())
+    }
+
     pub(super) fn distributed_pc_root_order(&self) -> Result<Vec<u32>, WasmExactSearchError> {
         let targets = self
             .geometry
@@ -3048,6 +3101,35 @@ impl WasmExactSearchSession {
             roots.push(u32::try_from(index).map_err(|_| {
                 WasmExactSearchError::InvalidProblem("wasm_pc_root_index_overflow")
             })?);
+        }
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            let problem = &self.problem;
+            if !problem.retains_candidate_digest()
+                && problem.initial_hold().hold_empty()
+                && problem.initial_hold().cursor() == 0
+                && problem.supply().hold_enabled()
+                && super::tiling_parallel::WasmPcRootProducer::supports(problem)
+                && BuildUpWorkspace::shared_saturation_request_eligible(problem, false)
+            {
+                if let Some((draws, ends)) = problem
+                    .piece_source()
+                    .materialized_universe()
+                    .and_then(|u| u.canonical_bag_permutations())
+                {
+                    if draws <= 64
+                        && problem.exact_pieces().and_then(|n| n.checked_add(1)) == Some(draws)
+                        && (ends == 0
+                            || (1..=draws).all(|i| {
+                                (ends & (1 << (i - 1)) != 0) == (i == draws || i % 7 == 0)
+                            }))
+                    {
+                        super::tiling_parallel::prioritize_pc_roots(&mut roots, draws, |i| {
+                            targets[i as usize].key.counts()
+                        });
+                    }
+                }
+            }
         }
         Ok(roots)
     }
@@ -3692,6 +3774,24 @@ impl WasmExactSearchSession {
         .map_err(WasmExactSearchError::InvalidProblem)?;
         self.peak_cpu_bytes = self.peak_cpu_bytes.max(store.retained_bytes());
         Ok(Some(Arc::new(store)))
+    }
+
+    pub(super) fn account_pc_root_skips(
+        &mut self,
+        stats: super::geometry::PhysicalPrefixStats,
+    ) -> Result<(), &'static str> {
+        self.packing_candidate_count = self
+            .packing_candidate_count
+            .checked_add(stats.skipped_candidates)
+            .ok_or("wasm_pc_root_candidate_count_overflow")?;
+        self.realization_feasibility_rejected_candidates = self
+            .realization_feasibility_rejected_candidates
+            .saturating_add(stats.skipped_candidates);
+        self.geometry.record_pc_root_skip_stats(stats);
+        Ok(())
+    }
+    pub(super) fn pc_root_targets(&self) -> Option<super::geometry::SharedTargetGroups> {
+        self.geometry.external_root_targets()
     }
 
     pub(super) fn pc_root_catalog(&self) -> &Arc<GeometryCatalog> {
@@ -4439,6 +4539,9 @@ impl WasmExactSearchSession {
         self.realization_feasibility_rejected_candidates = self
             .realization_feasibility_rejected_candidates
             .saturating_add(scalar.realization_feasibility_rejected_candidates);
+        if let Some(stats) = scalar.pc_root_skip_stats {
+            self.geometry.record_pc_root_skip_stats(stats);
+        }
         self.parallel_candidate_ilc_work
             .accumulate(scalar.candidate_ilc_work);
         self.peak_reachability_states = self
@@ -4760,6 +4863,13 @@ impl WasmExactSearchSession {
         summary: &WasmDistributedGeometrySummary,
         workers_used: usize,
     ) -> Result<ExactSearchAdvance, WasmExactSearchError> {
+        if self.buildup_workspace.pc_deferred_memberships != 0
+            && self.covered_patterns.count_ones() as usize != self.covered_patterns.pattern_count()
+        {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_pc_root_incomplete_union",
+            ));
+        }
         // The transport summary counts packets. The coordinator's geometry
         // also accounts for leaves rejected before packet construction.
         self.packing_candidate_count = self
@@ -5938,11 +6048,11 @@ impl WasmExactSearchSession {
             field("packing_candidate_domain", "raw"),
             field(
                 "physical_prefix_pruning_active",
-                self.geometry.physical_prefix_mode() != PhysicalPrefixMode::Disabled,
+                self.geometry.reported_prefix_mode() != PhysicalPrefixMode::Disabled,
             ),
             field(
                 "physical_prefix_pruning_mode",
-                self.geometry.physical_prefix_mode().label(),
+                self.geometry.reported_prefix_mode().label(),
             ),
             field(
                 "physical_prefix_dependency_checks",
@@ -6395,6 +6505,16 @@ impl WasmExactSearchSession {
             WasmExactSearchError::InvalidProblem("wasm_result_field_storage_unavailable")
         })?;
         fields.extend(field_values);
+        let deferred = self.buildup_workspace.pc_deferred_memberships;
+        if deferred != 0
+            || (!include_normalized_keys
+                && super::tiling_parallel::WasmPcRootProducer::supports(&self.problem))
+        {
+            fields.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_result_field_storage_unavailable")
+            })?;
+            fields.push(field("pc_deferred_memberships", deferred));
+        }
         if !include_normalized_keys
             && self
                 .problem

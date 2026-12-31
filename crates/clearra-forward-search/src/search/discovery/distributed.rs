@@ -2,7 +2,11 @@
 //! the complete source against each candidate, never a subset of the queues.
 use super::*;
 
+// Bound the hints on the wire even if a request has millions of winners.
+pub(crate) const MAX_RETIRED: usize = 16;
+
 pub(crate) struct FieldTask {
+    pub(crate) retired: Vec<ForwardBoard>,
     pub(crate) action: ExpandedAction,
     pub(crate) part: u8,
     pub(crate) parts: u8,
@@ -33,6 +37,7 @@ pub(super) fn field_tasks(
         {
             for part in 0..parts - 1 {
                 tasks.push(FieldTask {
+                    retired: Vec::new(),
                     action: ExpandedAction::Child {
                         key: *key,
                         damage_state: *damage_state,
@@ -43,12 +48,14 @@ pub(super) fn field_tasks(
                 });
             }
             tasks.push(FieldTask {
+                retired: Vec::new(),
                 action,
                 part: parts - 1,
                 parts,
             });
         } else {
             tasks.push(FieldTask {
+                retired: Vec::new(),
                 action,
                 part: 0,
                 parts: 1,
@@ -102,9 +109,6 @@ impl FieldPartitions {
     ) -> Result<Self, ForwardSearchError> {
         let mut job = Discovery::prepare(query, control)?;
         job.seed.queue = query.piece_source().sequence_at(job.plan.seed_index);
-        // One isolate handles consecutive packets. Their DFS ranks are
-        // assigned by the coordinator, so only completed proofs are shared.
-        job.packet_rank = Some(0);
         Ok(Self {
             job,
             tasks: Vec::new().into_iter(),
@@ -116,15 +120,36 @@ impl FieldPartitions {
     }
 
     pub(crate) fn next(&mut self) -> Option<FieldTask> {
-        self.tasks.next()
+        let mut task = self.tasks.next()?;
+        // Each already merged result has a lower DFS rank than a task
+        // still being dispatched. Send only exact canonical boards and
+        // limit both the scan and the message. PC is first if present.
+        let job = &self.job;
+        if job.proof.memo.admits(0) {
+            task.retired.extend(
+                job.fields
+                    .keys()
+                    .take(MAX_RETIRED)
+                    .copied()
+                    .filter(|&key| job.proof.memo.admits(cells(key))),
+            );
+        }
+        Some(task)
     }
 
     pub(crate) fn start(
         &mut self,
         query: &ForwardSearchQuery,
+        rank: u64,
         task: FieldTask,
         control: &ExecutionControl,
     ) -> Result<(), ForwardSearchError> {
+        self.job.packet_rank = usize::try_from(rank).ok();
+        if let Some(rank) = self.job.packet_rank {
+            for &key in &task.retired {
+                self.job.proof.memo.retired_before(key, rank);
+            }
+        }
         self.job.start_root(query, task, control)
     }
 
