@@ -36,7 +36,7 @@ pub(in crate::search::discovery) const BITS: usize = ROWS * 10;
 pub(super) const COLUMN: u128 = ((1 << BITS) - 1) / FULL;
 pub(super) const BAG: u8 = 127;
 
-pub(super) fn board(bits: u128) -> ForwardBoard {
+pub(in crate::search::discovery) fn board(bits: u128) -> ForwardBoard {
     ForwardBoard::from_words([bits as u64, (bits >> 64) as u64, 0, 0])
 }
 

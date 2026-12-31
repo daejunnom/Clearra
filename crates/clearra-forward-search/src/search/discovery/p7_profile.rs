@@ -614,3 +614,48 @@ fn prefilled_p7_two_plus() {
         r.generated_locks()
     );
 }
+
+#[test]
+#[ignore = "fixed full-supply prefixes under the search supervisor"]
+fn prefilled_line_windows() {
+    use ForwardSpinLineRequirement::{Any, AtLeast, Exact};
+    let control = ExecutionControl::default().with_parallelism(9);
+    for (initial, save, lines, expected) in [
+        (0x260bb7fa, true, Any, (545, 0x624ded33a82a076)),
+        (0x260bb7fa, true, Exact(0), (545, 0x624ded33a82a076)),
+        (0x260bb7fa, true, AtLeast(1), (0, 0)),
+        (0x260bb7fa, false, Any, (1003, 0x48e4088efb5722e1)),
+        (0x40381e1fc7, true, Any, (1725, 0x409db11b7c4ff869)),
+        (0, false, Any, (20550, 0xee91d494d0147c24)),
+    ] {
+        let mut q = query_on(RuleProfileId::SrsPlus, initial).with_build_lines(lines);
+        if save {
+            q = q.with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+        }
+        let t = Instant::now();
+        let r = dispatch_fields(
+            q,
+            &control,
+            Some(Window {
+                count: 36,
+                stride: 35,
+                fifth: 1200,
+            }),
+        )
+        .unwrap();
+        let elapsed = t.elapsed();
+        let mut hash = 0u64;
+        for o in r.outcomes() {
+            for step in o.path() {
+                for w in step.placement_mask() {
+                    hash = hash.wrapping_mul(0x100000001b3) ^ w;
+                }
+            }
+            for w in o.final_board() {
+                hash = hash.wrapping_mul(0x100000001b3) ^ w;
+            }
+        }
+        assert_eq!((r.outcomes().len(), hash), expected);
+        eprintln!("base={initial:x} save={save} lines={lines:?} time={elapsed:?} fields={} hash={hash:x} states={} locks={}",r.outcomes().len(),r.visited_states(),r.generated_locks());
+    }
+}

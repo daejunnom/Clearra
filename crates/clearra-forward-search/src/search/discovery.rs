@@ -17,6 +17,7 @@ use crate::{
 use clearra_core_domain::board::standard_pc_board::Board256Mask;
 use clearra_core_domain::parallel_work::{try_for_each_chunk, ParallelWorkError};
 use line_budget::LineBudget;
+pub(super) use line_budget::LockFilter;
 use one_bag::OneBag;
 use orders::Orders;
 use std::sync::{Arc, Mutex};
@@ -224,15 +225,18 @@ impl Engine {
         }
         let mut allowed = None;
         let mut needs_lines = false;
+        let mut line_filter = None;
         if target.is_none() && !matches!(plan.budget, LineBudget::Any) {
             let left = q.len() - key.cursor as usize + 1 + usize::from(key.hold.is_some());
             let Some(need) = plan.budget.remaining(key.board, left) else {
                 return Ok(());
             };
             needs_lines = need > 0;
-            if needs_lines && !line_budget::possible(plan, key, q, left, need) {
+            let filter = LockFilter::new(plan, left, need);
+            if needs_lines && !filter.possible(key, q) {
                 return Ok(());
             }
+            line_filter = filter.for_locks();
         }
         // The no-clear suffix table cannot certify outstanding lines.
         // Once the budget is met we can reuse its normal two-lock plan.
@@ -260,6 +264,7 @@ impl Engine {
             &mut self.locks,
             target,
             allowed,
+            line_filter,
         )?;
         actions.reverse();
         Ok(())

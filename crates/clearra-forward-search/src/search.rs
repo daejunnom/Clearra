@@ -1741,6 +1741,7 @@ pub(crate) fn expand_search_node(
         seen_lock_outcomes,
         None,
         None,
+        None,
     )
 }
 
@@ -1813,6 +1814,7 @@ fn expand_locks<const DISCOVER: bool>(
     seen_lock_outcomes: &mut SeenLockOutcomes,
     target: Option<&discovery_target::Target>,
     allowed_masks: Option<&[ForwardBoard]>,
+    line_filter: Option<discovery::LockFilter>,
 ) -> Result<u64, ForwardSearchError> {
     actions.clear();
     let mut generated_locks = 0_u64;
@@ -1992,6 +1994,11 @@ fn expand_locks<const DISCOVER: bool>(
             } else {
                 clear_placed_10(config.height, placed)
             };
+            if DISCOVER
+                && line_filter.is_some_and(|f| !f.admits(board_after, cleared_lines, next_piece))
+            {
+                continue;
+            }
             if needs_clear && cleared_lines == 0 {
                 continue;
             }

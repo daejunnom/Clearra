@@ -57,53 +57,94 @@ impl LineBudget {
 
 const COVER_LIMIT: usize = 4;
 
+// Test the last piece before building an action, updating scoring state,
+// and inserting an otherwise dead child into the seed walk's visited set.
+#[derive(Clone, Copy)]
+pub(in crate::search) struct LockFilter {
+    need: usize,
+    left: usize,
+    exact: bool,
+    save: Option<SpinProfileId>,
+}
+impl LockFilter {
+    pub(super) fn new(plan: Plan, left: usize, need: usize) -> Self {
+        Self {
+            need,
+            left,
+            exact: matches!(plan.budget, LineBudget::Exact(_)),
+            save: (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
+                .then_some(plan.config.spin_profile),
+        }
+    }
+    pub(super) fn for_locks(self) -> Option<Self> {
+        (self.exact || self.need > 0 && self.left <= 2).then_some(self)
+    }
+    pub(in crate::search) fn admits(
+        self,
+        board: ForwardBoard,
+        cleared: u8,
+        next: Option<PieceKind>,
+    ) -> bool {
+        let n = usize::from(cleared);
+        if n >= self.need {
+            return !self.exact || n == self.need;
+        }
+        self.left > 2 || next.is_some_and(|p| last(board, p, self.need - n, self.save, self.exact))
+    }
+    pub(super) fn possible(self, key: StateKey, q: &[PieceKind]) -> bool {
+        let Self {
+            left,
+            need,
+            exact,
+            save,
+        } = self;
+        let b = key.board;
+        // Avoid combinatorial cover work on long suffixes. These cutoffs
+        // disable only a negative test, never a move or a field height.
+        if need.div_ceil(4) > left {
+            return false;
+        }
+        if left > COVER_LIMIT + 1 {
+            return true;
+        }
+        let gaps = demand::Gaps::from_pieces(residual(key, q)).unwrap();
+        if (gaps.clearable(b, need as u8) as usize) < need {
+            return false;
+        }
+        if left == 1 {
+            return last(b, key.active, need, save, exact);
+        }
+        if usize::from(b.occupied_height_10()) > ROWS || left > COVER_LIMIT {
+            return true;
+        }
+        let mut pieces = Stock::default();
+        for p in residual(key, q) {
+            pieces.add(p);
+        }
+        let base = tiling::packed(b);
+        let mut probe = Cover {
+            poses: catalog(),
+            pair: (left == 2).then_some((base, exact)),
+            save,
+            placed: [(0, PieceKind::I); COVER_LIMIT],
+        };
+        probe.feasible(base, pieces, need, gaps)
+    }
+}
+
 fn residual(key: StateKey, q: &[PieceKind]) -> impl Iterator<Item = PieceKind> + '_ {
     std::iter::once(key.active)
         .chain(key.hold)
         .chain(q[key.cursor as usize..].iter().copied())
 }
 
-pub(super) fn possible(
-    plan: Plan,
-    key: StateKey,
-    q: &[PieceKind],
-    left: usize,
+fn last(
+    b: ForwardBoard,
+    p: PieceKind,
     need: usize,
+    save: Option<SpinProfileId>,
+    exact: bool,
 ) -> bool {
-    let b = key.board;
-    // Avoid combinatorial cover work on long suffixes. These cutoffs
-    // disable only a negative test, never a move or a field height.
-    if need.div_ceil(4) > left {
-        return false;
-    }
-    if left > COVER_LIMIT + 1 {
-        return true;
-    }
-    let gaps = demand::Gaps::from_pieces(residual(key, q)).unwrap();
-    if (gaps.clearable(b, need as u8) as usize) < need {
-        return false;
-    }
-    let save = (plan.config.line_clear_policy == ForwardLineClearPolicy::PreserveBackToBack)
-        .then_some(plan.config.spin_profile);
-    if left == 1 {
-        return last(b, key.active, need, save);
-    }
-    if usize::from(b.occupied_height_10()) > ROWS || left > COVER_LIMIT {
-        return true;
-    }
-    let mut pieces = Stock::default();
-    for p in residual(key, q) {
-        pieces.add(p);
-    }
-    let mut probe = Cover {
-        poses: catalog(),
-        save,
-        placed: [(0, PieceKind::I); COVER_LIMIT],
-    };
-    probe.feasible(tiling::packed(b), pieces, need, gaps)
-}
-
-fn last(b: ForwardBoard, p: PieceKind, need: usize, save: Option<SpinProfileId>) -> bool {
     let index = demand::ClearIndex::get(p);
     for y in 0..b.occupied_height_10() {
         for section in &index.by_gap[usize::from(FULL as u16 ^ b.row_10(y))] {
@@ -116,25 +157,25 @@ fn last(b: ForwardBoard, p: PieceKind, need: usize, save: Option<SpinProfileId>)
             let Some(n) = section.clears(b, bottom) else {
                 continue;
             };
-            if usize::from(n) < need {
+            if usize::from(n) < need || (exact && usize::from(n) != need) {
                 continue;
             }
-            if let Some(profile) = save.filter(|_| {
-                usize::from(b.occupied_height_10()) <= ROWS
-                    && usize::from(bottom + section.span) <= ROWS
-            }) {
-                let before = tiling::packed(b);
-                let mut mask = 0u128;
-                for k in 0..section.span {
-                    mask |= u128::from(section.rows[usize::from(k)]) << ((bottom + k) * 10);
-                }
-                if tiling::preservation(profile, p, before, mask, tiling::full_rows(before | mask))
-                    == BeforeSpinEvidenceDecision::Rejects
-                {
-                    continue;
-                }
+            let Some(profile) = save else {
+                return true;
+            };
+            if usize::from(b.occupied_height_10().max(bottom + section.span)) > ROWS {
+                return true;
             }
-            return true;
+            let before = tiling::packed(b);
+            let mut mask = 0u128;
+            for k in 0..section.span {
+                mask |= u128::from(section.rows[usize::from(k)]) << ((bottom + k) * 10);
+            }
+            if tiling::preservation(profile, p, before, mask, tiling::full_rows(before | mask))
+                != BeforeSpinEvidenceDecision::Rejects
+            {
+                return true;
+            }
         }
     }
     false
@@ -152,15 +193,6 @@ impl Stock {
         self.counts += 1 << (4 * piece_index(p));
         self.size += 1;
     }
-    fn remove(self, unit: u32) -> Option<Self> {
-        if self.counts & (15 * unit) == 0 {
-            return None;
-        }
-        Some(Self {
-            counts: self.counts - unit,
-            size: self.size - 1,
-        })
-    }
     fn gaps(self) -> &'static demand::Gaps {
         demand::Gaps::from_pieces(PieceKind::STANDARD_TETROMINOES.into_iter().flat_map(|p| {
             let count = (self.counts >> (4 * piece_index(p))) & 15;
@@ -177,14 +209,12 @@ impl Stock {
 struct Part {
     mask: u64,
     offset: u8,
-    unit: u32,
-    piece: PieceKind,
 }
-type Catalog = [Vec<Part>; 10];
+type Catalog = [[Vec<Part>; 10]; 7];
 fn catalog() -> &'static Catalog {
     static TABLE: OnceLock<Catalog> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut out: Catalog = std::array::from_fn(|_| Vec::new());
+        let mut out: Catalog = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
         for (i, poses) in tiling::catalog().iter().enumerate() {
             for p in poses {
                 let bits = p.cells as u64;
@@ -197,12 +227,7 @@ fn catalog() -> &'static Catalog {
                     for offset in [0, 10, 20, 30] {
                         let row = (mask >> offset) & FULL as u64;
                         if row != 0 {
-                            out[row.trailing_zeros() as usize].push(Part {
-                                mask,
-                                offset,
-                                unit: 1 << (4 * i),
-                                piece: PieceKind::STANDARD_TETROMINOES[i],
-                            });
+                            out[i][row.trailing_zeros() as usize].push(Part { mask, offset });
                         }
                     }
                 }
@@ -212,11 +237,61 @@ fn catalog() -> &'static Catalog {
     })
 }
 struct Cover {
+    pair: Option<(u128, bool)>,
     poses: &'static Catalog,
     save: Option<SpinProfileId>,
     placed: [(u128, PieceKind); COVER_LIMIT],
 }
 impl Cover {
+    // Only for a two-piece root, never for a projected row. No blank row
+    // can be completed by two tetrominoes, so every first clear is visited.
+    fn pair_possible(
+        &self,
+        base: u128,
+        b: u128,
+        left: Stock,
+        rows: u128,
+        need: usize,
+        exact: bool,
+    ) -> bool {
+        let clears = rows.count_ones() as usize;
+        let admissible = |before: u128, mask: u128, p| {
+            mask & (FULL | (before << 10)) != 0
+                && self.save.is_none_or(|profile| {
+                    tiling::preservation(profile, p, before, mask, rows)
+                        != BeforeSpinEvidenceDecision::Rejects
+                })
+        };
+        if left.size == 0 {
+            // Both tiles touch this first cleared row. Each must be
+            // supported in its own turn and the first may not clear.
+            return clears >= need
+                && (!exact || clears == need)
+                && self.placed[..2].iter().any(|&(mask, p)| {
+                    let before = b ^ mask;
+                    let first = before ^ base;
+                    first & (FULL | (base << 10)) != 0
+                        && tiling::full_rows(before) == 0
+                        && admissible(before, mask, p)
+                });
+        }
+        if clears >= need {
+            // The spare may already be on the board, enabling a spin or support.
+            return !exact || clears == need;
+        }
+        // Exactly one tile touches this row. If the spare completed another
+        // simultaneous row, BOTH tiles touch that row (the last lock must
+        // touch every cleared row), handled by the case above. Otherwise
+        // the spare has to lock later, after all these rows disappear.
+        let (mask, p) = self.placed[0];
+        if !admissible(base, mask, p) {
+            return false;
+        }
+        let (next, _, _) = crate::board::clear_placed_10(ROWS as u8, tiling::board(b));
+        let piece = PieceKind::STANDARD_TETROMINOES[left.counts.trailing_zeros() as usize / 4];
+        last(next, piece, need - clears, self.save, exact)
+    }
+
     fn feasible(&mut self, b: u128, left: Stock, need: usize, gaps: &demand::Gaps) -> bool {
         let available = 4 * left.size;
         let mut bits = b;
@@ -243,6 +318,9 @@ impl Cover {
         if gap == 0 {
             let rows = tiling::full_rows(b);
             let clears = rows.count_ones() as usize;
+            if let Some((base, exact)) = self.pair {
+                return self.pair_possible(base, b, left, rows, need, exact);
+            }
             if left.size == 0 {
                 if clears < need {
                     return false;
@@ -274,26 +352,35 @@ impl Cover {
         if gap.count_ones() as usize > left.size * 4 {
             return false;
         }
-        for part in &self.poses[gap.trailing_zeros() as usize] {
-            if part.offset > shift {
-                continue;
-            }
-            let Some(rest) = left.remove(part.unit) else {
-                continue;
+        // Select a kind once per nonempty nibble, not once per pose.
+        // The order within a kind is the original catalog order.
+        let x = gap.trailing_zeros() as usize;
+        let mut kinds = left.counts;
+        while kinds != 0 {
+            let i = kinds.trailing_zeros() as usize / 4;
+            kinds &= !(15 << (4 * i));
+            let rest = Stock {
+                counts: left.counts - (1 << (4 * i)),
+                size: left.size - 1,
             };
-            let offset = shift - part.offset;
-            if u32::from(offset) + (64 - part.mask.leading_zeros()) > BITS as u32 {
-                return true;
-            }
-            let mask = u128::from(part.mask) << offset;
-            if mask & b != 0 {
-                continue;
-            }
-            if self.save.is_some() {
-                self.placed[depth] = (mask, part.piece);
-            }
-            if self.fill(b | mask, rest, need, shift, depth + 1) {
-                return true;
+            for part in &self.poses[i][x] {
+                if part.offset > shift {
+                    continue;
+                }
+                let offset = shift - part.offset;
+                if u32::from(offset) + (64 - part.mask.leading_zeros()) > BITS as u32 {
+                    return true;
+                }
+                let mask = u128::from(part.mask) << offset;
+                if mask & b != 0 {
+                    continue;
+                }
+                if self.save.is_some() || self.pair.is_some() {
+                    self.placed[depth] = (mask, PieceKind::STANDARD_TETROMINOES[i]);
+                }
+                if self.fill(b | mask, rest, need, shift, depth + 1) {
+                    return true;
+                }
             }
         }
         false
@@ -305,6 +392,84 @@ mod tests {
     use super::*;
     use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
     use ForwardSpinLineRequirement::{AtLeast, Exact};
+
+    #[test]
+    fn every_pair_keeps_the_ordered_seed_witnesses() {
+        // Compare before field merging. An equivalent field reached by a
+        // different placement or rotation must not mask a missing witness.
+        let control = ExecutionControl::default();
+        use SpinProfileId::*;
+        for (bits, hold, profile, save) in [
+            (0x260bb7fa_u128, true, AllMiniPlus, false),
+            (0x3f | (0x3f << 10), false, Disabled, true),
+            (0x3f | (0x3f << 10), true, AllMini, false),
+            (0x3fffcff3fc, false, TSpinSimple, true),
+            (0x260bb7fa, true, TSpins, true),
+            (0x40381e1fc7, false, TSpinsPlus, true),
+            (0xffbfeffbfe, true, AllSpin, true),
+            (0x3ffc2f, false, AllSpinPlus, true),
+            (0x260bb7fa, true, AllMini, true),
+            (0x260bb7fa, true, AllMiniPlus, true),
+            (0xffbfe | (1 << 120), false, AllMiniPlus, false),
+        ] {
+            for a in PieceKind::STANDARD_TETROMINOES {
+                for z in PieceKind::STANDARD_TETROMINOES {
+                    let mut q = ForwardSearchQuery::new(
+                        Board256Mask::from_words([bits as u64, (bits >> 64) as u64, 0, 0]),
+                        crate::FORWARD_BOARD_HEIGHT,
+                        vec![a, z],
+                        hold,
+                        RuleProfileId::SrsPlus,
+                        profile,
+                        None,
+                        None,
+                        ForwardSearchMode::MaximumDamage,
+                    )
+                    .with_guarantee(ForwardGuarantee {
+                        kind: Kind::Build,
+                        all_locks: true,
+                    });
+                    if save {
+                        q = q.with_line_clear_policy(ForwardLineClearPolicy::PreserveBackToBack);
+                    }
+                    let mut engine = Engine::new(Plan::new(&q, &control).unwrap()).unwrap();
+                    let mut walk = Walk::default();
+                    let mut run = |query: &ForwardSearchQuery| {
+                        let plan = Plan::new(query, &control).unwrap();
+                        let mut paths = Vec::new();
+                        walk.start(vec![a, z], None, plan, &mut engine, &control)
+                            .unwrap();
+                        loop {
+                            match walk.step(plan, None, &mut engine, &control).unwrap() {
+                                Step::Pending => {}
+                                Step::Found(_) => paths.push(walk.path.clone()),
+                                Step::End => break,
+                            }
+                        }
+                        paths
+                    };
+                    let all = run(&q);
+                    for lines in [
+                        Exact(0),
+                        Exact(1),
+                        Exact(2),
+                        AtLeast(1),
+                        AtLeast(2),
+                        AtLeast(4),
+                    ] {
+                        let actual = run(&q.clone().with_build_lines(lines));
+                        let expected = all.iter().filter(|path| {
+                            lines.matches(path.iter().map(|s| s.cleared_lines()).sum::<u8>())
+                        });
+                        assert!(
+                            actual.iter().eq(expected),
+                            "{bits:x} {a:?} {z:?} {profile:?} {lines:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn filtered_witnesses_match_unfiltered_builds() {
