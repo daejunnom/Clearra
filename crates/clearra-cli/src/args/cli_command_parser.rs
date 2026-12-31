@@ -237,6 +237,7 @@ mod gui_product_tests {
         for lang in ["en", "ko", "ja"] {
             let help = crate::run_with_args(["clearra", "--lang", lang, "build-100", "--help"]);
             assert!(help.stdout().contains("[IOSZ]!"));
+            assert!(help.stdout().contains("--lines 2+"));
             assert!(!help.stdout().contains("--height"));
             assert!(!help.stdout().contains("--guarantee"));
         }

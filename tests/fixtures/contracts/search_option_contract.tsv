@@ -80,6 +80,7 @@ forward-build-100	source	enum	fixed|pattern	both|empty|varying-inventory	-	-	nam
 forward-build-100	hold	boolean	off|on	invalid	on	on	named	/forward build-100	hold	--hold|--no-hold	direct-hold-policy	none
 forward-build-100	rule	enum	srs-plus|srs|srs-x|jstris-180	custom|no-kick	srs-plus	srs-plus	named	/forward build-100	kicktable	--rule	direct-built-in-profile	none
 forward-build-100	spin-profile	enum	t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus	invalid|disabled	all-mini-plus	all-mini-plus	named	/forward build-100	spin-profile	--spin-profile	gui-native-and-discord-default-aligned	none
+forward-build-100	lines	enum	any|0|1|2|2+|4+|5|5+|255|255+	0+|256|256+|-1|invalid	any	any	named	/forward build-100	lines	--lines	total-cleared-rows-filter	all-supplied-pieces-locked
 forward-build-100	preserve-b2b	boolean	off|on	invalid	off	off	named	/forward build-100	preserve-b2b	--preserve-b2b	direct-objective-filter	none
 forward-build-100	workers	integer	1|2|64	0	adaptive	auto	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result
 forward-build-100	logical-processors	boolean	off|on	invalid	off	off	excluded	-	host-policy	none	host-owned-performance-policy	does-not-change-search-result

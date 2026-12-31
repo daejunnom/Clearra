@@ -77,6 +77,7 @@ fn product_dispatch_rejects_retired_entry_points_and_variable_bags() {
         "spin-finder --queue T --guarantee spin",
         "build-100 --board-mask 0 --patterns P6",
         "build-100 --queue I --height 4",
+        "build-100 --queue I --lines 0+",
         "build-100 --board-mask 0",
     ] {
         let result = clearra().args(command.split_whitespace()).output().unwrap();
@@ -97,6 +98,8 @@ fn build_100_returns_shared_fields_from_the_forward_engine() {
         "0",
         "--patterns",
         "[IO]!",
+        "--lines",
+        "0",
         "--hold",
         "--preserve-b2b",
         "--workers",
@@ -106,4 +109,32 @@ fn build_100_returns_shared_fields_from_the_forward_engine() {
     assert_eq!(guarantee["kind"], "build");
     assert_eq!(guarantee["total_patterns"], 2);
     assert!(guarantee["covered_fields"].as_u64().unwrap() > 0);
+}
+
+#[cfg(feature = "gui-only")]
+#[test]
+fn build_100_counts_earlier_clears_and_consumes_the_remaining_queue() {
+    let count = |lines: &str| {
+        let result = run_json(&[
+            "build-100",
+            "--board-mask",
+            "0x3f",
+            "--queue",
+            "IO",
+            "--no-hold",
+            "--lines",
+            lines,
+            "--workers",
+            "1",
+        ]);
+        result["summary"]["guarantee"]["covered_fields"]
+            .as_u64()
+            .unwrap()
+    };
+    // The I can make a PC on the first lock. There are only 14 cells in total.
+    let any = count("any");
+    let zero = count("0");
+    let one = count("1+");
+    assert!(zero > 0 && one > 0);
+    assert_eq!(any, zero + one);
 }

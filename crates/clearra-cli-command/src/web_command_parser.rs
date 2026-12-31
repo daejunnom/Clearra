@@ -2794,6 +2794,29 @@ fn resolve_forward_height(
     Ok(height)
 }
 
+// A spin constrains one lock. A common field constrains the sum across
+// every lock, so it can clear more than four rows.
+fn forward_lines(route: &str, value: &str) -> Option<ForwardSpinLineRequirement> {
+    if value.eq_ignore_ascii_case("any") {
+        return Some(ForwardSpinLineRequirement::Any);
+    }
+    let digits = value.strip_suffix('+').unwrap_or(value);
+    if route == "build-100"
+        && (digits.starts_with('+') || (digits.len() > 1 && digits.starts_with('0')))
+    {
+        return None;
+    }
+    let lines = digits.parse::<u8>().ok()?;
+    if lines > 4 && route != "build-100" {
+        return None;
+    }
+    match (value != digits, lines) {
+        (true, 0) => None,
+        (true, _) => Some(ForwardSpinLineRequirement::AtLeast(lines)),
+        (false, _) => Some(ForwardSpinLineRequirement::Exact(lines)),
+    }
+}
+
 fn parse_forward_command(
     tokens: &[String],
     route: &str,
@@ -2950,38 +2973,14 @@ fn parse_forward_command(
                     )
                 })?);
             }
-            "--lines" if spin_finder => {
+            "--lines" if spin_finder || guarantee.is_some() => {
                 let value = next_value(tokens, &mut cursor, "--lines")?;
-                target_lines = if value.eq_ignore_ascii_case("any") {
-                    ForwardSpinLineRequirement::Any
-                } else {
-                    let (line_text, at_least) = value
-                        .strip_suffix('+')
-                        .map_or((value, false), |minimum| (minimum, true));
-                    let lines = line_text.parse::<u8>().map_err(|_| {
-                        WebCommandError::new(
-                            WebCommandErrorCode::InvalidValue,
-                            format!("invalid --lines value '{value}'"),
-                        )
-                    })?;
-                    if lines > 4 {
-                        return Err(WebCommandError::new(
-                            WebCommandErrorCode::InvalidValue,
-                            "spin-finder --lines must be any, 0..4, or 1+..4+",
-                        ));
-                    }
-                    if at_least && lines == 0 {
-                        return Err(WebCommandError::new(
-                            WebCommandErrorCode::InvalidValue,
-                            "spin-finder --lines at-least form must be 1+ through 4+",
-                        ));
-                    }
-                    if at_least {
-                        ForwardSpinLineRequirement::AtLeast(lines)
-                    } else {
-                        ForwardSpinLineRequirement::Exact(lines)
-                    }
-                };
+                target_lines = forward_lines(route, value).ok_or_else(|| {
+                    WebCommandError::new(
+                        WebCommandErrorCode::InvalidValue,
+                        format!("invalid {route} --lines value '{value}'"),
+                    )
+                })?;
             }
             "--spin-category" if spin_finder => {
                 let value = next_value(tokens, &mut cursor, "--spin-category")?;
@@ -3074,6 +3073,11 @@ fn parse_forward_command(
         mode,
     )
     .with_line_clear_policy(line_clear_policy)
+    .with_build_lines(if guarantee.is_some() {
+        target_lines
+    } else {
+        ForwardSpinLineRequirement::Any
+    })
     .with_forward_options(guarantee, representative)
     .map_err(|_| {
         invalid(if guarantee.is_some() {

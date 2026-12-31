@@ -178,7 +178,8 @@ pub fn validate(root: &str, args: &[String]) -> Result<(), WebCommandError> {
                     "--height" | "--representative-per-queue" => root != "build-100",
                     "--spin-profile" | "--preserve-b2b" => root != "ren",
                     "--initial-combo" | "--initial-b2b" | "--minimum-damage" => root == "damage",
-                    "--lines" | "--spin-category" => root == "spin-finder",
+                    "--lines" => matches!(root, "spin-finder" | "build-100"),
+                    "--spin-category" => root == "spin-finder",
                     _ => false,
                 },
                 "recovery" => matches!(
@@ -393,6 +394,7 @@ fn valid_value(root: &str, mode: &str, evaluate: bool, option: &str, value: &str
                 }
         }
         "--spin-category" => matches!(value, "any" | "t" | "other"),
+        "--lines" if root == "build-100" => super::forward_lines(root, value).is_some(),
         "--lines" if root != "pc" => matches!(
             value,
             "any" | "0" | "1" | "2" | "3" | "4" | "1+" | "2+" | "3+" | "4+"

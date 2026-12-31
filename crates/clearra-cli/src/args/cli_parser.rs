@@ -231,7 +231,7 @@ pub enum ProductHelpTopic {
     Utility,
 }
 
-const BUILD_100_USAGE: &str = "clearra build-100 --board-mask HEX (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--preserve-b2b]";
+const BUILD_100_USAGE: &str = "clearra build-100 --board-mask HEX (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--rule srs-plus|srs|srs-x|jstris-180] [--spin-profile t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--lines any|N|N+] [--preserve-b2b]";
 
 impl CliHelpTopic {
     #[cfg(feature = "gui-only")]
@@ -239,12 +239,12 @@ impl CliHelpTopic {
         if matches!(self, Self::Product(ProductHelpTopic::Build100)) {
             let constraint = match language {
                 LanguageId::Ko => {
-                    "모든 큐의 미노별 개수가 같아야 합니다. P7과 [IOSZ]!을 사용할 수 있습니다. 각 큐의 미노를 모두 놓은 뒤의 공통 필드를 찾습니다."
+                    "모든 큐의 미노별 개수가 같아야 합니다. P7과 [IOSZ]!을 사용할 수 있습니다. 각 큐의 미노를 모두 놓은 뒤의 공통 필드를 찾습니다. --lines 0은 한 줄도 지우지 않은 경우, --lines 2는 총 2줄, --lines 2+는 총 2줄 이상을 뜻합니다."
                 }
                 LanguageId::Ja => {
-                    "すべてのキューで各ミノの個数を揃えてください。P7 と [IOSZ]! が使えます。各キューのミノをすべて置いた後の共通盤面を探します。"
+                    "すべてのキューで各ミノの個数を揃えてください。P7 と [IOSZ]! が使えます。各キューのミノをすべて置いた後の共通盤面を探します。--lines 0 は消去なし、--lines 2 は合計2行、--lines 2+ は合計2行以上です。"
                 }
-                _ => "Each queue must have the same piece counts. P7 and [IOSZ]! are valid. The search compares fields after placing every piece in each queue.",
+                _ => "Each queue must have the same piece counts. P7 and [IOSZ]! are valid. The search compares fields after placing every piece in each queue. Use --lines 0 for no clears, --lines 2 for exactly two lines in total or --lines 2+ for at least two.",
             };
             return CliOutput::success(format!("{BUILD_100_USAGE}\n{constraint}"));
         }

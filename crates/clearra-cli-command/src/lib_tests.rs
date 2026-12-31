@@ -10,7 +10,8 @@ use clearra_core_domain::{
     piece::{piece_kind::PieceKind, rotation::RotationState},
 };
 use clearra_forward_search::{
-    ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory, FORWARD_BOARD_HEIGHT,
+    ForwardGuaranteeKind, ForwardSearchMode, ForwardSpinCategory, ForwardSpinLineRequirement,
+    FORWARD_BOARD_HEIGHT,
 };
 use clearra_objectives::policy::{
     objective_policy::ObjectivePolicy,
@@ -3729,6 +3730,7 @@ fn build_100_uses_fixed_inventory_on_the_whole_board_across_hosts() {
             assert!(goal.all_locks);
             assert_eq!(query.height(), FORWARD_BOARD_HEIGHT);
             assert_eq!(query.piece_source().pattern_count(), queues);
+            assert_eq!(query.build_lines(), ForwardSpinLineRequirement::Any);
             assert!(!query.hold_enabled());
             assert!(query.initial_back_to_back().is_none());
             assert!(query.initial_combo().is_none());
@@ -3737,6 +3739,53 @@ fn build_100_uses_fixed_inventory_on_the_whole_board_across_hosts() {
                 clearra_forward_search::ForwardLineClearPolicy::PreserveBackToBack
             );
         }
+    }
+}
+
+#[test]
+fn build_100_lines_apply_to_the_full_queue_across_hosts() {
+    use ForwardSpinLineRequirement::{Any, AtLeast, Exact};
+    for (value, expected) in [
+        ("any", Any),
+        ("0", Exact(0)),
+        ("2", Exact(2)),
+        ("2+", AtLeast(2)),
+        ("5", Exact(5)),
+        ("5+", AtLeast(5)),
+        ("255+", AtLeast(255)),
+    ] {
+        for command in [
+            format!("clearra build-100 --lines {value} --queue IO --no-hold"),
+            format!("clearra build-100 --patterns P7 --preserve-b2b --lines {value}"),
+        ] {
+            for request in forward_host_requests(&command) {
+                let app = request
+                    .expect(&command)
+                    .to_app_request()
+                    .expect("app request");
+                let AppCommand::Damage(cmd) = app.command() else {
+                    panic!("unexpected build transport");
+                };
+                let query = cmd.query();
+                assert_eq!(query.build_lines(), expected);
+                assert!(query.guarantee().unwrap().all_locks);
+            }
+        }
+    }
+    for value in forward_contract_invalid_values("forward-build-100", "lines") {
+        let command = format!("clearra build-100 --patterns P7 --lines {value}");
+        for request in forward_host_requests(&command) {
+            assert!(request.is_err(), "{command}");
+        }
+    }
+    for request in forward_host_requests("clearra spin-finder --queue T --lines 2+") {
+        let request = request.expect("spin lines");
+        let query = request.forward_search_query().unwrap();
+        assert_eq!(query.build_lines(), Any);
+        let ForwardSearchMode::SpinFinder(target) = query.mode() else {
+            panic!("expected a spin target");
+        };
+        assert_eq!(target.line_requirement(), AtLeast(2));
     }
 }
 
@@ -3760,7 +3809,12 @@ fn only_the_canonical_build_100_route_accepts_universal_builds() {
         "build-100 --queue T --initial-combo 1",
         "build-100 --queue T --initial-b2b 0",
         "build-100 --queue T --minimum-damage 2",
-        "build-100 --queue T --lines 2",
+        "build-100 --queue T --spin-category t",
+        "build-100 --queue T --lines +2",
+        "build-100 --queue T --lines 2++",
+        "damage --queue T --lines 2",
+        "ren --queue T --lines 2",
+        "spin-finder --queue T --lines 5+",
         "build-100 --patterns P7 --representative-per-queue",
         "build-100 --patterns P7 --spin-sequence full:2:t",
         "build-100 --patterns P7 --guarantee-depth within",

@@ -165,7 +165,7 @@ PC確率の専用検索を実行し、入力ミノ順全体に対する完全な
   または: clearra finesse score --initial-mask HEX --height N --placements PIECE:rotation:x:y,... (--queue QUEUE | --patterns PATTERN) [--hold empty|PIECE|--no-hold] [--pattern-knowledge both|oracle|visible-7] [--rule RULE]
 配置済みの操作の採点は既定で1ワーカーを使用します。ネイティブ版では並列採点は未対応です。"#
         }
-        ProductHelpTopic::Build100 => "使い方: clearra build-100 --board-mask HEX (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--preserve-b2b]",
+        ProductHelpTopic::Build100 => "使い方: clearra build-100 --board-mask HEX (--queue QUEUE | --patterns PATTERN) [--hold|--no-hold] [--lines any|N|N+] [--preserve-b2b]",
         ProductHelpTopic::Damage => {
             r#"使い方: clearra damage --board-mask HEX [--height 1..24] [--queue QUEUE | --patterns PATTERN] [--representative-per-queue] [--hold|--no-hold] [--spin-profile disabled|t-spin-simple|t-spins|t-spins-plus|all-spin|all-spin-plus|all-mini|all-mini-plus] [--initial-combo 0..65535] [--initial-b2b 0..65535] [--preserve-b2b] [--minimum-damage 0..4294967295] [--rule srs-plus|srs|srs-x|jstris-180|no-kick] [--workers N|--auto-workers N] [--use-all-cpu-threads]
 既定のスピンプロファイルはall-mini-plusです。--minimum-damageを指定すると指定値以上を検索し、省略すると最大攻撃力の結果を返します。

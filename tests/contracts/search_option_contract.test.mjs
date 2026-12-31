@@ -149,7 +149,12 @@ test("v2 freezes compatibility defaults and fail-closed dependencies", () => {
   assert.equal(row("forward-ren", "height").nativeDefault, "8");
   assert.deepEqual(rows.filter(({ family, disposition }) =>
     family === "forward-build-100" && disposition === "named").map(({ option }) => option),
-  ["source", "hold", "rule", "spin-profile", "preserve-b2b"]);
+  ["source", "hold", "rule", "spin-profile", "lines", "preserve-b2b"]);
+  const buildLines = row("forward-build-100", "lines");
+  assert.equal(buildLines.nativeDefault, "any");
+  assert.equal(buildLines.discordDefault, "any");
+  assert.equal(buildLines.lowering, "--lines");
+  assert.ok(buildLines.valid.includes("2+") && buildLines.valid.includes("5"));
   assert.ok(!rows.some(({ option }) => ["guarantee", "guarantee-depth"].includes(option)));
   assert.equal(row("spin-structure", "minimality").exposure, "minimality");
 });
