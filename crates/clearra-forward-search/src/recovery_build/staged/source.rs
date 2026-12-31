@@ -237,8 +237,11 @@ impl Source {
             let mut root = NONE;
             let mut counts = None;
             let mut same = true;
+            let expected = (1.0 / second.pattern_count() as f64).to_bits();
+            let mut uniform = true;
             for i in 0..second.pattern_count() {
                 cancelled(control)?;
+                uniform &= second.weight_at(i).get().to_bits() == expected;
                 let queue = second.sequence_at(i);
                 if queue.len() != usize::from(second_len) {
                     return Err(Error::PatternDomainUnavailable);
@@ -252,7 +255,12 @@ impl Source {
                     counts = Some(c);
                 }
             }
-            (root, false, if same { counts } else { None })
+            // Explicit storage can encode a uniform, duplicate-free
+            // language too. Count once to prove injectivity before using
+            // DAG cardinality in place of rescanning ranks on every shard.
+            let countable =
+                uniform && diagram.count(root, first_len, end)? == second.pattern_count() as u128;
+            (root, countable, if same { counts } else { None })
         };
         Ok(Self {
             first_len,

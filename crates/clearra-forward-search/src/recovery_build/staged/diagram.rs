@@ -35,6 +35,26 @@ impl Diagram {
             && self.count_memo.capacity() <= 2048
     }
 
+    /// Incremental unions of explicit queues leave transient nodes that
+    /// never occur in the final language. Reuse only its reachable DAG.
+    /// Bound the temporary packet and recursion as well as the final cache.
+    pub(super) fn compact_suffix(
+        &mut self,
+        root: &mut Id,
+        start: u16,
+        end: u16,
+    ) -> Result<(), Error> {
+        if !self.small_blueprint() && self.nodes.len() <= 16_384 && end - start <= 128 {
+            let packet = self.export([*root, NONE])?;
+            if packet.nodes.len() <= 1024 {
+                let mut compact = Self::default();
+                *root = compact.import(&packet, end)?[0];
+                *self = compact;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn node_count(&self) -> usize {
         self.nodes.len()

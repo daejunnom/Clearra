@@ -165,8 +165,15 @@ impl RecoveryBuildParallelCoordinator {
         let initialization: Arc<[u8]> = wire::encode_initialization(&source.query).into();
         // Fixed partitioning makes all worker counts use identical arithmetic
         // and search quotients. Parallelism does not change a probability space.
-        let batch_size = if source.query.allow_piece_exchange || source.first.pattern_count() <= 64
-        {
+        let rows = source.first.pattern_count();
+        let batch_size = if source.query.allow_piece_exchange {
+            // Let adjacent prefixes share the solver and suffix memo. Exchange
+            // has the widest frontier, so keep 64 independent shards when
+            // possible and never group more than 4096 pairs (or a single row).
+            (rows / 64)
+                .min(4096 / source.second.pattern_count())
+                .clamp(1, 8)
+        } else if rows <= 64 {
             1
         } else {
             MAX_BATCH
@@ -251,6 +258,28 @@ impl RecoveryBuildParallelCoordinator {
                 },
                 Vec::new(),
             ));
+        }
+        if self.next == 0 && self.source.impossible_source_quota() {
+            // All queue words have the same length. This one certificate
+            // covers the original product, including non-uniform weights.
+            let rows = self.source.first.pattern_count();
+            self.accumulator.record_block(
+                &self.source,
+                0,
+                rows,
+                BlockResult {
+                    counts: [0, 0, self.source.possible],
+                    probabilities: [0.0, 0.0, 1.0],
+                    states: 0,
+                    normal: None,
+                    recovery: None,
+                },
+            )?;
+            self.next = rows as u128;
+            self.merged = self.next;
+            self.finished_pairs = self.source.possible;
+            self.source.progress(self.finished_pairs, control);
+            return Ok((Completed, Vec::new()));
         }
         // Only active work occupies dispatch slots. Completed scalar summaries
         // wait in rank order without starving idle workers behind a slow shard.

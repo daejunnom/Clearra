@@ -273,7 +273,7 @@ impl Producer {
             middle: None,
             result: None,
             current: Vec::new(),
-            done: false,
+            done: prepared.impossible_source_quota(),
         })
     }
     pub(super) fn stage(&self, orientation: u32) -> Option<&super::super::staged::geometry::Stage> {
@@ -282,7 +282,7 @@ impl Producer {
     pub fn advance(&mut self, control: &ExecutionControl) -> Result<Option<Plan>, Error> {
         for _ in 0..256 {
             cancelled(control)?;
-            if self.orientation >= self.geometry.stages.len() {
+            if self.done || self.orientation >= self.geometry.stages.len() {
                 self.done = true;
                 return Ok(None);
             }

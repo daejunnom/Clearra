@@ -684,3 +684,27 @@ fn recovery_build_support_quotient_matches_independent_input_enumeration() {
         );
     }
 }
+
+#[test]
+fn recovery_explicit_suffix_retains_only_the_live_queue_language() {
+    let mut q = query();
+    q.second_supply = "P4".into();
+    let p = PreparedPopulation::new(q).unwrap();
+    let control = ExecutionControl::default();
+    let mut blueprint = SecondBlueprint::default();
+    for start in [1, 0] {
+        let (source, mut d) = blueprint.shard(&p, start, 1, &control).unwrap();
+        assert!(blueprint.0.is_some());
+        assert!(source.compact_second);
+        assert_eq!(d.count(source.universe, 0, source.end).unwrap(), 840);
+        let rest = source.follow_first(&d, source.universe, &p.first.sequence_at(start));
+        assert_eq!(rest, source.second);
+        for j in 0..p.second.pattern_count() {
+            assert!(source.accepts_second(&d, rest, &p.second.sequence_at(j)));
+        }
+        assert_eq!(
+            source.follow_first(&d, source.universe, &p.first.sequence_at(1 - start)),
+            diagram::NONE
+        );
+    }
+}

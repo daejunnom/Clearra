@@ -62,8 +62,11 @@ impl SecondBlueprint {
             }
             _ => {
                 let mut diagram = diagram::Diagram::default();
-                let source =
+                let mut source =
                     Source::compile_second(&mut diagram, first_len, &prepared.second, control)?;
+                if count < prepared.first.pattern_count() {
+                    diagram.compact_suffix(&mut source.second, first_len, source.end)?;
+                }
                 // Keep only the read-only suffix. No queue prefix, solver
                 // state, geometry ID or probability can leak across shards.
                 if count < prepared.first.pattern_count() && diagram.small_blueprint() {

@@ -177,6 +177,11 @@ fn recovery_build_parallel_cancellation_does_not_certify_no_path() {
 #[test]
 fn recovery_build_parallel_p7_product_is_lazy_and_reorder_window_is_bounded() {
     let mut q = query();
+    // Seven first-origin locks are required, so this exercises real
+    // dispatch instead of the impossible source quota certificate.
+    q.fields.initial = Board256Mask::from_words([0xc0383f3fc7, 0, 0, 0]);
+    q.fields.middle = Board256Mask::from_words([0x3ff3fc7c0c038, 0, 0, 0]);
+    q.fields.result = Board256Mask::from_words([0x30483f07f3f8f, 0, 0, 0]);
     q.first_supply = "P7".into();
     q.second_supply = "P7".into();
     let mut c = RecoveryBuildParallelCoordinator::new(q, 2).unwrap();
@@ -286,4 +291,86 @@ fn recovery_build_slow_first_shard_does_not_starve_idle_workers() {
     c.absorb(&complete(&mut w, &first, &control), &control)
         .unwrap();
     assert_eq!(c.finish(&control).unwrap(), q.search(&control).unwrap());
+}
+
+#[test]
+fn recovery_source_quota_proves_full_impossible_product_without_dispatch() {
+    let control = ExecutionControl::default();
+    for catalog in [false, true] {
+        let mut q = query();
+        q.all_solutions = catalog;
+        q.first_supply = "P4".into();
+        q.second_supply = "P4".into();
+        q.hold_enabled = true;
+        let mut coordinator = RecoveryBuildParallelCoordinator::new(q, 6).unwrap();
+        let (status, packet) = coordinator.produce(32, &control).unwrap();
+        assert_eq!(status, RecoveryBuildParallelProduce::Completed);
+        assert!(packet.is_empty());
+        let report = coordinator.finish(&control).unwrap();
+        assert_eq!(report.possible, 705_600);
+        assert_eq!(report.evaluated, report.possible);
+        assert_eq!(report.no_path_count, report.possible);
+        assert_eq!(report.no_path_probability, 1.0);
+        assert_eq!(report.states, 0);
+        assert_eq!(report.solutions_complete, catalog);
+    }
+}
+
+#[test]
+fn recovery_source_quota_allows_one_held_surplus_and_unread_final_suffix() {
+    let control = ExecutionControl::default();
+    let mut q = query();
+    q.first_supply = "IJ".into();
+    q.second_supply = "OTZ".into();
+    for catalog in [false, true] {
+        q.all_solutions = catalog;
+        q.hold_enabled = false;
+        assert_eq!(q.search(&control).unwrap().no_path_count, 1);
+        q.hold_enabled = true;
+        assert_eq!(q.search(&control).unwrap().normal_count, 1);
+    }
+}
+
+#[test]
+fn recovery_exchange_groups_match_single_row_coverage_and_witness() {
+    let control = ExecutionControl::default();
+    let mut q = query();
+    q.first_supply = "P3".into();
+    q.fields.middle = Board256Mask::from_words([0x1c1ff, 0, 0, 0]);
+    q.fields.result = Board256Mask::from_words([0x8020080200, 0, 0, 0]);
+    let mut grouped = q.search(&control).unwrap();
+    assert!(grouped.normal_count > 0);
+    let mut coordinator = RecoveryBuildParallelCoordinator::new(q, 3).unwrap();
+    let mut worker =
+        RecoveryBuildParallelWorker::from_shared(coordinator.shared_worker_initialization())
+            .unwrap();
+    loop {
+        let (status, task) = coordinator.produce(1, &control).unwrap();
+        if status == RecoveryBuildParallelProduce::Completed {
+            break;
+        }
+        assert_eq!(status, RecoveryBuildParallelProduce::Batch);
+        coordinator
+            .absorb(&complete(&mut worker, &task, &control), &control)
+            .unwrap();
+    }
+    let mut single = coordinator.finish(&control).unwrap();
+    // Different sharing changes work counters, never the actual solution.
+    assert!(grouped.states < single.states);
+    for report in [&mut grouped, &mut single] {
+        report.states = 0;
+        for example in [&mut report.normal_example, &mut report.recovery_example]
+            .into_iter()
+            .flatten()
+        {
+            example.path.states = 0;
+        }
+    }
+    assert!((grouped.normal_probability - single.normal_probability).abs() < 1e-12);
+    assert!((grouped.recovery_probability - single.recovery_probability).abs() < 1e-12);
+    assert!((grouped.no_path_probability - single.no_path_probability).abs() < 1e-12);
+    grouped.normal_probability = single.normal_probability;
+    grouped.recovery_probability = single.recovery_probability;
+    grouped.no_path_probability = single.no_path_probability;
+    assert_eq!(grouped, single);
 }

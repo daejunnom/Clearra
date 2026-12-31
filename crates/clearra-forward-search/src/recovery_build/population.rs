@@ -188,6 +188,40 @@ impl PreparedPopulation {
             possible,
         })
     }
+    /// Every source except the final one must contribute exactly its own
+    /// target area / 4 locks, even when a lock fills a different target.
+    /// At the first draw from the final source, every earlier token has
+    /// either locked or occupies the one hold slot. A held token is shared
+    /// across boundaries, so the slack is cumulative, never one per stage.
+    /// The final source, in contrast, may have an arbitrary unread suffix.
+    pub fn impossible_source_quota(&self) -> bool {
+        let last = self.second.sequence_len_at(0);
+        if last < self.query.fields.result.count_ones() as usize / 4 {
+            return true;
+        }
+        let slack = usize::from(self.query.hold_enabled);
+        if self.stages.is_empty() {
+            let quota = self.query.fields.middle.count_ones() as usize / 4;
+            return !(quota..=quota + slack).contains(&self.first.sequence_len_at(0));
+        }
+        let mut excess = 0;
+        for (source, stage) in self.stages[..self.stages.len() - 1]
+            .iter()
+            .zip(&self.query.chain_stages)
+        {
+            let quota = stage.target.count_ones() as usize / 4;
+            let length = source.sequence_len_at(0);
+            if length < quota {
+                return true;
+            }
+            excess += length - quota;
+            if excess > slack {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn progress(&self, completed: u128, control: &ExecutionControl) {
         const MAX_EXACT: u128 = 9_007_199_254_740_991;
         if completed <= MAX_EXACT {

@@ -318,3 +318,16 @@ fn recovery_build_chain_row_ownership_survives_a_middle_line_clear() {
         }
     }
 }
+
+#[test]
+fn recovery_source_quota_shares_one_hold_across_all_boundaries() {
+    let mut q = chain(3);
+    q.first_supply = "OO".into();
+    q.chain_stages[0].supply = q.first_supply.clone();
+    let control = ExecutionControl::default();
+    assert_eq!(q.search(&control).unwrap().normal_count, 1);
+    q.chain_stages[1].supply = "OO".into();
+    let impossible = q.search(&control).unwrap();
+    assert_eq!(impossible.no_path_count, 1);
+    assert_eq!(impossible.states, 0);
+}
