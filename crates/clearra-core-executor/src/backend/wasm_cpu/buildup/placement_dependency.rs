@@ -127,6 +127,17 @@ pub(super) fn verify_product(
             work.candidates_certified += 1;
             return Ok(infeasible_candidate_result(0));
         }
+        let covered = workspace
+            .terminal_inventory
+            .as_ref()
+            .filter(|run| {
+                run.full
+                    && !retain_trace
+                    && run.counts == target.key.counts()
+                    && matches!(&scope, ProductScope::QualifiedPc(_))
+                    && problem.exact_pieces() == Some(candidate.row_ids().len())
+            })
+            .map(|run| run.counts);
         let (final_board, source_constraint) = match scope {
             ProductScope::QualifiedPc(inventory) => (
                 0,
@@ -140,6 +151,14 @@ pub(super) fn verify_product(
         // for this candidate starts with its covered draw. The restricted
         // certificate checks the operation masks again inside the visitor.
         let lazy = source_constraint.and_then(|c| {
+            if let Some(counts) = covered {
+                return Some(
+                    super::super::symbolic_prefix_orders::SourcePrefixConstraint::covered_inventory(
+                        problem.supply().hold_enabled(),
+                        counts,
+                    ),
+                );
+            }
             if !c.may_certify_sparse_membership() || retain_trace {
                 return None;
             }
@@ -180,6 +199,12 @@ pub(super) fn verify_product(
                 if !exists {
                     work.candidates_certified += 1;
                     return Ok(certified_language_result(None));
+                }
+                if covered.is_some() {
+                    work.candidates_certified += 1;
+                    let mut result = certified_language_result(None);
+                    result.buildable = true;
+                    return Ok(result);
                 }
                 #[cfg(feature = "parallel")]
                 if matches!(witness_mode, CandidateWitnessMode::CoveredDraw(_)) {

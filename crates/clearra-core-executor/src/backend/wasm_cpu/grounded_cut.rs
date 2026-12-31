@@ -26,6 +26,27 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn distinct_prefix(
+        pieces: &[clearra_core_domain::piece::piece_kind::PieceKind],
+        depth: usize,
+    ) -> Self {
+        let mut kinds = [0; 7];
+        for (index, &piece) in pieces.iter().enumerate() {
+            kinds[piece_index(piece)] |= 1 << index;
+        }
+        Self {
+            kinds,
+            supply: [1; 7],
+            depth,
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn distinct_depth(self) -> Option<usize> {
+        (self.supply == [1; 7] && (6..=7).contains(&self.depth)).then_some(self.depth)
+    }
+
     /// The exact sparse relation applies permitted() to every edge. Its
     /// first seven locks contain all kinds once or the tripled kind A
     /// twice with one kind H missing. Store the single A draw and use the

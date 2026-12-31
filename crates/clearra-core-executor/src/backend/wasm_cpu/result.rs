@@ -2120,7 +2120,9 @@ impl WasmExactSearchSession {
             buildup_workspace: if external_geometry
                 && super::tiling_parallel::WasmPcRootProducer::supports(&problem)
             {
-                BuildUpWorkspace::for_pc_root_workers(problem.backend_policy().workers())
+                BuildUpWorkspace::for_search(&problem, problem.backend_policy().workers())
+            } else if !external_geometry {
+                BuildUpWorkspace::for_search(&problem, 1)
             } else {
                 BuildUpWorkspace::default()
             },
@@ -3877,6 +3879,10 @@ impl WasmExactSearchSession {
         control: &ExecutionControl,
     ) -> Result<Option<ExactSearchAdvance>, WasmExactSearchError> {
         self.begin_distributed_candidate(control)?;
+        // Received rows do not carry the root owner's multiset proof.
+        // Never include their coverage in a local inventory delta.
+        #[cfg(feature = "placement-dependency-pc")]
+        self.buildup_workspace.disable_inventory_proofs();
         let candidate = GeometryCandidate::from_rows(&self.catalog, target_index, row_ids).ok_or(
             WasmExactSearchError::InvalidProblem("wasm_distributed_geometry_candidate_invalid"),
         )?;
@@ -3957,6 +3963,9 @@ impl WasmExactSearchSession {
         #[cfg(any(test, feature = "local-search-ab"))]
         let exact_candidate_coverage =
             exact_candidate_coverage || self.solution_coverage_capture.is_some();
+        #[cfg(feature = "placement-dependency-pc")]
+        self.buildup_workspace
+            .observe_pc_inventory(target.key.counts(), exact_candidate_coverage)?;
         let witness_mode = CandidateWitnessMode::for_candidate(
             &self.problem,
             target,

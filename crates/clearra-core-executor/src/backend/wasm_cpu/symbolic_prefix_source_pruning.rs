@@ -26,6 +26,8 @@ enum MembershipCertificate {
     StandardBag(usize),
     #[cfg(feature = "placement-dependency-pc")]
     SingleThenTwoFullBags(Option<PieceKind>),
+    #[cfg(feature = "placement-dependency-pc")]
+    CoveredInventory([u8; 7]),
 }
 
 const LOW_DEPTH_LANES: [u64; 8] = low_depth_lanes();
@@ -54,7 +56,18 @@ impl SourcePrefixConstraint {
         problem: &clearra_problem::SearchProblem,
         inventory: Option<super::super::grounded_cut::Inventory>,
     ) -> Option<Self> {
-        let original = Self::for_problem(problem);
+        // Factorized permutation sources can have the same first bag
+        // without using the compact Standard7Bag representation. Prefix
+        // pruning is independent of any union or witness-only policy.
+        let original = Self::for_problem(problem).or_else(|| {
+            if let Some(depth) =
+                inventory.and_then(super::super::grounded_cut::Inventory::distinct_depth)
+            {
+                return Some(Self::terminal_prefix(depth == 6));
+            }
+            Self::terminal_block_size(problem)?;
+            Some(Self::terminal_prefix(problem.supply().hold_enabled()))
+        });
         if inventory.is_none() {
             return original;
         }
@@ -180,6 +193,95 @@ impl SourcePrefixConstraint {
         })
     }
 
+    /// A full bag can be permuted 7! ways, the fixed r-piece tail r!
+    /// ways. The inventory predicate excludes lookahead and inferred draws
+    /// that can actually enter the field in place of a supplied piece.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn terminal_block_size(
+        problem: &clearra_problem::SearchProblem,
+    ) -> Option<usize> {
+        super::super::tiling_parallel::terminal_bag_inventory(problem)?;
+        let draws = problem.exact_pieces()?;
+        let source = problem.piece_source().materialized_universe()?;
+        if draws > super::MAX_OPERATIONS
+            || draws >= 14
+            || !source.complete()
+            || full_bag_pattern_count(draws)? != source.pattern_count() as u128
+            || source.total_possible_pattern_count() != source.pattern_count() as u128
+        {
+            return None;
+        }
+        Some(5040_usize.pow((draws / 7) as u32) * (1..=draws % 7).product::<usize>())
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn terminal_prefix(hold: bool) -> Self {
+        Self {
+            distinct_prefix_len: if hold { 6 } else { 7 },
+            certificate: MembershipCertificate::None,
+            inventory: None,
+        }
+    }
+
+    /// The bound inventory filters each early lock in the sparse DFS. With no
+    /// Hold, or <=7 locks, the word itself is a valid draw. Otherwise put
+    /// the kind G missing from the first six in Hold before playing them.
+    /// Draw the suffix minus its last G (all distinct). Swap at that G and
+    /// each following lock, finally releasing the last held piece. This
+    /// consumes the original draws exactly, including a possible second G.
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn terminal_word_matches(
+        self,
+        counts: [u8; 7],
+        pieces: &[PieceKind],
+    ) -> bool {
+        let n = pieces.len();
+        if n == 0 || n > super::MAX_OPERATIONS || n >= 14 || self.distinct_prefix_len < 6 {
+            return false;
+        }
+        let mut actual = [0_u8; 7];
+        for &piece in pieces {
+            actual[super::super::piece_index(piece)] += 1;
+        }
+        actual == counts
+            && actual
+                .iter()
+                .all(|&x| (n / 7..=n.div_ceil(7)).contains(&usize::from(x)))
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn covered_counts(self) -> Option<[u8; 7]> {
+        if let MembershipCertificate::CoveredInventory(counts) = self.certificate {
+            Some(counts)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(in super::super) fn covered_inventory(hold: bool, counts: [u8; 7]) -> Self {
+        Self {
+            certificate: MembershipCertificate::CoveredInventory(counts),
+            ..Self::terminal_prefix(hold)
+        }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn bind_inventory(
+        self,
+        pieces: &[PieceKind],
+    ) -> Option<super::super::grounded_cut::Inventory> {
+        use super::super::grounded_cut::Inventory;
+        if let Some(counts) = self.covered_counts() {
+            return self
+                .terminal_word_matches(counts, pieces)
+                .then(|| Inventory::distinct_prefix(pieces, self.distinct_prefix_len));
+        }
+        self.certifies_every_word(pieces.len(), pieces.iter().copied())
+            .then_some(self.inventory)
+            .flatten()
+    }
+
     /// Cheap eligibility check before constructing the candidate geometry.
     /// The actual operation masks still require certifies_every_word.
     #[cfg(feature = "placement-dependency-pc")]
@@ -212,6 +314,8 @@ impl SourcePrefixConstraint {
         let draws = match self.certificate {
             MembershipCertificate::None => return false,
             MembershipCertificate::StandardBag(draws) => draws,
+            #[cfg(feature = "placement-dependency-pc")]
+            MembershipCertificate::CoveredInventory(_) => return false,
             #[cfg(feature = "placement-dependency-pc")]
             MembershipCertificate::SingleThenTwoFullBags(fixed) => {
                 // Only the sparse compiler enforces inventory on every edge.

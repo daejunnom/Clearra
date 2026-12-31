@@ -437,7 +437,9 @@ impl SymbolicPrefixOrders {
         work: &mut SymbolicPrefixWork,
         constraint: SourcePrefixConstraint,
     ) -> Result<Option<bool>, SymbolicPrefixRefusal> {
-        if candidate.row_ids().len() <= MAX_OPERATIONS || constraint.inventory.is_none() {
+        if constraint.covered_counts().is_none()
+            && (candidate.row_ids().len() <= MAX_OPERATIONS || constraint.inventory.is_none())
+        {
             return Ok(None);
         }
         #[cfg(all(feature = "local-search-ab", not(target_family = "wasm")))]
@@ -460,11 +462,9 @@ impl SymbolicPrefixOrders {
                 .ok_or(SymbolicPrefixRefusal::Unsupported)?;
         // Every edge below is checked with this same inventory. Only the
         // complete original source can turn a single path into membership.
-        if !constraint
-            .certifies_every_word(geometry.pieces().len(), geometry.pieces().iter().copied())
-        {
+        let Some(inventory) = constraint.bind_inventory(geometry.pieces()) else {
             return Ok(None);
-        }
+        };
         workspace.configure_kick_profile(profile, false);
         let before = (
             work.represented_prefixes,
@@ -476,7 +476,7 @@ impl SymbolicPrefixOrders {
             catalog,
             candidate,
             &geometry,
-            constraint.inventory,
+            Some(inventory),
             workspace,
             control,
             work,

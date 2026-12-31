@@ -935,6 +935,66 @@ enum IndexedCoverageSource<'a> {
     Dependency,
 }
 
+/// In a consume-all source each original rank belongs to exactly one
+/// placement multiset. During an uninterrupted run only this multiset
+/// can grow the local union. Revisited runs may undercount (never overcount).
+#[cfg(feature = "placement-dependency-pc")]
+struct TerminalInventory {
+    block: usize,
+    base: usize,
+    counts: [u8; 7],
+    sample: u8,
+    full: bool,
+}
+
+#[cfg(feature = "placement-dependency-pc")]
+impl TerminalInventory {
+    fn for_problem(problem: &SearchProblem) -> Option<Self> {
+        if !BuildUpWorkspace::shared_saturation_request_eligible(problem, false)
+            || problem.retains_candidate_digest()
+            || problem.initial_hold().observation().policy
+                != clearra_supply::QueueObservationPolicy::FullQueueOracle
+            || (problem.supply().hold_enabled()
+                && problem.initial_hold().hold_policy() != HoldPolicy::Allowed)
+        {
+            return None;
+        }
+        let block =
+            super::symbolic_prefix_orders::SourcePrefixConstraint::terminal_block_size(problem)?;
+        Some(Self {
+            block,
+            base: 0,
+            counts: [0; 7],
+            sample: 0,
+            full: false,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        counts: [u8; 7],
+        coverage: Option<&mut StandardBagCoverage>,
+    ) -> Result<(), WasmExactSearchError> {
+        if self.counts == counts && (self.full || self.sample != 0) {
+            self.sample = self.sample.saturating_sub(1);
+            return Ok(());
+        }
+        let committed = match coverage {
+            Some(owner) => owner.committed_count()?,
+            None => 0,
+        };
+        if self.counts != counts {
+            self.counts = counts;
+            self.base = committed;
+            self.full = false;
+        } else {
+            self.full = committed.checked_sub(self.base) == Some(self.block);
+        }
+        self.sample = 63;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BuildUpWorkspace {
     candidate_ilc_work: CandidateIlcWork,
@@ -944,6 +1004,8 @@ pub(super) struct BuildUpWorkspace {
     standard_bag_coverage_initialized: bool,
     #[cfg(feature = "placement-dependency-pc")]
     pc_union_hint: bool,
+    #[cfg(feature = "placement-dependency-pc")]
+    terminal_inventory: Option<TerminalInventory>,
     #[cfg(feature = "placement-dependency-pc")]
     pc_snapshot_after: usize,
     pub(super) pc_deferred_memberships: usize,
@@ -982,11 +1044,33 @@ pub(super) struct BuildUpWorkspace {
 impl BuildUpWorkspace {
     /// Distributed PC verifiers own isolated memories. Divide only the
     /// logical cache allowance, never the coverage or the search budget.
-    pub(super) fn for_pc_root_workers(workers: usize) -> Self {
+    pub(super) fn for_search(_problem: &SearchProblem, workers: usize) -> Self {
         Self {
             shared_symbolic_workers: workers.max(1),
+            #[cfg(feature = "placement-dependency-pc")]
+            terminal_inventory: TerminalInventory::for_problem(_problem),
             ..Self::default()
         }
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn observe_pc_inventory(
+        &mut self,
+        counts: [u8; 7],
+        exact_rows: bool,
+    ) -> Result<(), WasmExactSearchError> {
+        if exact_rows {
+            self.terminal_inventory = None;
+        }
+        if let Some(run) = &mut self.terminal_inventory {
+            run.observe(counts, self.standard_bag_coverage.as_mut())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn disable_inventory_proofs(&mut self) {
+        self.terminal_inventory = None;
     }
 
     pub(super) const fn candidate_ilc_work(&self) -> CandidateIlcWork {

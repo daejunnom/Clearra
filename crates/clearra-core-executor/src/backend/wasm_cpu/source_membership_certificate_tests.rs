@@ -315,3 +315,81 @@ fn source_certificate_rejects_clipped_fixed_weighted_observed_and_nonfresh_scope
         );
     }
 }
+
+/// Fix a distinct first prefix up to relabeling. Replay every admissible
+/// suffix through the supply automaton and check the final Hold release.
+#[cfg(feature = "placement-dependency-pc")]
+#[test]
+fn terminal_inventory_words_consume_every_draw() {
+    for hold in [false, true] {
+        let prefix = if hold { 6 } else { 7 };
+        let constraint = SourcePrefixConstraint::terminal_prefix(hold);
+        let mut counts = [1; 7];
+        counts[prefix..].fill(0);
+        for n in 7..=super::super::MAX_OPERATIONS.min(13) {
+            visit_suffixes(
+                &mut KINDS[..prefix].to_vec(),
+                &mut counts,
+                n - prefix,
+                &mut |word| {
+                    let mut expected = [0; 7];
+                    for &kind in word {
+                        expected[super::super::super::piece_index(kind)] += 1;
+                    }
+                    assert!(prefix_is_kept(constraint, word));
+                    assert!(!constraint.terminal_word_matches([0; 7], word));
+                    if expected.contains(&0) {
+                        assert!(!constraint.terminal_word_matches(expected, word));
+                        return;
+                    }
+                    assert!(constraint.terminal_word_matches(expected, word));
+                    let sparse = SourcePrefixConstraint::covered_inventory(hold, expected)
+                        .bind_inventory(word)
+                        .unwrap();
+                    assert_eq!(sparse.distinct_depth(), Some(prefix));
+                    for op in 0..n {
+                        assert_ne!(sparse.permitted((1 << op) - 1, 1 << op), 0);
+                    }
+                    let mut queue = word.to_vec();
+                    let mut actions = vec![SupplyBranchKind::Current; n];
+                    if hold {
+                        let last_g = queue.iter().rposition(|&kind| kind == KINDS[6]).unwrap();
+                        actions[0] = SupplyBranchKind::StoreCurrent;
+                        actions[last_g..].fill(SupplyBranchKind::SwapHeld);
+                        let missing = queue.remove(last_g);
+                        queue.insert(0, missing);
+                    }
+                    for bag in queue.chunks(7) {
+                        assert!(bag
+                            .iter()
+                            .enumerate()
+                            .all(|(i, piece)| !bag[..i].contains(piece)));
+                    }
+                    let automaton = SupplyExecutionAutomaton::sequence();
+                    let mut state = initial(hold);
+                    for (&piece, action) in word.iter().zip(actions) {
+                        let cursor = usize::from(state.cursor);
+                        if cursor == n {
+                            assert!(hold);
+                            assert_eq!(state.hold_piece, Some(piece));
+                            state.hold_piece = None;
+                            continue;
+                        }
+                        let step = automaton
+                            .transition(
+                                state,
+                                action,
+                                queue[cursor],
+                                queue.get(cursor + 1).copied(),
+                            )
+                            .unwrap();
+                        assert_eq!(step.used_piece, piece);
+                        state = step.next_state;
+                    }
+                    assert_eq!(usize::from(state.cursor), n);
+                    assert!(state.hold_piece.is_none());
+                },
+            );
+        }
+    }
+}

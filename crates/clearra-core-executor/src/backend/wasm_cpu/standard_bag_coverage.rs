@@ -1446,6 +1446,12 @@ impl StandardBagCoverage {
         self.merge_tail(root)
     }
 
+    #[cfg(feature = "placement-dependency-pc")]
+    pub(super) fn committed_count(&mut self) -> Result<usize, WasmExactSearchError> {
+        self.flush_epoch_global()?;
+        Ok(self.global_covered_pattern_count)
+    }
+
     pub const fn global_is_complete(&self) -> bool {
         self.global_covered_pattern_count == self.materialized_pattern_count
             || self.epoch_global_root == ACCEPT

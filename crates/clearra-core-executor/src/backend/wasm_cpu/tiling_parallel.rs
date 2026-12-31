@@ -2039,6 +2039,20 @@ mod tests {
         };
         let exact = compile("P7P3", 1_058_400, 10, 0);
         let limits = terminal_bag_inventory(&exact).expect("exact original draw inventory");
+        #[cfg(feature = "placement-dependency-pc")]
+        {
+            use super::super::symbolic_prefix_orders::SourcePrefixConstraint;
+            assert_eq!(
+                SourcePrefixConstraint::terminal_block_size(&exact),
+                Some(30_240)
+            );
+            for other in [
+                compile("P7P4", 4_233_600, 10, 0),
+                compile("P6", 5_040, 6, 0xffff),
+            ] {
+                assert_eq!(SourcePrefixConstraint::terminal_block_size(&other), None);
+            }
+        }
         assert!(!outside_inventory(limits, [1, 1, 1, 1, 2, 2, 2]));
         assert!(outside_inventory(limits, [0, 1, 1, 2, 2, 2, 2]));
         assert!(terminal_bag_inventory(&compile("P7P4", 4_233_600, 10, 0)).is_none());
