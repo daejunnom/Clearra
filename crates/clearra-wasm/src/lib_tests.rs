@@ -3940,6 +3940,30 @@ fn ren_uses_the_forward_coordinator_with_fixed_and_auto_worker_parity() {
 }
 
 #[test]
+fn typed_pc_score_masks_match_serial_with_a_partial_last_word() {
+    let _resource_guard = typed_pc_distributed_test_guard();
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    // The 120 source ordinals span one complete word and a 56-lane tail.
+    let command = "clearra pc score --lines 4 --board-mask 0x3c0f03c0f --height 4 --pieces 6 --patterns [IOTJS]!ZL --score-profile tetrio --spin-profile t-spins --initial-b2b 0 --rule srs-plus";
+    let payload = |r: WasmExecutionResult| {
+        serde_json::to_vec(
+            r.app_response()
+                .product_result_payload()
+                .expect("PC fields"),
+        )
+        .unwrap()
+    };
+    let reference = payload(
+        runtime
+            .run_command_text(&format!("{command} --workers 1"))
+            .unwrap(),
+    );
+    let distributed = run_isolated_cpu(&runtime, &format!("{command} --workers 2"));
+    assert_eq!(payload(distributed), reference);
+}
+
+#[test]
 fn typed_pc_score_products_preserve_parent_workers_and_match_serial_payload_bytes() {
     let _resource_guard = typed_pc_distributed_test_guard();
     let runtime = WasmCommandRuntime::default()

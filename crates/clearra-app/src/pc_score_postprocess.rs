@@ -227,7 +227,8 @@ fn apply_with_tile_size(
         }
     };
     if (!distributed_score_available
-        && (!result.postprocess_score_cells().is_empty()
+        && (!result.postprocess_score_bands().is_empty()
+            || !result.postprocess_score_cells().is_empty()
             || result.postprocess_score_cells_complete()))
         || (distributed_score_available && !result.postprocess_score_cells_complete())
     {
@@ -338,15 +339,22 @@ fn apply_with_tile_size(
                 && result.postprocess_execution_complete()
                 && (verified_summary || compact_batch.is_some_and(|batch| batch.complete()))
                 && search_objective_complete;
+            let bands = result.postprocess_score_bands();
+            let cells = result.postprocess_score_cells();
+            let masked = !bands.is_empty();
             let reduced = if complete
                 && score_policy.mode() == ScoreObjectiveMode::Summary
-                && result.postprocess_score_cells().len() > tile_cells
-                && result.postprocess_score_cells().len() >= pattern_count
+                && ((masked && verified_summary && cells.is_empty())
+                    || (!masked && cells.len() > tile_cells && cells.len() >= pattern_count))
                 && result.normalized_solution_identities().len()
                     == result.normalized_identity_count()
             {
                 distributed::reduce(
-                    result.postprocess_score_cells(),
+                    if masked {
+                        distributed::Source::Bands(bands)
+                    } else {
+                        distributed::Source::Cells(cells)
+                    },
                     result.normalized_solution_identities(),
                     &pattern_weights,
                     &profile,
@@ -364,6 +372,11 @@ fn apply_with_tile_size(
             } else {
                 None
             };
+            if masked && reduced.is_none() {
+                return Err(CoreExecutionError::RuntimeUnavailable {
+                    component: "pc_score_distributed_bands_invalid",
+                });
+            }
             if let Some(reduced) = reduced {
                 let bytes = reduced.retained_bytes()?;
                 (
@@ -523,7 +536,7 @@ fn apply_with_tile_size(
             })?;
 
     let scored_execution_count = materialized.as_ref().map_or_else(
-        || result.postprocess_score_cells().len(),
+        || result.postprocess_score_count(),
         ScoreCellMaterialization::len,
     );
     let moves_cells = matches!(
@@ -903,7 +916,7 @@ fn apply_with_tile_size(
         "coordinator"
     };
     let score_distributed_cell_count = if distributed_score_available {
-        result.postprocess_score_cells().len()
+        result.postprocess_score_count()
     } else {
         0
     };
@@ -1279,6 +1292,14 @@ pub(crate) fn apply_pc_postprocess(
         return Ok(result);
     }
 
+    if !result.postprocess_score_bands().is_empty() {
+        return apply_pc_postprocess_with_derivation_and_memory_guard(
+            result,
+            control,
+            &mut |_, _| Ok(()),
+        )
+        .map(|output| output.result);
+    }
     let probability = result
         .field("coverage_probability")
         .unwrap_or("0")
@@ -1431,7 +1452,7 @@ pub(crate) fn apply_pc_postprocess(
     ));
     fields.push((
         "score_distributed_cell_count".to_owned(),
-        result.postprocess_score_cells().len().to_string(),
+        result.postprocess_score_count().to_string(),
     ));
     fields.push(("score_equality_basis".to_owned(), "score-only".to_owned()));
     fields.push((

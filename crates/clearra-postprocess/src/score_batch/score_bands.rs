@@ -60,6 +60,34 @@ impl ExactScoreBands {
         self
     }
 
+    /// (graph, base pattern, mask, score, attack) in graph and word order.
+    /// A scheduler may split a graph anywhere. Flush the low halves of
+    /// every reward at a source position before any carry into the next
+    /// word. Thus fragments of the same destination word stay adjacent.
+    pub fn aligned_bands(
+        &self,
+        patterns: usize,
+    ) -> impl Iterator<Item = (usize, usize, u64, u64, u32)> + '_ {
+        self.bands
+            .chunk_by(|a, b| a.start == b.start)
+            .flat_map(move |word| {
+                let start = word[0].start;
+                let pattern = start % patterns;
+                let graph = start / patterns;
+                let shift = pattern % 64;
+                let base = pattern - shift;
+                let low = word.iter().filter_map(move |b| {
+                    let lanes = b.lanes << shift;
+                    (lanes != 0).then_some((graph, base, lanes, b.score, b.attack))
+                });
+                let carry = &word[..if shift == 0 { 0 } else { word.len() }];
+                low.chain(carry.iter().filter_map(move |b| {
+                    let lanes = b.lanes >> (64 - shift);
+                    (lanes != 0).then(|| (graph, base + 64, lanes, b.score, b.attack))
+                }))
+            })
+    }
+
     /// Ordered, sparse (source ordinal, score, attack). In particular, this
     /// preserves the exact floating-point addition order for arbitrary weights.
     pub fn cells(&self) -> impl Iterator<Item = (usize, u64, u32)> + '_ {
@@ -134,4 +162,46 @@ fn sparse_threshold_union_matches_scalar_max_with_ties_zero_and_partial_words() 
         let maxima = tile.into_word_maxima(patterns);
         assert!(maxima.cells().eq(expected));
     }
+}
+
+#[test]
+fn aligned_bands_preserve_interleaved_carries_and_graph_relative_offsets() {
+    let mut bands = Vec::new();
+    for graph in 0..2 {
+        for (start, lanes, score) in [
+            (0, 1, 0),
+            (61, 0b11010, 50),
+            (61, 0b00101, 100),
+            (66, 1_u64 << 62, 150),
+        ] {
+            bands.push(Band {
+                start: graph * 129 + start,
+                lanes,
+                score,
+                attack: graph as u32,
+            });
+        }
+    }
+    let tile = ExactScoreBands {
+        bands,
+        complete: true,
+    };
+    let mut restored = Vec::new();
+    let mut previous = (0, 0);
+    for (graph, base, mut lanes, score, attack) in tile.aligned_bands(129) {
+        assert!(previous <= (graph, base));
+        previous = (graph, base);
+        assert_eq!(base % 64, 0);
+        assert_ne!(lanes, 0);
+        while lanes != 0 {
+            restored.push((
+                graph * 129 + base + lanes.trailing_zeros() as usize,
+                score,
+                attack,
+            ));
+            lanes &= lanes - 1;
+        }
+    }
+    restored.sort_unstable();
+    assert!(tile.cells().eq(restored));
 }

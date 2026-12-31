@@ -775,12 +775,15 @@ impl AppCoreExecutorService {
         result: CoreExecutionResult,
         control: &ExecutionControl,
     ) -> Result<CoreExecutionResult, CoreExecutionError> {
-        Self::materialize_pc_scoring_partition_with_memory_guard(result, control, |_, _| Ok(()))
+        Self::materialize_pc_scoring_partition_with_memory_guard(result, control, false, |_, _| {
+            Ok(())
+        })
     }
 
     fn materialize_pc_scoring_partition_with_memory_guard(
         result: CoreExecutionResult,
         control: &ExecutionControl,
+        distributed_partition: bool,
         mut memory_guard: impl FnMut(&CoreExecutionResult, u128) -> Result<(), CoreExecutionError>,
     ) -> Result<CoreExecutionResult, CoreExecutionError> {
         if result.field("search_kind") == Some("build-probability")
@@ -828,6 +831,88 @@ impl AppCoreExecutorService {
                 batch, 0..projection.cell_capacity, score_policy, &profile, profile_bytes, control, carried, peak,
             ).map_err(map_score_cell_materialization_error)?;
             complete &= materialized.complete();
+            // Only the bound PC verifier and its matching merger speak the
+            // masked summary protocol. Public cell APIs and products needing
+            // raw evidence continue to receive their original trace labels.
+            if distributed_partition
+                && complete
+                && projection.pattern_count >= 64
+                && result.unique_field("score_worker_board").is_some()
+                && result.unique_field("score_worker_supply").is_some()
+                && result.unique_field("score_worker_universe").is_some()
+                && result.exact_scoring_execution_batches().len() == 1
+            {
+                use clearra_core_executor::CoreScoreBand;
+                let ids = result.normalized_solution_identities();
+                if ids.len() != batch.graphs().len()
+                    || !ids.windows(2).all(|pair| pair[0] < pair[1])
+                    || batch
+                        .graphs()
+                        .iter()
+                        .enumerate()
+                        .any(|(i, g)| g.candidate_id() != i as u64 + 1 || g.identity() != ids[i])
+                {
+                    return Err(CoreExecutionError::RuntimeUnavailable {
+                        component: "pc_score_matrix_candidate_identity_missing",
+                    });
+                }
+                let transfer_peak = |capacity| {
+                    checked_score_sum(
+                        &[
+                            profile_bytes,
+                            profile.id().len() as u128,
+                            report.retained_bytes,
+                            checked_score_product(capacity, size_of::<CoreScoreBand>(), OVERFLOW)?,
+                        ],
+                        OVERFLOW,
+                    )
+                };
+                let mut bands: Vec<CoreScoreBand> = Vec::new();
+                let count = materialized.aligned_bands(projection.pattern_count).count();
+                if control.is_cancelled() {
+                    return Err(CoreExecutionError::Cancelled);
+                }
+                memory_guard(&result, transfer_peak(count)?)?;
+                bands.try_reserve_exact(count).map_err(|_| {
+                    CoreExecutionError::RuntimeUnavailable {
+                        component: "pc_score_matrix_cell_allocation_failed",
+                    }
+                })?;
+                memory_guard(&result, transfer_peak(bands.capacity())?)?;
+                let mut word_start = 0;
+                for (i, (index, base, lanes, score, attack)) in materialized
+                    .aligned_bands(projection.pattern_count)
+                    .enumerate()
+                {
+                    if i % 1024 == 0 && control.is_cancelled() {
+                        return Err(CoreExecutionError::Cancelled);
+                    }
+                    let tag = index as u64 + 1;
+                    if bands.last().is_some_and(|b| (b.tag, b.base) != (tag, base)) {
+                        word_start = bands.len();
+                    }
+                    // Equal rewards, including split fallback runs, share
+                    // one mask. The disjoint word bounds this scan to 64.
+                    if let Some(previous) = bands[word_start..]
+                        .iter_mut()
+                        .find(|b| (b.score, b.attack) == (score, attack))
+                    {
+                        debug_assert_eq!(previous.lanes & lanes, 0);
+                        previous.lanes |= lanes;
+                    } else {
+                        bands.push(CoreScoreBand {
+                            identity: ids[index],
+                            base,
+                            tag,
+                            lanes,
+                            score,
+                            attack,
+                        });
+                    }
+                }
+                let profile_id = try_score_string(profile.id())?;
+                return Ok(result.with_postprocess_score_bands(bands, true, profile_id));
+            }
             // The source contains only masks. Charge for destination trace
             // strings as well as both vector allocations during growth.
             let count = materialized.successful_cells();
@@ -949,6 +1034,7 @@ impl AppCoreExecutorService {
             let result = Self::materialize_pc_scoring_partition_with_memory_guard(
                 result,
                 control,
+                true,
                 &mut memory_guard,
             )?;
             memory_guard(&result, 0)?;

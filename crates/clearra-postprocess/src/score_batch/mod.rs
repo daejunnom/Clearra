@@ -30,7 +30,7 @@ pub use exact_scoring_execution_materializer::{
     ExactScoreCellMaterialization, ExactScoreCellMaterializationError,
     ExactScoreCellMemoryProjection, ExactScoreCellMemoryReport, ExactScoredExecution,
     ExactScoringExecutionCancelled, ExactScoringExecutionMaterialization,
-    ExactScoringExecutionMaterializer,
+    ExactScoringExecutionMaterializer, COMPACT_SCORE_CELL_TRACE_ID_BYTES,
 };
 pub use full_height_replay_language_domain::FullHeightCandidateExecution;
 pub use full_height_score_cell_materializer::{

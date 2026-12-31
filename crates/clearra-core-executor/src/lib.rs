@@ -135,7 +135,7 @@ pub use core_execution_result::{
 };
 pub use core_executor::{CoreExecutionError, CoreExecutor};
 pub use core_postprocess_execution::CorePostProcessExecution;
-pub use core_postprocess_score_cell::CorePostProcessScoreCell;
+pub use core_postprocess_score_cell::{CorePostProcessScoreCell, CoreScoreBand};
 pub use core_postprocess_spin_coverage::CorePostProcessSpinCoverage;
 pub use finesse_report::{
     FinessePolicyResult, FinesseReport, FinesseReportInput, FinesseReportPlacement,

@@ -706,7 +706,10 @@ impl WasmDistributedResultMerger {
     }
 
     pub fn absorb(&mut self, result: &CoreExecutionResult) -> Result<(), &'static str> {
-        if self.absorb_metadata(result)? {
+        if self.absorb_metadata(result, false)? {
+            self.session
+                .distributed_score_bands
+                .extend_from_slice(result.postprocess_score_bands());
             self.score_cells
                 .extend(result.postprocess_score_cells().iter().cloned());
         }
@@ -716,7 +719,16 @@ impl WasmDistributedResultMerger {
     /// The wire reader owns its decoded results. Transfer the strings after
     /// validating each intact result, without a second allocation per trace.
     pub fn absorb_owned(&mut self, result: CoreExecutionResult) -> Result<(), &'static str> {
-        if self.absorb_metadata(&result)? {
+        if self.absorb_metadata(&result, true)? {
+            if !result.postprocess_score_bands().is_empty() {
+                let bands = result.into_postprocess_score_bands();
+                if self.session.distributed_score_bands.is_empty() {
+                    self.session.distributed_score_bands = bands;
+                } else {
+                    self.session.distributed_score_bands.extend(bands);
+                }
+                return Ok(());
+            }
             let cells = result.into_postprocess_score_cells();
             if self.score_cells.is_empty() {
                 self.score_cells = cells;
@@ -727,13 +739,29 @@ impl WasmDistributedResultMerger {
         Ok(())
     }
 
-    fn absorb_metadata(&mut self, result: &CoreExecutionResult) -> Result<bool, &'static str> {
+    fn absorb_metadata(
+        &mut self,
+        result: &CoreExecutionResult,
+        owned: bool,
+    ) -> Result<bool, &'static str> {
+        let accepts_summary = self.session.accepts_score_worker_summary();
+        // A zero-solution partition has neither representation. Non-empty
+        // workers sharing one request must agree on which format they emit.
+        if (!result.postprocess_score_bands().is_empty()
+            && (!accepts_summary
+                || !self.score_cells.is_empty()
+                || self.failed_queue_owner.is_some()))
+            || (!result.postprocess_score_cells().is_empty()
+                && !self.session.distributed_score_bands.is_empty())
+        {
+            return Err("wasm_distributed_score_representation_mismatch");
+        }
         if self.failed_queue_owner.is_some() {
             self.absorb_failed_queue_worker(result)?;
             return Ok(false);
         }
         let profile = result.postprocess_score_profile_id();
-        let candidates = if self.session.accepts_score_worker_summary() {
+        let candidates = if accepts_summary {
             let count = self
                 .session
                 .validate_score_worker(result)
@@ -755,6 +783,11 @@ impl WasmDistributedResultMerger {
             {
                 return Err("wasm_distributed_score_profile_mismatch");
             }
+        }
+        if !result.postprocess_score_bands().is_empty() {
+            self.session
+                .reserve_worker_score_bands(result, owned)
+                .map_err(map_error)?;
         }
         self.session
             .absorb_distributed_result(result)
@@ -930,6 +963,7 @@ impl WasmDistributedResultMerger {
             }
             None => ScoringSource::Local,
         };
+        self.session.canonicalize_score_bands().map_err(map_error)?;
         let result = match self
             .session
             .complete_distributed_geometry(&summary, workers_used, source)
@@ -945,6 +979,7 @@ impl WasmDistributedResultMerger {
             Some(profile_id) if source == ScoringSource::VerifiedWorkers => result
                 .with_verified_distributed_summary(
                     core::mem::take(&mut self.score_cells),
+                    core::mem::take(&mut self.session.distributed_score_bands),
                     profile_id,
                 ),
             Some(profile_id) => result.with_verified_distributed_postprocess_score_cells(

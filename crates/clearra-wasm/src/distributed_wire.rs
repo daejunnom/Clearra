@@ -9,7 +9,7 @@ use clearra_core_executor::{
     core_execution_result::CoreResultFieldReplacementError,
     encode_canonical_wasm_candidate_packet_batch, tiling_solution_store::PackedTilingRows,
     CoreExecutionResult, CorePathStep, CorePostProcessScoreCell, CorePostProcessSpinCoverage,
-    DistributedPcChanceCoverageRows, NormalizedSolutionCoverage, SolutionCoverage,
+    CoreScoreBand, DistributedPcChanceCoverageRows, NormalizedSolutionCoverage, SolutionCoverage,
     WasmCandidatePacket, WasmPackedTilingIdentity, WasmTilingRootChunk,
 };
 use clearra_coverage::{
@@ -27,9 +27,9 @@ const PARTIAL_BATCH_MAGIC: u32 = 0x5052_4231;
 const TILING_ROOT_CHUNK_MAGIC: u32 = 0x5452_4331;
 const PC_ROOT_SUMMARY_MAGIC: u32 = 0x5052_5331;
 // Candidate bytes are a public canonical stream shared with Core. Only
-// partial results change format with the addition of masked score bands.
+// partial results change format to carry direct PC score masks.
 const WIRE_VERSION: u32 = 8;
-const PARTIAL_WIRE_VERSION: u32 = 10;
+const PARTIAL_WIRE_VERSION: u32 = 11;
 const MAX_WIRE_ITEMS: usize = 16_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -957,6 +957,143 @@ impl ScoreCellReader {
     }
 }
 
+// The direct shard is only for worker-local PC scores. The candidate
+// tag is a one-based reference into this partial's identity list. We
+// preserve the tag for canonical witnesses even after global reordering.
+const DIRECT_BANDS: u8 = 2;
+const BAND_BYTES: usize = 4 + 4 + 8 + 8 + 4;
+
+#[derive(Default)]
+struct BandOrder {
+    key: (usize, usize),
+    lanes: u64,
+}
+
+impl BandOrder {
+    fn accept(
+        &mut self,
+        tag: usize,
+        base: usize,
+        lanes: u64,
+        identities: usize,
+    ) -> Result<(), DistributedWireError> {
+        let key = (tag, base);
+        if tag == 0 || tag > identities || key < self.key || base & 63 != 0 {
+            return Err(DistributedWireError("partial_score_band_header_invalid"));
+        }
+        if key != self.key {
+            self.lanes = 0;
+            self.key = key;
+        }
+        if lanes == 0
+            || lanes & self.lanes != 0
+            || base > MAX_WIRE_ITEMS - (63 - lanes.leading_zeros()) as usize
+        {
+            return Err(DistributedWireError("partial_score_band_lanes_invalid"));
+        }
+        self.lanes |= lanes;
+        Ok(())
+    }
+}
+
+fn emit_direct_bands(
+    output: &mut impl CheckedWireSink,
+    bands: &[CoreScoreBand],
+    identities: &[StandardBoard64TilingIdentity],
+) -> Result<(), DistributedWireError> {
+    if bands.is_empty() {
+        return Err(DistributedWireError("partial_score_bands_empty"));
+    }
+    checked_put_count(output, bands.len())?;
+    let mut order = BandOrder::default();
+    for band in bands {
+        let tag = usize::try_from(band.tag)
+            .map_err(|_| DistributedWireError("partial_score_tag_invalid"))?;
+        order.accept(tag, band.base, band.lanes, identities.len())?;
+        if band.identity != identities[tag - 1] {
+            return Err(DistributedWireError("partial_score_identity_mismatch"));
+        }
+        checked_put_count(output, tag)?;
+        checked_put_count(output, band.base)?;
+        checked_put_u64(output, band.lanes)?;
+        checked_put_u64(output, band.score)?;
+        checked_put_u32(output, band.attack)?;
+    }
+    Ok(())
+}
+
+// Bound the entire encoded slice before reserving, even in the standalone
+// decoder. The guarded prepass traverses the same records without storage.
+struct DirectBands<'a>(&'a [u8]);
+
+impl<'a> DirectBands<'a> {
+    fn take(reader: &mut Reader<'a>) -> Result<Self, DistributedWireError> {
+        let count = reader.count()?;
+        if count == 0 {
+            return Err(DistributedWireError("partial_score_bands_empty"));
+        }
+        // count <= MAX_WIRE_ITEMS and the record size is fixed.
+        Ok(Self(reader.take(count * BAND_BYTES)?))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len() / BAND_BYTES
+    }
+
+    fn visit(
+        self,
+        identity_count: usize,
+        mut emit: impl FnMut(usize, usize, u64, u64, u32),
+    ) -> Result<(), DistributedWireError> {
+        let mut order = BandOrder::default();
+        let mut reader = Reader::new(self.0);
+        for _ in 0..self.len() {
+            let tag = reader.count()?;
+            let base = reader.count()?;
+            let lanes = reader.u64()?;
+            order.accept(tag, base, lanes, identity_count)?;
+            emit(tag, base, lanes, reader.u64()?, reader.u32()?);
+        }
+        reader.finish()
+    }
+
+    fn decode(
+        self,
+        identities: &[StandardBoard64TilingIdentity],
+        bands: &mut Vec<CoreScoreBand>,
+    ) -> Result<(), DistributedWireError> {
+        self.visit(identities.len(), |tag, base, lanes, score, attack| {
+            bands.push(CoreScoreBand {
+                identity: identities[tag - 1],
+                tag: tag as u64,
+                base,
+                lanes,
+                score,
+                attack,
+            });
+        })
+    }
+}
+
+enum ScoreShard {
+    Cells(Vec<CorePostProcessScoreCell>),
+    Bands(Vec<CoreScoreBand>),
+}
+
+impl ScoreShard {
+    fn attach(
+        self,
+        result: CoreExecutionResult,
+        complete: bool,
+        profile_id: String,
+    ) -> CoreExecutionResult {
+        match self {
+            Self::Cells(cells) => result.with_postprocess_score_cells(cells, complete, profile_id),
+            Self::Bands(bands) => result.with_postprocess_score_bands(bands, complete, profile_id),
+        }
+    }
+}
+
 fn checked_encode_identity(
     output: &mut impl CheckedWireSink,
     identity: StandardBoard64TilingIdentity,
@@ -1083,13 +1220,30 @@ fn emit_partial_result(
             checked_put_u64(output, entry.covered_patterns().word_at(word_index))?;
         }
     }
+    let score_bands = result.postprocess_score_bands();
+    if !score_bands.is_empty()
+        && (!score_cells.is_empty() || result.postprocess_score_profile_id().is_none())
+    {
+        return Err(DistributedWireError("partial_score_shard_invalid"));
+    }
     match result.postprocess_score_profile_id() {
         Some(profile_id) => {
-            checked_put_u8(output, 1)?;
+            checked_put_u8(
+                output,
+                if score_bands.is_empty() {
+                    1
+                } else {
+                    DIRECT_BANDS
+                },
+            )?;
             checked_put_bytes(output, profile_id.as_bytes())?;
             checked_put_u8(output, u8::from(result.postprocess_score_cells_complete()))?;
-            checked_put_count(output, score_cells.len())?;
-            emit_score_cells(output, score_cells)?;
+            if score_bands.is_empty() {
+                checked_put_count(output, score_cells.len())?;
+                emit_score_cells(output, score_cells)?;
+            } else {
+                emit_direct_bands(output, score_bands, identities)?;
+            }
         }
         None => checked_put_u8(output, 0)?,
     }
@@ -1607,22 +1761,36 @@ fn checked_partial_result_decode_projection_for_contract(
 
     match reader.u8()? {
         0 => {}
-        1 => {
+        kind @ (1 | DIRECT_BANDS) => {
             let profile_id = reader.borrowed_string()?;
             checked_add_usize(&mut nested_retained_bytes, profile_id.len())?;
             match reader.u8()? {
                 0 | 1 => {}
                 _ => return Err(DistributedWireError("partial_score_complete_flag_invalid")),
             }
-            let cell_count = reader.count()?;
-            checked_add_slots::<CorePostProcessScoreCell>(&mut nested_retained_bytes, cell_count)?;
-            let mut decoder = ScoreCellReader::default();
-            let mut scratch = *SCORE_TRACE_TEMPLATE;
-            for _ in 0..cell_count {
-                let (_, _, trace_identity, _, _) = decoder.read(&mut reader, &mut scratch)?;
-                checked_add_usize(&mut nested_retained_bytes, trace_identity.len())?;
+            if kind == DIRECT_BANDS {
+                if contract == PartialDecodeContract::BuildProbability {
+                    return Err(DistributedWireError(
+                        "build_probability_partial_score_bands_invalid",
+                    ));
+                }
+                let records = DirectBands::take(&mut reader)?;
+                checked_add_slots::<CoreScoreBand>(&mut nested_retained_bytes, records.len())?;
+                records.visit(identity_count, |_, _, _, _, _| {})?;
+            } else {
+                let cell_count = reader.count()?;
+                checked_add_slots::<CorePostProcessScoreCell>(
+                    &mut nested_retained_bytes,
+                    cell_count,
+                )?;
+                let mut decoder = ScoreCellReader::default();
+                let mut scratch = *SCORE_TRACE_TEMPLATE;
+                for _ in 0..cell_count {
+                    let (_, _, trace_identity, _, _) = decoder.read(&mut reader, &mut scratch)?;
+                    checked_add_usize(&mut nested_retained_bytes, trace_identity.len())?;
+                }
+                decoder.finish()?;
             }
-            decoder.finish()?;
         }
         _ => return Err(DistributedWireError("partial_score_shard_flag_invalid")),
     }
@@ -2299,7 +2467,7 @@ fn decode_partial_result_with_memory_guard<E>(
 
     let score_shard = match reader.u8().map_err(GuardedDistributedWireError::Wire)? {
         0 => None,
-        1 => {
+        kind @ (1 | DIRECT_BANDS) => {
             let profile_id = guarded_decode_string(
                 &mut reader,
                 base_bytes,
@@ -2316,42 +2484,67 @@ fn decode_partial_result_with_memory_guard<E>(
                     )))
                 }
             };
-            let cell_count = reader.count().map_err(GuardedDistributedWireError::Wire)?;
-            let mut cells = Vec::new();
-            guarded_reserve_exact(
-                &mut cells,
-                cell_count,
-                "partial_score_cells_allocation_failed",
-                base_bytes,
-                &mut local_bytes,
-                &mut remaining_requested_bytes,
-                memory_guard,
-            )?;
-            let mut decoder = ScoreCellReader::default();
-            let mut scratch = *SCORE_TRACE_TEMPLATE;
-            for _ in 0..cell_count {
-                let (candidate_identity, pattern_id, trace, score, attack) = decoder
-                    .read(&mut reader, &mut scratch)
-                    .map_err(GuardedDistributedWireError::Wire)?;
-                let trace_identity = guarded_copy_string(
-                    trace,
+            let shard = if kind == DIRECT_BANDS {
+                if contract == PartialDecodeContract::BuildProbability {
+                    return Err(GuardedDistributedWireError::Wire(DistributedWireError(
+                        "build_probability_partial_score_bands_invalid",
+                    )));
+                }
+                let records =
+                    DirectBands::take(&mut reader).map_err(GuardedDistributedWireError::Wire)?;
+                let mut bands = Vec::new();
+                guarded_reserve_exact(
+                    &mut bands,
+                    records.len(),
+                    "partial_score_bands_allocation_failed",
                     base_bytes,
                     &mut local_bytes,
                     &mut remaining_requested_bytes,
                     memory_guard,
                 )?;
-                cells.push(CorePostProcessScoreCell::new(
-                    candidate_identity,
-                    pattern_id,
-                    trace_identity,
-                    score,
-                    attack,
-                ));
-            }
-            decoder
-                .finish()
-                .map_err(GuardedDistributedWireError::Wire)?;
-            Some((profile_id, complete, cells))
+                records
+                    .decode(&identities, &mut bands)
+                    .map_err(GuardedDistributedWireError::Wire)?;
+                ScoreShard::Bands(bands)
+            } else {
+                let cell_count = reader.count().map_err(GuardedDistributedWireError::Wire)?;
+                let mut cells = Vec::new();
+                guarded_reserve_exact(
+                    &mut cells,
+                    cell_count,
+                    "partial_score_cells_allocation_failed",
+                    base_bytes,
+                    &mut local_bytes,
+                    &mut remaining_requested_bytes,
+                    memory_guard,
+                )?;
+                let mut decoder = ScoreCellReader::default();
+                let mut scratch = *SCORE_TRACE_TEMPLATE;
+                for _ in 0..cell_count {
+                    let (candidate_identity, pattern_id, trace, score, attack) = decoder
+                        .read(&mut reader, &mut scratch)
+                        .map_err(GuardedDistributedWireError::Wire)?;
+                    let trace_identity = guarded_copy_string(
+                        trace,
+                        base_bytes,
+                        &mut local_bytes,
+                        &mut remaining_requested_bytes,
+                        memory_guard,
+                    )?;
+                    cells.push(CorePostProcessScoreCell::new(
+                        candidate_identity,
+                        pattern_id,
+                        trace_identity,
+                        score,
+                        attack,
+                    ));
+                }
+                decoder
+                    .finish()
+                    .map_err(GuardedDistributedWireError::Wire)?;
+                ScoreShard::Cells(cells)
+            };
+            Some((profile_id, complete, shard))
         }
         _ => {
             return Err(GuardedDistributedWireError::Wire(DistributedWireError(
@@ -2624,9 +2817,7 @@ fn decode_partial_result_with_memory_guard<E>(
         result = result.with_distributed_pc_chance_coverage_rows(rows);
     }
     let result = match score_shard {
-        Some((profile_id, complete, cells)) => {
-            result.with_postprocess_score_cells(cells, complete, profile_id)
-        }
+        Some((profile_id, complete, shard)) => shard.attach(result, complete, profile_id),
         None => result,
     };
     debug_assert!(!first_constructor_guard);
@@ -2775,38 +2966,49 @@ pub fn decode_partial_result(input: &[u8]) -> Result<CoreExecutionResult, Distri
     }
     let score_shard = match reader.u8()? {
         0 => None,
-        1 => {
+        kind @ (1 | DIRECT_BANDS) => {
             let profile_id = reader.string()?;
             let complete = match reader.u8()? {
                 0 => false,
                 1 => true,
                 _ => return Err(DistributedWireError("partial_score_complete_flag_invalid")),
             };
-            let cell_count = reader.count()?;
-            let mut cells = Vec::new();
-            cells
-                .try_reserve_exact(cell_count)
-                .map_err(|_| DistributedWireError("partial_score_cells_allocation_failed"))?;
-            let mut decoder = ScoreCellReader::default();
-            let mut scratch = *SCORE_TRACE_TEMPLATE;
-            for _ in 0..cell_count {
-                let (candidate_identity, pattern_id, trace, score, attack) =
-                    decoder.read(&mut reader, &mut scratch)?;
-                let mut trace_identity = String::new();
-                trace_identity.try_reserve_exact(trace.len()).map_err(|_| {
-                    DistributedWireError("distributed_wire_string_allocation_failed")
-                })?;
-                trace_identity.push_str(trace);
-                cells.push(CorePostProcessScoreCell::new(
-                    candidate_identity,
-                    pattern_id,
-                    trace_identity,
-                    score,
-                    attack,
-                ));
-            }
-            decoder.finish()?;
-            Some((profile_id, complete, cells))
+            let shard = if kind == DIRECT_BANDS {
+                let records = DirectBands::take(&mut reader)?;
+                let mut bands = Vec::new();
+                bands
+                    .try_reserve_exact(records.len())
+                    .map_err(|_| DistributedWireError("partial_score_bands_allocation_failed"))?;
+                records.decode(&identities, &mut bands)?;
+                ScoreShard::Bands(bands)
+            } else {
+                let cell_count = reader.count()?;
+                let mut cells = Vec::new();
+                cells
+                    .try_reserve_exact(cell_count)
+                    .map_err(|_| DistributedWireError("partial_score_cells_allocation_failed"))?;
+                let mut decoder = ScoreCellReader::default();
+                let mut scratch = *SCORE_TRACE_TEMPLATE;
+                for _ in 0..cell_count {
+                    let (candidate_identity, pattern_id, trace, score, attack) =
+                        decoder.read(&mut reader, &mut scratch)?;
+                    let mut trace_identity = String::new();
+                    trace_identity.try_reserve_exact(trace.len()).map_err(|_| {
+                        DistributedWireError("distributed_wire_string_allocation_failed")
+                    })?;
+                    trace_identity.push_str(trace);
+                    cells.push(CorePostProcessScoreCell::new(
+                        candidate_identity,
+                        pattern_id,
+                        trace_identity,
+                        score,
+                        attack,
+                    ));
+                }
+                decoder.finish()?;
+                ScoreShard::Cells(cells)
+            };
+            Some((profile_id, complete, shard))
         }
         _ => return Err(DistributedWireError("partial_score_shard_flag_invalid")),
     };
@@ -2969,9 +3171,7 @@ pub fn decode_partial_result(input: &[u8]) -> Result<CoreExecutionResult, Distri
         result = result.with_distributed_pc_chance_coverage_rows(rows);
     }
     Ok(match score_shard {
-        Some((profile_id, complete, cells)) => {
-            result.with_postprocess_score_cells(cells, complete, profile_id)
-        }
+        Some((profile_id, complete, shard)) => shard.attach(result, complete, profile_id),
         None => result,
     })
 }
@@ -3602,6 +3802,128 @@ mod tests {
             score,
             attack,
         )
+    }
+
+    fn direct_score_fixture() -> CoreExecutionResult {
+        let identities = (0..2)
+            .map(|i| StandardBoard64TilingIdentity::from_placements(i, std::iter::empty()).unwrap())
+            .collect::<Vec<_>>();
+        let word = |tag: usize, base, lanes, score, attack| CoreScoreBand {
+            identity: identities[tag - 1],
+            tag: tag as u64,
+            base,
+            lanes,
+            score,
+            attack,
+        };
+        let bands = vec![
+            word(1, 0, 0xaaaa_aaaa_aaaa_aaaa, u64::MAX, u32::MAX),
+            word(1, 0, 0x5555_5555_5555_5555, u64::MAX, 0),
+            word(1, 64, 1, 0, 0),
+            word(2, 0, u64::MAX, 88, 5),
+        ];
+        CoreExecutionResult::new(Vec::new(), Vec::new())
+            .with_normalized_solution_identities(identities)
+            .with_postprocess_score_bands(bands, true, "tetrio")
+    }
+
+    #[test]
+    fn direct_score_bands_round_trip_and_charge_masks_without_cell_expansion() {
+        let result = direct_score_fixture();
+        let bands = result.postprocess_score_bands();
+        let single = encode_partial_result(&result).unwrap();
+        let standalone = decode_partial_result(&single).unwrap();
+        assert_eq!(standalone.postprocess_score_bands(), bands);
+        assert!(standalone.postprocess_score_cells().is_empty());
+        assert_eq!(standalone.postprocess_score_profile_id(), Some("tetrio"));
+        assert!(standalone.postprocess_score_cells_complete());
+        let batch = encode_partial_results(std::slice::from_ref(&result)).unwrap();
+        let mut peak = 0;
+        let guarded = decode_partial_results_with_memory_guard(&batch, |n| {
+            peak = peak.max(n);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(guarded[0].postprocess_score_bands(), bands);
+        assert!(guarded[0].postprocess_score_cells().is_empty());
+        let projection = checked_partial_batch_decode_projection_for_contract(
+            &batch,
+            PartialDecodeContract::General,
+        )
+        .unwrap();
+        let nested = projection.nested_retained_bytes;
+        assert!(nested >= std::mem::size_of_val(bands) as u128);
+        assert!(nested < 129 * std::mem::size_of::<CorePostProcessScoreCell>() as u128);
+        assert!(peak >= nested + std::mem::size_of::<CoreExecutionResult>() as u128);
+        assert!(matches!(
+            decode_partial_results_with_memory_guard(&batch, |n| {
+                if n < peak {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }),
+            Err(GuardedDistributedWireError::MemoryGuard(()))
+        ));
+        assert!(matches!(
+            decode_build_probability_partial_results_with_memory_guard::<()>(&batch, |_| panic!(
+                "PC shard should be rejected at projection"
+            )),
+            Err(GuardedDistributedWireError::Wire(_))
+        ));
+    }
+
+    #[test]
+    fn direct_score_bands_reject_malformed_records_before_admission() {
+        let result = direct_score_fixture();
+        let bands = result.postprocess_score_bands();
+        let identities = result.normalized_solution_identities();
+        let mut body = Vec::with_capacity(256);
+        emit_direct_bands(&mut CheckedWireOutput::new(&mut body), bands, identities).unwrap();
+        assert_eq!(body.len(), 4 + bands.len() * BAND_BYTES);
+        let single = encode_partial_result(&result).unwrap();
+        let batch = encode_partial_results(std::slice::from_ref(&result)).unwrap();
+        let offset = |data: &[u8]| {
+            data.windows(body.len())
+                .position(|window| window == body)
+                .unwrap()
+        };
+        let first = 4;
+        let second = first + BAND_BYTES;
+        let third = second + BAND_BYTES;
+        let fourth = third + BAND_BYTES;
+        for (position, value) in [
+            (0, 0),             // missing records
+            (0, 5),             // count needs more bytes
+            (first, 0),         // one based
+            (first, 3),         // identity out of range
+            (first + 4, 1),     // unaligned base
+            (second + 8, 0xff), // overlapping lanes
+            (third + 8, 0),     // empty mask
+            (fourth, 1),        // decreasing word key
+        ] {
+            let mut malformed = single.clone();
+            malformed[offset(&single) + position] = value;
+            assert!(decode_partial_result(&malformed).is_err());
+            let mut malformed = batch.clone();
+            malformed[offset(&batch) + position] = value;
+            assert!(matches!(
+                decode_partial_results_with_memory_guard::<()>(&malformed, |_| panic!(
+                    "invalid direct band reached memory guard"
+                )),
+                Err(GuardedDistributedWireError::Wire(_))
+            ));
+        }
+        let mut invalid = bands[0];
+        invalid.identity = identities[1];
+        assert!(
+            emit_direct_bands(&mut CheckedWireLength::default(), &[invalid], identities).is_err()
+        );
+        invalid = bands[0];
+        invalid.base = MAX_WIRE_ITEMS;
+        assert!(
+            emit_direct_bands(&mut CheckedWireLength::default(), &[invalid], identities).is_err()
+        );
     }
 
     #[test]

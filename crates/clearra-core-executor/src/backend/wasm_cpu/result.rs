@@ -1162,6 +1162,9 @@ pub(crate) struct WasmExactSearchSession {
     buildup_workspace: BuildUpWorkspace,
     coverage_evaluator: CoverageProductEvaluator,
     covered_patterns: PatternBitSet,
+    // Retained only while merging compact PC summaries. Keeping ownership
+    // here includes the buffer in every existing session admission check.
+    pub(super) distributed_score_bands: Vec<crate::CoreScoreBand>,
     coverage_rows: Vec<CoverageRow>,
     coverage_rows_complete: bool,
     pc_chance_coverage_evidence_available: bool,
@@ -2137,6 +2140,7 @@ impl WasmExactSearchSession {
             },
             coverage_evaluator: CoverageProductEvaluator::default(),
             covered_patterns,
+            distributed_score_bands: Vec::new(),
             coverage_rows: Vec::new(),
             coverage_rows_complete: retain_pc_chance_coverage_evidence
                 && !problem
@@ -3280,6 +3284,10 @@ impl WasmExactSearchSession {
     fn checked_executor_retained_bytes(&self) -> Option<u128> {
         let mut bytes = core::mem::size_of::<Self>() as u128;
         bytes = bytes.checked_add(self.parallel_coexisting_bytes)?;
+        bytes = bytes.checked_add(
+            (self.distributed_score_bands.capacity() as u128)
+                .checked_mul(core::mem::size_of::<crate::CoreScoreBand>() as u128)?,
+        )?;
         bytes = bytes.checked_add(
             self.execution_control
                 .compute_budget()

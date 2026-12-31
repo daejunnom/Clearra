@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::{
     core_postprocess_execution::CorePostProcessExecution,
-    core_postprocess_score_cell::CorePostProcessScoreCell,
+    core_postprocess_score_cell::{CorePostProcessScoreCell, CoreScoreBand},
     core_postprocess_spin_coverage::CorePostProcessSpinCoverage,
     finesse_report::{FinesseReport, FinesseSearchSolutionFilterError},
     pc_chance_coverage_evidence::{
@@ -294,6 +294,7 @@ pub struct CoreExecutionResult {
     spin_coverage_execution_batches: Vec<SpinCoverageExecutionBatch>,
     full_height_scoring_execution_batch: Option<FullHeightExecutionBatch>,
     postprocess_score_cells: Vec<CorePostProcessScoreCell>,
+    postprocess_score_bands: Vec<CoreScoreBand>,
     postprocess_score_cells_complete: bool,
     postprocess_score_profile_id: Option<String>,
     pc_score_distributed_merge_evidence: Option<PcScoreDistributedMergeEvidence>,
@@ -392,6 +393,7 @@ impl CoreExecutionResult {
             spin_coverage_execution_batches: Vec::new(),
             full_height_scoring_execution_batch: None,
             postprocess_score_cells: Vec::new(),
+            postprocess_score_bands: Vec::new(),
             postprocess_score_cells_complete: false,
             postprocess_score_profile_id: None,
             pc_score_distributed_merge_evidence: None,
@@ -662,12 +664,28 @@ impl CoreExecutionResult {
         self
     }
 
+    /// Raw transport data carries no merger authority.
+    pub fn with_postprocess_score_bands(
+        mut self,
+        bands: Vec<CoreScoreBand>,
+        complete: bool,
+        profile_id: impl Into<String>,
+    ) -> Self {
+        self.postprocess_score_cells = Vec::new();
+        self.postprocess_score_bands = bands;
+        self.postprocess_score_cells_complete = complete;
+        self.postprocess_score_profile_id = Some(profile_id.into());
+        self.pc_score_distributed_merge_evidence = None;
+        self
+    }
+
     pub fn with_postprocess_score_cells(
         mut self,
         cells: Vec<CorePostProcessScoreCell>,
         complete: bool,
         profile_id: impl Into<String>,
     ) -> Self {
+        self.postprocess_score_bands = Vec::new();
         self.postprocess_score_cells = cells;
         self.postprocess_score_cells_complete = complete;
         self.postprocess_score_profile_id = Some(profile_id.into());
@@ -683,6 +701,7 @@ impl CoreExecutionResult {
         complete: bool,
         profile_id: impl Into<String>,
     ) -> Self {
+        self.postprocess_score_bands = Vec::new();
         self.postprocess_score_cells = cells;
         self.postprocess_score_cells_complete = complete;
         self.postprocess_score_profile_id = Some(profile_id.into());
@@ -694,11 +713,17 @@ impl CoreExecutionResult {
     pub(crate) fn with_verified_distributed_summary(
         mut self,
         cells: Vec<CorePostProcessScoreCell>,
+        bands: Vec<CoreScoreBand>,
         profile_id: String,
     ) -> Self {
         debug_assert!(self.exact_scoring_execution_batches.is_empty());
         debug_assert!(self.postprocess_execution_complete);
-        self = self.with_postprocess_score_cells(cells, true, profile_id);
+        debug_assert!(cells.is_empty() || bands.is_empty());
+        self = if bands.is_empty() {
+            self.with_postprocess_score_cells(cells, true, profile_id)
+        } else {
+            self.with_postprocess_score_bands(bands, true, profile_id)
+        };
         self.pc_score_distributed_merge_evidence =
             Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary);
         self
@@ -714,6 +739,7 @@ impl CoreExecutionResult {
 
     pub fn without_postprocess_score_cells(mut self) -> Self {
         self.postprocess_score_cells.clear();
+        self.postprocess_score_bands = Vec::new();
         self.postprocess_score_cells_complete = false;
         self.postprocess_score_profile_id = None;
         self.pc_score_distributed_merge_evidence = None;
@@ -870,6 +896,7 @@ impl CoreExecutionResult {
         self.spin_coverage_execution_batches = Vec::new();
         self.full_height_scoring_execution_batch = None;
         self.postprocess_score_cells = Vec::new();
+        self.postprocess_score_bands = Vec::new();
         self.postprocess_score_cells_complete = false;
         self.postprocess_score_profile_id = None;
         self.pc_score_distributed_merge_evidence = None;
@@ -1103,6 +1130,7 @@ impl CoreExecutionResult {
         self.spin_coverage_execution_batches = Vec::new();
         self.full_height_scoring_execution_batch = None;
         self.postprocess_score_cells = Vec::new();
+        self.postprocess_score_bands = Vec::new();
         self.postprocess_score_cells_complete = false;
         self.postprocess_score_profile_id = None;
         self.pc_score_distributed_merge_evidence = None;
@@ -1532,6 +1560,10 @@ impl CoreExecutionResult {
                 core::mem::size_of::<SpinCoverageExecutionBatch>(),
             ),
             (
+                self.postprocess_score_bands.capacity(),
+                core::mem::size_of::<CoreScoreBand>(),
+            ),
+            (
                 self.postprocess_score_cells.capacity(),
                 core::mem::size_of::<CorePostProcessScoreCell>(),
             ),
@@ -1956,6 +1988,26 @@ impl CoreExecutionResult {
 
     pub fn full_height_scoring_execution_batch(&self) -> Option<&FullHeightExecutionBatch> {
         self.full_height_scoring_execution_batch.as_ref()
+    }
+
+    pub fn postprocess_score_bands(&self) -> &[CoreScoreBand] {
+        &self.postprocess_score_bands
+    }
+
+    pub(crate) fn into_postprocess_score_bands(self) -> Vec<CoreScoreBand> {
+        self.postprocess_score_bands
+    }
+
+    /// Number of successful (field, pattern, trace) records. The two
+    /// representations are exclusive. Even on wasm32, a Vec of bands
+    /// occupies at least 32 bytes per 64 lanes and fits in isize::MAX.
+    pub fn postprocess_score_count(&self) -> usize {
+        self.postprocess_score_cells.len()
+            + self
+                .postprocess_score_bands
+                .iter()
+                .map(|b| b.lanes.count_ones() as usize)
+                .sum::<usize>()
     }
 
     pub fn postprocess_score_cells(&self) -> &[CorePostProcessScoreCell] {
@@ -2768,6 +2820,7 @@ mod tests {
             spin_coverage_execution_batches,
             full_height_scoring_execution_batch,
             postprocess_score_cells,
+            postprocess_score_bands,
             postprocess_score_cells_complete,
             postprocess_score_profile_id,
             pc_score_distributed_merge_evidence,
@@ -2811,6 +2864,7 @@ mod tests {
             spin_coverage_execution_batches,
             full_height_scoring_execution_batch,
             postprocess_score_cells,
+            postprocess_score_bands,
             postprocess_score_cells_complete,
             postprocess_score_profile_id,
             pc_score_distributed_merge_evidence,

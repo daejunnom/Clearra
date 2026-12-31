@@ -1,5 +1,19 @@
 use clearra_core_domain::solution::normalized_tiling_solution::StandardBoard64TilingIdentity;
 
+/// A word of successful queues sharing one physical score and trace tag.
+/// Worker tags are one-based local candidate IDs. Coalescing across fields
+/// or tags would lose the original tie order. Field order here is also the
+/// merger's canonical grouping and ordering for overlap checks.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CoreScoreBand {
+    pub identity: StandardBoard64TilingIdentity,
+    pub base: usize,
+    pub tag: u64,
+    pub score: u64,
+    pub attack: u32,
+    pub lanes: u64,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CorePostProcessScoreCell {
     candidate_identity: StandardBoard64TilingIdentity,

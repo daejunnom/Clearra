@@ -973,6 +973,7 @@ impl PcScoreCompiledAuthority {
     ) -> Result<(), PcScoreExecutionError> {
         self.validate_wasm_execution_problem_and_batch(executed_problem, result)?;
         if result.postprocess_score_profile_id().is_some()
+            || !result.postprocess_score_bands().is_empty()
             || !result.postprocess_score_cells().is_empty()
             || result.postprocess_score_cells_complete()
             || result.pc_score_distributed_merge_evidence().is_some()
@@ -996,6 +997,50 @@ impl PcScoreCompiledAuthority {
         }
         let identities = result.normalized_solution_identities();
         let cells = result.postprocess_score_cells();
+        let bands = result.postprocess_score_bands();
+        if !bands.is_empty() {
+            if !cells.is_empty()
+                || result.pc_score_distributed_merge_evidence()
+                    != Some(PcScoreDistributedMergeEvidence::WasmVerifiedSummary)
+            {
+                return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+            }
+            // The worker-local tag is a trace label. Only the field identity
+            // binds a merged band to a global candidate.
+            let mut previous = None;
+            for field in bands.chunk_by(|a, b| a.identity == b.identity) {
+                let id = field[0].identity;
+                if previous.is_some_and(|prev| prev >= id) || identities.binary_search(&id).is_err()
+                {
+                    return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+                }
+                previous = Some(id);
+                let mut key = None;
+                let mut occupied = 0;
+                for band in field {
+                    let next = (band.base, band.tag);
+                    if key.is_some_and(|prev| prev > next)
+                        || band.tag == 0
+                        || band.tag > identities.len() as u64
+                        || band.base % 64 != 0
+                        || band.lanes == 0
+                        || self.materialized_pattern_count.saturating_sub(band.base)
+                            < (64 - band.lanes.leading_zeros()) as usize
+                    {
+                        return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+                    }
+                    if key != Some(next) {
+                        occupied = 0;
+                        key = Some(next);
+                    }
+                    if occupied & band.lanes != 0 {
+                        return Err(rejected("pc_score_distributed_cell_family_mismatch"));
+                    }
+                    occupied |= band.lanes;
+                }
+            }
+            return Ok(());
+        }
         // The verified merger groups by identity. Check membership once
         // per field while retaining strict ordering within and across groups.
         let mut previous = None;
@@ -1248,7 +1293,7 @@ impl PcScoreCompiledAuthority {
                     && result.unique_field("score_execution_distribution")
                         == Some("worker-partitions")
                     && result.usize_field("score_distributed_cell_count")
-                        == Some(result.postprocess_score_cells().len())
+                        == Some(result.postprocess_score_count())
             }
         };
         if !Arc::ptr_eq(&self.problem, executed_problem)

@@ -327,7 +327,7 @@ impl ExactScoringExecutionMaterialization {
     }
 }
 
-pub(super) const COMPACT_SCORE_CELL_TRACE_ID_BYTES: usize = 63;
+pub const COMPACT_SCORE_CELL_TRACE_ID_BYTES: usize = 63;
 
 /// Checked peak projection for the typed score-cell-only path.
 ///
