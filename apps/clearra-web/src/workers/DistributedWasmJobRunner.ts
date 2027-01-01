@@ -47,7 +47,7 @@ const TARGET_ROOT_BATCHES_PER_VERIFIER = 4;
 // larger packets stranded indivisible geometry work behind one verifier. Keep
 // that measured ceiling and still narrow the final tail below it.
 const MAX_ROOT_TASK_BATCH_SIZE = 5;
-const HOST_YIELD_BUDGET_MS = 8;
+export const HOST_YIELD_BUDGET_MS = 8;
 export const PROGRESS_REFRESH_MS = 50;
 const SHARED_RESOURCE_WAIT_TIMEOUT_MS = 5_000;
 const MAX_MINIMUM_PROFILE_WAVES = 128;

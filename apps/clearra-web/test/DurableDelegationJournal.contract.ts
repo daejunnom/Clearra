@@ -155,6 +155,27 @@ assert.equal(allAckAuthority.phase(allAckToken), 'result-applied');
 await allAckAuthority.completed(allAckToken);
 assert.equal(allAckAuthority.phase(allAckToken), 'completed');
 
+// A cancellation queued before the prior ACK must preserve the committed
+// worker reservation and result identity even before the caller resumes.
+for (const seal of [false, true]) {
+  const store = new MemoryDelegationJournal();
+  const owner = await DurableDelegationAuthority.recover(store, () => 100);
+  const task = await owner.prepare(identity('cancel-queued'), budget());
+  await owner.offered(task);
+  const accepted = owner.accepted(task, {
+    ...task, workerId: '1', reservationSha256: '33'.repeat(32)
+  });
+  if (seal) {
+    await accepted;
+    await owner.publish(task);
+    await owner.running(task);
+  }
+  const writing = seal ? owner.resultSealed(task, '44'.repeat(32), '55'.repeat(32)) : accepted;
+  await Promise.all([writing, owner.cancelled(task)]);
+  const reopened = await DurableDelegationAuthority.recover(new MemoryDelegationJournal(await store.load()));
+  assert.equal(reopened.phase(task), 'cancelled');
+}
+
 const revokeJournal = new MemoryDelegationJournal();
 const revokeAuthority = await DurableDelegationAuthority.recover(revokeJournal, () => 100);
 const revokeToken = await revokeAuthority.prepare(identity('revoked'), budget());
@@ -322,6 +343,188 @@ assert.deepEqual(
   'one transition must fence quarantine and head without an extra readonly storage round trip'
 );
 indexedJournal.close();
+
+{
+  const factory = new FakeIdbFactory();
+  const journal = await IndexedDbDelegationJournal.open(factory as unknown as IDBFactory, 'publication-pairs');
+  const authority = await DurableDelegationAuthority.recover(journal, () => 1_000);
+  const legacyJournal = new MemoryDelegationJournal();
+  const legacy = await DurableDelegationAuthority.recover(legacyJournal, () => 1_000);
+  assert.equal(authority.supportsPublicationPairs, true);
+  assert.equal(legacy.supportsPublicationPairs, false);
+  const task = identity('publication-pairs');
+  const start = factory.database.transactionModes.length;
+  factory.database.holdWriteCompletion = true;
+  let offered = false;
+  const preparation = authority.prepareAndOffer(task, budget()).then((value) => {
+    offered = true;
+    return value;
+  });
+  await factory.database.waitForHeldWrite();
+  assert.equal(offered, false, 'the offer must wait for both events to commit');
+  factory.database.releaseHeldWrite();
+  const { token, offer } = await preparation;
+  const referenceToken = await legacy.prepare(task, budget());
+  assert.deepEqual(token, referenceToken);
+  assert.deepEqual(offer, await legacy.offered(referenceToken));
+  assert.equal(authority.phase(token), 'offered');
+  const acceptance = {
+    taskId: token.taskId, fencingTokenDecimal: token.fencingTokenDecimal,
+    workerId: '1', reservationSha256: '33'.repeat(32)
+  };
+  await assert.rejects(authority.acceptAndPublish(token, { ...acceptance, workerId: '0' }), /does not match/);
+  await assert.rejects(authority.acceptAndPublish({ ...token, fencingTokenDecimal: '99' }, acceptance), /stale/);
+  factory.database.holdWriteCompletion = true;
+  let published = false;
+  const publication = authority.acceptAndPublish(token, acceptance).then((value) => {
+    published = true;
+    return value;
+  });
+  await factory.database.waitForHeldWrite();
+  assert.equal(published, false, 'the permit must wait for both events to commit');
+  assert.equal(authority.phase(token), 'offered');
+  factory.database.releaseHeldWrite();
+  const permit = await publication;
+  await legacy.accepted(referenceToken, acceptance);
+  assert.deepEqual(permit, await legacy.publish(referenceToken));
+  assert.equal(authority.phase(token), 'published');
+  assert.deepEqual(factory.database.transactionModes.slice(start), ['readwrite', 'readwrite']);
+  const events = await journal.load();
+  assert.deepEqual(events, await legacyJournal.load(), 'both pairs retain all four protocol events and hashes');
+  assert.equal(permit.publicationSha256, events[3].eventSha256);
+  await assert.rejects(DurableDelegationAuthority.recover(new MemoryDelegationJournal(events)), /unresolved.*published/);
+  await authority.cancelled(token);
+  const recovered = await DurableDelegationAuthority.recover(journal);
+  assert.equal(recovered.phase(token), 'cancelled');
+  journal.close();
+}
+
+for (const write of [1, 2, 3]) {
+  const factory = new FakeIdbFactory();
+  const journal = await IndexedDbDelegationJournal.open(factory as unknown as IDBFactory, `publication-write-${write}`);
+  let clock = 1_000;
+  const authority = await DurableDelegationAuthority.recover(journal, () => clock);
+  const task = identity(`publication-write-${write}`);
+  factory.database.failWriteAt = write;
+  await assert.rejects(authority.prepareAndOffer(task, budget()), /append delegation journal failed/);
+  assert.deepEqual(await journal.load(), []);
+  const { token } = await authority.prepareAndOffer(task, budget());
+  assert.equal(token.fencingTokenDecimal, '1', 'a rejected pair never burns a fence');
+  const acceptance = {
+    taskId: token.taskId, fencingTokenDecimal: token.fencingTokenDecimal,
+    workerId: '1', reservationSha256: '33'.repeat(32)
+  };
+  const before = await journal.load();
+  factory.database.failWriteAt = write;
+  await assert.rejects(authority.acceptAndPublish(token, acceptance), /append delegation journal failed/);
+  assert.equal(authority.phase(token), 'offered');
+  assert.deepEqual(await journal.load(), before);
+  await assert.rejects(DurableDelegationAuthority.recover(new MemoryDelegationJournal(before)), /unresolved.*offered/);
+  if (write === 1) {
+    const cancellation = authority.cancelled(token);
+    await assert.rejects(authority.acceptAndPublish(token, acceptance), /cancelled -> accepted/);
+    await cancellation;
+    assert.equal(authority.phase(token), 'cancelled');
+  } else if (write === 2) {
+    clock += OFFER_ACCEPT_TIMEOUT_MS + 1;
+    await assert.rejects(authority.acceptAndPublish(token, acceptance), /expired/);
+    assert.deepEqual(await journal.load(), before);
+  } else {
+    await authority.acceptAndPublish(token, acceptance);
+    assert.equal((await journal.load()).length, 4, 'retry appends only the missing pair');
+  }
+  journal.close();
+}
+
+{
+  const factory = new FakeIdbFactory();
+  const db = factory.database;
+  const open = () => IndexedDbDelegationJournal.open(factory as unknown as IDBFactory, 'group-commit');
+  const journal = await open();
+  const authority = await DurableDelegationAuthority.recover(journal, () => 1_000);
+  const tokens = await Promise.all(['a', 'b', 'c'].map(async (id) =>
+    (await authority.prepareAndOffer(identity(`group-${id}`), budget())).token
+  ));
+  assert.deepEqual(tokens.map((token) => token.fencingTokenDecimal), ['1', '2', '3']);
+
+  // Abort in a later task (or the shared head), then retry the entire group.
+  async function group<T>(failAt: number, operation: (token: typeof tokens[number]) => Promise<T>) {
+    const before = await journal.load();
+    const head = structuredClone(db.stores.get('delegation-meta-v1')!.get('head'));
+    const phases = tokens.map((token) => authority.phase(token));
+    const start = db.transactionModes.length;
+    db.failWriteAt = failAt;
+    const rejected = await Promise.allSettled(tokens.map(operation));
+    assert.deepEqual(rejected.map((entry) => entry.status), ['rejected', 'rejected', 'rejected']);
+    assert.deepEqual(db.transactionModes.slice(start), ['readwrite']);
+    assert.deepEqual(tokens.map((token) => authority.phase(token)), phases);
+    assert.deepEqual(await journal.load(), before);
+    assert.equal(db.stores.get('delegation-events-v1')!.size, before.length);
+    assert.deepEqual(db.stores.get('delegation-meta-v1')!.get('head'), head);
+    const retry = db.transactionModes.length;
+    const values = await Promise.all(tokens.map(operation));
+    assert.deepEqual(db.transactionModes.slice(retry), ['readwrite']);
+    return values;
+  }
+
+  const permits = await group(4, (token) => authority.acceptAndPublish(token, {
+    taskId: token.taskId, fencingTokenDecimal: token.fencingTokenDecimal,
+    workerId: token.fencingTokenDecimal, reservationSha256: '33'.repeat(32)
+  }));
+  const published = await journal.load();
+  permits.forEach((permit, index) => {
+    const event = published[Number(permit.publicationSequenceDecimal) - 1];
+    assert.equal(event.phase, 'published');
+    assert.equal(event.taskId, tokens[index].taskId);
+    assert.equal(event.eventSha256, permit.publicationSha256);
+  });
+  await group(2, (token) => authority.running(token));
+  await group(3, (token) => authority.resultSealed(token, '44'.repeat(32), '55'.repeat(32)));
+  await assert.rejects(DurableDelegationAuthority.recover(new MemoryDelegationJournal(await journal.load())),
+    /unresolved.*result-sealed/);
+  await group(7, (token) => authority.resultAppliedAndCompleted(token));
+  journal.close();
+
+  const reopened = await open();
+  const recovered = await DurableDelegationAuthority.recover(reopened, () => 1_000);
+  assert.equal((await reopened.load()).length, 8 * tokens.length, 'group retries leave no phantom events');
+  for (const token of tokens) {
+    assert.equal(recovered.phase(token), 'completed');
+    assert.equal(recovered.resultApplicationDecision(token, '44'.repeat(32)), 'already-applied');
+  }
+  const { token } = await recovered.prepareAndOffer(identity('group-next'), budget());
+  assert.equal(token.fencingTokenDecimal, '4');
+  const publish = () => recovered.acceptAndPublish(token, {
+    taskId: token.taskId, fencingTokenDecimal: token.fencingTokenDecimal,
+    workerId: '1', reservationSha256: '33'.repeat(32)
+  });
+  const duplicate = await Promise.allSettled([publish(), publish()]);
+  assert.deepEqual(duplicate.map((entry) => entry.status), ['fulfilled', 'rejected']);
+  assert.equal((await reopened.load()).filter((event) => event.taskId === token.taskId).length, 4);
+  // A cancellation and another task's preparation can share a commit.
+  // A queued reset must see that live task and leave the fence intact.
+  const start = db.transactionModes.length;
+  const [, next, compacted] = await Promise.all([
+    recovered.cancelled(token),
+    recovered.prepareAndOffer(identity('mixed-next'), budget()),
+    recovered.compactExpiredTerminalTombstones(2_000 + TERMINAL_TOMBSTONE_RETENTION_MS)
+  ]);
+  assert.equal(compacted, false);
+  assert.deepEqual(db.transactionModes.slice(start), ['readwrite']);
+  assert.equal(next.token.fencingTokenDecimal, '5');
+  assert.deepEqual((await reopened.load()).slice(-3).map(event => event.phase),
+    ['cancelled', 'prepared', 'offered']);
+  await recovered.cancelled(next.token);
+  const [reset, fresh] = await Promise.all([
+    recovered.compactExpiredTerminalTombstones(2_000 + TERMINAL_TOMBSTONE_RETENTION_MS),
+    recovered.prepareAndOffer(identity('mixed-after-reset'), budget())
+  ]);
+  assert.equal(reset, true);
+  assert.equal(fresh.token.fencingTokenDecimal, '1');
+  assert.equal((await reopened.load()).length, 2);
+  await recovered.cancelled(fresh.token);
+  reopened.close();
+}
 
 async function prepareSealed(journal: DelegationJournal, task: string) {
   const authority = await DurableDelegationAuthority.recover(journal, () => 1_000);

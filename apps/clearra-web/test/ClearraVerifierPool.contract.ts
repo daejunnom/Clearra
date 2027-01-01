@@ -34,6 +34,7 @@ async function bounded<T>(label: string, operation: Promise<T>): Promise<T> {
 
 type WorkerMessage = {
   initializationTaskId?: string;
+  initialization?: string | ArrayBuffer;
   type: string;
   profile?: number | null;
   wire?: ArrayBuffer | null;
@@ -998,7 +999,12 @@ assert.equal(prewarmGateWorkers.filter((worker) => worker.terminated).length, 2)
     assert.equal(cachedPool.progressSnapshot().workerCount, 0);
   }
   const previousOwnerWorkers = liveWorkers();
+  const obsolete = cachedPool.prewarm(8, undefined, 'short-lived-owner', hostCapabilities);
   await cachedPool.prewarm(8, undefined, 'replacement-owner', hostCapabilities);
+  await obsolete;
+  await cachedPool.prewarm(8, undefined, 'replacement-owner', hostCapabilities);
+  assert.ok(liveWorkers().every(worker => worker.prewarmPosts === 1),
+    'a late rejection from a previous owner cannot invalidate the new warmup');
   assert.ok(previousOwnerWorkers.every((worker) => worker.terminated),
     'a new module lifecycle still retires every cached worker from the old owner');
   assert.equal(liveWorkers().length, 8);
@@ -1624,6 +1630,41 @@ for (const cancelBetweenChunks of [false, true]) {
   pool.cancel();
 }
 
+// All senders use a single snapshot, even if the owner edits its buffer
+// during prewarm. Simulate real detachment on every post, including the last.
+{
+  const copies: ArrayBuffer[] = [];
+  class TransferringWorker extends FakeVerifierWorker {
+    override postMessage(message: WorkerMessage) {
+      if (message.type === 'initialize' && message.initialization instanceof ArrayBuffer) {
+        const moved = structuredClone(message, { transfer: [message.initialization] });
+        copies.push(moved.initialization as ArrayBuffer);
+        return super.postMessage(moved);
+      }
+      super.postMessage(message);
+    }
+  }
+  const journal = new MemoryDelegationJournal();
+  const delegationAuthority = await DurableDelegationAuthority.recover(journal);
+  const pool = new ClearraVerifierPool(() => new TransferringWorker(false) as unknown as Worker, { delegationAuthority });
+  const owner = Uint8Array.of(3, 5, 8);
+  const pending = pool.initialize(owner.buffer, 3);
+  owner.fill(9);
+  await pending;
+  assert.equal(new Set(copies).size, 3);
+  for (const copy of copies) assert.deepEqual([...new Uint8Array(copy)], [3, 5, 8]);
+  assert.deepEqual([...owner], [9, 9, 9]);
+  await pool.finish(() => undefined);
+  await pool.initialize(owner.buffer, 3);
+  await pool.finish(() => undefined);
+  const prepared = (await journal.load()).filter(event => event.phase === 'prepared');
+  const roots = prepared.filter(event => event.taskId.endsWith(':initialize'));
+  assert.equal(new Set(roots.map(event => event.payloadSha256)).size, 2);
+  for (const event of roots) assert.equal(event.requestSha256, event.payloadSha256);
+  for (const event of prepared.slice(-3)) assert.equal(event.requestSha256, roots.at(-1)!.payloadSha256);
+  pool.cancel();
+}
+
 for (const size of [1, 3, 11]) {
   const controlled: ControlledConsumeVerifierWorker[] = [];
   const sourcePool = new ClearraVerifierPool(() => {
@@ -1727,6 +1768,7 @@ for (const size of [1, 3, 11]) {
       assert.ok(summary.total_ms >= 0 && summary.max_ms >= 0);
     }
   }
+  assert.equal(report.timings['initialize.payload_hash'].count, 1);
   assert.equal(report.timings['initialize.prewarm_new'].count, size);
   profiled.beginTransportProfile();
   await profiled.initialize(new ArrayBuffer(0), size, undefined, `profiled-${size}`);

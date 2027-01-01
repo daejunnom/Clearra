@@ -7,11 +7,12 @@ import {
   type AcceleratorWorkerRelation,
   type AcceleratorWorkerSynopsis,
   type ClearraDistributedPlan,
+  type ClearraDistributedProducerResult,
   type ClearraWasmHostCapabilities,
   type ClearraWasmModule
 } from './clearraWasmRuntime';
 import { ClearraVerifierPool } from './ClearraVerifierPool';
-import { DistributedWasmJobRunner, distributedCandidateBatchSize, PROGRESS_REFRESH_MS } from './DistributedWasmJobRunner';
+import { DistributedWasmJobRunner, distributedCandidateBatchSize, HOST_YIELD_BUDGET_MS, PROGRESS_REFRESH_MS } from './DistributedWasmJobRunner';
 import type { DistributedSourceRuntime, DistributedSourceTask } from './DistributedSourceRuntime';
 import {
   SharedExecutionAvailabilityError,
@@ -75,6 +76,8 @@ export type DedicatedManagerOptions = {
 export type DedicatedManagerFactory = (options: DedicatedManagerOptions) => DedicatedDistributedManager;
 
 let nextGeneration = 1;
+// A second bound keeps even a low-resolution host clock cooperative.
+const MAX_SOURCE_STEPS = 32;
 
 /** The caller is the source compute owner; dispatch, durable journals, verifier
  * readiness and timers execute in a different, control-only worker. */
@@ -216,9 +219,18 @@ export class DedicatedDistributedManager {
           this.lastStreamSample = now;
           this.lastStreamCount = progress.candidateCount;
         }
-        const family = progress ? progress.candidateFamilyCount : wasm.distributed_candidate_family_count!();
-        const size = distributedCandidateBatchSize(family, this.lastStreamCount, verifiers, dispatched, false);
-        const produced = wasm.distributed_produce(budget, size);
+        // Preparation may need many quanta before it has anything to hand
+        // off. Keep empty continuations here. Never delay a batch, an
+        // initialization, a dependency on a merge, or a terminal response.
+        let produced: ClearraDistributedProducerResult;
+        let family = progress ? progress.candidateFamilyCount : wasm.distributed_candidate_family_count!();
+        for (let step = 1; ; step++) {
+          const size = distributedCandidateBatchSize(family, this.lastStreamCount, verifiers, dispatched, false);
+          produced = wasm.distributed_produce(budget, size);
+          if (produced.status !== 'pending' || produced.waitingForResults || !wasm.distributed_candidate_family_count ||
+              step >= MAX_SOURCE_STEPS || performance.now() - now >= HOST_YIELD_BUDGET_MS) break;
+          family = wasm.distributed_candidate_family_count();
+        }
         // Publish the last counters on drain, even for a sub-frame search.
         value = { progress: produced.status === 'completed' ? wasm.distributed_progress() : progress, produced };
       } else if (request.method === 'take_exact_task') {

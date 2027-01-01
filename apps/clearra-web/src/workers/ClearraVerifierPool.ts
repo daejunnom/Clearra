@@ -74,7 +74,6 @@ type PendingOffer = {
   resolve: (acceptance: DelegationAcceptance) => void;
   reject: (error: Error) => void;
   timeout: ReturnType<typeof setTimeout>;
-  authority: DurableDelegationAuthority;
   token: DelegationToken;
 };
 
@@ -121,6 +120,12 @@ type PoolWaiter = {
 };
 
 type VerifierWorkerFactory = () => Worker;
+
+type VerifierInitialization = {
+  byteLength: number;
+  hash: Promise<string>;
+  take: () => string | ArrayBuffer;
+};
 
 // Browser computation has no platform execution deadline. Explicit fixture
 // options can still bound initialization and work without capping real searches.
@@ -309,14 +314,14 @@ class VerifierClient {
         rejectAndCleanup(asError(error));
       }
     }).catch((error) => {
-      this.prewarmed = null;
+      if (this.worker === worker) this.prewarmed = null;
       throw error;
     });
     return this.prewarmed;
   }
 
   async initialize(
-    initialization: string | ArrayBuffer,
+    initialization: VerifierInitialization,
     compiledModule?: WebAssembly.Module,
     lifecycleOwnerId = '',
     hostCapabilities?: ClearraWasmHostCapabilities,
@@ -343,13 +348,11 @@ class VerifierClient {
       this.candidatesVerifiedAvailable = true;
       this.candidatesVerifiedExact = true;
       this.progress = emptyVerifierProgress();
-      const workerInitialization =
-        typeof initialization === 'string' ? initialization : initialization.slice(0);
       const delegation = await this.publishExecutableDelegation(
         worker,
         'initialize',
-        workerInitialization,
-        byteLength(workerInitialization)
+        initialization.hash,
+        initialization.byteLength
       );
       this.requirePublishedWorker(worker, delegation);
       this.rootRequestSha256 = delegation.permit.payloadSha256;
@@ -389,6 +392,7 @@ class VerifierClient {
         worker.addEventListener('message', onMessage);
         worker.addEventListener('error', onError);
         try {
+          const workerInitialization = initialization.take();
           delegation.posted = this.transportProfile.start('posted_to_start_notice', 'initialize');
           this.pendingStarts.set(delegation.token.taskId, { delegation });
           worker.postMessage(
@@ -671,7 +675,7 @@ class VerifierClient {
     const delegation = await this.publishExecutableDelegation(
       worker,
       message.type,
-      payload,
+      this.transportProfile.measure('payload_hash', message.type, () => sha256Hex(payload)),
       message.type === 'consume' ? message.batch.byteLength : 0
     );
     this.requirePublishedWorker(worker, delegation);
@@ -869,34 +873,35 @@ class VerifierClient {
   private async publishExecutableDelegation(
     worker: Worker,
     operation: 'initialize' | 'consume' | 'finish',
-    payload: string | ArrayBuffer,
+    hash: Promise<string>,
     memoryBytes: number
   ): Promise<ActiveDelegation> {
-    const authority = await this.getDelegationAuthority();
-    const payloadSha256 = await this.transportProfile.measure('payload_hash', operation, () => sha256Hex(payload));
+    const [authority, payloadSha256] = await Promise.all([this.getDelegationAuthority(), hash]);
     this.requireWorker(worker);
-    const requestSha256 = this.rootRequestSha256 ?? payloadSha256;
+    const requestSha256 = operation === 'initialize' ? payloadSha256 : this.rootRequestSha256 ?? payloadSha256;
     const taskId = `${this.jobId}:${this.clientId}:${this.nextDelegationTask++}:${operation}`;
-    const token = await this.transportProfile.measure('prepare', operation, () => authority.prepare(
-      {
-        jobId: this.jobId,
-        taskId,
-        coordinatorId: this.coordinatorId,
-        payloadSha256,
-        requestSha256
-      },
-      {
-        computeUnitsDecimal: '1',
-        memoryBytesDecimal: String(memoryBytes)
-      }
-    ));
+    const identity = { jobId: this.jobId, taskId, coordinatorId: this.coordinatorId, payloadSha256, requestSha256 };
+    const budget = { computeUnitsDecimal: '1', memoryBytesDecimal: String(memoryBytes) };
+    // No message crosses either pair. Keep both publication barriers around
+    // the worker's actual acceptance, including when the transport is retired.
+    const paired = authority.supportsPublicationPairs;
+    const prepared = paired
+      ? await this.transportProfile.measure('prepare_offer', operation, () => authority.prepareAndOffer(identity, budget))
+      : { token: await this.transportProfile.measure('prepare', operation, () => authority.prepare(identity, budget)), offer: null };
+    const { token } = prepared;
     try {
       this.requireWorker(worker);
-      const offer = await this.transportProfile.measure('offered', operation, () => authority.offered(token));
-      const acceptance = await this.transportProfile.measure('offer_round_trip', operation, () => this.sendDelegationOffer(worker, authority, token, offer));
-      await this.transportProfile.measure('accepted', operation, () => authority.accepted(token, acceptance));
+      const offer = prepared.offer ??
+        await this.transportProfile.measure('offered', operation, () => authority.offered(token));
+      const acceptance = await this.transportProfile.measure('offer_round_trip', operation, () =>
+        this.sendDelegationOffer(worker, token, offer));
+      if (!paired) {
+        await this.transportProfile.measure('accepted', operation, () => authority.accepted(token, acceptance));
+      }
       this.requireWorker(worker);
-      const permit = await this.transportProfile.measure('published', operation, () => authority.publish(token));
+      const permit = paired
+        ? await this.transportProfile.measure('accept_publish', operation, () => authority.acceptAndPublish(token, acceptance))
+        : await this.transportProfile.measure('published', operation, () => authority.publish(token));
       this.requireWorker(worker);
       return { authority, token, permit, profile: this.transportProfile, operation };
     } catch (error) {
@@ -911,7 +916,6 @@ class VerifierClient {
 
   private sendDelegationOffer(
     worker: Worker,
-    authority: DurableDelegationAuthority,
     token: DelegationToken,
     offer: DelegationOffer
   ): Promise<DelegationAcceptance> {
@@ -929,7 +933,6 @@ class VerifierClient {
         resolve,
         reject,
         timeout,
-        authority,
         token
       });
       try {
@@ -955,7 +958,8 @@ class VerifierClient {
     if (!pending) return;
     this.pendingOffers.delete(taskId);
     clearTimeout(pending.timeout);
-    void pending.authority.failedClosed(pending.token, error.message);
+    // The publication catch owns the durable failure receipt, including
+    // rejection during release. Never race two writes for one failed offer.
     pending.reject(error);
   }
 
@@ -1092,7 +1096,6 @@ class VerifierClient {
     }
     for (const pending of this.pendingOffers.values()) {
       clearTimeout(pending.timeout);
-      void pending.authority.failedClosed(pending.token, error.message);
       pending.reject(error);
     }
     this.pendingOffers.clear();
@@ -1244,10 +1247,22 @@ export class ClearraVerifierPool {
         this.clients.push(this.createClient());
       }
       const relation = conditionedPack && size <= conditionedPack.maximumPeers ? conditionedPack : null;
+      // Hash one owned snapshot during prewarm. Each verifier still receives
+      // an independent transferable and validates its bytes before starting.
+      const snapshot = typeof initialization === 'string' ? initialization : initialization.slice(0);
+      let remaining = this.clients.length;
+      const shared: VerifierInitialization = {
+        byteLength: byteLength(snapshot),
+        hash: this.transportProfile.measure('payload_hash', 'initialize', () => sha256Hex(snapshot)),
+        // Only the last sender may detach the snapshot. A retired initializer
+        // leaves an unused slot, never an extra reader of a detached buffer.
+        take: () => typeof snapshot === 'string' || --remaining === 0 ? snapshot : snapshot.slice(0)
+      };
+      void shared.hash.catch(() => undefined); // All warmups may be retired.
       const initializations = this.clients.map(async (client) => {
         const initializationTask = withTimeout(
           client.initialize(
-            initialization,
+            shared,
             compiledModule,
             lifecycleOwnerId,
             hostCapabilities,
@@ -1907,21 +1922,19 @@ async function sealVerifierResponse(
       sha256: await sha256Hex(partial)
     }))
   );
-  const resultSha256 = await sha256Hex(
-    JSON.stringify({
+  const [resultSha256, workerReplySha256] = await Promise.all([
+    sha256Hex(JSON.stringify({
       schema: 'clearra.verifier-merger-ready-result.v1',
       operation,
       partials: partialDescriptors
-    })
-  );
-  const workerReplySha256 = await sha256Hex(
-    JSON.stringify({
+    })),
+    sha256Hex(JSON.stringify({
       schema: 'clearra.verifier-worker-reply.v1',
       operation,
       reply: canonicalVerifierReply(response),
       partials: partialDescriptors
-    })
-  );
+    }))
+  ]);
   hashing();
   await delegation.profile.measure('result_sealed', operation, () => delegation.authority.resultSealed(
     delegation.token,

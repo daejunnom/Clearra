@@ -243,6 +243,38 @@ function sourceFixture() {
   } finally { realm.terminate(); }
 }
 
+// Empty source work can stay on the producer. A dependency on a merger
+// must immediately return to the consumer even before the next batch.
+{
+  const pool = new TestPool();
+  const realm = new ManagerRealm(pool);
+  const { wasm } = sourceFixture();
+  const authority = new SharedExecutionResourceAuthority(grant);
+  const produce = wasm.distributed_produce;
+  let steps = 0;
+  let waits = 0;
+  pool.waitForTaskProgress = async () => { waits++; };
+  wasm.distributed_candidate_family_count = () => steps < 5 ? '2' : '80';
+  wasm.distributed_progress = () => ({
+    ...coreProgress, candidateFamilyCount: wasm.distributed_candidate_family_count!()
+  });
+  wasm.distributed_produce = (budget, size) => {
+    assert.equal(size, steps < 5 ? 1 : 10, 'read the live family within a source turn');
+    steps++;
+    if (steps < 10) return { status: 'pending', waitingForResults: steps === 3 };
+    assert.equal(waits, 1);
+    return produce(budget, size);
+  };
+  const runner = new ClearraProductJobRunner(wasm, 8, '', host, authority, 100,
+    null, null, { create: options => new DedicatedDistributedManager(options, () => realm as unknown as Worker),
+      release: () => realm.terminate() });
+  try {
+    assert.equal((await runner.run('clearra setup --workers 3', () => {})).event, 'final_response');
+    assert.equal(steps, 11);
+    assert.ok(realm.sourceMethods.filter(method => method === 'produce_stream').length < steps);
+  } finally { realm.terminate(); }
+}
+
 // Completion reuses the same source instance and inherited grant. Once source
 // production has drained, its proof work belongs to the full remote compute
 // pool; the source only publishes queries and merges source-bound receipts.

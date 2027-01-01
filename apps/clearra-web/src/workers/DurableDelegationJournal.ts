@@ -119,6 +119,10 @@ export interface DelegationJournal {
   append(draft: DelegationEventDraft): Promise<DelegationEvent>;
   // Optional internal adapter capability; legacy adapters retain two durable
   // appends. Both events remain in the chain even when they share one commit.
+  appendPublicationPair?(
+    first: DelegationEventDraft,
+    second: DelegationEventDraft
+  ): Promise<readonly [DelegationEvent, DelegationEvent]>;
   appendTerminalPair?(
     applied: DelegationEventDraft,
     completed: DelegationEventDraft
@@ -273,7 +277,14 @@ type IndexedDbJournalHeader = Readonly<{
   jobId: string;
 }>;
 
+// Bound a shared IDB transaction independently of the worker budget.
+const MAX_GROUP_EVENTS = 32;
+
 export class IndexedDbDelegationJournal implements DelegationJournal {
+  private nextWrites?: {
+    drafts: DelegationEventDraft[];
+    result: Promise<readonly DelegationEvent[]>;
+  };
   private appendTail: Promise<void> = Promise.resolve();
   private events: DelegationEvent[] | null = null;
   private quarantineReason: string | null = null;
@@ -384,7 +395,30 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
     return this.appendDrafts([applied, completed]).then((events) => [events[0], events[1]] as const);
   }
 
+  appendPublicationPair(first: DelegationEventDraft, second: DelegationEventDraft) {
+    const validPair = (first.phase === 'prepared' && second.phase === 'offered') ||
+      (first.phase === 'accepted' && second.phase === 'published');
+    if (!validPair || !samePairIdentity(first, second)) {
+      throw new DurableDelegationError('invalid-transition', 'atomic publication pair has mismatched identity or phases');
+    }
+    return this.appendDrafts([first, second]).then((events) => [events[0], events[1]] as const);
+  }
+
   private appendDrafts(drafts: readonly [DelegationEventDraft] | readonly [DelegationEventDraft, DelegationEventDraft]) {
+    // Only the writes already queued when the next transaction starts
+    // share its head check and commit. Never wait to fill a group.
+    let group = this.nextWrites;
+    if (!group || group.drafts.length + drafts.length > MAX_GROUP_EVENTS) {
+      const pending: DelegationEventDraft[] = [];
+      const result = this.commitDrafts(pending);
+      group = this.nextWrites = { drafts: pending, result };
+    }
+    const offset = group.drafts.length;
+    group.drafts.push(...drafts);
+    return group.result.then(events => events.slice(offset, offset + drafts.length));
+  }
+
+  private commitDrafts(drafts: DelegationEventDraft[]) {
     let resolveResult!: (events: readonly DelegationEvent[]) => void;
     let rejectResult!: (error: unknown) => void;
     const result = new Promise<readonly DelegationEvent[]>((resolve, reject) => {
@@ -393,6 +427,7 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
     });
     this.appendTail = this.appendTail
       .then(async () => {
+        if (this.nextWrites?.drafts === drafts) this.nextWrites = undefined;
         if (this.quarantineReason) {
           throw new DurableDelegationError(
             'journal-corrupt',
@@ -410,7 +445,7 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
         // history and made a long search quadratic in delegation count. The
         // readwrite transaction below still fences this head against storage.
         const existing = this.events ?? await this.load();
-        // Hash both bounded events before opening IDB: awaiting crypto inside
+        // Hash the ordered events before opening IDB: awaiting crypto inside
         // the transaction would let the browser close it before the writes.
         const events = await buildEvents(existing, drafts);
         const event = events[events.length - 1];
@@ -450,7 +485,7 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
             eventSha256: event.eventSha256
           };
           transaction.objectStore(META_STORE).put(head);
-          // The pair and head commit together. Neither in-memory history nor
+          // All events and the head commit together. Neither in-memory history nor
           // authority state may advance until transaction.oncomplete.
           await completed;
         } catch (error) {
@@ -470,6 +505,7 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
   }
 
   resetIfHead(expectedEventSha256: string): Promise<void> {
+    this.nextWrites = undefined; // Never group across a reset.
     let resolveResult!: () => void;
     let rejectResult!: (error: unknown) => void;
     const result = new Promise<void>((resolve, reject) => {
@@ -618,6 +654,39 @@ export class DurableDelegationAuthority {
   private nextFencingToken = 0n;
   private mutationTail: Promise<void> = Promise.resolve();
 
+  private pendingMutations?: {
+    before: Promise<void>;
+    tasks: Set<string>;
+    preparing: boolean;
+  };
+
+  // Preserve call order and serialize every mutation of one identity. A
+  // preparation also owns the global fence counter. Independent transitions
+  // may construct drafts together, but none advances state before IDB commits.
+  private mutate<T>(
+    identity: Pick<DelegationToken, 'jobId' | 'taskId'>,
+    preparing: boolean,
+    run: () => Promise<T>
+  ): Promise<T> {
+    const key = stateKey(identity.jobId, identity.taskId);
+    let group = this.pendingMutations;
+    if (!group || group.tasks.has(key) || (preparing && group.preparing) ||
+        group.tasks.size >= MAX_GROUP_EVENTS / 2) {
+      group = { before: this.mutationTail, tasks: new Set(), preparing: false };
+      if (this.journal instanceof IndexedDbDelegationJournal) this.pendingMutations = group;
+    }
+    group.tasks.add(key);
+    group.preparing ||= preparing;
+    const operation = group.before.then(() => {
+      if (this.pendingMutations === group) this.pendingMutations = undefined;
+      return run();
+    });
+    const settled = operation.then(() => undefined, () => undefined);
+    this.mutationTail = group.tasks.size === 1
+      ? settled : Promise.all([this.mutationTail, settled]).then(() => undefined);
+    return operation;
+  }
+
   private constructor(
     private readonly journal: DelegationJournal,
     private readonly clock: DelegationClock,
@@ -660,25 +729,39 @@ export class DurableDelegationAuthority {
     return authority;
   }
 
-  async prepare(
+  get supportsPublicationPairs(): boolean {
+    return typeof this.journal.appendPublicationPair === 'function';
+  }
+
+  async prepareAndOffer(
     identity: DelegationIdentity,
     budget: DelegationBudget
+  ): Promise<Readonly<{ token: DelegationToken; offer: DelegationOffer }>> {
+    const token = await this.schedulePreparation(identity, budget, true);
+    const state = this.state(token);
+    return Object.freeze({ token, offer: this.offerFor(state, state.offeredAtUnixMs!) });
+  }
+
+  prepare(identity: DelegationIdentity, budget: DelegationBudget): Promise<DelegationToken> {
+    return this.schedulePreparation(identity, budget, false);
+  }
+
+  private async schedulePreparation(
+    identity: DelegationIdentity,
+    budget: DelegationBudget,
+    includeOffer: boolean
   ): Promise<DelegationToken> {
     validateIdentity(identity);
     validateBudget(budget);
     const ownedIdentity = Object.freeze({ ...identity });
     const ownedBudget = Object.freeze({ ...budget });
-    const operation = this.mutationTail.then(() => this.prepareNow(ownedIdentity, ownedBudget));
-    this.mutationTail = operation.then(
-      () => undefined,
-      () => undefined
-    );
-    return operation;
+    return this.mutate(ownedIdentity, true, () => this.prepareNow(ownedIdentity, ownedBudget, includeOffer));
   }
 
   private async prepareNow(
     identity: DelegationIdentity,
-    budget: DelegationBudget
+    budget: DelegationBudget,
+    includeOffer: boolean
   ): Promise<DelegationToken> {
     const key = stateKey(identity.jobId, identity.taskId);
     if (this.states.has(key)) {
@@ -696,7 +779,7 @@ export class DurableDelegationAuthority {
     }
     const fencingTokenDecimal = nextFencingToken.toString();
     const now = this.now();
-    const event = await this.append({
+    const prepared: DelegationEventDraft = {
       ...eventIdentity(identity, budget, fencingTokenDecimal),
       phase: 'prepared',
       workerId: null,
@@ -705,7 +788,10 @@ export class DurableDelegationAuthority {
       workerReplySha256: null,
       timestampUnixMsDecimal: String(now),
       reason: null
-    });
+    };
+    const event = includeOffer
+      ? await this.appendPublicationPair(prepared, 'offered', now)
+      : await this.append(prepared);
     this.nextFencingToken = nextFencingToken;
     this.states.set(key, {
       identity: Object.freeze({ ...identity }),
@@ -716,7 +802,7 @@ export class DurableDelegationAuthority {
       reservationSha256: null,
       resultSha256: null,
       workerReplySha256: null,
-      offeredAtUnixMs: null,
+      offeredAtUnixMs: includeOffer ? now : null,
       lastHeartbeatUnixMs: now,
       lastPersistedRenewalUnixMs: now,
       terminalAtUnixMs: null
@@ -733,6 +819,10 @@ export class DurableDelegationAuthority {
     await this.transition(token, 'offered', now);
     const state = this.state(token);
     state.offeredAtUnixMs = now;
+    return this.offerFor(state, now);
+  }
+
+  private offerFor(state: DelegationState, now: number): DelegationOffer {
     return Object.freeze({
       schemaVersion: 1,
       jobId: state.identity.jobId,
@@ -747,8 +837,11 @@ export class DurableDelegationAuthority {
     });
   }
 
-  async accepted(token: DelegationToken, acceptance: DelegationAcceptance): Promise<void> {
-    const now = this.now();
+  private checkAcceptance(
+    token: DelegationToken,
+    acceptance: DelegationAcceptance,
+    now: number
+  ): DelegationState {
     const state = this.state(token);
     if (
       acceptance.taskId !== token.taskId ||
@@ -767,6 +860,12 @@ export class DurableDelegationAuthority {
     ) {
       throw new DurableDelegationError('offer-expired', 'delegation offer acceptance expired');
     }
+    return state;
+  }
+
+  async accepted(token: DelegationToken, acceptance: DelegationAcceptance): Promise<void> {
+    const now = this.now();
+    this.checkAcceptance(token, acceptance, now);
     await this.transition(
       token,
       'accepted',
@@ -774,14 +873,44 @@ export class DurableDelegationAuthority {
       acceptance.workerId,
       acceptance.reservationSha256
     );
-    state.workerId = acceptance.workerId;
-    state.reservationSha256 = acceptance.reservationSha256;
+  }
+
+  async acceptAndPublish(
+    token: DelegationToken,
+    acceptance: DelegationAcceptance
+  ): Promise<ExecutableDelegationPermit> {
+    const ownedToken = Object.freeze({ ...token });
+    const ownedAcceptance = Object.freeze({ ...acceptance });
+    // Check expiry at receipt as accepted() does. Check the phase inside
+    // the queue so an earlier cancellation always wins over publication.
+    const receivedAt = this.now();
+    return this.mutate(ownedToken, false, async () => {
+      const state = this.checkAcceptance(ownedToken, ownedAcceptance, receivedAt);
+      if (!validTransition(state.phase, 'accepted')) {
+        throw new DurableDelegationError(
+          'invalid-transition', `invalid delegation transition ${state.phase} -> accepted`
+        );
+      }
+      const { workerId, reservationSha256 } = ownedAcceptance;
+      const publishedAt = this.now();
+      const event = await this.appendPublicationPair({
+        ...eventIdentity(state.identity, state.budget, state.fencingTokenDecimal),
+        phase: 'accepted', workerId, reservationSha256,
+        resultSha256: null, workerReplySha256: null,
+        timestampUnixMsDecimal: String(receivedAt), reason: null
+      }, 'published', publishedAt);
+      this.applyCommittedIdentity(state, event);
+      return this.permitFor(state, event, publishedAt);
+    });
   }
 
   async publish(token: DelegationToken): Promise<ExecutableDelegationPermit> {
     const now = this.now();
     const event = await this.transition(token, 'published', now);
-    const state = this.state(token);
+    return this.permitFor(this.state(token), event, now);
+  }
+
+  private permitFor(state: DelegationState, event: DelegationEvent, now: number): ExecutableDelegationPermit {
     state.lastHeartbeatUnixMs = now;
     state.lastPersistedRenewalUnixMs = now;
     if (!state.workerId) {
@@ -859,8 +988,6 @@ export class DurableDelegationAuthority {
       resultSha256,
       workerReplySha256
     );
-    state.resultSha256 = resultSha256;
-    state.workerReplySha256 = workerReplySha256;
   }
 
   resultApplicationDecision(
@@ -898,8 +1025,9 @@ export class DurableDelegationAuthority {
     await this.transition(token, 'completed', this.now());
   }
 
-  resultAppliedAndCompleted(token: DelegationToken): Promise<void> {
-    const operation = this.mutationTail.then(async () => {
+  resultAppliedAndCompleted(input: DelegationToken): Promise<void> {
+    const token = Object.freeze({ ...input });
+    return this.mutate(token, false, async () => {
       const state = this.state(token);
       if (state.phase === 'completed') return;
       if (state.phase === 'result-applied') {
@@ -936,8 +1064,6 @@ export class DurableDelegationAuthority {
       state.phase = 'completed';
       state.terminalAtUnixMs = Number(completed.timestampUnixMsDecimal);
     });
-    this.mutationTail = operation.then(() => undefined, () => undefined);
-    return operation;
   }
 
   async failedClosed(token: DelegationToken, reason: string): Promise<void> {
@@ -1018,6 +1144,7 @@ export class DurableDelegationAuthority {
 
   async compactExpiredTerminalTombstones(nowUnixMs = this.now()): Promise<boolean> {
     validateUnixMs(nowUnixMs);
+    this.pendingMutations = undefined; // Compaction is an exclusive barrier.
     const operation = this.mutationTail.then(async () => {
       if (
         this.states.size === 0 ||
@@ -1056,7 +1183,7 @@ export class DurableDelegationAuthority {
   }
 
   private async transition(
-    token: DelegationToken,
+    input: DelegationToken,
     to: DelegationPhase,
     now: number,
     workerId?: string,
@@ -1065,7 +1192,8 @@ export class DurableDelegationAuthority {
     workerReplySha256?: string,
     reason?: string
   ): Promise<DelegationEvent> {
-    const operation = this.mutationTail.then(() =>
+    const token = Object.freeze({ ...input });
+    return this.mutate(token, false, () =>
       this.transitionNow(
         token,
         to,
@@ -1077,11 +1205,6 @@ export class DurableDelegationAuthority {
         reason
       )
     );
-    this.mutationTail = operation.then(
-      () => undefined,
-      () => undefined
-    );
-    return operation;
   }
 
   private async transitionNow(
@@ -1111,9 +1234,27 @@ export class DurableDelegationAuthority {
       timestampUnixMsDecimal: String(now),
       reason: reason ?? null
     });
-    state.phase = to;
+    this.applyCommittedIdentity(state, event);
     if (isTerminal(to)) state.terminalAtUnixMs = now;
     return event;
+  }
+
+  private async appendPublicationPair(
+    first: DelegationEventDraft,
+    phase: 'offered' | 'published',
+    now: number
+  ): Promise<DelegationEvent> {
+    if (!this.journal.appendPublicationPair) {
+      throw new DurableDelegationError('invalid-transition', 'journal does not support atomic publication');
+    }
+    try {
+      const [, committed] = await this.journal.appendPublicationPair(first, {
+        ...first, phase, timestampUnixMsDecimal: String(now)
+      });
+      return committed;
+    } catch (error) {
+      throw asDelegationJournalFailure(error, 'persist delegation publication pair');
+    }
   }
 
   private async append(draft: DelegationEventDraft): Promise<DelegationEvent> {
@@ -1223,11 +1364,7 @@ export class DurableDelegationAuthority {
       );
     }
     const timestamp = decimalToSafeNumber(event.timestampUnixMsDecimal, 'timestamp');
-    state.phase = event.phase;
-    state.workerId = event.workerId;
-    state.reservationSha256 = event.reservationSha256;
-    state.resultSha256 = event.resultSha256;
-    state.workerReplySha256 = event.workerReplySha256;
+    this.applyCommittedIdentity(state, event);
     if (event.phase === 'offered') state.offeredAtUnixMs = timestamp;
     if (event.phase === 'published' || event.phase === 'running' || event.phase === 'renewed') {
       state.lastHeartbeatUnixMs = timestamp;
@@ -1236,6 +1373,16 @@ export class DurableDelegationAuthority {
       state.lastPersistedRenewalUnixMs = timestamp;
     }
     if (isTerminal(event.phase)) state.terminalAtUnixMs = timestamp;
+  }
+
+  // Commit the reservation and result together with their phase, just as
+  // recovery does. A queued cancellation can run before the caller resumes.
+  private applyCommittedIdentity(state: DelegationState, event: DelegationEvent): void {
+    state.phase = event.phase;
+    state.workerId = event.workerId;
+    state.reservationSha256 = event.reservationSha256;
+    state.resultSha256 = event.resultSha256;
+    state.workerReplySha256 = event.workerReplySha256;
   }
 
   private now(): number {
@@ -1359,21 +1506,25 @@ export async function sha256Hex(value: string | ArrayBuffer): Promise<string> {
     .join('');
 }
 
-function assertTerminalPairDrafts(applied: DelegationEventDraft, completed: DelegationEventDraft): void {
+function samePairIdentity(first: DelegationEventDraft, second: DelegationEventDraft): boolean {
   const identicalFields = [
     'jobId', 'taskId', 'coordinatorId', 'payloadSha256', 'requestSha256',
     'computeUnitsDecimal', 'memoryBytesDecimal', 'fencingTokenDecimal',
     'workerId', 'reservationSha256', 'resultSha256', 'workerReplySha256', 'reason'
   ] as const;
+  return identicalFields.every((key) => first[key] === second[key]);
+}
+
+function assertTerminalPairDrafts(applied: DelegationEventDraft, completed: DelegationEventDraft): void {
   if (applied.phase !== 'result-applied' || completed.phase !== 'completed' ||
-      identicalFields.some((key) => applied[key] !== completed[key])) {
+      !samePairIdentity(applied, completed)) {
     throw new DurableDelegationError('invalid-transition', 'atomic terminal pair has mismatched identity or phases');
   }
 }
 
 async function buildEvents(
   records: readonly DelegationEvent[],
-  drafts: readonly [DelegationEventDraft] | readonly [DelegationEventDraft, DelegationEventDraft]
+  drafts: readonly DelegationEventDraft[]
 ): Promise<readonly DelegationEvent[]> {
   const firstSequence = BigInt(records.length) + 1n;
   if (firstSequence + BigInt(drafts.length) - 1n > MAX_U64) {
