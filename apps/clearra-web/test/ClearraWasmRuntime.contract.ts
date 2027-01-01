@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import {
   assertClearraWasmAvailabilityExactnessExports,
   assertClearraWasmTerminalResponseIdentities,
+  decodeClearraWasmEvents,
   CLEARRA_WASM_AVAILABILITY_EXACTNESS_EXPORTS,
   ClearraWasmRuntimeError,
   normalizeWasmU32,
@@ -44,6 +45,19 @@ assert.equal(
   ),
   terminalEnvelope(productIdentity)
 );
+const envelope = terminalEnvelope(productIdentity);
+for (const payload of [envelope, new TextEncoder().encode(envelope).buffer]) {
+  assert.deepEqual(decodeClearraWasmEvents({ payload, expected: productIdentity }), JSON.parse(envelope));
+}
+for (const payload of ['{', '{}']) {
+  assert.throws(() => decodeClearraWasmEvents({ payload, expected: productIdentity }),
+    error => error instanceof ClearraWasmRuntimeError && error.diagnosticCode === 'E_WASM_RUNTIME_IDENTITY_INVALID');
+}
+assert.throws(() => decodeClearraWasmEvents({
+  payload: new TextEncoder().encode(terminalEnvelope({ ...productIdentity, source_commit: 'b'.repeat(40) })).buffer,
+  expected: productIdentity
+}), error => error instanceof ClearraWasmRuntimeError && error.diagnosticCode === 'E_WASM_RUNTIME_IDENTITY_MISMATCH');
+
 for (const key of Object.keys(productIdentity) as Array<keyof ClearraProductBuildIdentity>) {
   assert.throws(
     () =>

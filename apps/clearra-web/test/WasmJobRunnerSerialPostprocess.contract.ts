@@ -91,9 +91,10 @@ const wasm = {
     } as ClearraWasmWorkerEvent);
     return 'completed' as const;
   },
-  drain_job_events_json(actualJobId: number) {
+  drain_job_events_json() { throw new Error('a validated drain must not parse JSON twice'); },
+  drain_job_events(actualJobId: number) {
     assert.equal(actualJobId, jobId);
-    return JSON.stringify(pendingEvents.splice(0));
+    return pendingEvents.splice(0);
   },
   cancel_job() {}
 } as unknown as ClearraWasmModule;

@@ -21,7 +21,7 @@ import {
 // pages, immutable accelerator owners and the live WASM instance stay together.
 const SOURCE_METHODS = [
   'distributed_produce', 'distributed_progress', 'distributed_merge_partial',
-  'distributed_finish', 'distributed_finish_start', 'distributed_finish_advance',
+  'distributed_finish', 'distributed_finish_start', 'distributed_finish_advance', 'distributed_finish_packet',
   'distributed_finish_parallel_prepare', 'distributed_finish_parallel_configure',
   'distributed_finish_parallel_admit', 'distributed_finish_parallel_guarded_query',
   'distributed_finish_parallel_task', 'distributed_finish_parallel_merge',
@@ -226,7 +226,10 @@ export class DedicatedDistributedManager {
         if (!SOURCE_METHODS.includes(request.method)) throw new Error('unknown distributed source operation');
         const method = wasm[request.method];
         if (typeof method !== 'function') throw new Error('distributed source operation is unavailable');
-        value = Reflect.apply(method, wasm, request.args);
+        // Transfer the original envelope once. Parsing on the source would
+        // also require cloning every outcome and path into this manager.
+        const args = request.method === 'distributed_finish_packet' ? [...request.args, true] : request.args;
+        value = Reflect.apply(method, wasm, args);
         if (request.method === 'distributed_reset') this.sourceOwned = false;
       }
       if (current()) worker.postMessage({ type: 'source-reply', generation: request.generation,
@@ -324,7 +327,9 @@ export function installDedicatedDistributedManager(
       scope.close?.();
     });
     void runner.run(start.commandText, start.plan, event => {
-      scope.postMessage({ type: 'event', generation: start.generation, event });
+      // The parent accepts the terminal only through "done". Posting the
+      // same tree as progress would clone every solution and path twice.
+      if (!isTerminal(event)) scope.postMessage({ type: 'event', generation: start.generation, event });
     }, { transportProfile: start.transportProfile }).then(
       terminal => {
         rejectPending(new Error('distributed manager completed'));

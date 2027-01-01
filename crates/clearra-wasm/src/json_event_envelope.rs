@@ -3045,20 +3045,33 @@ impl<'a> JsonObject<'a> {
 
 fn write_json_string(output: &mut JsonSink, value: &str) {
     output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            control if control <= '\u{1f}' => {
-                let _ = write!(output, "\\u{:04x}", control as u32);
-            }
-            other => output.push(other),
+    // Both the exact byte counter and the bounded writer can consume a
+    // whole run at once. Every escape is a single ASCII byte and therefore
+    // lies on a UTF-8 boundary even between multibyte characters.
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        if start != i {
+            output.push_str(&value[start..i]);
+        }
+        match byte {
+            b'"' => output.push_str("\\\""),
+            b'\\' => output.push_str("\\\\"),
+            8 => output.push_str("\\b"),
+            12 => output.push_str("\\f"),
+            b'\n' => output.push_str("\\n"),
+            b'\r' => output.push_str("\\r"),
+            b'\t' => output.push_str("\\t"),
+            control => {
+                let _ = write!(output, "\\u{control:04x}");
+            }
+        }
+        start = i + 1;
+    }
+    if start != value.len() {
+        output.push_str(&value[start..]);
     }
     output.push('"');
 }
@@ -3069,6 +3082,15 @@ mod exact_json_tests {
     use crate::{wasm_worker_job::GovernedWasmWorkerEvents, WasmWorkerJobId};
     use clearra_app::{CoveragePortfolioAlternativeSet, PortfolioAlternativeSetIdentity};
     use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
+
+    #[test]
+    fn json_runs_keep_exact_bytes_at_utf8_and_adjacent_escape_boundaries() {
+        let controls = (0_u8..32).map(char::from).collect::<String>();
+        for text in ["", "ctk3_", "빌드😀\n\t\"\\🧱", "끝\0", &controls] {
+            let encoded = serialize_json(|sink| write_json_string(sink, text)).unwrap();
+            assert_eq!(encoded, serde_json::to_string(text).unwrap());
+        }
+    }
 
     #[test]
     fn pc_replay_pending_and_cancelled_envelopes_are_source_bound_without_partial_pages() {

@@ -117,7 +117,9 @@ export class WasmJobRunner {
     searchProfile: unknown = null
   ) {
     if (this.jobId === null) return;
-    const events = JSON.parse(this.wasm.drain_job_events_json(this.jobId)) as unknown;
+    const events: unknown = this.wasm.drain_job_events
+      ? this.wasm.drain_job_events(this.jobId)
+      : JSON.parse(this.wasm.drain_job_events_json(this.jobId));
     if (!Array.isArray(events)) {
       throw new Error('clearra-wasm returned a non-array event payload');
     }

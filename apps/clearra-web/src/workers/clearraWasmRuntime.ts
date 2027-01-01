@@ -1,5 +1,6 @@
 import type {
   ClearraHostAppResponse,
+  ClearraWasmWorkerEvent,
   ClearraProductPageWorkerPayload,
   ClearraProductBuildIdentity
 } from '@clearra/ui/wasm';
@@ -35,6 +36,14 @@ export type AcceleratorWorkerRelation = {
   maximumPeers: number;
   answerQueries: (wire: ArrayBuffer) => ArrayBuffer | Promise<ArrayBuffer>;
 };
+// Only the trusted source adapter supplies the manifest identity. It is
+// independent of the runtime_identity claimed inside the WASM event data.
+export type ClearraWasmEventPacket = {
+  payload: string | ArrayBuffer;
+  expected: ClearraProductBuildIdentity;
+};
+type FinishPhase = 'finish' | 'start' | 'advance';
+
 export type ClearraWasmModule = {
   accelerator_catalog?: (kind: number, profile: number) => AcceleratorCatalogPlan;
   accelerator_request_policy?: (commandText: string) => AcceleratorRequestPolicy;
@@ -56,6 +65,10 @@ export type ClearraWasmModule = {
   ) => 'pending' | 'progress' | 'completed' | 'cancelled' | 'failed';
   cancel_job: (jobId: number) => void;
   drain_job_events_json: (jobId: number) => string;
+  drain_job_events?: (jobId: number) => ClearraWasmWorkerEvent[];
+  distributed_finish_packet?: (
+    phase: FinishPhase, jobId: number, work: number, transfer?: boolean
+  ) => ClearraWasmEventPacket | null;
   distributed_prepare: (commandText: string) => ClearraDistributedPlan;
   distributed_produce: (
     workBudget: number,
@@ -873,6 +886,14 @@ export function assertClearraWasmTerminalResponseIdentities(
   output: string,
   expected: ClearraProductBuildIdentity
 ): string {
+  decodeClearraWasmEvents({ payload: output, expected });
+  return output;
+}
+
+export function decodeClearraWasmEvents(
+  { payload, expected }: ClearraWasmEventPacket
+): ClearraWasmWorkerEvent[] {
+  const output = typeof payload === 'string' ? payload : decoder.decode(payload);
   let events: unknown;
   try {
     events = JSON.parse(output);
@@ -904,7 +925,7 @@ export function assertClearraWasmTerminalResponseIdentities(
       );
     }
   }
-  return output;
+  return events as ClearraWasmWorkerEvent[];
 }
 
 function productBuildIdentitiesEqual(
@@ -1035,6 +1056,20 @@ function wrapRawModule(
     new Uint8Array(raw.memory.buffer, ptr, bytes.byteLength).set(bytes);
   };
 
+  const finishReady = (phase: FinishPhase, jobId: number, work: number) => {
+    if (phase === 'finish') {
+      requireOk(raw.clearra_wasm_distributed_finish(jobId, work));
+      return true;
+    }
+    const status = phase === 'start'
+      ? raw.clearra_wasm_distributed_finish_start(jobId, work)
+      : raw.clearra_wasm_distributed_finish_advance(jobId, work);
+    requireOk(status);
+    if (status === 1) return false;
+    if (status !== 0) throw new Error(`invalid distributed finish status: ${status}`);
+    return true;
+  };
+
   const module: ClearraWasmModule = {
     ...(raw.clearra_wasm_accelerator_catalog && raw.clearra_wasm_accelerator_request_policy &&
       raw.clearra_wasm_accelerator_admit && raw.clearra_wasm_accelerator_remove ? {
@@ -1151,6 +1186,10 @@ function wrapRawModule(
     },
     cancel_job(jobId) {
       requireOk(raw.clearra_wasm_cancel_job(jobId));
+    },
+    drain_job_events(jobId) {
+      requireOk(raw.clearra_wasm_drain_job_events(jobId));
+      return decodeClearraWasmEvents({ payload: outputText(), expected: expectedRuntimeIdentity });
     },
     drain_job_events_json(jobId) {
       requireOk(raw.clearra_wasm_drain_job_events(jobId));
@@ -1318,25 +1357,22 @@ function wrapRawModule(
       setTransfer(partial);
       requireOk(raw.clearra_wasm_distributed_merge_partial());
     },
+    // A dedicated manager takes ownership of UTF-8 bytes. The receiving
+    // runner validates and consumes the same decoded array in one turn.
+    distributed_finish_packet(phase, jobId, work, transfer = false) {
+      if (!finishReady(phase, jobId, work)) return null;
+      return { payload: transfer ? outputBytes() : outputText(), expected: { ...expectedRuntimeIdentity } };
+    },
     distributed_finish(jobId, workersUsed) {
-      requireOk(raw.clearra_wasm_distributed_finish(jobId, workersUsed));
-      return assertClearraWasmTerminalResponseIdentities(
-        outputText(),
-        expectedRuntimeIdentity
-      );
+      finishReady('finish', jobId, workersUsed);
+      return assertClearraWasmTerminalResponseIdentities(outputText(), expectedRuntimeIdentity);
     },
     distributed_finish_start(jobId, workersUsed) {
-      const status = raw.clearra_wasm_distributed_finish_start(jobId, workersUsed);
-      requireOk(status);
-      if (status === 1) return null;
-      if (status !== 0) throw new Error(`invalid distributed finish status: ${status}`);
+      if (!finishReady('start', jobId, workersUsed)) return null;
       return assertClearraWasmTerminalResponseIdentities(outputText(), expectedRuntimeIdentity);
     },
     distributed_finish_advance(jobId, maximumWork) {
-      const status = raw.clearra_wasm_distributed_finish_advance(jobId, maximumWork);
-      requireOk(status);
-      if (status === 1) return null;
-      if (status !== 0) throw new Error(`invalid distributed finish status: ${status}`);
+      if (!finishReady('advance', jobId, maximumWork)) return null;
       return assertClearraWasmTerminalResponseIdentities(outputText(), expectedRuntimeIdentity);
     },
     ...(typeof raw.clearra_wasm_distributed_finish_parallel_prepare === 'function' &&

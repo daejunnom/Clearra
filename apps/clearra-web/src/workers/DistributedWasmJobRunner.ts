@@ -13,6 +13,7 @@ import {
   type ClearraVerifierPoolProgress,
   type ClearraVerifierRecoveryMode
 } from './ClearraVerifierPool';
+import { decodeClearraWasmEvents, type ClearraWasmEventPacket } from './clearraWasmRuntime';
 import type {
   AcceleratorWorkerRelation,
   AcceleratorWorkerSynopsis,
@@ -55,6 +56,11 @@ const MAX_MINIMUM_PROFILE_WAVES = 128;
 // not wait behind eight self-refilling posted-message compute continuations.
 const yieldToWorkerHost = createWorkerHostYield('timer');
 const sharedVerifierPool = new ClearraVerifierPool();
+
+// Older adapters already validate identity and return the JSON text.
+function readFinishEvents(value: string | ClearraWasmEventPacket): ClearraWasmWorkerEvent[] {
+  return typeof value === 'string' ? JSON.parse(value) : decodeClearraWasmEvents(value);
+}
 
 export type MinimumManagerPolicy = 'auto' | 'shared' | 'dedicated';
 
@@ -256,7 +262,11 @@ export class DistributedWasmJobRunner {
         job_id: this.jobId
       });
       this.requireActive();
-      const decoded = JSON.parse(await this.wasm.distributed_finish(this.jobId, 0)) as unknown;
+      const result = this.wasm.distributed_finish_packet
+        ? await this.wasm.distributed_finish_packet('finish', this.jobId, 0)
+        : await this.wasm.distributed_finish(this.jobId, 0);
+      if (result === null) throw new Error('prepared terminal result is missing');
+      const decoded = readFinishEvents(result);
       if (!Array.isArray(decoded)) {
         throw new Error('prepared terminal result returned a non-array event payload');
       }
@@ -679,14 +689,16 @@ export class DistributedWasmJobRunner {
       const workersUsed = plan.verificationRequired
         ? finishedVerifierCount + Number(sourceCoordinatorComputes)
         : 1;
-      let finalEvents: string | null;
+      let finalEvents: string | ClearraWasmEventPacket | null;
       if (this.wasm.distributed_finish_start && this.wasm.distributed_finish_advance) {
         let lastCompletionYield = performance.now();
         const localExactAvailable = Boolean(this.wasm.distributed_finish_parallel_local_start &&
           this.wasm.distributed_finish_parallel_local_advance);
         const idleAssistAvailable = Boolean(this.wasm.distributed_finish_parallel_assist &&
           this.wasm.distributed_finish_parallel_last_task_key && this.wasm.distributed_finish_parallel_redundant);
-        finalEvents = await this.wasm.distributed_finish_start(this.jobId, workersUsed);
+        finalEvents = this.wasm.distributed_finish_packet
+          ? await this.wasm.distributed_finish_packet('start', this.jobId, workersUsed)
+          : await this.wasm.distributed_finish_start(this.jobId, workersUsed);
         const guardedExact = Boolean(this.wasm.distributed_finish_parallel_configure &&
           this.wasm.distributed_finish_parallel_admit && this.wasm.distributed_finish_parallel_guarded_query);
         const completionWorkerCount = plan.completionWorkerCount ?? plan.workerCount;
@@ -943,7 +955,9 @@ export class DistributedWasmJobRunner {
             lastCompletionYield = performance.now();
           }
           this.requireActive();
-          finalEvents = await this.wasm.distributed_finish_advance(this.jobId, 128);
+          finalEvents = this.wasm.distributed_finish_packet
+            ? await this.wasm.distributed_finish_packet('advance', this.jobId, 128)
+            : await this.wasm.distributed_finish_advance(this.jobId, 128);
         }
       } else {
         // Compatibility for pre-continuation adapters and explicit fixtures.
@@ -952,7 +966,8 @@ export class DistributedWasmJobRunner {
       this.requireActive();
       const parseStarted = captureSchedulingProfile ? performance.now() : 0;
       if (captureSchedulingProfile) hostTiming.finalize_ms = parseStarted - stageStarted;
-      const events = JSON.parse(finalEvents) as ClearraWasmWorkerEvent[];
+      const events = readFinishEvents(finalEvents);
+      finalEvents = null;
       if (captureSchedulingProfile) hostTiming.parse_ms = performance.now() - parseStarted;
       if (profilingActive && this.wasm.profile_finish) {
         searchProfile = await this.wasm.profile_finish();

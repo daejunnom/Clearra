@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { ClearraWasmWorkerEvent } from '@clearra/ui/wasm';
+import type { ClearraProductBuildIdentity, ClearraWasmWorkerEvent } from '@clearra/ui/wasm';
 import { ClearraProductJobRunner } from '../src/workers/ClearraProductJobRunner';
 import type { ClearraVerifierPool } from '../src/workers/ClearraVerifierPool';
 import { DedicatedDistributedManager, installDedicatedDistributedManager }
@@ -93,6 +93,7 @@ class ManagerRealm {
   onmessageerror: Worker['onmessageerror'] = null;
   readonly channel = new MessageChannel();
   readonly sourceMethods: string[] = [];
+  readonly terminalRoutes: string[] = [];
   lastDone: unknown;
   closed = false;
   readonly scope: Scope;
@@ -101,7 +102,14 @@ class ManagerRealm {
       onmessage: null,
       postMessage: (message, transfer = []) => {
         if (message.type === 'source') this.sourceMethods.push(message.method);
-        if (message.type === 'done') this.lastDone = message;
+        if (message.type === 'done') {
+          this.lastDone = message;
+          if (message.terminal) this.terminalRoutes.push('done');
+        }
+        if (message.type === 'event' &&
+            ['final_response', 'cancelled', 'failed', 'terminated'].includes(message.event.event)) {
+          this.terminalRoutes.push('event');
+        }
         this.channel.port2.postMessage(message, transfer);
       },
       close: () => { this.closed = true; this.channel.port1.close(); this.channel.port2.close(); }
@@ -171,7 +179,30 @@ function sourceFixture() {
     release: () => realm.terminate()
   };
   try {
+    const expected: ClearraProductBuildIdentity = {
+      source_commit: 'a'.repeat(40), engine_build_id: 'a'.repeat(40),
+      contract_schema_version: 'clearra.search.contract.v2',
+      supply_semantics_id: 'clearra.supply.projected-terminal-lookahead.v1',
+      artifact_schema_version: 'clearra.solution-data.v1'
+    };
+    const transferred: ArrayBuffer[] = [];
     for (const jobId of [1, 2]) {
+      if (jobId === 2) {
+        wasm.distributed_finish_start = wasm.distributed_finish_advance =
+          () => { throw new Error('validated finish must drain only once'); };
+        wasm.distributed_finish_packet = (phase, id, work, transfer) => {
+          assert.equal(transfer, true);
+          assert.equal(id, jobId);
+          if (phase === 'start') { assert.equal(work, 3); return null; }
+          assert.equal(phase, 'advance');
+          assert.equal(work, 128);
+          const payload = new TextEncoder().encode(JSON.stringify([
+            { ...terminal(id), response: { status: 'success', runtime_identity: expected } }
+          ])).buffer;
+          transferred.push(payload);
+          return { payload, expected };
+        };
+      }
       const runner = new ClearraProductJobRunner(wasm, jobId, '', host, authority, 100,
         null, { profile: 1, seed, identity: 'source-held-relation', reservedBytes: 1024,
           maximumPeers: 2, answerQueries: async wire => {
@@ -185,6 +216,8 @@ function sourceFixture() {
       assert.equal((await run).event, 'final_response');
       assert.deepEqual(authority.snapshot().used, { computeUnits: 0, memoryBytes: 0n });
     }
+    assert.deepEqual(transferred.map(bytes => bytes.byteLength), [0], 'manager owns the terminal envelope');
+    assert.equal(realm.sourceMethods.filter(method => method === 'distributed_finish_packet').length, 2);
     assert.deepEqual(pool.sizes, [2, 2]);
     assert.deepEqual(sizes, [1, 10, 1, 10], 'stream sizing always reads the live source');
     assert.equal(state.preparations, 2, 'the command is prepared once per source instance run');
@@ -192,6 +225,8 @@ function sourceFixture() {
     assert.equal(state.completedWorkers, 3);
     assert.equal(relationCalls, 2, 'conditioned relation callbacks keep their original source owner');
     assert.equal(seed.byteLength, 2, 'source-held immutable relation seed is never detached');
+    assert.deepEqual(realm.terminalRoutes, ['done', 'done'],
+      'each result crosses the manager port once, before any parent-side filtering');
     assert.equal(events.filter(event => event.event === 'final_response').length, 2,
       'a stale previous-generation completion never publishes a second terminal');
     assert.ok(events.filter(event => event.event === 'progress' && event.progress.telemetry?.worker_count)
