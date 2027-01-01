@@ -1405,6 +1405,26 @@ export function preferredWorkspaceLanguage(value?: string | null): WorkspaceLang
   return matchReleasedWorkspaceLanguage(value) ?? 'en';
 }
 
+// The released locale set is finite. Reuse formatters across result pages.
+const numberFormats = new Map<WorkspaceLanguage, {
+  count: Intl.NumberFormat;
+  decimal: Intl.NumberFormat;
+  percent: Intl.NumberFormat;
+}>();
+
+export function workspaceNumberFormats(language: WorkspaceLanguage) {
+  let formats = numberFormats.get(language);
+  if (!formats) {
+    formats = {
+      count: new Intl.NumberFormat(language),
+      decimal: new Intl.NumberFormat(language, { maximumFractionDigits: 4 }),
+      percent: new Intl.NumberFormat(language, { style: 'percent', maximumFractionDigits: 4 })
+    };
+    numberFormats.set(language, formats);
+  }
+  return formats;
+}
+
 export function workspaceProbability(
   language: WorkspaceLanguage,
   value: string | number | undefined
@@ -1413,7 +1433,7 @@ export function workspaceProbability(
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return String(value);
   const normalized = parsed === 0 ? 0 : parsed;
-  return `${(normalized * 100).toLocaleString(language, { maximumFractionDigits: 4 })}%`;
+  return `${workspaceNumberFormats(language).decimal.format(normalized * 100)}%`;
 }
 
 export function workspaceProgressLabel(

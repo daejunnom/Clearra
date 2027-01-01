@@ -544,6 +544,6 @@ test('Build rejects malformed or cross-contract coverage summaries as one unit',
   assert.match(resultSource, /authorizedCoverage\.failedPatternCount/u);
   assert.match(resultSource, /coverageAggregation\.state === 'rejected'/u);
   assert.match(resultSource,
-    /buildSolutionComments\(\s*solutionKeys, language, solutionProbabilityByKey, solutionAverageScoreByKey, finesseView\s*\)/u,
+    /solutionCommentReader\(language, projection, finesseView\)/u,
     'solution comments must react to the result family and active language');
 });

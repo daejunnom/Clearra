@@ -54,3 +54,11 @@ test('extended pins reject mixed-width, out-of-scope and overlapping drawings wi
     assert.deepEqual(previous, snapshot);
   }
 });
+
+test('Build string-owner hashes remain distinct from PC hashes on identical CTK2 drawings', () => {
+  const hash = 'ctks1:0123456789abcdef';
+  const selected = toggleMandatorySolution(emptyMandatorySelection(), key, hash, encodeCtkSolutionKeySegment);
+  assert.equal(selected.pinnedSourceSetHash, hash);
+  assert.throws(() => toggleMandatorySolution(selected, key, sourceHash, encodeCtkSolutionKeySegment),
+    /different result/u);
+});

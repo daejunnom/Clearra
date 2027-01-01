@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { projectSolutionFields } from './solutionComments';
   import SolutionToolbar from './SolutionToolbar.svelte';
   import { AlertTriangle, CheckCircle2, LoaderCircle, Search } from '@lucide/svelte';
   import { createEventDispatcher } from 'svelte';
@@ -28,6 +29,7 @@
   import type { WorkspaceRuntimeView } from './workspaceRuntime';
   import {
     workspaceMessage,
+    workspaceNumberFormats,
     workspaceProbability,
     type WorkspaceLanguage
   } from './workspaceI18n';
@@ -54,20 +56,9 @@
   $: pcScoreFieldSummary = productResultPayload?.content.payload_kind === 'pc-score-field-summary'
     ? productResultPayload.content.payload
     : null;
-  $: solutionKeys = pcScoreFieldSummary
-    ? pcScoreFieldSummary.fields.map((field) => field.normalized_field_key)
-    : (report?.normalized_solution_keys ?? []);
   $: summaryFields = Object.fromEntries(report?.summary_fields ?? []);
-  $: solutionProbabilityByKey = Object.fromEntries(
-    (report?.solution_probabilities ?? []).map((entry) => [entry.solution_key, entry])
-  );
-  $: solutionAverageScoreByKey = pcScoreFieldSummary
-    ? Object.fromEntries(
-        pcScoreFieldSummary.fields.map((field) => [field.normalized_field_key, field])
-      )
-    : Object.fromEntries(
-        (report?.solution_average_scores ?? []).map((entry) => [entry.solution_key, entry])
-      );
+  $: ({ solutionKeys, solutionProbabilityByKey, solutionAverageScoreByKey } =
+    projectSolutionFields(report, pcScoreFieldSummary?.fields));
   $: scoringRequested = summaryFields.score_requested === 'true';
   $: solutionPageAvailable = pcScoreFieldSummary
     ? false
@@ -121,7 +112,7 @@
   ) => workspaceMessage(language, key, values);
 
   function number(value: number): string {
-    return new Intl.NumberFormat(language).format(value);
+    return workspaceNumberFormats(language).count.format(value);
   }
 
 </script>

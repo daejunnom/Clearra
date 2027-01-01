@@ -226,15 +226,34 @@ export type BrowserQueueInput = {
 
 const STANDARD_PIECE_LETTERS = 'IOTSZLJ';
 
+// A form validates its supply in several controls and then emits the same
+// command. Keep only small inputs and separate the common-build policy.
+const recentQueues = {
+  any: new Map<string, BrowserQueueInput | null>(),
+  'fixed-multiset': new Map<string, BrowserQueueInput | null>()
+};
+
 export function parseBrowserQueueInput(
   value: string,
   supply: 'any' | 'fixed-multiset' = 'any'
 ): BrowserQueueInput | null {
+  if (value.length > 4096) return parseQueue(value, supply);
+  const cache = recentQueues[supply];
+  let result = cache.get(value);
+  if (result === undefined) {
+    result = parseQueue(value, supply);
+    if (cache.size >= 8) cache.delete(cache.keys().next().value!);
+    cache.set(value, result);
+  }
+  // The caller owns its DTO. Never share mutable parsed objects across forms.
+  return result && { ...result };
+}
+
+function parseQueue(value: string, supply: keyof typeof recentQueues): BrowserQueueInput | null {
   const input = normalizeQueueInput(value);
   if (!input) return null;
 
   let cursor = 0;
-  let canonical = '';
   let pattern = false;
   let alternativeHasAtom = false;
   let alternativeLength = 0;
@@ -276,7 +295,6 @@ export function parseBrowserQueueInput(
     const piece = STANDARD_PIECE_LETTERS.indexOf(character);
     if (piece >= 0) {
       if (counts) counts[piece] += 1;
-      canonical += character;
       cursor += 1;
       alternativeHasAtom = true;
       alternativeLength += 1;
@@ -284,7 +302,6 @@ export function parseBrowserQueueInput(
     }
 
     if (character === 'P') {
-      const start = cursor;
       cursor += 1;
       const countStart = cursor;
       while (cursor < input.length && /[0-9]/.test(input[cursor])) cursor += 1;
@@ -292,7 +309,6 @@ export function parseBrowserQueueInput(
       const drawCount = Number(input.slice(countStart, cursor));
       if (!Number.isInteger(drawCount) || drawCount < 1 || drawCount > 7) return null;
       if (!recordDraw(drawCount)) return null;
-      canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
       alternativeLength += drawCount;
@@ -300,7 +316,6 @@ export function parseBrowserQueueInput(
     }
 
     if (character === '[') {
-      const start = cursor;
       cursor += 1;
       const complement = input[cursor] === '^';
       if (complement) cursor += 1;
@@ -332,7 +347,6 @@ export function parseBrowserQueueInput(
 
       if (!hasExplicitSuffix && input[cursor] === 'P') return null;
       if (!recordDraw(drawCount, choiceCount, listed, complement)) return null;
-      canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
       alternativeLength += drawCount;
@@ -340,7 +354,6 @@ export function parseBrowserQueueInput(
     }
 
     if (character === '*') {
-      const start = cursor;
       cursor += 1;
       let drawCount = 1;
       if (input[cursor] === '!') {
@@ -353,7 +366,6 @@ export function parseBrowserQueueInput(
         return null;
       }
       if (!recordDraw(drawCount)) return null;
-      canonical += input.slice(start, cursor);
       pattern = true;
       alternativeHasAtom = true;
       alternativeLength += drawCount;
@@ -364,7 +376,6 @@ export function parseBrowserQueueInput(
       if (!alternativeHasAtom || !finishAlternative()) return null;
       if (sequenceLength !== null && sequenceLength !== alternativeLength) return null;
       sequenceLength = alternativeLength;
-      canonical += character;
       cursor += 1;
       pattern = true;
       alternativeHasAtom = false;
@@ -378,7 +389,7 @@ export function parseBrowserQueueInput(
   if (!alternativeHasAtom || !finishAlternative()) return null;
   if (sequenceLength !== null && sequenceLength !== alternativeLength) return null;
   return {
-    source: canonical,
+    source: input,
     kind: pattern ? 'pattern' : 'fixed',
     sequenceLength: alternativeLength
   };
@@ -529,7 +540,8 @@ export function workspaceValidationCodes(
       errors.push('pc_extended_options_unavailable');
     }
   }
-  if (request.queue.trim() !== '' && !parseBrowserQueueInput(request.queue)) {
+  const parsedQueue = parseBrowserQueueInput(request.queue);
+  if (!parsedQueue && request.queue.trim() !== '') {
     errors.push('queue_invalid');
   }
   if (
@@ -545,7 +557,6 @@ export function workspaceValidationCodes(
           !/^cts1:[0-9a-f]{16}$/u.test(request.pinnedSourceSetHash)))) {
     errors.push('pinned_solution_document_invalid');
   }
-  const parsedQueue = request.queue.trim() ? parseBrowserQueueInput(request.queue) : null;
   if (request.scoreMode === 'score-finder' && parsedQueue?.kind !== 'fixed') {
     errors.push('pc-score-finder-fixed-queue-required');
   }

@@ -127,6 +127,15 @@ pinnedBuild.result_kind = 'build-pinned-minimum-cover.v1';
 pinnedBuild.content.payload.pinned_candidate_keys = ['candidate-a'];
 pinnedBuild.content.payload.additional_candidate_keys = [];
 assert.equal(validateProductResultPayload(pinnedBuild), null);
+const extendedBuild = structuredClone(pinnedBuild);
+const extendedBuildKey = 'ctk2|height=8|initial=' + '0'.repeat(64) + '|placements=' +
+  [7, 0, 1, 2, 3, 4, 5, 6].map((i) => 'I:' + (15n << BigInt(i * 10)).toString(16).padStart(64, '0')).join(',');
+assert.ok(extendedBuildKey.length > 512);
+Object.assign(extendedBuild.content.payload, {
+  pinned_candidate_keys: [extendedBuildKey], canonical_first_candidate_id: extendedBuildKey,
+  normalized_solution_set_hash: 'ctks1:ea2c4fa12ddc1b01'
+});
+assert.equal(validateProductResultPayload(extendedBuild), null);
 const missingPinnedSelection = structuredClone(pinnedBuild);
 missingPinnedSelection.content.payload.pinned_candidate_keys = [];
 assert.equal(
@@ -143,7 +152,7 @@ const incompleteEmptyBuildCover = structuredClone(emptyBuildCover);
 incompleteEmptyBuildCover.content.payload.completeness.exact_minimum_proven = false;
 assert.equal(validateProductResultPayload(incompleteEmptyBuildCover), 'invalid Build coverage portfolio payload');
 assert.match(productResultIdentity(buildCover), /cts1:ea2c4fa12ddc1b01:e{64}$/u);
-for (const invalidHash of ['d'.repeat(64), 'cts1:abc', 'ea2c4fa12ddc1b01']) {
+for (const invalidHash of ['d'.repeat(64), 'cts1:abc', 'ctks1:abc', 'ea2c4fa12ddc1b01']) {
   const malformed = structuredClone(buildCover);
   malformed.content.payload.normalized_solution_set_hash = invalidHash;
   assert.equal(validateProductResultPayload(malformed), 'invalid Build coverage portfolio payload');

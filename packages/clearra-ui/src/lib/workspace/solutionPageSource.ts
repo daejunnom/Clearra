@@ -40,19 +40,18 @@ export function workspaceSolutionSource(options: {
   keys: string[];
   complete: boolean;
   loadPage: SolutionPageLoader | null;
-  comments: Readonly<Record<string, string>>;
+  commentForKey?: (key: string) => string | undefined;
   resultIdentity: string;
   currentResultIdentity: () => string;
 }) {
-  const { keyCount, keys, complete, loadPage, comments, resultIdentity, currentResultIdentity } = options;
+  const { keyCount, keys, complete, loadPage, commentForKey, resultIdentity, currentResultIdentity } = options;
   const exportableSolutionKeys = complete && keyCount === keys.length ? keys : [];
   const boundSolutionPageLoader = loadPage && keyCount !== null && keyCount > 0
     ? bindSolutionPageLoader({ keyCount, loadPage, resultIdentity, currentResultIdentity })
     : null;
-  const commentForKey = (key: string) => comments[key];
   const solutionExportKeySource = boundSolutionPageLoader && keyCount !== null
     ? createPagedSolutionExportKeySource({ keyCount, loadPage: boundSolutionPageLoader, commentForKey })
-    : exportableSolutionKeys.length > 0 && Object.keys(comments).length > 0
+    : exportableSolutionKeys.length > 0 && commentForKey
       ? createMaterializedSolutionExportKeySource({
           keys: exportableSolutionKeys, commentForKey, resultIdentity, currentResultIdentity
         })

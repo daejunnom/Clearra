@@ -124,3 +124,14 @@ test('PC score-finder requires an exact fixed queue before execution', () => {
     /정확한 큐/u
   );
 });
+
+test('shared queue parsing isolates common-build inventory and caller mutations', () => {
+  const parse = production.parseBrowserQueueInput;
+  const parsed = parse('P6');
+  parsed.sequenceLength = 0;
+  assert.equal(parse('P6', 'fixed-multiset'), null);
+  assert.equal(parse('P6').sequenceLength, 6);
+  assert.equal(parse('[IOSZ]!', 'fixed-multiset').source, '[IOSZ]!');
+  assert.equal(parse('IO;IT', 'fixed-multiset'), null);
+  assert.equal(parse('IO;IT').sequenceLength, 2);
+});

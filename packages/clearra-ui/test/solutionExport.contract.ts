@@ -4,7 +4,7 @@ import { decoder as fumenDecoder, encoder as fumenEncoder, Field } from 'tetris-
 
 import { CTK3_MAX_BUNDLE_PAGES, decodeCtk3 } from '../src/lib/workspace/ctk3Codec';
 import { operationCells } from '../src/lib/workspace/ctkOperationGeometry';
-import { buildSolutionComments } from '../src/lib/workspace/solutionComments';
+import { projectSolutionFields, solutionCommentReader } from '../src/lib/workspace/solutionComments';
 import {
   encodeColoredFumenPages,
   encodeFinesseWitnessCtk,
@@ -41,10 +41,13 @@ const partialPage: SolutionExportPage = {
   ]
 };
 const solutionComment = 'PC probability: 50% | Average score: 1200';
-const fieldComments = buildSolutionComments(['a', 'b'], 'en', { a: { probability: '0.5' } },
-  { a: { average_score: '1200' } });
-assert.match(fieldComments.a, /50%.*1,200/u);
-assert.equal(fieldComments.b, undefined);
+const fieldComments = solutionCommentReader('en', projectSolutionFields({
+  normalized_solution_keys: ['a', 'b'],
+  solution_probabilities: [{ solution_key: 'a', probability: '0.5', probability_complete: true, covered_pattern_count: 1, pattern_count: 2 }],
+  solution_average_scores: [{ solution_key: 'a', average_score: '1200', score_complete: true, covered_pattern_count: 1, pattern_count: 2 }]
+}));
+assert.match(fieldComments?.('a') ?? '', /50%.*1,200/u);
+assert.equal(fieldComments?.('b'), undefined);
 const commentedPage: SolutionExportPage = {
   ...partialPage,
   comment: solutionComment

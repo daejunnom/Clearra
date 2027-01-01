@@ -26,10 +26,11 @@
     solutionPageResultIdentity,
     type SolutionPageLoader
   } from './solutionPageSource';
-  import { buildSolutionComments } from './solutionComments';
+  import { projectSolutionFields, solutionCommentReader } from './solutionComments';
   import type { WorkspaceRuntimeView } from './workspaceRuntime';
   import {
     workspaceMessage,
+    workspaceNumberFormats,
     workspaceProbability,
     workspaceProgressDetail,
     workspaceProgressLabel,
@@ -65,33 +66,9 @@
   $: solutionCount = pcScoreFieldSummary
     ? pcScoreFieldSummary.fields.length
     : workspaceSolutionCount(report);
-  $: canonicalSolutionKeys = pcScoreFieldSummary
-    ? pcScoreFieldSummary.fields.map((field) => field.normalized_field_key)
-    : (report?.normalized_solution_keys ?? []);
-  $: solutionProbabilityByKey = Object.fromEntries(
-    (report?.solution_probabilities ?? []).map((entry) => [entry.solution_key, entry])
-  );
-  $: solutionAverageScoreByKey = pcScoreFieldSummary
-    ? Object.fromEntries(
-        pcScoreFieldSummary.fields.map((field) => [field.normalized_field_key, field])
-      )
-    : Object.fromEntries(
-        (report?.solution_average_scores ?? []).map((entry) => [entry.solution_key, entry])
-      );
-  $: solutionCommentByKey = buildSolutionComments(
-    canonicalSolutionKeys,
-    language,
-    solutionProbabilityByKey,
-    solutionAverageScoreByKey
-  );
-  $: solutionKeys = canonicalSolutionKeys
-    .map((key, canonicalIndex) => ({
-      canonicalIndex,
-      key,
-      probability: solutionProbabilityValue(solutionProbabilityByKey[key]?.probability)
-    }))
-    .sort(compareSolutionProbability)
-    .map((entry) => entry.key);
+  $: projection = projectSolutionFields(report, pcScoreFieldSummary?.fields, true);
+  $: ({ canonicalSolutionKeys, solutionKeys, solutionProbabilityByKey, solutionAverageScoreByKey } = projection);
+  $: commentForKey = solutionCommentReader(language, projection);
   $: summaryFields = Object.fromEntries(report?.summary_fields ?? []);
   $: failedQueueResult = report
     ? summaryFields.result_mode === 'failed-queue'
@@ -125,7 +102,7 @@
     keys: solutionKeys,
     complete: solutionKeysComplete,
     loadPage: solutionPageAvailable ? loadSolutionPage : null,
-    comments: solutionCommentByKey,
+    commentForKey,
     resultIdentity: solutionResultIdentity,
     currentResultIdentity: () => solutionResultIdentity
   }));
@@ -147,24 +124,7 @@
   ) => workspaceMessage(language, key, values);
 
   function number(value: number | undefined): string {
-    return value === undefined ? '—' : new Intl.NumberFormat(language).format(value);
-  }
-
-  function solutionProbabilityValue(raw: string | undefined): number | null {
-    if (raw === undefined) return null;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : null;
-  }
-
-  function compareSolutionProbability(
-    left: { canonicalIndex: number; probability: number | null },
-    right: { canonicalIndex: number; probability: number | null }
-  ): number {
-    if (left.probability === null) {
-      return right.probability === null ? left.canonicalIndex - right.canonicalIndex : 1;
-    }
-    if (right.probability === null) return -1;
-    return right.probability - left.probability || left.canonicalIndex - right.canonicalIndex;
+    return value === undefined ? '—' : workspaceNumberFormats(language).count.format(value);
   }
 
   function exactBuildVariantCount(): string {
@@ -301,7 +261,7 @@
               loadSolutionPage={boundSolutionPageLoader}
               solutionProbabilities={solutionProbabilityByKey}
               solutionAverageScores={solutionAverageScoreByKey}
-              solutionComments={solutionCommentByKey}
+              {commentForKey}
               solutionSetHash={report?.normalized_solution_set_hash ?? ''}
               {targetLines}
               {language}

@@ -156,7 +156,7 @@ test('PC and Build share result-bound pages, inline annotations and replacement 
   const options = {
     keyCount: 2, keys: ['a', 'b'], complete: true, loadPage: null,
     resultIdentity: identity, currentResultIdentity: () => identity,
-    comments: { a: 'score 100' }
+    commentForKey: (key) => key === 'a' ? 'score 100' : undefined
   };
   const inline = workspaceSolutionSource(options);
   assert.equal(inline.solutionExportKeySource.commentForKey('a'), 'score 100');

@@ -26,6 +26,7 @@
   import type { WorkspaceRuntimeView } from './workspaceRuntime';
   import {
     workspaceMessage,
+    workspaceNumberFormats,
     workspaceProbability,
     workspaceProgressLabel,
     type WorkspaceLanguage
@@ -99,7 +100,7 @@
   ) => workspaceMessage(language, key, values);
 
   function number(value: number | undefined): string {
-    return value === undefined ? '—' : new Intl.NumberFormat(language).format(value);
+    return value === undefined ? '—' : workspaceNumberFormats(language).count.format(value);
   }
 
   type SetupCandidateEntry = {

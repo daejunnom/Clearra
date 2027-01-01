@@ -120,7 +120,7 @@ pub use app_services::{
 pub use app_services::{
     AppClock, AppCoreExecutorService, AppDiagnosticSink, AppLanguageResolverService, AppServices,
 };
-pub use build_pinned_solution_document::BuildPinnedSolutionDocument;
+pub use build_pinned_solution_document::{BuildPinnedDrawing, BuildPinnedSolutionDocument};
 pub use build_probability_product_result::{
     BUILD_FIELD_AVERAGE_CAPABILITY, BUILD_FIELD_AVERAGE_RESULT_CONTRACT,
     BUILD_FIXED_SCORE_CAPABILITY, BUILD_FIXED_SCORE_RESULT_CONTRACT,

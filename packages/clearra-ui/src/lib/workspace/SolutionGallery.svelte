@@ -23,7 +23,7 @@
     solutionPageResultIdentity,
     type SolutionPageLoader
   } from './solutionPageSource';
-  import { workspaceMessage, type WorkspaceLanguage } from './workspaceI18n';
+  import { workspaceMessage, workspaceNumberFormats, type WorkspaceLanguage } from './workspaceI18n';
 
   export let solutionKeys: string[] = [];
   export let solutionCount = solutionKeys.length;
@@ -44,7 +44,7 @@
   > = {};
   export let solutionFinesse: Record<string, BuildProbabilitySolutionFinesse[]> = {};
   export let representativeWitness: ClearraFinesseRepresentativeWitness | null = null;
-  export let solutionComments: Record<string, string> = {};
+  export let commentForKey: ((key: string) => string | undefined) | undefined = undefined;
   export let solutionCaptions: string[] = [];
   export let solutionSetHash = '';
   export let solutionOrdinalBase = '0';
@@ -92,7 +92,7 @@
     pageLoadController = new AbortController();
     lastSetIdentity = setIdentity;
     visibleCount = PAGE_SIZE;
-    loadedSolutionKeys = solutionKeys.slice(0, solutionCount);
+    loadedSolutionKeys = solutionKeys.length <= solutionCount ? solutionKeys : solutionKeys.slice(0, solutionCount);
     pageTotal = solutionCount;
     pageLoadFailed = false;
     loadingMore = false;
@@ -119,7 +119,7 @@
     probability: solutionProbabilities[solution.key],
     averageScore: solutionAverageScores[solution.key],
     finesse: solutionFinesse[solution.key] ?? [],
-    comment: solutionComments[solution.key],
+    comment: commentForKey?.(solution.key),
     caption: solutionCaptions[solution.index]
   }));
   $: remainingCount = Math.max(0, totalSolutionCount - visibleSolutions.length);
@@ -239,18 +239,13 @@
   function probabilityLabel(value: string): string {
     const probability = Number(value);
     if (!Number.isFinite(probability) || probability < 0 || probability > 1) return '—';
-    return new Intl.NumberFormat(language, {
-      style: 'percent',
-      maximumFractionDigits: 4
-    }).format(probability);
+    return workspaceNumberFormats(language).percent.format(probability);
   }
 
   function scoreLabel(value: string): string {
     const score = Number(value);
     if (!Number.isFinite(score)) return value;
-    return new Intl.NumberFormat(language, {
-      maximumFractionDigits: 4
-    }).format(score);
+    return workspaceNumberFormats(language).decimal.format(score);
   }
 
   function solutionOrdinal(index: number): string {

@@ -19,7 +19,7 @@
     solutionPageResultIdentity,
     type SolutionPageLoader
   } from './solutionPageSource';
-  import { buildSolutionComments } from './solutionComments';
+  import { projectSolutionFields, solutionCommentReader } from './solutionComments';
   import { boardCellOccupied } from './solverWorkspaceModel';
   import { BUILD_PROBABILITY_PRIMARY_METRIC } from './buildProbabilityModel';
   import {
@@ -40,6 +40,7 @@
   } from './productResultPager';
   import {
     workspaceMessage,
+    workspaceNumberFormats,
     workspaceProbability,
     workspaceProgressDetail,
     workspaceProgressLabel,
@@ -112,20 +113,9 @@
     visibleFailedQueueCount = 100;
     failedQueueCopyComplete = false;
   }
-  $: solutionProbabilityByKey = Object.fromEntries(
-    (report?.solution_probabilities ?? []).map((entry) => [entry.solution_key, entry])
-  );
   $: finesseView = buildProbabilityFinesseView(report?.finesse_report);
-  $: solutionKeys = buildScoreFieldSummary
-    ? buildScoreFieldSummary.fields.map((field) => field.normalized_field_key)
-    : (report?.normalized_solution_keys ?? []);
-  $: solutionAverageScoreByKey = buildScoreFieldSummary
-    ? Object.fromEntries(
-        buildScoreFieldSummary.fields.map((field) => [field.normalized_field_key, field])
-      )
-    : Object.fromEntries(
-        (report?.solution_average_scores ?? []).map((field) => [field.solution_key, field])
-      );
+  $: projection = projectSolutionFields(report, buildScoreFieldSummary?.fields);
+  $: ({ solutionKeys, solutionProbabilityByKey, solutionAverageScoreByKey } = projection);
   $: solutionKeysComplete = buildScoreFieldSummary
     ? true
     : workspaceSolutionKeysComplete(report);
@@ -137,15 +127,13 @@
     solutionCount,
     solutionKeys
   );
-  $: solutionCommentByKey = buildSolutionComments(
-    solutionKeys, language, solutionProbabilityByKey, solutionAverageScoreByKey, finesseView
-  );
+  $: commentForKey = solutionCommentReader(language, projection, finesseView);
   $: ({ exportableSolutionKeys, boundSolutionPageLoader, solutionExportKeySource } = workspaceSolutionSource({
     keyCount: solutionCount,
     keys: solutionKeys,
     complete: solutionKeysComplete,
     loadPage: solutionPageAvailable ? loadSolutionPage : null,
-    comments: solutionCommentByKey,
+    commentForKey,
     resultIdentity: solutionResultIdentity,
     currentResultIdentity: () => solutionResultIdentity
   }));
@@ -164,7 +152,7 @@
   ) => workspaceMessage(language, key, values);
 
   function number(value: number | undefined): string {
-    return value === undefined ? '—' : new Intl.NumberFormat(language).format(value);
+    return value === undefined ? '—' : workspaceNumberFormats(language).count.format(value);
   }
 
   function summaryNumber(value: string | undefined): number | undefined {
@@ -468,7 +456,7 @@
             solutionProbabilities={solutionProbabilityByKey}
             solutionAverageScores={solutionAverageScoreByKey}
             solutionFinesse={finesseView?.solutionByKey ?? {}}
-            solutionComments={solutionCommentByKey}
+            {commentForKey}
             representativeWitness={finesseView?.representativeWitness ?? null}
             solutionSetHash={report?.normalized_solution_set_hash ?? ''}
             targetLines={height}

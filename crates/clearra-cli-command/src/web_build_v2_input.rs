@@ -1,3 +1,4 @@
+use clearra_app::BuildPinnedDrawing;
 use clearra_app::{
     BuildCoverV2Request, BuildEvaluateB2bCoverV1Request, BuildEvaluateCoverPercentV1Request,
     BuildEvaluateCoverV1Request, BuildEvaluateMinimalsV1Request, BuildEvaluateScoreV1Request,
@@ -6,7 +7,6 @@ use clearra_app::{
     FIELD_DOCUMENT_MAX_INPUT_BYTES,
 };
 use clearra_core_domain::piece::piece_kind::PieceKind;
-use clearra_core_domain::solution::StandardBoard64ColoredTilingIdentity;
 use clearra_objectives::policy::objective_policy::ObjectivePolicy;
 use clearra_pc_graph::request::{PcExecutionPolicy, PcQueueInput};
 use clearra_problem::BuildSolutionProbabilityPolicy;
@@ -102,7 +102,7 @@ pub struct WebBuildV2Input {
     score_profile: Option<BuildScoreProfile>,
     initial_b2b: Option<u16>,
     pinned_candidate_keys: Vec<String>,
-    pinned_colored_identities: Vec<StandardBoard64ColoredTilingIdentity>,
+    pinned_colored_identities: Vec<BuildPinnedDrawing>,
     expected_source_set_hash: Option<String>,
 }
 
@@ -235,10 +235,13 @@ impl WebBuildV2Input {
         }
         if self.capability == WebBuildV2Capability::PinnedMinimals {
             validate_document_size(document, "pinned solution")?;
-            let decoded = clearra_app::BuildPinnedSolutionDocument::decode(format, document)
-                .map_err(|error| invalid(format!("invalid pinned solution document: {error:?}")))?;
+            let decoded =
+                clearra_app::BuildPinnedSolutionDocument::decode_drawings(format, document)
+                    .map_err(|error| {
+                        invalid(format!("invalid pinned solution document: {error:?}"))
+                    })?;
             let mut selected = self;
-            selected.pinned_colored_identities = decoded.into_identities();
+            selected.pinned_colored_identities = decoded;
             return Ok(selected);
         }
         let decoded = decode_document(format, document, "pinned solution")?;
@@ -251,10 +254,11 @@ impl WebBuildV2Input {
     ) -> Result<Self, WebCommandError> {
         let valid_hash = digest
             .strip_prefix("cts1:")
+            .or_else(|| digest.strip_prefix("ctks1:"))
             .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
         if self.capability != WebBuildV2Capability::PinnedMinimals || !valid_hash {
             return Err(invalid(
-                "build.pinned-minimals requires the canonical cts1:<16 hex digits> source-set hash",
+                "build.pinned-minimals requires the canonical cts1: or ctks1: plus 16 hex digits source-set hash",
             ));
         }
         self.expected_source_set_hash = Some(digest.to_ascii_lowercase());
@@ -397,8 +401,8 @@ impl WebBuildV2Input {
                 }
                 BuildCoverV2Request::new(query, self.objective)
                     .map(|request| {
-                        let request = request
-                            .with_pinned_colored_identities(self.pinned_colored_identities.clone());
+                        let request =
+                            request.with_pinned_drawings(self.pinned_colored_identities.clone());
                         let request = match &self.expected_source_set_hash {
                             Some(digest) => request.with_expected_source_set_hash(digest.clone()),
                             None => request,

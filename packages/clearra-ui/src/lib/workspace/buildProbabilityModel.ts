@@ -184,7 +184,7 @@ export function buildProbabilityValidationCodes(
   const errors: BuildProbabilityValidationCode[] = [];
   if (request.resultMode === 'minimum-solutions' && request.pinnedSolutionKeys?.length &&
       (!request.pinnedSolutionDocument?.startsWith('ctk3_') ||
-       !/^cts1:[0-9a-f]{16}$/u.test(request.pinnedSourceSetHash ?? ''))) {
+       !/^ctk?s1:[0-9a-f]{16}$/u.test(request.pinnedSourceSetHash ?? ''))) {
     errors.push('pinned_solution_document_invalid');
   }
   const scoreResultMode = isBuildScoreMode(request.resultMode);
@@ -276,6 +276,11 @@ export function buildProbabilityCommandArguments(request: BuildProbabilityReques
     const tokens = buildMaskCoverCommandArguments({
       ...request,
       baseMask: request.existingMask,
+      // Ordinary Build contracts empty top rows. Recreate that same source
+      // for a mandatory selection, including its CTK2 height and set hash.
+      height: pinned ? Math.ceil(trimBuildProbabilityMask(
+        request.existingMask | request.targetMask, request.height
+      ).toString(2).length / 10) : request.height,
       sourcePieceCount: explicitQueue ? request.sourcePieces : null,
       queue: explicitQueue || finiteStandardBagPattern(Math.min(request.sourcePieces ?? automaticWindow, automaticWindow)),
       holdPiece: 'empty', queueKnowledge: 'oracle', objective: 'min-cover',

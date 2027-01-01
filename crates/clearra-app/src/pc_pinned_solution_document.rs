@@ -59,6 +59,16 @@ impl PcPinnedDrawing {
         actual == pieces
     }
 
+    pub(crate) fn build_masks(self) -> (Board256Mask, [Board256Mask; 7]) {
+        let pieces = match self.0 {
+            Drawing::Compact(identity) => identity
+                .piece_masks()
+                .map(|word| Board256Mask::from_words([word, 0, 0, 0])),
+            Drawing::Extended { pieces, .. } => pieces,
+        };
+        (self.initial(), pieces)
+    }
+
     fn initial(self) -> Board256Mask {
         match self.0 {
             Drawing::Compact(identity) => {
@@ -111,6 +121,28 @@ impl PcPinnedSolutionDocument {
         format: FieldDocumentFormat,
         source: &str,
     ) -> Result<Self, PcPinnedSolutionDocumentError> {
+        use PcPinnedSolutionDocumentError as Error;
+        let mut drawings = Self::decode_pages(format, source)?;
+        let first = *drawings.first().ok_or(Error::EmptyDocument)?;
+        for drawing in &drawings {
+            if drawing.initial() != first.initial() {
+                return Err(Error::InitialBoardDiffers);
+            }
+            if drawing.colored_union() != first.colored_union() {
+                return Err(Error::ColoredTargetDiffers);
+            }
+        }
+        drawings.sort_unstable();
+        drawings.dedup();
+        Ok(Self { drawings })
+    }
+
+    // Build allows mirrored colors across pages. Share page validation
+    // and decoding, then apply the caller's cross-page rules separately.
+    pub(crate) fn decode_pages(
+        format: FieldDocumentFormat,
+        source: &str,
+    ) -> Result<Vec<PcPinnedDrawing>, PcPinnedSolutionDocumentError> {
         use PcPinnedSolutionDocumentError as Error;
         if source.len() > FIELD_DOCUMENT_MAX_INPUT_BYTES {
             return Err(Error::InputTooLarge);
@@ -190,18 +222,7 @@ impl PcPinnedSolutionDocument {
                 }
             }
         }
-        let first = *drawings.first().ok_or(Error::EmptyDocument)?;
-        for drawing in &drawings {
-            if drawing.initial() != first.initial() {
-                return Err(Error::InitialBoardDiffers);
-            }
-            if drawing.colored_union() != first.colored_union() {
-                return Err(Error::ColoredTargetDiffers);
-            }
-        }
-        drawings.sort_unstable();
-        drawings.dedup();
-        Ok(Self { drawings })
+        Ok(drawings)
     }
 
     pub fn drawings(&self) -> &[PcPinnedDrawing] {
@@ -267,7 +288,7 @@ fn decode_page(
     }
 }
 
-const fn piece_index(piece: PieceKind) -> usize {
+pub(crate) const fn piece_index(piece: PieceKind) -> usize {
     match piece {
         PieceKind::I => 0,
         PieceKind::O => 1,

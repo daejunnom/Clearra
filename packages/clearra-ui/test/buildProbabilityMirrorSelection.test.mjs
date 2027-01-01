@@ -39,3 +39,21 @@ test('Build minimum retains the complete source identity and the selected mirror
   assert.equal(args[args.indexOf('--required-document') + 1], selected.pinnedSolutionDocument);
   assert.equal(args[args.indexOf('--expected-source-set-hash') + 1], selected.pinnedSourceSetHash);
 });
+
+test('Build mandatory replay uses the same occupied height and source hash as all-solutions', () => {
+  for (const [targetMask, height, prefix] of [[15n, 1, 'cts1'], [15n << 70n, 8, 'ctks1']]) {
+    const selected = {
+      ...request, height: 24, targetMask, resultMode: 'minimum-solutions',
+      pinnedSolutionKeys: ['solution'], pinnedSolutionDocument: 'ctk3_selected_drawing',
+      pinnedSourceSetHash: prefix + ':0123456789abcdef'
+    };
+    assert.deepEqual(buildProbabilityValidationCodes(selected), []);
+    const args = buildProbabilityCommandArguments(selected);
+    assert.equal(args[args.indexOf('--height') + 1], String(height));
+    assert.equal(args[args.indexOf('--expected-source-set-hash') + 1], selected.pinnedSourceSetHash);
+    assert.equal(BigInt(args[args.indexOf('--target-mask') + 1]), targetMask);
+    assert.deepEqual(buildProbabilityRequestForDesktop(selected, 'en').arguments, args);
+    assert.ok(buildProbabilityValidationCodes({ ...selected, pinnedSourceSetHash: 'ctks1:bad' })
+      .includes('pinned_solution_document_invalid'));
+  }
+});

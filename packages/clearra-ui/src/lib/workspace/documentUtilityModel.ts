@@ -115,8 +115,12 @@ export function isBoundedCanonicalFieldDocument(
   return (
     format !== null &&
     (requiredFormat === undefined || format === requiredFormat) &&
+    normalized.length <= FIELD_DOCUMENT_MAX_INPUT_BYTES &&
     !/\s/.test(normalized) &&
-    new TextEncoder().encode(normalized).byteLength <= FIELD_DOCUMENT_MAX_INPUT_BYTES
+    // UTF-8 needs at most three bytes per UTF-16 code unit (a surrogate
+    // pair takes four bytes for two units). Only ambiguous sizes need encoding.
+    (normalized.length * 3 <= FIELD_DOCUMENT_MAX_INPUT_BYTES ||
+      new TextEncoder().encode(normalized).byteLength <= FIELD_DOCUMENT_MAX_INPUT_BYTES)
   );
 }
 

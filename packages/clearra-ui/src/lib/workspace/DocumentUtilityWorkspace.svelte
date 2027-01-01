@@ -110,11 +110,13 @@
   $: if (productPayload !== observedPayload) acceptProductPayload(productPayload);
   $: normalizedDocument = document.trim();
   $: detectedFormat = detectFieldDocumentFormat(normalizedDocument);
-  $: fumenDocuments = fumenDocumentInputs(document, transform === 'combine');
-  $: commentValues = fumenCommentInputs(comments);
+  $: fumenDocuments = tool === 'fumen' && transform !== 'text-to-fumen'
+    ? fumenDocumentInputs(document, transform === 'combine') : [];
+  $: commentValues = tool === 'fumen' && transform === 'text-to-fumen' ? fumenCommentInputs(comments) : [];
+  $: validFieldDocument = tool !== 'fumen' && isBoundedCanonicalFieldDocument(normalizedDocument);
   $: validInput = tool === 'fumen'
     ? isValidFumenInput(transform, fumenDocuments, commentValues, pageNumber, pageShift)
-    : isBoundedCanonicalFieldDocument(normalizedDocument) &&
+    : validFieldDocument &&
       (tool !== 'render' || artifactFormat === 'gif' || (Number.isInteger(pageNumber) && pageNumber >= 1));
   $: activeParityPage = parityPages[parityPageIndex] ?? null;
   $: fieldDocuments = acceptedPayload?.content.payload_kind === 'field-document'

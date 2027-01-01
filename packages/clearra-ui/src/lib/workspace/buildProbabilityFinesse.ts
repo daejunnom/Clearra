@@ -4,7 +4,7 @@ import type {
   ClearraFinesseReportInput,
   ClearraFinesseRepresentativeWitness
 } from '../wasm/wasmCommandClient';
-import type { WorkspaceLanguage } from '../i18n/languageManifest.ts';
+import { workspaceNumberFormats, type WorkspaceLanguage } from './workspaceI18n.ts';
 import type { FinesseWitnessExport } from './solutionExport';
 
 export type BuildProbabilityFinesseMetric = 'off' | 'inputs';
@@ -38,7 +38,7 @@ export function formatFinesseInputCount(
   }
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0
-    ? new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(parsed)
+    ? workspaceNumberFormats(locale).decimal.format(parsed)
     : '—';
 }
 

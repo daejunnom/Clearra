@@ -186,9 +186,17 @@ fn build_minimals_pin_is_bound_to_a_candidate_from_the_supplied_document() {
 
 #[test]
 fn build_pinned_minimals_replays_the_full_source_with_a_separate_required_document() {
+    for height in [4, 8] {
+        check_build_pinned_minimals_source(height);
+    }
+}
+
+fn check_build_pinned_minimals_source(height: u8) {
     let document = supplied_solution_document();
-    let base = "clearra build pinned-minimals --base-mask 0 --target-mask 15 \
-                --height 4 --queue I --no-hold --workers 1";
+    let base = &format!(
+        "clearra build pinned-minimals --base-mask 0 --target-mask 15 \
+                --height {height} --queue I --no-hold --workers 1"
+    );
     assert!(CliCommandParser::parse(base).is_err());
     assert!(CliCommandParser::parse(&format!(
         "{base} --required-format ctk3 --required-document {document} --pin-candidate 1"
@@ -266,6 +274,21 @@ fn build_pinned_minimals_replays_the_full_source_with_a_separate_required_docume
         .unwrap()
         .normalized_solution_set_hash();
     assert_eq!(portfolio.normalized_solution_set_hash(), source_hash);
+    assert!(source_hash.starts_with(if height > 6 { "ctks1:" } else { "cts1:" }));
+    if height > 6 {
+        assert!(portfolio.pinned_candidate_keys()[0].starts_with("ctk2|height=8|"));
+        let stale_extended = CliCommandParser::parse(&format!(
+            "{base} --required-format ctk3 --required-document {document} \
+             --expected-source-set-hash ctks1:0000000000000000"
+        ))
+        .unwrap();
+        assert_eq!(
+            context
+                .run(stale_extended.to_app_request().unwrap())
+                .status(),
+            AppStatus::ExecutionFailed
+        );
+    }
     let bound_request = CliCommandParser::parse(&format!(
         "{base} --required-format ctk3 --required-document {document} \
          --expected-source-set-hash {source_hash}"

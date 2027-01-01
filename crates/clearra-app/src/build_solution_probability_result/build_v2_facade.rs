@@ -7,8 +7,11 @@
 
 use std::sync::Arc;
 
+use crate::BuildPinnedDrawing;
 use clearra_core_domain::execution_cancellation::ExecutionControl;
-use clearra_core_domain::solution::StandardBoard64ColoredTilingIdentity;
+use clearra_core_domain::solution::{
+    ExtendedTilingSolutionKey, StandardBoard64ColoredTilingIdentity,
+};
 use clearra_coverage::{
     cover::ExactMinimumCoverError,
     pattern::{pattern_bitset::PatternBitSet, weighted_pattern_set::WeightedPatternSet},
@@ -257,6 +260,7 @@ pub struct BuildCoverV2Request {
     objective: BuildObjective,
     pinned_candidate_keys: Vec<String>,
     pinned_colored_identities: Vec<StandardBoard64ColoredTilingIdentity>,
+    pinned_extended_drawings: Vec<BuildPinnedDrawing>,
     expected_source_set_hash: Option<String>,
 }
 
@@ -283,6 +287,7 @@ impl BuildCoverV2Request {
             objective,
             pinned_candidate_keys: Vec::new(),
             pinned_colored_identities: Vec::new(),
+            pinned_extended_drawings: Vec::new(),
             expected_source_set_hash: None,
         })
     }
@@ -308,13 +313,28 @@ impl BuildCoverV2Request {
     /// that has zero or multiple placement-level meanings.
     pub fn with_pinned_colored_identities(
         mut self,
-        identities: Vec<StandardBoard64ColoredTilingIdentity>,
+        mut identities: Vec<StandardBoard64ColoredTilingIdentity>,
     ) -> Self {
-        let mut seen = std::collections::BTreeSet::new();
-        self.pinned_colored_identities = identities
-            .into_iter()
-            .filter(|identity| seen.insert(*identity))
-            .collect();
+        identities.sort_unstable();
+        identities.dedup();
+        self.pinned_colored_identities = identities;
+        self.pinned_extended_drawings = Vec::new();
+        self
+    }
+
+    pub fn with_pinned_drawings(mut self, mut drawings: Vec<BuildPinnedDrawing>) -> Self {
+        if let Some(compact) = drawings
+            .iter()
+            .copied()
+            .map(BuildPinnedDrawing::compact)
+            .collect::<Option<Vec<_>>>()
+        {
+            return self.with_pinned_colored_identities(compact);
+        }
+        drawings.sort_unstable();
+        drawings.dedup();
+        self.pinned_extended_drawings = drawings;
+        self.pinned_colored_identities = Vec::new();
         self
     }
 
@@ -343,6 +363,10 @@ impl BuildCoverV2Request {
                 (self.pinned_colored_identities.capacity() as u128).checked_mul(
                     core::mem::size_of::<StandardBoard64ColoredTilingIdentity>() as u128,
                 )?,
+            )?
+            .checked_add(
+                (self.pinned_extended_drawings.capacity() as u128)
+                    .checked_mul(core::mem::size_of::<BuildPinnedDrawing>() as u128)?,
             )?;
         for key in &self.pinned_candidate_keys {
             bytes = bytes.checked_add(key.capacity() as u128)?;
@@ -407,15 +431,24 @@ impl BuildCoverV2Request {
             reason: "memory-guard-rejected",
         })?;
         let mut pinned_candidate_keys = self.pinned_candidate_keys;
-        if !self.pinned_colored_identities.is_empty() {
+        // The two representations are mutually exclusive.
+        let pin_count = self
+            .pinned_colored_identities
+            .len()
+            .max(self.pinned_extended_drawings.len());
+        if pin_count > 0 {
+            let extended = self.query.field().height() > 6;
             if !pinned_candidate_keys.is_empty()
-                || result.normalized_solution_keys().len() != result.normalized_identity_count()
+                || (extended && result.normalized_identity_count() != 0)
+                || (!extended
+                    && result.normalized_solution_keys().len()
+                        != result.normalized_identity_count())
             {
                 return Err(BuildCoverV2FacadeError::PreparationRejected {
                     reason: "pinned-source-selection-conflict",
                 });
             }
-            let requested_headers = (self.pinned_colored_identities.len() as u128)
+            let requested_headers = (pin_count as u128)
                 .checked_mul(core::mem::size_of::<String>() as u128)
                 .ok_or_else(retained_overflow)?;
             guard(
@@ -427,7 +460,7 @@ impl BuildCoverV2Request {
                 reason: "memory-guard-rejected",
             })?;
             pinned_candidate_keys
-                .try_reserve_exact(self.pinned_colored_identities.len())
+                .try_reserve_exact(pin_count)
                 .map_err(|_| BuildCoverV2FacadeError::PreparationRejected {
                     reason: "pinned-key-allocation-failed",
                 })?;
@@ -435,28 +468,41 @@ impl BuildCoverV2Request {
                 .checked_mul(core::mem::size_of::<String>() as u128)
                 .ok_or_else(retained_overflow)?;
             let mut copied_key_bytes = 0_u128;
-            for drawing in self.pinned_colored_identities {
-                let mut match_key = None;
-                for (key, identity) in result
-                    .normalized_solution_keys()
-                    .iter()
-                    .zip(result.normalized_solution_identities())
-                {
-                    if StandardBoard64ColoredTilingIdentity::from_standard_board64_identity(
-                        *identity,
-                    ) == drawing
-                    {
-                        if match_key.is_some() {
-                            return Err(BuildCoverV2FacadeError::PreparationRejected {
-                                reason: "pinned-drawing-ambiguous",
-                            });
-                        }
-                        match_key = Some(key);
+            // Resolve every requested drawing in one pass. Extended Build has
+            // CTK2 keys but no parallel Board64 identity array. Never truncate
+            // a placement to its low word or reconstruct a source key.
+            pinned_candidate_keys.resize_with(pin_count, String::new);
+            for (index, key) in result.normalized_solution_keys().iter().enumerate() {
+                let slot = if extended {
+                    let key = ExtendedTilingSolutionKey::parse_canonical(key)
+                        .ok()
+                        .filter(|key| key.height() == self.query.field().height())
+                        .ok_or(BuildCoverV2FacadeError::PreparationRejected {
+                            reason: "pinned-source-selection-conflict",
+                        })?;
+                    let drawing = BuildPinnedDrawing::from_extended(key);
+                    if self.pinned_extended_drawings.is_empty() {
+                        drawing.compact().and_then(|identity| {
+                            self.pinned_colored_identities.binary_search(&identity).ok()
+                        })
+                    } else {
+                        self.pinned_extended_drawings.binary_search(&drawing).ok()
                     }
+                } else {
+                    let identity =
+                        StandardBoard64ColoredTilingIdentity::from_standard_board64_identity(
+                            result.normalized_solution_identities()[index],
+                        );
+                    self.pinned_colored_identities.binary_search(&identity).ok()
+                };
+                let Some(slot) = slot else {
+                    continue;
+                };
+                if !pinned_candidate_keys[slot].is_empty() {
+                    return Err(BuildCoverV2FacadeError::PreparationRejected {
+                        reason: "pinned-drawing-ambiguous",
+                    });
                 }
-                let key = match_key.ok_or(BuildCoverV2FacadeError::PreparationRejected {
-                    reason: "pinned-drawing-not-in-source",
-                })?;
                 copied_key_bytes = copied_key_bytes
                     .checked_add(key.len() as u128)
                     .ok_or_else(retained_overflow)?;
@@ -469,7 +515,12 @@ impl BuildCoverV2Request {
                 .map_err(|_| BuildCoverV2FacadeError::PreparationRejected {
                     reason: "memory-guard-rejected",
                 })?;
-                pinned_candidate_keys.push(key.clone());
+                pinned_candidate_keys[slot] = key.clone();
+            }
+            if pinned_candidate_keys.iter().any(String::is_empty) {
+                return Err(BuildCoverV2FacadeError::PreparationRejected {
+                    reason: "pinned-drawing-not-in-source",
+                });
             }
         }
         let snapshot =

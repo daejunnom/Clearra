@@ -958,7 +958,9 @@ export function validateProductResultPayload(
       ? pinned.length > 0 &&
         selectedKeys.length.toString() === portfolio.selected_candidate_count &&
         new Set(selectedKeys).size === selectedKeys.length &&
-        selectedKeys.every(validArtifactIdentity) &&
+        selectedKeys.every((key) => key.startsWith('ctk2|')
+          ? key.length <= 4_128 && parseSolutionKey(key) !== null
+          : validArtifactIdentity(key)) &&
         selectedKeys.includes(portfolio.canonical_first_candidate_id)
       : pinned.length === 0 && additional.length === 0;
     return (pinnedResult || ordinaryResult) && selectionValid &&
@@ -975,7 +977,7 @@ export function validateProductResultPayload(
       (Boolean(portfolio.canonical_first_candidate_id) ||
         (portfolio.source_candidate_count === '0' && portfolio.selected_candidate_count === '0' &&
           portfolio.required_pattern_count === '0' && portfolio.union_probability === '0')) &&
-      /^cts1:[0-9a-f]{16}$/u.test(portfolio.normalized_solution_set_hash) &&
+      /^ctk?s1:[0-9a-f]{16}$/u.test(portfolio.normalized_solution_set_hash) &&
       portfolio.page_source_available === true &&
       portfolio.page_source_identity_sha256 !== null &&
       /^[0-9a-f]{64}$/u.test(portfolio.page_source_identity_sha256) &&

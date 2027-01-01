@@ -2,11 +2,64 @@
 //! target document or a replacement candidate family. Mirrored drawings may
 //! occupy different cells; exact membership is still owned by BuildCoverV2.
 
-use clearra_core_domain::solution::StandardBoard64ColoredTilingIdentity;
+use clearra_core_domain::{
+    board::standard_pc_board::Board256Mask,
+    solution::{ExtendedTilingSolutionKey, StandardBoard64ColoredTilingIdentity},
+};
 
 use crate::{
     build_solution_document::decode_colored_pages, BuildSolutionDocumentError, FieldDocumentFormat,
 };
+
+/// Drawing identity ignores empty padding and placement boundaries. The
+/// original key and its height stay with the regenerated source and hash.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BuildPinnedDrawing {
+    initial: Board256Mask,
+    pieces: [Board256Mask; 7],
+}
+
+impl From<StandardBoard64ColoredTilingIdentity> for BuildPinnedDrawing {
+    fn from(value: StandardBoard64ColoredTilingIdentity) -> Self {
+        let (initial, pieces) = crate::PcPinnedDrawing::from(value).build_masks();
+        Self { initial, pieces }
+    }
+}
+
+impl BuildPinnedDrawing {
+    pub(crate) fn from_extended(key: ExtendedTilingSolutionKey<'_>) -> Self {
+        let mut pieces = [Board256Mask::EMPTY; 7];
+        for placement in key.placements() {
+            let cells =
+                &mut pieces[crate::pc_pinned_solution_document::piece_index(placement.piece())];
+            *cells = cells.union(placement.cells());
+        }
+        Self {
+            initial: key.initial_board(),
+            pieces,
+        }
+    }
+
+    pub(crate) fn compact(self) -> Option<StandardBoard64ColoredTilingIdentity> {
+        if !self.initial.fits_cell_count(60).ok()?
+            || self
+                .pieces
+                .iter()
+                .any(|cells| !cells.fits_cell_count(60).unwrap_or(false))
+        {
+            return None;
+        }
+        StandardBoard64ColoredTilingIdentity::from_piece_masks(
+            self.initial.words()[0],
+            self.pieces.map(|mask| mask.words()[0]),
+        )
+        .ok()
+    }
+
+    fn area(&self) -> u32 {
+        self.pieces.iter().map(|mask| mask.count_ones()).sum()
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildPinnedSolutionDocument {
@@ -14,6 +67,38 @@ pub struct BuildPinnedSolutionDocument {
 }
 
 impl BuildPinnedSolutionDocument {
+    /// Full-height selection pages use the shared CTK3/Fumen reader.
+    /// Static supplied Build targets keep their independent 6-row contract.
+    pub fn decode_drawings(
+        format: FieldDocumentFormat,
+        source: &str,
+    ) -> Result<Vec<BuildPinnedDrawing>, BuildSolutionDocumentError> {
+        let pages = crate::PcPinnedSolutionDocument::decode_pages(format, source)
+            .map_err(|_| BuildSolutionDocumentError::DecodeFailed)?;
+        let mut drawings = pages
+            .into_iter()
+            .map(|page| {
+                let (initial, pieces) = page.build_masks();
+                BuildPinnedDrawing { initial, pieces }
+            })
+            .collect::<Vec<_>>();
+        let first = drawings
+            .first()
+            .ok_or(BuildSolutionDocumentError::EmptyDocument)?;
+        let area = first.area();
+        for drawing in &drawings {
+            if drawing.initial != first.initial {
+                return Err(BuildSolutionDocumentError::InitialBoardDiffers);
+            }
+            if drawing.area() != area {
+                return Err(BuildSolutionDocumentError::TargetAreaDiffers);
+            }
+        }
+        drawings.sort_unstable();
+        drawings.dedup();
+        Ok(drawings)
+    }
+
     pub fn decode(
         format: FieldDocumentFormat,
         source: &str,
@@ -74,6 +159,26 @@ mod tests {
     }
 
     #[test]
+    fn build_drawing_matches_at_full_height_without_truncating_any_word() {
+        let mut cells = vec![Ctk3Color::Empty; 240];
+        cells[183] = Ctk3Color::Gray;
+        cells[236..240].fill(Ctk3Color::Piece(Ctk3Piece::I));
+        let source = encode_ctk3(&Ctk3Document::new(10, vec![Ctk3Page::new(24, cells)])).unwrap();
+        let drawings =
+            BuildPinnedSolutionDocument::decode_drawings(FieldDocumentFormat::Ctk3, &source)
+                .unwrap();
+        let key = |high_initial: u64, high_piece: u64| {
+            let raw = format!("ctk2|height=24|initial={:016x}{high_initial:016x}{:032x}|placements=I:{high_piece:016x}{:048x}", 0, 0, 0);
+            BuildPinnedDrawing::from_extended(
+                ExtendedTilingSolutionKey::parse_canonical(&raw).unwrap(),
+            )
+        };
+        assert_eq!(drawings, [key(1 << 55, 15 << 44)]);
+        assert_ne!(drawings[0], key(0, 15 << 44));
+        assert_ne!(drawings[0], key(1 << 55, 15 << 40));
+    }
+
+    #[test]
     fn mirrored_pins_are_not_a_single_target_document() {
         let source = encode_ctk3(&Ctk3Document::new(
             10,
@@ -84,6 +189,17 @@ mod tests {
             .unwrap()
             .into_identities();
         assert_eq!(identities.len(), 2);
+        let drawings =
+            BuildPinnedSolutionDocument::decode_drawings(FieldDocumentFormat::Ctk3, &source)
+                .unwrap();
+        assert_eq!(
+            drawings,
+            identities
+                .iter()
+                .copied()
+                .map(BuildPinnedDrawing::from)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(identities[0].piece_masks()[0], 0xf);
         assert_eq!(identities[1].piece_masks()[0], 0x3c0);
         // Normal target-search semantics are not relaxed to admit these pages.

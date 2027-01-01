@@ -15,6 +15,7 @@ const bundle = await build({
   platform: 'node',
   stdin: {
     contents: `
+      export { projectSolutionFields, solutionCommentReader } from './src/lib/workspace/solutionComments.ts';
       export {
         solutionBoardPreviewFromKey,
         solutionBoardPreviewFromReplay
@@ -119,14 +120,9 @@ test('field average score keeps the v0.7.4 per-field and whole-score presentatio
   assert.doesNotMatch(pager, /score-field-summary/u);
   assert.doesNotMatch(pager, /Per-pattern field scores/u);
   assert.doesNotMatch(pager, /field\.candidate_id/u);
-  assert.match(
-    resultWorkspace,
-    /pcScoreFieldSummary\.fields\.map\(\(field\) => \[field\.normalized_field_key, field\]\)/u
-  );
-  assert.match(
-    pcResult,
-    /pcScoreFieldSummary\.fields\.map\(\(field\) => \[field\.normalized_field_key, field\]\)/u
-  );
+  for (const source of [resultWorkspace, pcResult]) {
+    assert.match(source, /projectSolutionFields\(report, pcScoreFieldSummary\?\.fields/u);
+  }
   assert.match(resultWorkspace, /pcScoreFieldSummary\?\.overall_score/u);
   assert.match(resultWorkspace, /label\('overallScore'\)/u);
   assert.doesNotMatch(resultWorkspace, /\{#if !pcScoreFieldSummary\}/u);
@@ -292,4 +288,28 @@ test('score winner result identity changes even when a replacement has the same 
     production.productResultIdentity(scoreFamily('solution-a')),
     production.productResultIdentity(scoreFamily('solution-b'))
   );
+});
+
+test('shared field projection preserves canonical order and formats only requested metadata', () => {
+  const keys = ['absent', 'b', 'a', 'invalid'];
+  const bare = production.projectSolutionFields({ normalized_solution_keys: keys }, undefined, true);
+  assert.equal(bare.solutionKeys, keys);
+  assert.equal(production.solutionCommentReader('en', bare), undefined);
+  let reads = 0;
+  const field = { normalized_field_key: 'a', get average_score() { reads++; return '1200'; } };
+  const indexed = production.projectSolutionFields({
+    solution_probabilities: [
+      { solution_key: 'a', probability: '0.5' }, { solution_key: 'b', probability: '0.5' },
+      { solution_key: 'invalid', probability: 'not-calculated' }
+    ]
+  }, [{ normalized_field_key: 'absent' }, { normalized_field_key: 'b', average_score: '50' },
+      field, { normalized_field_key: 'invalid' }], true);
+  assert.equal(indexed.solutionAverageScoreByKey.a, field);
+  assert.deepEqual(indexed.canonicalSolutionKeys, keys);
+  assert.deepEqual(indexed.solutionKeys, ['b', 'a', 'absent', 'invalid']);
+  const comment = production.solutionCommentReader('en', indexed);
+  assert.match(comment('b'), /50%/);
+  assert.equal(reads, 0);
+  assert.match(comment('a'), /50%.*1,200/);
+  assert.equal(reads, 1);
 });
