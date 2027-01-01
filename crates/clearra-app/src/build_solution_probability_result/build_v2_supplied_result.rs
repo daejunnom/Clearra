@@ -40,7 +40,7 @@ use super::{
         BuildSuppliedSolutionEvaluationContract,
         ValidatedBuildSuppliedSolutionEvaluationResultAuthority,
     },
-    validate_build_probability_response, validate_build_solution_probability_reducer_input,
+    validate_build_probability_response,
     BuildSolutionProbabilityResultError,
 };
 
@@ -605,6 +605,7 @@ pub(crate) struct ValidatedBuildColoredReplay {
     pub(crate) pattern_count: usize,
     pub(crate) required: PatternBitSet,
     pub(crate) rows: Vec<PatternBitSet>,
+    reachable_count: usize,
     pub(crate) weights: clearra_coverage::pattern::weighted_pattern_set::WeightedPatternSet,
     pub(crate) union_probability: String,
     pub(crate) producer_solution_hash: String,
@@ -723,20 +724,21 @@ pub(crate) fn validate_build_supplied_minimum_cover_v1_result(
         replay.product_build_identity,
     )
     .map_err(BuildSuppliedEvaluationResultError::Portfolio)?;
+    let required_pattern_count = replay.required.count_ones() as usize;
     let alternatives = Arc::new(
         if pinned_candidate_keys.is_empty() {
             CoveragePortfolioAlternativeSet::new_canonical(
                 identity,
                 supplied.candidate_keys().to_vec(),
-                replay.required.clone(),
-                replay.rows.clone(),
+                replay.required,
+                replay.rows,
             )
         } else {
             CoveragePortfolioAlternativeSet::new_canonical_with_pinned_keys(
                 identity,
                 supplied.candidate_keys().to_vec(),
-                replay.required.clone(),
-                replay.rows.clone(),
+                replay.required,
+                replay.rows,
                 pinned_candidate_keys.to_vec(),
             )
         }
@@ -750,10 +752,10 @@ pub(crate) fn validate_build_supplied_minimum_cover_v1_result(
         authority,
         input_identity_sha256: supplied.input_identity_sha256().to_owned(),
         source_candidate_count: supplied.identities().len(),
-        reachable_candidate_count: replay.rows.iter().filter(|row| !row.is_empty()).count(),
+        reachable_candidate_count: replay.reachable_count,
         selected_candidate_count: canonical_candidate_keys.len(),
         pattern_count: replay.pattern_count,
-        required_pattern_count: replay.required.count_ones() as usize,
+        required_pattern_count,
         union_probability: replay.union_probability,
         canonical_candidate_keys,
         pinned_candidate_keys: pinned_candidate_keys.to_vec(),
@@ -795,7 +797,7 @@ pub(crate) fn validate_build_supplied_cover_percent_v1_result(
         input_identity_sha256: supplied.input_identity_sha256().to_owned(),
         evaluation_identity_sha256,
         source_candidate_count: supplied.identities().len(),
-        reachable_candidate_count: replay.rows.iter().filter(|row| !row.is_empty()).count(),
+        reachable_candidate_count: replay.reachable_count,
         pattern_count: replay.pattern_count,
         covered_pattern_count: replay.required.count_ones() as usize,
         union_probability: replay.union_probability,
@@ -856,7 +858,7 @@ pub(crate) fn validate_build_supplied_coverage_v1_result(
         input_identity_sha256: supplied.input_identity_sha256().to_owned(),
         evaluation_identity_sha256,
         source_candidate_count: supplied.identities().len(),
-        reachable_candidate_count: replay.rows.iter().filter(|row| !row.is_empty()).count(),
+        reachable_candidate_count: replay.reachable_count,
         pattern_count: replay.pattern_count,
         covered_pattern_count: replay.required.count_ones() as usize,
         union_probability: replay.union_probability,
@@ -1018,8 +1020,8 @@ pub(crate) fn validate_build_supplied_score_v1_result(
             score_accuracy,
             profile_specific_exact,
         ),
-        replay.pattern_universe_identity.clone(),
-        replay.product_build_identity.clone(),
+        replay.pattern_universe_identity,
+        replay.product_build_identity,
     )
     .map_err(BuildSuppliedEvaluationResultError::Portfolio)?;
     let alternatives = Arc::new(
@@ -1041,7 +1043,7 @@ pub(crate) fn validate_build_supplied_score_v1_result(
         score_profile: score_profile_id,
         initial_b2b,
         source_candidate_count: supplied.identities().len(),
-        reachable_candidate_count: replay.rows.iter().filter(|row| !row.is_empty()).count(),
+        reachable_candidate_count: replay.reachable_count,
         selected_candidate_count: canonical_candidate_keys.len(),
         pattern_count: replay.pattern_count,
         required_pattern_count: replay.required.count_ones() as usize,
@@ -1097,7 +1099,7 @@ fn validate_build_supplied_replay(
     result: &CoreExecutionResult,
 ) -> Result<ValidatedBuildColoredReplay, BuildSuppliedEvaluationResultError> {
     validate_supplied_binding(authority, expected_contract, query, supplied)?;
-    validate_build_colored_replay_internal(query, supplied, problem, result, false)
+    validate_build_colored_replay_internal(query, supplied, problem, result, Some(expected_contract))
 }
 
 fn validate_supplied_binding(
@@ -1139,9 +1141,42 @@ pub(crate) fn validate_build_colored_replay_for_setup_score(
         query,
         source,
     )?;
-    let replay = validate_build_colored_replay_internal(query, source, problem, result, true)?;
+    let replay = validate_build_colored_replay_internal(query, source, problem, result, None)?;
     let ordinals = BuildCoverageOrdinals::validate(problem, result, &replay.weights)?;
     Ok((replay, ordinals))
+}
+
+enum ReplayProjection {
+    Rows(Vec<PatternBitSet>),
+    Reachability(Vec<bool>),
+}
+
+impl ReplayProjection {
+    fn include(
+        &mut self,
+        index: usize,
+        patterns: &PatternBitSet,
+    ) -> Result<(), BuildSuppliedEvaluationResultError> {
+        match self {
+            Self::Rows(rows) => {
+                rows[index]
+                    .union_with(patterns)
+                    .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
+            }
+            Self::Reachability(flags) => flags[index] |= !patterns.is_empty(),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> (Vec<PatternBitSet>, usize) {
+        match self {
+            Self::Rows(rows) => {
+                let reachable = rows.iter().filter(|row| !row.is_empty()).count();
+                (rows, reachable)
+            }
+            Self::Reachability(flags) => (Vec::new(), flags.into_iter().filter(|v| *v).count()),
+        }
+    }
 }
 
 fn validate_build_colored_replay_internal(
@@ -1149,7 +1184,7 @@ fn validate_build_colored_replay_internal(
     source: &BuildSuppliedSolutionSetV1,
     problem: &SearchProblem,
     result: &CoreExecutionResult,
-    allow_empty_required: bool,
+    document_contract: Option<BuildSuppliedSolutionEvaluationContract>,
 ) -> Result<ValidatedBuildColoredReplay, BuildSuppliedEvaluationResultError> {
     // Reuse the producer's compiled scenario only when it is bound to this query.
     if problem.problem_kind() != clearra_problem::SearchProblemKind::ScenarioPc
@@ -1166,19 +1201,15 @@ fn validate_build_colored_replay_internal(
         return Err(BuildSuppliedEvaluationResultError::QueryNotCoverageCapable);
     }
 
-    validate_build_probability_response(
+    let state = validate_build_probability_response(
         query.finesse_request(),
         query.field(),
         query.aggregation(),
         query.solution_probability_policy(),
         result,
     )
-    .map_err(BuildSuppliedEvaluationResultError::Producer)?;
-    let state = validate_build_solution_probability_reducer_input(
-        Some(BuildSolutionProbabilityPolicy::Include),
-        result,
-    )
-    .map_err(BuildSuppliedEvaluationResultError::Producer)?;
+    .map_err(BuildSuppliedEvaluationResultError::Producer)?
+    .ok_or(BuildSuppliedEvaluationResultError::IncompleteEvidence)?;
     if !state.requested
         || !state.complete
         || !state.count_complete
@@ -1204,7 +1235,7 @@ fn validate_build_colored_replay_internal(
     let required =
         PatternBitSet::from_words(pattern_count, result.coverage_pattern_words().to_vec())
             .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
-    if required.is_empty() && !allow_empty_required {
+    if required.is_empty() && document_contract.is_some() {
         return Err(BuildSuppliedEvaluationResultError::EmptyReachableCoverage);
     }
     let producer_keys = result.normalized_solution_keys();
@@ -1216,7 +1247,18 @@ fn validate_build_colored_replay_internal(
         return Err(BuildSuppliedEvaluationResultError::ReplayEvidenceInvalid);
     }
 
-    let mut rows = empty_supplied_rows(source.identities().len(), pattern_count);
+    // The producer already verified OR(all rows) == required. Mapping
+    // every row to exactly one supplied identity is a partition: OR over
+    // its groups is the same union, even if multiple placements coincide.
+    // Score builds its own winner rows, and percent exposes no row at all.
+    let candidates = source.identities().len();
+    let mut projection = match document_contract {
+        Some(BuildSuppliedSolutionEvaluationContract::Score)
+        | Some(BuildSuppliedSolutionEvaluationContract::CoverPercent) => {
+            ReplayProjection::Reachability(vec![false; candidates])
+        }
+        _ => ReplayProjection::Rows(empty_supplied_rows(candidates, pattern_count)),
+    };
     for ((key, identity), coverage) in producer_keys
         .iter()
         .zip(producer_identities)
@@ -1233,14 +1275,9 @@ fn validate_build_colored_replay_internal(
             .identities()
             .binary_search(&colored)
             .map_err(|_| BuildSuppliedEvaluationResultError::InputIdentityMismatch)?;
-        rows[index]
-            .union_with(coverage.covered_patterns())
-            .map_err(|_| BuildSuppliedEvaluationResultError::PatternUniverseInvalid)?;
+        projection.include(index, coverage.covered_patterns())?;
     }
-    let rebuilt_union = coverage_union(&rows, pattern_count)?;
-    if rebuilt_union != required {
-        return Err(BuildSuppliedEvaluationResultError::ReplayEvidenceInvalid);
-    }
+    let (rows, reachable_count) = projection.finish();
     let weights = solution_probability_pattern_weights(result)
         .map_err(|_| BuildSuppliedEvaluationResultError::ProbabilityUnionInvalid)?;
     let union_probability = union_probability(&required, &weights)
@@ -1256,6 +1293,7 @@ fn validate_build_colored_replay_internal(
     }
 
     let replay = ValidatedBuildColoredReplay {
+        reachable_count,
         pattern_count,
         required,
         rows,
@@ -1452,6 +1490,21 @@ mod tests {
             Vec::new(),
         )
         .with_coverage_pattern_words(vec![covered_word])
+    }
+
+    #[test]
+    fn aggregate_replay_counts_each_reachable_identity_once() {
+        let mut rows = ReplayProjection::Rows(empty_supplied_rows(4, 130));
+        let mut flags = ReplayProjection::Reachability(vec![false; 4]);
+        for (index, range) in [(1, 0..0), (2, 0..66), (2, 65..90), (3, 129..130), (2, 0..0)] {
+            let coverage = PatternBitSet::from_contiguous_range(130, range).unwrap();
+            rows.include(index, &coverage).unwrap();
+            flags.include(index, &coverage).unwrap();
+        }
+        let (rows, expected) = rows.finish();
+        assert_eq!(expected, 2);
+        assert_eq!(coverage_union(&rows, 130).unwrap().count_ones(), 91);
+        assert_eq!(flags.finish(), (Vec::new(), expected));
     }
 
     #[test]

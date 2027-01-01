@@ -72,13 +72,6 @@ impl OperationCsr {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct GeometryBucket {
-    key: OperationGeometryKey,
-    start: u32,
-    end: u32,
-}
-
 /// All static logical placements for a fixed height, initial field and piece
 /// inventory.
 ///
@@ -91,9 +84,7 @@ pub(crate) struct LogicalOperationCatalog {
     height: u8,
     operations: Box<[StructureOperation]>,
     piece_offsets: [u32; PIECE_KIND_COUNT + 1],
-    row_index: OperationCsr,
     cell_index: OperationCsr,
-    geometry_buckets: Box<[GeometryBucket]>,
 }
 
 impl LogicalOperationCatalog {
@@ -173,17 +164,13 @@ impl LogicalOperationCatalog {
         }
 
         let piece_offsets = compile_piece_offsets(&operations);
-        let geometry_buckets = compile_geometry_buckets(&operations)?;
-        let row_index = compile_row_index(height, &operations)?;
         let cell_index = compile_cell_index(height, &operations)?;
 
         Ok(Self {
             height,
             operations: operations.into_boxed_slice(),
             piece_offsets,
-            row_index,
             cell_index,
-            geometry_buckets,
         })
     }
 
@@ -205,12 +192,16 @@ impl LogicalOperationCatalog {
         &self.operations[range]
     }
 
+    // Only tests ask for a row or a geometry group. Derive those views
+    // from the canonical operations instead of retaining two more indices.
     #[cfg(test)]
-    pub(crate) fn operation_ids_for_row(&self, row: u8) -> &[CatalogOperationId] {
-        if row >= self.height {
-            return &[];
-        }
-        self.row_index.get(usize::from(row))
+    fn operation_ids_for_row(&self, row: u8) -> Vec<CatalogOperationId> {
+        self.operations
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.mask().row_bits(row) != 0)
+            .map(|(i, _)| CatalogOperationId(i as u32))
+            .collect()
     }
 
     pub(crate) fn operation_ids_for_cell(&self, x: u8, y: u8) -> &[CatalogOperationId] {
@@ -226,14 +217,12 @@ impl LogicalOperationCatalog {
         &self,
         key: OperationGeometryKey,
     ) -> &[StructureOperation] {
-        let Ok(index) = self
-            .geometry_buckets
-            .binary_search_by_key(&key, |bucket| bucket.key)
-        else {
-            return &[];
+        let geometry = |op: &StructureOperation| {
+            OperationGeometryKey::new(op.piece(), op.rotation(), op.x())
         };
-        let bucket = self.geometry_buckets[index];
-        &self.operations[bucket.start as usize..bucket.end as usize]
+        let start = self.operations.partition_point(|op| geometry(op) < key);
+        let end = self.operations.partition_point(|op| geometry(op) <= key);
+        &self.operations[start..end]
     }
 }
 
@@ -361,75 +350,27 @@ fn compile_piece_offsets(operations: &[StructureOperation]) -> [u32; PIECE_KIND_
     offsets
 }
 
-fn compile_geometry_buckets(
-    operations: &[StructureOperation],
-) -> Result<Box<[GeometryBucket]>, OperationCatalogError> {
-    let mut buckets = Vec::new();
-    let mut start = 0_usize;
-    while start < operations.len() {
-        let operation = operations[start];
-        let key = OperationGeometryKey::new(operation.piece(), operation.rotation(), operation.x());
-        let mut end = start + 1;
-        while end < operations.len() {
-            let next = operations[end];
-            if OperationGeometryKey::new(next.piece(), next.rotation(), next.x()) != key {
-                break;
-            }
-            end += 1;
+// Catalog operations have four cells. Walking only set bits also handles
+// rows spanning two storage words. Each cell still receives operation IDs
+// in ascending order because the outer loop is over the sorted catalog.
+#[inline]
+fn for_each_cell(board: StructureBoard, mut emit: impl FnMut(usize)) {
+    for (index, mut word) in board.words().into_iter().enumerate() {
+        while word != 0 {
+            emit(index * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
         }
-        buckets.push(GeometryBucket {
-            key,
-            start: u32::try_from(start)
-                .map_err(|_| OperationCatalogError::OperationCountOverflow)?,
-            end: u32::try_from(end).map_err(|_| OperationCatalogError::OperationCountOverflow)?,
-        });
-        start = end;
     }
-    Ok(buckets.into_boxed_slice())
-}
-
-fn compile_row_index(
-    height: u8,
-    operations: &[StructureOperation],
-) -> Result<OperationCsr, OperationCatalogError> {
-    compile_csr(usize::from(height), operations, |operation, emit| {
-        for row in 0..height {
-            if operation.mask().row_bits(row) != 0 {
-                emit(usize::from(row));
-            }
-        }
-    })
 }
 
 fn compile_cell_index(
     height: u8,
     operations: &[StructureOperation],
 ) -> Result<OperationCsr, OperationCatalogError> {
-    let width = usize::from(StructureBoard::WIDTH);
-    compile_csr(
-        width * usize::from(height),
-        operations,
-        |operation, emit| {
-            for row in 0..height {
-                let row_bits = operation.mask().row_bits(row);
-                for x in 0..StructureBoard::WIDTH {
-                    if row_bits & (1_u16 << x) != 0 {
-                        emit(usize::from(row) * width + usize::from(x));
-                    }
-                }
-            }
-        },
-    )
-}
-
-fn compile_csr(
-    domain_len: usize,
-    operations: &[StructureOperation],
-    mut memberships: impl FnMut(&StructureOperation, &mut dyn FnMut(usize)),
-) -> Result<OperationCsr, OperationCatalogError> {
+    let domain_len = usize::from(StructureBoard::WIDTH) * usize::from(height);
     let mut counts = vec![0_u32; domain_len];
     for operation in operations {
-        memberships(operation, &mut |key| {
+        for_each_cell(operation.mask(), |key| {
             counts[key] = counts[key]
                 .checked_add(1)
                 .expect("catalog operation count was checked");
@@ -450,7 +391,7 @@ fn compile_csr(
             u32::try_from(operation_index)
                 .map_err(|_| OperationCatalogError::OperationCountOverflow)?,
         );
-        memberships(operation, &mut |key| {
+        for_each_cell(operation.mask(), |key| {
             let cursor = cursors[key] as usize;
             operation_ids[cursor] = operation_id;
             cursors[key] += 1;
@@ -466,6 +407,24 @@ fn compile_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_cell_index_matches_full_scan_at_cross_word_rows() {
+        let inventory = PieceInventory::from_pieces([PieceKind::O]).unwrap();
+        let catalog = LogicalOperationCatalog::compile(24, StructureBoard::EMPTY, inventory).unwrap();
+        for y in [0, 6, 12, 19, 23] {
+            for x in 0..StructureBoard::WIDTH {
+                let expected = catalog
+                    .operations()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, op)| op.mask().contains(x, y))
+                    .map(|(i, _)| CatalogOperationId(i as u32))
+                    .collect::<Vec<_>>();
+                assert_eq!(catalog.operation_ids_for_cell(x, y), expected.as_slice());
+            }
+        }
+    }
 
     fn inventory(pieces: &[PieceKind]) -> PieceInventory {
         PieceInventory::from_pieces(pieces.iter().copied()).expect("bounded inventory")

@@ -1,4 +1,7 @@
-use clearra_coverage::pattern::pattern_id::PatternId;
+use clearra_coverage::{
+    pattern::{pattern_bitset::PatternBitSet, pattern_id::PatternId},
+    probability::union_probability::union_probability,
+};
 use clearra_host_contract::{
     ProductResultPayload, ProductResultPayloadContent, SetupScoreCandidatePayload,
     SetupScoreRankingPayload,
@@ -50,7 +53,7 @@ pub enum SetupScoreAppCommandError {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SetupScoreCandidateRequest {
-    candidate_id: String,
+    candidate_ids: Vec<String>,
     completed_board_mask: u64,
     coverage: BuildEvaluateCoverV1Request,
     continuation: PcScenarioQuery,
@@ -104,15 +107,19 @@ impl SetupScoreAppCommand {
         let document_format = document.format();
         let document_hash = document.document_hash().to_owned();
         let source_page_count = document.source_page_count();
-        let mut candidates = Vec::with_capacity(document.candidates().len());
-        for candidate in document.candidates() {
+        // The decoded document already guarantees one base, piece count,
+        // and unique color identities. The command supplies one rule, hold
+        // policy and queue. Equal occupied targets therefore differ only
+        // by the colored filter, which the producer can evaluate as a set.
+        let mut pages: Vec<_> = document.candidates().iter().collect();
+        pages.sort_unstable_by_key(|page| page.completed_board_mask());
+        let groups = pages.chunk_by(|a, b| a.completed_board_mask() == b.completed_board_mask());
+        let mut candidates = Vec::new();
+        let visible_cell_count = usize::from(clear_height) * 10;
+        let visible_mask = (1_u64 << visible_cell_count) - 1;
+        for group in groups {
+            let candidate = group[0];
             let completed_board_mask = candidate.completed_board_mask();
-            let visible_cell_count = usize::from(clear_height) * 10;
-            let visible_mask = if visible_cell_count == 64 {
-                u64::MAX
-            } else {
-                (1_u64 << visible_cell_count) - 1
-            };
             if completed_board_mask & !visible_mask != 0 {
                 return Err(SetupScoreAppCommandError::DocumentOutsideClearHeight);
             }
@@ -154,15 +161,16 @@ impl SetupScoreAppCommand {
             let coverage_query = BuildProbabilityQuery::new(setup_query, field)
                 .with_aggregation(BuildProbabilityAggregation::Buildability)
                 .with_solution_probability_policy(BuildSolutionProbabilityPolicy::Include);
-            let candidate_document_hash =
-                candidate_document_hash(document_hash.as_str(), candidate.candidate_id());
             let target = BuildSuppliedSolutionSetV1::new(
                 clear_height,
-                1,
-                candidate_document_hash,
-                [candidate.identity()],
+                group.len(),
+                document_hash.as_str(),
+                group.iter().map(|page| page.identity()),
             )
             .map_err(|_| SetupScoreAppCommandError::CoverageRequestInvalid)?;
+            // BuildSuppliedSolutionSet sorts the identities. Its candidate
+            // keys use the same colored_candidate_key as the Setup decoder.
+            let candidate_ids = target.candidate_keys().to_vec();
             let coverage = BuildEvaluateCoverV1Request::new(coverage_query, target)
                 .map_err(|_| SetupScoreAppCommandError::CoverageRequestInvalid)?;
 
@@ -203,7 +211,7 @@ impl SetupScoreAppCommand {
                 ));
             }
             candidates.push(SetupScoreCandidateRequest {
-                candidate_id: candidate.candidate_id().to_owned(),
+                candidate_ids,
                 completed_board_mask,
                 coverage,
                 continuation,
@@ -270,27 +278,32 @@ impl SetupScoreAppCommand {
             (self.candidates.capacity() as u128)
                 .checked_mul(core::mem::size_of::<SetupScoreCandidateRequest>() as u128)?,
         )?;
-        let mut transient = (self.candidates.len() as u128).checked_mul(
-            (core::mem::size_of::<ReducedCandidate>() + 2 * core::mem::size_of::<usize>()) as u128,
-        )?;
+        let mut transient = (self.candidates.len() as u128)
+            .checked_mul((2 * core::mem::size_of::<usize>()) as u128)?;
         for candidate in &self.candidates {
             bytes = bytes
-                .checked_add(candidate.candidate_id.capacity() as u128)?
+                .checked_add(
+                    (candidate.candidate_ids.capacity() as u128)
+                        .checked_mul(core::mem::size_of::<String>() as u128)?,
+                )?
                 .checked_add(candidate.coverage.checked_retained_capacity_bytes()?)?
                 .checked_add(candidate.continuation.checked_retained_capacity_bytes()?)?;
             let pattern_count = candidate.coverage.setup_score_max_patterns();
             let row_bytes =
-                clearra_coverage::pattern::pattern_bitset::PatternBitSet::checked_all_projection(
-                    pattern_count,
-                )?
-                .storage_retained_bytes;
+                PatternBitSet::checked_all_projection(pattern_count)?.storage_retained_bytes;
             let weight_bytes =
                 (pattern_count as u128).checked_mul(core::mem::size_of::<f64>() as u128)?;
-            transient = transient
-                .checked_add(candidate.candidate_id.capacity() as u128)?
-                .checked_add(row_bytes)?
-                .checked_add(weight_bytes)?
-                .checked_add(256)?;
+            // Rows and the union can stay live beside the PC authority.
+            transient = transient.checked_add(row_bytes)?.checked_add(weight_bytes)?;
+            for id in &candidate.candidate_ids {
+                bytes = bytes.checked_add(id.capacity() as u128)?;
+                transient = transient
+                    .checked_add(id.capacity() as u128)?
+                    .checked_add(core::mem::size_of::<ReducedCandidate>() as u128)?
+                    .checked_add(core::mem::size_of::<PatternBitSet>() as u128)?
+                    .checked_add(row_bytes)?
+                    .checked_add(256)?;
+            }
         }
         let patterns = self
             .candidates
@@ -309,7 +322,7 @@ struct ReducedCandidate {
     completed_board_mask: u64,
     setup_covered_pattern_count: usize,
     setup_covered_probability: String,
-    setup_row: clearra_coverage::pattern::pattern_bitset::PatternBitSet,
+    setup_row: PatternBitSet,
     continuation: ValidatedContinuationScore,
 }
 
@@ -347,8 +360,9 @@ fn execute(
     context: &AppExecutionContext<'_>,
 ) -> Result<ProductResultPayload, SetupScoreRunError> {
     let candidates = std::mem::take(&mut command.candidates);
-    let mut reduced: Vec<ReducedCandidate> = Vec::with_capacity(candidates.len());
-    let continuation_producers = continuation_producer_indices(&candidates);
+    let row_count = candidates.iter().map(|group| group.candidate_ids.len()).sum();
+    let mut reduced: Vec<ReducedCandidate> = Vec::with_capacity(row_count);
+    let mut continuation_producers = continuation_producer_indices(&candidates);
     let mut canonical_weights = None;
     let mut shared_ordinals = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
@@ -364,22 +378,21 @@ fn execute(
                 ))
             })?;
         if let Some(weights) = &canonical_weights {
-            if weights != coverage.weights() {
+            if weights != &coverage.weights {
                 return Err(SetupScoreRunError::Rejected(
                     "setup score Build pattern weights differ between candidates".to_owned(),
                 ));
             }
-        } else {
-            canonical_weights = Some(coverage.weights().clone());
         }
+        let weights = canonical_weights.get_or_insert(coverage.weights);
         if let Some(ordinals) = shared_ordinals {
-            if ordinals != coverage.ordinals() {
+            if ordinals != coverage.ordinals {
                 return Err(SetupScoreRunError::Rejected(
                     "setup score Build coverage ordinals differ between candidates".to_owned(),
                 ));
             }
         } else {
-            shared_ordinals = Some(coverage.ordinals());
+            shared_ordinals = Some(coverage.ordinals);
         }
 
         if context.execution_control().is_cancelled() {
@@ -389,21 +402,54 @@ fn execute(
         }
         let producer = continuation_producers[index];
         let continuation = if producer == index {
+            // Later groups can have the same normalized board after clears.
+            // Replace the producer's self-index with its first row offset.
+            continuation_producers[index] = reduced.len();
             evaluate_continuation(candidate.continuation, context)?
         } else {
-            // The producer completed earlier in canonical candidate order,
-            // with the identical full query. Only its validated score may be
-            // reused; each colored Setup candidate still has its own coverage.
-            reduced[producer].continuation.clone()
+            reduced[continuation_producers[producer]].continuation.clone()
         };
-        reduced.push(ReducedCandidate {
-            candidate_id: candidate.candidate_id,
-            completed_board_mask: candidate.completed_board_mask,
-            setup_covered_pattern_count: coverage.row().count_ones() as usize,
-            setup_covered_probability: coverage.covered_probability().to_owned(),
-            setup_row: coverage.row().clone(),
-            continuation,
-        });
+        if candidate.candidate_ids.len() != coverage.rows.len() {
+            return Err(SetupScoreRunError::Rejected(
+                "setup score candidate and coverage counts differ".to_owned(),
+            ));
+        }
+        let continuations = std::iter::repeat_n(continuation, coverage.rows.len());
+        for ((candidate_id, setup_row), continuation) in candidate
+            .candidate_ids
+            .into_iter()
+            .zip(coverage.rows)
+            .zip(continuations)
+        {
+            if context.execution_control().is_cancelled() {
+                return Err(SetupScoreRunError::Core(
+                    clearra_core_executor::CoreExecutionError::Cancelled,
+                ));
+            }
+            // The union probability is reusable precisely for a row equal
+            // to that union. Other rows use the same ordered weight sum as
+            // a single-color execution, never a share of the group total.
+            let setup_covered_probability = if setup_row == coverage.required {
+                coverage.union_probability.clone()
+            } else {
+                union_probability(&setup_row, weights)
+                    .map_err(|_| {
+                        SetupScoreRunError::Rejected(
+                            "setup score row probability is invalid".to_owned(),
+                        )
+                    })?
+                    .get()
+                    .to_string()
+            };
+            reduced.push(ReducedCandidate {
+                candidate_id,
+                completed_board_mask: candidate.completed_board_mask,
+                setup_covered_pattern_count: setup_row.count_ones() as usize,
+                setup_covered_probability,
+                setup_row,
+                continuation,
+            });
+        }
     }
     let weights = canonical_weights.ok_or_else(|| {
         SetupScoreRunError::Rejected("setup score candidate set is empty".to_owned())
@@ -473,7 +519,9 @@ fn execute(
 }
 
 fn priority_reduction_window(patterns: usize, parallelism: usize) -> usize {
-    patterns.min(parallelism.max(1).saturating_mul(256))
+    // Keep a team busy for up to 64 words per worker per launch. The
+    // projection and the actual scratch use the same 512 KiB ceiling.
+    patterns.min(parallelism.max(1).saturating_mul(4096).min(65_536))
 }
 
 /// The published ranking is already descending by validated finite score.
@@ -493,6 +541,11 @@ fn reduce_priority_score(
     if window_size == 0 {
         return Ok(0.0);
     }
+    // A zero-score winner and an unassigned bit both add zero. All
+    // individual (including zero-score) rows stay in the public ranking.
+    let candidates = &candidates[..candidates.partition_point(|candidate| {
+        f64::from_bits(candidate.continuation.expected_score_bits) > 0.0
+    })];
     let mut window = Vec::new();
     window.try_reserve_exact(window_size).map_err(|_| {
         SetupScoreRunError::Rejected("setup score reduction allocation failed".to_owned())
@@ -501,10 +554,12 @@ fn reduce_priority_score(
     let mut total = 0.0_f64;
     for first in (0..weights.len()).step_by(window_size) {
         let count = window_size.min(weights.len() - first);
+        let words = count.div_ceil(64);
+        let grain = words.div_ceil(control.parallelism().max(1).saturating_mul(8));
         try_for_each_chunk(
             control,
-            count.div_ceil(64),
-            1,
+            words,
+            grain,
             || Ok::<(), SetupScoreRunError>(()),
             |_, range| {
                 for word in range {
@@ -517,6 +572,7 @@ fn reduce_priority_score(
                     for candidate in candidates {
                         let mut won = left & candidate.setup_row.word_at(start / 64);
                         left &= !won;
+                        let score = f64::from_bits(candidate.continuation.expected_score_bits);
                         while won != 0 {
                             let bit = won.trailing_zeros() as usize;
                             won &= won - 1;
@@ -526,7 +582,6 @@ fn reduce_priority_score(
                                         "setup score pattern weight is missing".to_owned(),
                                     )
                                 })?;
-                            let score = f64::from_bits(candidate.continuation.expected_score_bits);
                             window[offset + bit]
                                 .store((weight.get() * score).to_bits(), Ordering::Relaxed);
                         }
@@ -671,14 +726,6 @@ fn score_execution_policy(coverage_policy: &PcExecutionPolicy) -> PcExecutionPol
     }
 }
 
-fn candidate_document_hash(document_hash: &str, candidate_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"clearra.setup-score-candidate-document.v1\0");
-    hash_text(&mut hasher, document_hash);
-    hash_text(&mut hasher, candidate_id);
-    format!("{:x}", hasher.finalize())
-}
-
 fn evaluation_identity(
     command: &SetupScoreAppCommand,
     pattern_universe_identity: &str,
@@ -760,14 +807,57 @@ mod tests {
     }
 
     #[test]
+    fn setup_score_groups_only_identical_targets_and_keeps_every_color() {
+        let page = |piece, offset: usize| {
+            let mut cells = vec![Ctk3Color::Empty; 20];
+            cells[offset..offset + 4].fill(Ctk3Color::Piece(piece));
+            Ctk3Page::new(2, cells)
+        };
+        let pages = vec![
+            page(Ctk3Piece::I, 0),
+            page(Ctk3Piece::I, 1),
+            page(Ctk3Piece::O, 0),
+        ];
+        let source = encode_ctk3(&Ctk3Document::new(10, pages)).unwrap();
+        let document = SetupScoreDocumentV1::decode(crate::FieldDocumentFormat::Ctk3, &source)
+            .unwrap();
+        let command = SetupScoreAppCommand::new(
+            document.clone(),
+            PcQueueInput::fixed_sequence(queue_parser::parse_fixed_sequence("I").unwrap()),
+            None,
+            PcQueueInput::fixed_sequence(queue_parser::parse_fixed_sequence("OTSJ").unwrap()),
+            None,
+            2,
+            false,
+            ScoreProfileSelection::Tetrio,
+            0,
+            RuleProfile::new(RuleProfileId::SrsPlus),
+            PcExecutionPolicy::mvp_default()
+                .with_requested_backend(RequestedSearchBackend::Cpu)
+                .with_allow_backend_fallback(false),
+        )
+        .unwrap();
+        assert_eq!(command.candidates.len(), 2);
+        for group in command.candidates {
+            let expected: Vec<_> = document
+                .candidates()
+                .iter()
+                .filter(|page| page.completed_board_mask() == group.completed_board_mask)
+                .map(|page| page.candidate_id().to_owned())
+                .collect();
+            assert_eq!(group.candidate_ids, expected);
+        }
+    }
+
+    #[test]
     fn setup_score_priority_words_match_scalar_for_ties_gaps_and_last_window() {
         use clearra_core_domain::execution_cancellation::ExecutionControl;
         use clearra_coverage::pattern::{
             pattern_bitset::PatternBitSet, weighted_pattern_set::WeightedPatternSet,
         };
-        for n in [1_usize, 63, 64, 65, 256, 257, 1037] {
+        for n in [1_usize, 63, 64, 65, 256, 257, 1037, 12_289] {
             let weights = WeightedPatternSet::uniform(n).unwrap();
-            let candidates = [99.25_f64, 99.25, 70.0, 0.125]
+            let candidates = [99.25_f64, 99.25, 70.0, 0.125, 0.0]
                 .into_iter()
                 .enumerate()
                 .map(|(i, score)| {
@@ -826,9 +916,7 @@ mod tests {
             PcScenarioBoard::standard_10_from_words(7, [0xf, 1, 0, 0]).unwrap(),
         );
         let mut same_board_different_candidate = first.clone();
-        same_board_different_candidate
-            .candidate_id
-            .push_str("-colored");
+        same_board_different_candidate.candidate_ids[0].push_str("-colored");
         let mut high_word_differs = same_board_different_candidate.clone();
         high_word_differs.continuation = high_word_differs.continuation.with_initial_board(
             PcScenarioBoard::standard_10_from_words(7, [0xf, 2, 0, 0]).unwrap(),
@@ -861,7 +949,7 @@ mod tests {
             let mut setup_row = PatternBitSet::new(2);
             setup_row.insert(PatternId::new(ordinal)).unwrap();
             ReducedCandidate {
-                candidate_id: command.candidates[0].candidate_id.clone(),
+                candidate_id: command.candidates[0].candidate_ids[0].clone(),
                 completed_board_mask: command.candidates[0].completed_board_mask,
                 setup_covered_pattern_count: 1,
                 setup_covered_probability: "0.5".to_owned(),

@@ -39,15 +39,82 @@ pub(crate) fn supply_can_clear(query: &SpinStructureQuery) -> bool {
     false
 }
 
+/// Enumerate feasible row subsets in descending mask order, yielding after
+/// each decision so native and cooperative execution share cancellation points.
+#[derive(Default)]
+struct RowChoices {
+    variable: u32,
+    next: Option<u32>,
+    costs: [u8; 32],
+    budget: u32,
+    check_cost: bool,
+}
+
+enum RowChoice {
+    Done,
+    Skip,
+    Search(u32),
+}
+
+impl RowChoices {
+    fn step(
+        &mut self,
+        query: &SpinStructureQuery,
+        forced: u32,
+        target: u32,
+        metrics: &mut FillSeedMetrics,
+    ) -> RowChoice {
+        let Some(selected) = self.next else {
+            return RowChoice::Done;
+        };
+        metrics.row_subsets_considered += 1;
+        let full = forced | selected;
+        if !query
+            .line_requirement
+            .accepts((full & target).count_ones() as u8)
+        {
+            metrics.line_requirement_rejections += 1;
+            // No suffix below the lowest variable target row can change
+            // the number of lines cleared by the target.
+            let changing = self.variable & target;
+            self.next = if changing == 0 {
+                None
+            } else {
+                let prefix = selected & (u32::MAX << changing.trailing_zeros());
+                prefix.checked_sub(1).map(|prev| prev & self.variable)
+            };
+            return RowChoice::Skip;
+        }
+        if self.check_cost {
+            let mut left = selected;
+            let mut paid = 0;
+            while left != 0 {
+                let y = left.ilog2();
+                paid += u32::from(self.costs[y as usize]);
+                if paid > self.budget {
+                    // Distinct rows have disjoint holes. Every completion
+                    // sharing this prefix already exceeds the supply.
+                    let prefix = selected & (u32::MAX << y);
+                    self.next = Some((prefix - 1) & self.variable);
+                    metrics.area_bound_prunes += 1;
+                    return RowChoice::Skip;
+                }
+                left ^= 1 << y;
+            }
+        }
+        self.next = selected.checked_sub(1).map(|prev| prev & self.variable);
+        metrics.row_subsets_searched += 1;
+        RowChoice::Search(full)
+    }
+}
+
 /// Reserve one lock for the target and pay for every mandatory gap row.
-/// A variable row must be affordable even in isolation. The residual set
-/// is still searched by exact cover, preserving the original subset order.
 fn affordable_rows(
     query: &SpinStructureQuery,
     base: StructureBoard,
     forced: u32,
     mut variable: u32,
-) -> Option<u32> {
+) -> Option<RowChoices> {
     let mut budget = u32::from(query.placement_limit().checked_sub(1)?) * 4;
     let mut rows = forced;
     while rows != 0 {
@@ -55,17 +122,27 @@ fn affordable_rows(
         budget = budget.checked_sub(10 - base.row_bits(y).count_ones())?;
         rows &= rows - 1;
     }
-    if budget < 10 {
-        rows = variable;
-        while rows != 0 {
-            let y = rows.trailing_zeros() as u8;
-            if 10 - base.row_bits(y).count_ones() > budget {
-                variable &= !(1 << y);
-            }
-            rows &= rows - 1;
+    let mut costs = [0; 32];
+    let mut total = 0;
+    rows = variable;
+    while rows != 0 {
+        let y = rows.trailing_zeros() as u8;
+        let holes = 10 - base.row_bits(y).count_ones();
+        if holes > budget {
+            variable &= !(1 << y);
+        } else {
+            costs[y as usize] = holes as u8;
+            total += holes;
         }
+        rows &= rows - 1;
     }
-    Some(variable)
+    Some(RowChoices {
+        variable,
+        next: Some(variable),
+        costs,
+        budget,
+        check_cost: total > budget,
+    })
 }
 
 /// A geometry-complete fill candidate with the reserved target operation
@@ -237,58 +314,50 @@ fn enumerate_fill_seeds_inner(
         return Vec::new();
     }
     let forced_new_rows = target_created_rows | target_required_new;
-    let Some(variable_new_rows) = affordable_rows(
-        query, target_base, forced_new_rows, eligible_new_rows & !forced_new_rows,
+    let Some(mut choices) = affordable_rows(
+        query,
+        target_base,
+        forced_new_rows,
+        eligible_new_rows & !forced_new_rows,
     ) else {
         metrics.targets_rejected += 1;
         return Vec::new();
     };
-    let mut selected_variable_rows = variable_new_rows;
     let mut seeds = Vec::new();
 
     loop {
         if control.is_cancelled() {
             break;
         }
-        let new_full_rows = forced_new_rows | selected_variable_rows;
-        metrics.row_subsets_considered += 1;
+        let new_full_rows = match choices.step(query, forced_new_rows, target_rows, metrics) {
+            RowChoice::Done => break,
+            RowChoice::Skip => continue,
+            RowChoice::Search(rows) => rows,
+        };
         let target_full_rows = new_full_rows & target_rows;
-        if !query
-            .line_requirement
-            .accepts(target_full_rows.count_ones() as u8)
-        {
-            metrics.line_requirement_rejections += 1;
-        } else {
-            metrics.row_subsets_searched += 1;
-            let allowed_full_rows = initial_full_rows | new_full_rows;
-            let required_cells =
-                difference(board_for_rows(new_full_rows, query.height), target_base);
-            let mut selected = Vec::new();
-            let mut search = FillSearch {
-                query,
-                catalog,
-                target,
-                initial_full_rows,
-                new_full_rows,
-                target_full_rows,
-                allowed_full_rows,
-                placement_limit,
-                metrics,
-                seeds: &mut seeds,
-                control,
-            };
-            search.visit(
-                target_base,
-                required_cells,
-                remaining_inventory,
-                &mut selected,
-            );
-        }
-
-        if selected_variable_rows == 0 {
-            break;
-        }
-        selected_variable_rows = (selected_variable_rows - 1) & variable_new_rows;
+        let allowed_full_rows = initial_full_rows | new_full_rows;
+        let required_cells =
+            difference(board_for_rows(new_full_rows, query.height), target_base);
+        let mut selected = Vec::new();
+        let mut search = FillSearch {
+            query,
+            catalog,
+            target,
+            initial_full_rows,
+            new_full_rows,
+            target_full_rows,
+            allowed_full_rows,
+            placement_limit,
+            metrics,
+            seeds: &mut seeds,
+            control,
+        };
+        search.visit(
+            target_base,
+            required_cells,
+            remaining_inventory,
+            &mut selected,
+        );
     }
 
     seeds
@@ -559,6 +628,51 @@ mod tests {
             .copied()
             .find(|operation| operation.mask() == mask)
             .expect("target operation")
+    }
+
+    #[test]
+    fn spin_row_jumps_match_full_subset_filter() {
+        use SpinLineRequirement::{Any, AtLeast, Exact};
+        let base = StructureBoard::from_rows(&[0x1ff, 0, 0x1ff, 0x1f, 0x7f, 0x3ff, 0x3f, 7]).unwrap();
+        let mut q = SpinStructureQuery::new(
+            inventory(&[PieceKind::T; 6]),
+            SpinStructureMode::AllSpinPlus,
+        );
+        for requirement in [Any, Exact(0), Exact(1), AtLeast(2), Exact(3)] {
+            q.line_requirement = requirement;
+            for limit in 1..=6 {
+                q.max_placements = Some(limit);
+                for forced in [0_u32, 1, 17] {
+                    let variable = 0xff & !forced & !(1 << 5);
+                    for target in [0_u32, 0x96, 0xc0] {
+                        let mut choices =
+                            affordable_rows(&q, base, forced, variable).unwrap_or_default();
+                        let mut actual = Vec::new();
+                        let mut metrics = FillSeedMetrics::default();
+                        loop {
+                            match choices.step(&q, forced, target, &mut metrics) {
+                                RowChoice::Done => break,
+                                RowChoice::Skip => continue,
+                                RowChoice::Search(rows) => actual.push(rows),
+                            }
+                        }
+                        let expected = (0..=255_u32)
+                            .rev()
+                            .filter(|&m| m & !variable == 0)
+                            .map(|m| m | forced)
+                            .filter(|&m| requirement.accepts((m & target).count_ones() as u8))
+                            .filter(|&m| {
+                                (0..8_u8)
+                                    .filter(|&r| m & (1 << r) != 0)
+                                    .map(|r| 10 - base.row_bits(r).count_ones())
+                                    .sum::<u32>() <= 4 * u32::from(limit - 1)
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

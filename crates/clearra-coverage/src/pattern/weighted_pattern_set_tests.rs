@@ -219,3 +219,28 @@ fn corrected_uniform_huge_count_terminal_access_is_constant_time() {
     assert_eq!(weights.total_weight(), ProbabilityValue::ONE);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn ordered_repeated_probability_matches_row_and_actual_last_weight() {
+    let prefix = weight(1.0 / 8192.0);
+    let terminal = weight(0.0103456789);
+    for count in [0, 1, 255, 256, 257, 5039] {
+        let mut row = PatternBitSet::from_contiguous_range(5040, 0..count).unwrap();
+        for last in [false, true] {
+            if last {
+                row.insert(PatternId::new(5039)).unwrap();
+            }
+            let scalar = covered_weight_in_pattern_order(5040, &row, |id| {
+                Some(if id.index() == 5039 { terminal } else { prefix })
+            })
+            .unwrap();
+            let repeated = ordered_repeated_probability(
+                5040, row.count_ones(), last, prefix, terminal,
+            )
+            .unwrap();
+            assert_eq!(repeated.get().to_bits(), scalar.get().to_bits());
+        }
+    }
+    assert!(ordered_repeated_probability(5040, 0, true, prefix, terminal).is_none());
+    assert!(ordered_repeated_probability(5040, 5040, false, prefix, terminal).is_none());
+}

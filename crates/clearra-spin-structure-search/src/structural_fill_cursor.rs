@@ -50,8 +50,7 @@ pub(crate) struct FillCursor {
     remaining: PieceInventory,
     initial_full_rows: u32,
     forced_rows: u32,
-    variable_rows: u32,
-    next_rows: Option<u32>,
+    choices: RowChoices,
     target_rows: u32,
     target_base: StructureBoard,
     new_full_rows: u32,
@@ -80,7 +79,6 @@ impl FillCursor {
         let required = target.need_deleted_rows() & !initial_full_rows;
         let forced = created | required;
         let candidates = affordable_rows(&query, target_base, forced, eligible & !forced);
-        let variable = candidates.unwrap_or_default();
         let invalid = candidates.is_none() || query.validate().is_err()
             || catalog.height() != query.height
             || catalog.operations().binary_search(&target).is_err()
@@ -96,8 +94,7 @@ impl FillCursor {
             remaining: remaining.unwrap_or_default(),
             initial_full_rows,
             forced_rows: forced,
-            variable_rows: variable,
-            next_rows: (!invalid).then_some(variable),
+            choices: candidates.filter(|_| !invalid).unwrap_or_default(),
             target_rows,
             target_base,
             new_full_rows: 0,
@@ -155,24 +152,21 @@ impl FillCursor {
             Phase::Search => {}
         }
         let Some(frame) = self.stack.last_mut() else {
-            let Some(selected_rows) = self.next_rows else {
-                self.sort = CooperativeSort::new(self.seeds.len());
-                self.phase = Phase::Sort;
-                return false;
+            self.new_full_rows = match self.choices.step(
+                &self.query,
+                self.forced_rows,
+                self.target_rows,
+                &mut self.metrics,
+            ) {
+                RowChoice::Done => {
+                    self.sort = CooperativeSort::new(self.seeds.len());
+                    self.phase = Phase::Sort;
+                    return false;
+                }
+                RowChoice::Skip => return false,
+                RowChoice::Search(rows) => rows,
             };
-            self.next_rows = (selected_rows != 0).then(|| (selected_rows - 1) & self.variable_rows);
-            self.new_full_rows = self.forced_rows | selected_rows;
             self.target_full_rows = self.new_full_rows & self.target_rows;
-            self.metrics.row_subsets_considered += 1;
-            if !self
-                .query
-                .line_requirement
-                .accepts(self.target_full_rows.count_ones() as u8)
-            {
-                self.metrics.line_requirement_rejections += 1;
-                return false;
-            }
-            self.metrics.row_subsets_searched += 1;
             let uncovered = difference(
                 board_for_rows(self.new_full_rows, self.query.height),
                 self.target_base,

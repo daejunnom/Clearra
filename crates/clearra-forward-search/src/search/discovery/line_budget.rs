@@ -77,8 +77,43 @@ impl LockFilter {
         }
     }
     pub(super) fn for_locks(self) -> Option<Self> {
-        (self.exact || self.need > 0 && self.left <= 2).then_some(self)
+        (self.exact || self.need > 0 && self.left <= COVER_LIMIT + 1).then_some(self)
     }
+    // Every future deleted row is an old row plus disjoint horizontal
+    // sections, or it starts blank. If the stock AFTER the chosen draw
+    // cannot pay for a blank row, new rows require this lock.
+    // Count those it might pay for without this piece. Only the shortfall
+    // must be repaired by this particular lock. Compute it once per source.
+    pub(in crate::search) fn contribution(
+        self,
+        board: ForwardBoard,
+        active: PieceKind,
+        hold: Option<PieceKind>,
+        unread: &[PieceKind],
+    ) -> Option<RowContribution> {
+        if self.need == 0 || !(3..=COVER_LIMIT + 1).contains(&self.left) {
+            return None;
+        }
+        let rest = demand::Gaps::from_pieces(
+            std::iter::once(active).chain(hold).chain(unread.iter().copied()),
+        )?;
+        if rest.contains(FULL as u16) {
+            return None;
+        }
+        let mut deficit = self.need;
+        let mut rows = u32::MAX;
+        for y in 0..board.occupied_height_10() {
+            if rest.contains(FULL as u16 ^ board.row_10(y)) {
+                deficit -= 1;
+                if deficit == 0 {
+                    return None;
+                }
+                rows &= !(1 << y);
+            }
+        }
+        Some(RowContribution { rows, deficit, rest })
+    }
+
     pub(in crate::search) fn admits(
         self,
         board: ForwardBoard,
@@ -107,6 +142,30 @@ impl LockFilter {
         if left > COVER_LIMIT + 1 {
             return true;
         }
+        if let Some(profile @ (SpinProfileId::Disabled | SpinProfileId::TSpins
+            | SpinProfileId::TSpinsPlus | SpinProfileId::TSpinSimple)) = save
+        {
+            // No non-T spin under these profiles. Without an intermediate
+            // PC only a vertical I quad or a T clearing 1..=3 can save B2B.
+            // A reachable PC requires an empty mass residue at some lock.
+            // Keep even a merely arithmetically possible PC in this bound.
+            let before = cells(b);
+            if !(1..=left).any(|n| (before + 4 * n) % 10 == 0) {
+                let mut counts = 1u32;
+                for piece in residual(key, q) {
+                    counts |= match piece {
+                        PieceKind::I => counts << 4,
+                        PieceKind::T if profile != SpinProfileId::Disabled => {
+                            (counts << 1) | (counts << 2) | (counts << 3)
+                        }
+                        _ => 0,
+                    };
+                }
+                if ((counts >> need) & (if exact { 1 } else { u32::MAX })) == 0 {
+                    return false;
+                }
+            }
+        }
         let gaps = demand::Gaps::from_pieces(residual(key, q)).unwrap();
         if !can_fund_rows(gaps, b, need, left) {
             return false;
@@ -129,6 +188,35 @@ impl LockFilter {
             placed: [(0, PieceKind::I); COVER_LIMIT],
         };
         probe.feasible(base, pieces, need, gaps)
+    }
+}
+
+pub(in crate::search) struct RowContribution {
+    rows: u32,
+    deficit: usize,
+    rest: &'static demand::Gaps,
+}
+
+impl RowContribution {
+    #[inline]
+    pub(in crate::search) fn admits(&self, placed: ForwardBoard) -> bool {
+        // Include originally blank rows now touched by this lock. Only
+        // rows still blank cannot be completed with the remaining supply.
+        let mut rows = self.rows & ((1u32 << placed.occupied_height_10()) - 1);
+        let mut need = self.deficit;
+        // Test before compaction. A newly completed row has gap zero and
+        // is charged exactly once. Deletions never change a survivor's x.
+        while rows != 0 {
+            let y = rows.trailing_zeros() as u8;
+            rows &= rows - 1;
+            if self.rest.contains(FULL as u16 ^ placed.row_10(y)) {
+                need -= 1;
+                if need == 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -319,8 +407,21 @@ impl Cover {
                 });
         }
         if clears >= need {
-            // The spare may already be on the board, enabling a spin or support.
-            return !exact || clears == need;
+            if exact && clears != need {
+                return false;
+            }
+            let (mask, p) = self.placed[0];
+            return self.save.is_none_or(|profile| {
+                admissible(base, mask, p)
+                    || tiling::enabling_spare(
+                        base,
+                        mask,
+                        rows,
+                        p,
+                        left.counts.trailing_zeros() as usize / 4,
+                        profile,
+                    )
+            });
         }
         // Exactly one tile touches this row. If the spare completed another
         // simultaneous row, BOTH tiles touch that row (the last lock must
@@ -447,6 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn row_contribution_includes_new_rows_and_charges_only_the_deficit() {
+        use PieceKind::{I, O};
+        let field = |row: u64| ForwardBoard::from_words([row | (row << 10), 0, 0, 0]);
+        let mut filter = LockFilter { need: 2, left: 3, exact: false, save: None };
+        let pair = filter.contribution(field(0x3fe), O, None, &[O]).unwrap();
+        assert!(!pair.admits(field(0x3fe)));
+        assert!(pair.admits(field(0x3ff)));
+        filter.need = 1;
+        let blank = filter.contribution(field(0), I, None, &[I]).unwrap();
+        // O followed by two horizontal I pieces along the bottom.
+        assert!(blank.admits(field(3)));
+        assert!(!blank.admits(field(1)));
+    }
+
+    #[test]
     fn every_pair_keeps_the_ordered_seed_witnesses() {
         // Compare before field merging. An equivalent field reached by a
         // different placement or rotation must not mask a missing witness.
@@ -531,6 +647,7 @@ mod tests {
         let mut clears_seen = [false; 5];
         for (bits, queue, hold) in [
             (0x3f, "[IO]!O", true),
+            (0x3f, "IIO", true),
             (0x3f, "IO", false),
             (0xffbfeffbfe, "II", true),
             (0x260bb7fa, "[IT]!", true),

@@ -88,6 +88,7 @@ pub(crate) struct WasmSetupParallelCoordinator {
     worker_count: usize,
     task_count_hint: usize,
     observation_pending: bool,
+    path_target_shape_index: Option<usize>,
 }
 
 impl WasmSetupParallelCoordinator {
@@ -134,6 +135,7 @@ impl WasmSetupParallelCoordinator {
             worker_count: worker_count.max(1),
             task_count_hint,
             observation_pending: false,
+            path_target_shape_index: None,
         })
     }
 
@@ -286,6 +288,15 @@ impl WasmSetupParallelCoordinator {
             .query
             .queue_observation_policy()
             .requires_observation_policy();
+        self.path_target_shape_index = shared
+            .query
+            .path_detail()
+            .map(|detail| {
+                shared.graph.shape_index_for_detail(detail).ok_or(
+                    WasmExactSearchError::InvalidProblem("setup_path_detail_shape_not_found"),
+                )
+            })
+            .transpose()?;
         self.solution_paths = shared
             .query
             .path_detail()
@@ -361,10 +372,17 @@ impl WasmSetupParallelCoordinator {
         let mut work = 0;
         let invalid =
             WasmExactSearchError::InvalidProblem("setup_parallel_observation_task_overflow");
+        let path_target_shape_index = self.path_target_shape_index;
         for (condition, merge) in merges.iter_mut().enumerate() {
             let start = self.tasks.len();
             for &shape in &merge.covered_shapes {
                 check_cancel(control, &mut work)?;
+                // Detail has exactly one output shape. Other shapes still
+                // participate in the graph language but need no independent
+                // visible-seven strategy or witness.
+                if path_target_shape_index.is_some_and(|target| target != shape) {
+                    continue;
+                }
                 if !merge.accumulators.get(shape).is_some_and(|a| {
                     a.joint_covered_patterns != 0
                         && a.min_covered_locks <= shared.query.max_setup_pieces()
@@ -591,15 +609,7 @@ impl WasmSetupParallelCoordinator {
                 .map(SetupSolutionPath::into_core_path)
                 .collect::<Vec<_>>(),
         );
-        let path_target_shape_index = shared
-            .query
-            .path_detail()
-            .map(|detail| {
-                shared.graph.shape_index_for_detail(detail).ok_or(
-                    WasmExactSearchError::InvalidProblem("setup_path_detail_shape_not_found"),
-                )
-            })
-            .transpose()?;
+        let path_target_shape_index = self.path_target_shape_index;
         for (condition_index, merge) in condition_merges.into_iter().enumerate() {
             check_cancel(control, &mut cancellation_work)?;
             let condition = &shared.conditions[condition_index];

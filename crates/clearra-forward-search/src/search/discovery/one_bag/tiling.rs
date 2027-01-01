@@ -744,6 +744,51 @@ pub(in crate::search::discovery) fn preservation(
     Rejects
 }
 
+// A single tile X already fills all the requested rows, but fails support
+// or the B2B test on its own. A spare Y played BEFORE X must be grounded
+// on the initial field and disjoint from X. It must change a neighbour
+// of X: support and immobility inspect its four translations, and each
+// T corner is adjacent to at least one cell of the T. Edge wrap in the
+// contact mask only admits extra anchors. A simultaneous additional line
+// must touch both tiles and is tested separately at that shared row.
+pub(in crate::search::discovery) fn enabling_spare(
+    base: u128,
+    mask: u128,
+    rows: u128,
+    piece: PieceKind,
+    spare: usize,
+    profile: SpinProfileId,
+) -> bool {
+    if base >> (BITS - 40) != 0 {
+        // A grounded spare may extend outside the packed window.
+        return true;
+    }
+    let policy = BackToBackPreservationPolicy::new(SpinProfile::builtin(profile));
+    // Y cannot disappear in an X-only clear.
+    if policy.before_spin_evidence(piece, rows.count_ones() as u8, false)
+        == BeforeSpinEvidenceDecision::Rejects
+    {
+        return false;
+    }
+    let adjacent = (mask >> 10) | (mask << 10) | (mask >> 1) | (mask << 1);
+    for pose in &catalog()[spare] {
+        let free = pose.anchors & !pose.touching(base);
+        let mut candidates = free & !(free << 10) & !pose.touching(mask) & pose.touching(adjacent);
+        while candidates != 0 {
+            let delta = candidates.trailing_zeros() - pose.cells.trailing_zeros();
+            candidates &= candidates - 1;
+            let before = base | (pose.cells << delta);
+            if mask & (FULL | (before << 10)) != 0
+                && preservation(profile, piece, before, mask, rows)
+                    != BeforeSpinEvidenceDecision::Rejects
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Eager reference for the small-board and scoring differential tests.
 #[cfg(test)]
 pub(super) fn reachable(

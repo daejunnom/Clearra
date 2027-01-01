@@ -13,7 +13,10 @@ use core::fmt::{self, Write as _};
 
 use clearra_core_domain::probability::probability_value::ProbabilityValue;
 use clearra_core_executor::CoreExecutionResult;
-use clearra_coverage::pattern::weighted_pattern_set::covered_weight_in_pattern_order;
+use clearra_coverage::pattern::{
+    pattern_id::PatternId,
+    weighted_pattern_set::{covered_weight_in_pattern_order, ordered_repeated_probability},
+};
 use clearra_problem::{
     BuildProbabilityAggregation, BuildProbabilityField, BuildProbabilityFinesseRequest,
     BuildSolutionProbabilityPolicy, FinessePatternKnowledge, FinesseScoreRequest,
@@ -364,7 +367,7 @@ pub(crate) fn build_probability_response(
         &result,
     );
     match validation {
-        Ok(()) => AppResponse::success(AppRenderModel::BuildProbability(result)),
+        Ok(_) => AppResponse::success(AppRenderModel::BuildProbability(result)),
         Err(error) => AppResponse::failed(
             AppStatus::ExecutionFailed,
             AppError::new(
@@ -403,21 +406,23 @@ fn validate_build_probability_response(
     expected_aggregation: BuildProbabilityAggregation,
     expected_policy: BuildSolutionProbabilityPolicy,
     result: &CoreExecutionResult,
-) -> Result<(), BuildSolutionProbabilityResultError> {
+) -> Result<Option<BuildSolutionProbabilityInputState>, BuildSolutionProbabilityResultError> {
     match expected_finesse {
         BuildProbabilityFinesseRequest::Off => {
             require_result_kind(result, BUILD_PROBABILITY_SEARCH_KIND)?;
             require_exact_field(result, "objective", BUILD_PROBABILITY_SEARCH_KIND)?;
             validate_build_query_surface(expected_field, expected_aggregation, result)?;
-            validate_build_solution_probability_result(expected_policy, result)?;
-            validate_finesse_absent(result)
+            let input = validated_solution_probability_input(expected_policy, result)?;
+            validate_finesse_absent(result)?;
+            Ok(Some(input))
         }
         BuildProbabilityFinesseRequest::Search { pattern_knowledge } => {
             require_result_kind(result, BUILD_PROBABILITY_SEARCH_KIND)?;
             require_exact_field(result, "objective", BUILD_PROBABILITY_SEARCH_KIND)?;
             validate_build_query_surface(expected_field, expected_aggregation, result)?;
-            validate_build_solution_probability_result(expected_policy, result)?;
-            validate_finesse_search(*pattern_knowledge, result)
+            let input = validated_solution_probability_input(expected_policy, result)?;
+            validate_finesse_search(*pattern_knowledge, result)?;
+            Ok(Some(input))
         }
         BuildProbabilityFinesseRequest::Score {
             pattern_knowledge,
@@ -430,7 +435,8 @@ fn validate_build_probability_response(
                 expected_field,
                 expected_policy,
                 result,
-            )
+            )?;
+            Ok(None)
         }
     }
 }
@@ -1064,10 +1070,18 @@ pub(crate) fn validate_build_solution_probability_result(
     expected_policy: BuildSolutionProbabilityPolicy,
     result: &CoreExecutionResult,
 ) -> Result<(), BuildSolutionProbabilityResultError> {
+    validated_solution_probability_input(expected_policy, result).map(|_| ())
+}
+
+// Keep the validated flags for reducers that consume this very same result.
+fn validated_solution_probability_input(
+    expected_policy: BuildSolutionProbabilityPolicy,
+    result: &CoreExecutionResult,
+) -> Result<BuildSolutionProbabilityInputState, BuildSolutionProbabilityResultError> {
     let input = validate_build_solution_probability_reducer_input(Some(expected_policy), result)?;
 
     if !input.requested {
-        return Ok(());
+        return Ok(input);
     }
 
     let pattern_count = required_usize(result, "coverage_pattern_count")?;
@@ -1143,7 +1157,8 @@ pub(crate) fn validate_build_solution_probability_result(
         return Err(BuildSolutionProbabilityResultError::ReportCompletenessMismatch);
     }
 
-    validate_streaming_solution_probability_reports(result, pattern_count, coverage, reports)
+    validate_streaming_solution_probability_reports(result, pattern_count, coverage, reports)?;
+    Ok(input)
 }
 
 pub(crate) fn validate_build_solution_probability_reducer_input(
@@ -1427,14 +1442,26 @@ fn validate_streaming_solution_probability_reports(
     let weights = validate_streaming_pattern_weight_authority(result, pattern_count)?;
 
     for (row, report) in coverage.iter().zip(reports) {
-        // The caller already checked the row counts and completeness flags.
-        // Preserve pattern-order addition even for repeated weights.
-        let expected_probability =
-            covered_weight_in_pattern_order(pattern_count, row.covered_patterns(), |pattern| {
+        // Reports have just been checked against each row's popcount.
+        // A repeated prefix needs only that count and the final bit.
+        let expected_probability = match &weights {
+            ValidatedPatternWeights::RepeatedPrefix {
+                weight,
+                terminal,
+                terminal_index,
+            } if pattern_count <= u32::MAX as usize => ordered_repeated_probability(
+                pattern_count,
+                report.covered_pattern_count() as u32,
+                row.covered_patterns().contains(PatternId::new(*terminal_index)),
+                *weight,
+                *terminal,
+            ),
+            _ => covered_weight_in_pattern_order(pattern_count, row.covered_patterns(), |pattern| {
                 weights.get(pattern.index())
-            })
-            .ok_or(BuildSolutionProbabilityResultError::ReportProbabilityInvalid)?
-            .get();
+            }),
+        }
+        .ok_or(BuildSolutionProbabilityResultError::ReportProbabilityInvalid)?
+        .get();
         // Canonical decimal text round-trips exactly. Only a mismatch needs
         // another parse to distinguish malformed text from a wrong result.
         if !canonical_probability_text_matches(expected_probability, report.probability()) {

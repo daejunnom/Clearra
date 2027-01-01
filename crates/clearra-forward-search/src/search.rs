@@ -1958,6 +1958,13 @@ fn expand_locks<const DISCOVER: bool>(
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
         }
+        // With an empty reserve and two equal draws, storing and playing
+        // the second copy leaves precisely the active copy's continuation
+        // language. Pure discovery keeps the earlier active witness. Other
+        // searches still account for both histories and their multiplicity.
+        if DISCOVER && unconstrained && source.piece == key.active && source.hold_decision == "store" {
+            continue;
+        }
         *seen_lock_outcomes = SeenLockOutcomes::default();
         // A mobile non-T can never spin. An immobile pose has no legal
         // predecessor above or on either side, so every arrival is a
@@ -2001,6 +2008,9 @@ fn expand_locks<const DISCOVER: bool>(
             source.cursor_after_selection,
             source.hold_after_selection,
         );
+        let contribution = line_filter.and_then(|filter| {
+            filter.contribution(key.board, next_piece?, next_hold, &queue[next_cursor as usize..])
+        });
         let continuation_can_reach_target = next_piece.is_some_and(|active| {
             t_spin_acceleration.is_none_or(|acceleration| {
                 acceleration.supply_can_reach_target(queue, active, next_cursor, next_hold)
@@ -2042,6 +2052,9 @@ fn expand_locks<const DISCOVER: bool>(
                 continue;
             }
             let placed = key.board.union_for_height(lock.mask, config.height);
+            if DISCOVER && contribution.as_ref().is_some_and(|rows| !rows.admits(placed)) {
+                continue;
+            }
             // Every discovery target comes from a post-clear witness.
             // Any subset of that orientation is also free of full rows.
             let (board_after, cleared_rows, cleared_lines) = if DISCOVER && no_more {

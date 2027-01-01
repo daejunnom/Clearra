@@ -102,42 +102,15 @@ impl LogicalOperationCatalog {
             operations.append(&mut part);
         }
         let piece_offsets = compile_piece_offsets(&operations);
-        let geometry_buckets =
-            compile_geometry_buckets(&operations).map_err(|_| catalog_error())?;
-        let indices = [Mutex::new(None), Mutex::new(None)];
-        try_for_each_chunk(
-            control,
-            2,
-            1,
-            || Ok::<_, SpinStructureError>(()),
-            |_, range| {
-                for index in range {
-                    let csr = if index == 0 {
-                        compile_row_index(height, &operations)
-                    } else {
-                        compile_cell_index(height, &operations)
-                    }
-                    .map_err(|_| catalog_error())?;
-                    *indices[index].lock().map_err(|_| catalog_error())? = Some(csr);
-                }
-                Ok(())
-            },
-        )
-        .map_err(parallel_error)?;
-        let [row_index, cell_index] = indices;
+        let cell_index = compile_cell_index(height, &operations).map_err(|_| catalog_error())?;
+        if control.is_cancelled() {
+            return Err(SpinStructureError::Cancelled);
+        }
         Ok(Self {
             height,
             operations: operations.into_boxed_slice(),
             piece_offsets,
-            geometry_buckets,
-            row_index: row_index
-                .into_inner()
-                .map_err(|_| catalog_error())?
-                .ok_or_else(catalog_error)?,
-            cell_index: cell_index
-                .into_inner()
-                .map_err(|_| catalog_error())?
-                .ok_or_else(catalog_error)?,
+            cell_index,
         })
     }
 }

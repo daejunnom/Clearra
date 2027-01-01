@@ -190,6 +190,9 @@ function Invoke-NoProductDebtGate {
             'compact_selection_matches_full_step_order_and_damage_identity' `
             'compact_selection_matches_full_step_order_and_damage_identity' `
             'forward_witness_order' -AdditionalTests @(
+                'every_pair_keeps_the_ordered_seed_witnesses'
+                'filtered_witnesses_match_unfiltered_builds'
+                'row_contribution_includes_new_rows_and_charges_only_the_deficit'
                 'every_input_contains_a_retained_language_and_every_bit_matches_concrete_stops'
                 'repeated_opening_removes_only_implied_ranks_across_storage_kinds'
                 'seed_suffixes_preserve_packet_priority_and_the_unread_draw'
@@ -210,7 +213,14 @@ function Invoke-NoProductDebtGate {
         Invoke-NoProductDebtRustCase $CargoPath 'clearra-spin-structure-search' @('--lib') `
             'cooperative_fill_matches_every_recursive_seed_and_metric' `
             'cooperative_fill_matches_every_recursive_seed_and_metric' `
-            'spin_structure_fill_consistency'
+            'spin_structure_fill_consistency' -AdditionalTests @(
+                'spin_row_jumps_match_full_subset_filter'
+                'sparse_cell_index_matches_full_scan_at_cross_word_rows'
+                'spin_worker_accounting_keeps_admission_separate_from_participation'
+                'optimized_fill_matches_a_small_brute_force_oracle'
+                'incremental_catalog_matches_every_index_of_the_recursive_catalog'
+                'geometry_domains_preserve_all_catalog_ids_and_adjacency_for_every_worker_count'
+            )
         if ($isReleaseAcceptance) {
             Write-Output 'no_product_debt_evidence=wasm_real_app_response status=deferred owner=WasmSourceContracts reason=shared-harness'
             Write-Output 'no_product_debt_evidence=max_score_nonzero_profile_matrix status=deferred owner=NativeHostContracts reason=shared-harness'

@@ -276,6 +276,17 @@ impl WeightedPatternSet {
         covered_weight_in_pattern_order(self.len(), coverage, |id| self.weight(id))
     }
 
+    /// Return raw ordered mass for union guards, before endpoint normalization.
+    /// Explicit or mismatched universes still require the checked iterator.
+    pub(crate) fn repeated_union_mass(&self, coverage: &PatternBitSet) -> Option<f64> {
+        if self.len() != coverage.pattern_count() || self.len() > u32::MAX as usize {
+            return None;
+        }
+        let (weight, terminal) = self.repeated_weights()?;
+        let last = coverage.contains(PatternId::new(self.len() - 1));
+        Some(repeated_sum(weight, terminal, coverage.count_ones() as usize, last))
+    }
+
     pub(crate) fn repeated_partition(
         &self,
         coverage: &PatternBitSet,
@@ -346,6 +357,28 @@ fn repeated_sum(
         sum += terminal.get();
     }
     sum
+}
+
+/// Ordered probability of a validated repeated prefix and its actual final
+/// weight. The count has already been checked against the coverage row by
+/// the wire consumer. Multiplication would change rounding at the boundary.
+pub fn ordered_repeated_probability(
+    pattern_count: usize,
+    covered: u32,
+    includes_terminal: bool,
+    weight: ProbabilityValue,
+    terminal: ProbabilityValue,
+) -> Option<ProbabilityValue> {
+    if pattern_count == 0
+        || pattern_count > u32::MAX as usize
+        || covered as usize > pattern_count
+        || (covered == 0 && includes_terminal)
+        || (covered as usize == pattern_count && !includes_terminal)
+    {
+        return None;
+    }
+    let total = repeated_sum(weight, terminal, covered as usize, includes_terminal);
+    finish_ordered(total, pattern_count, covered)
 }
 
 /// Evaluates serialized per-solution probability evidence in ascending pattern

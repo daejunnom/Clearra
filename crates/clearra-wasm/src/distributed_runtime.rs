@@ -2861,9 +2861,9 @@ impl WasmDistributedCoordinator {
                     "spin source producer missing",
                 ));
             };
-            let result = producer.finish_with_analysis().map_err(|error| {
-                distributed_error("E_WASM_SPIN_STRUCTURE_FINISH", error.reason())
-            })?;
+            let result = producer
+                .finish_with_participation(workers_used)
+                .map_err(|error| distributed_error("E_WASM_SPIN_STRUCTURE_FINISH", error.reason()))?;
             let Some(DistributedPreparedSearch::SpinStructure(prepared)) = self.prepared.take()
             else {
                 unreachable!();
@@ -2982,9 +2982,9 @@ impl WasmDistributedCoordinator {
             else {
                 unreachable!()
             };
-            let result = producer.finish_with_analysis().map_err(|error| {
-                distributed_error("E_WASM_SPIN_STRUCTURE_FINISH", error.reason())
-            })?;
+            let result = producer
+                .finish_with_participation(workers_used)
+                .map_err(|error| distributed_error("E_WASM_SPIN_STRUCTURE_FINISH", error.reason()))?;
             let Some(DistributedPreparedSearch::SpinStructure(prepared)) = self.prepared.take()
             else {
                 return Err(distributed_error(

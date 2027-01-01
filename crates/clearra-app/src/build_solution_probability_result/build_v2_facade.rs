@@ -135,34 +135,17 @@ pub enum BuildEvaluateScoreV1FacadeError {
 /// receive the closed Setup score payload, never mutable coverage rows.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetupScoreCoverageEvidence {
-    row: PatternBitSet,
-    weights: WeightedPatternSet,
-    ordinals: BuildCoverageOrdinals,
-    covered_probability: String,
-}
-
-impl SetupScoreCoverageEvidence {
-    pub(crate) fn row(&self) -> &PatternBitSet {
-        &self.row
-    }
-
-    pub(crate) fn weights(&self) -> &WeightedPatternSet {
-        &self.weights
-    }
-
-    pub(crate) fn ordinals(&self) -> BuildCoverageOrdinals {
-        self.ordinals
-    }
-
-    pub(crate) fn covered_probability(&self) -> &str {
-        &self.covered_probability
-    }
+    pub(crate) rows: Vec<PatternBitSet>,
+    pub(crate) weights: WeightedPatternSet,
+    pub(crate) ordinals: BuildCoverageOrdinals,
+    pub(crate) required: PatternBitSet,
+    pub(crate) union_probability: String,
 }
 
 impl BuildEvaluateCoverV1Request {
-    /// Setup score replays a single candidate through the supplied coverage
-    /// producer. Unreachable candidates contribute an empty row. Incomplete
-    /// producers or mismatched identities still fail validation.
+    /// One target has one placement universe, even for different colorings.
+    /// Preserve each canonical identity's own validated row, including empty
+    /// rows. Only normalization and the common replay are shared.
     pub(crate) fn execute_setup_score_coverage(
         self,
         executor: &AppCoreExecutorService,
@@ -191,24 +174,19 @@ impl BuildEvaluateCoverV1Request {
         .map_err(|error| BuildEvaluateCoverV1FacadeError::ResultRejected {
             detail: format!("replay:{error:?}"),
         })?;
-        if replay.rows.len() != 1 || replay.pattern_count != replay.weights.len() {
+        if replay.rows.len() != self.supplied.identities().len()
+            || replay.pattern_count != replay.weights.len()
+        {
             return Err(BuildEvaluateCoverV1FacadeError::ResultRejected {
                 detail: "setup-score coverage row cardinality mismatch".to_owned(),
             });
         }
-        let row = replay
-            .rows
-            .into_iter()
-            .next()
-            .expect("validated one-row cardinality");
-        // Replay verified the union against the producer. With one row it is
-        // exactly the candidate probability, even when coverage is empty.
-        let covered_probability = replay.union_probability;
         Ok(SetupScoreCoverageEvidence {
-            row,
+            rows: replay.rows,
             weights: replay.weights,
             ordinals,
-            covered_probability,
+            required: replay.required,
+            union_probability: replay.union_probability,
         })
     }
 
@@ -1841,10 +1819,31 @@ mod tests {
                     &ExecutionControl::default(),
                 )
                 .expect("one complete candidate row, including zero coverage");
-            assert_eq!(evidence.covered_probability(), expected);
-            assert_eq!(evidence.row().count_ones().to_string(), expected);
-            assert_eq!(evidence.weights().len(), 1);
+            assert_eq!(evidence.union_probability, expected);
+            assert_eq!(evidence.rows[0].count_ones().to_string(), expected);
+            assert_eq!(evidence.weights.len(), 1);
         }
+    }
+
+    #[test]
+    fn setup_score_group_keeps_distinct_reachable_and_unreachable_colors() {
+        let _resource_guard = build_probability_resource_test_guard();
+        let first = colored_identity(0, 0xf);
+        let second = colored_identity(1, 0xf);
+        let supplied = BuildSuppliedSolutionSetV1::new(4, 2, "mixed", [second, first]).unwrap();
+        let ids = supplied.identities().to_vec();
+        let evidence = BuildEvaluateCoverV1Request::new(one_piece_query(), supplied)
+            .unwrap()
+            .execute_setup_score_coverage(
+                &AppCoreExecutorService::wasm_cpu(),
+                &ExecutionControl::default(),
+            )
+            .expect("one replay for both colorings of the same four cells");
+        assert_eq!(evidence.rows.len(), 2);
+        for (id, row) in ids.iter().zip(&evidence.rows) {
+            assert_eq!(row.is_empty(), *id == second);
+        }
+        assert_eq!(evidence.union_probability, "1");
     }
 
     #[test]

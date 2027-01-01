@@ -15,6 +15,9 @@ pub fn union_probability(
     covered_patterns: &PatternBitSet,
     weights: &WeightedPatternSet,
 ) -> Result<ProbabilityValue, UnionProbabilityError> {
+    if let Some(total) = weights.repeated_union_mass(covered_patterns) {
+        return guard_probability(total).map_err(UnionProbabilityError::Probability);
+    }
     let mut total = 0.0;
     for pattern in covered_patterns.covered_patterns_before(covered_patterns.pattern_count()) {
         let weight = weights
@@ -33,6 +36,33 @@ mod tests {
     use crate::pattern::{pattern_bitset::PatternBitSet, pattern_id::PatternId};
 
     use super::*;
+
+    #[test]
+    fn compact_union_preserves_guard_and_first_missing_weight() {
+        let compact = WeightedPatternSet::uniform_with_terminal_remainder(
+            5040,
+            ProbabilityValue::new(1.0 / 5040.0).unwrap(),
+        )
+        .unwrap();
+        let explicit = WeightedPatternSet::new(
+            (0..5040)
+                .map(|index| compact.weight(PatternId::new(index)).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        for range in [0..0, 0..5039, 1..5040, 0..5040] {
+            let coverage = PatternBitSet::from_contiguous_range(5040, range).unwrap();
+            assert_eq!(
+                union_probability(&coverage, &compact),
+                union_probability(&coverage, &explicit)
+            );
+        }
+        let larger = PatternBitSet::from_contiguous_range(5042, 5039..5042).unwrap();
+        assert_eq!(
+            union_probability(&larger, &compact),
+            Err(UnionProbabilityError::MissingWeight { pattern_index: 5040 })
+        );
+    }
 
     #[test]
     fn overlapping_patterns_are_measured_once_after_union() {

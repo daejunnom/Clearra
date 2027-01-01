@@ -2579,6 +2579,15 @@ impl SetupCoverageSession {
             let Some(shape_index) = node.shape_index().map(|index| index as usize) else {
                 continue;
             };
+            // A detail request returns a single shape and never populates
+            // the full-ranking cache. Keep all graph transitions for its
+            // witnesses, but only accumulate that shape's output words.
+            if self
+                .path_target_shape_index
+                .is_some_and(|target| target != shape_index)
+            {
+                continue;
+            }
             if !self.shape_touched[shape_index] {
                 self.shape_touched[shape_index] = true;
                 self.touched_shapes.push(shape_index);

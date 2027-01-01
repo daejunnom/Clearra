@@ -1092,3 +1092,48 @@ fn distributed_visible_setup_matches_serial_including_witnesses() {
         expected.setup_finder_report().unwrap().hold_conditions()
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cold_visible_setup_detail_preserves_target_coverage_and_paths() {
+    let query = SetupSearchQuery::default()
+        .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_max_setup_pieces(1)
+        .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
+    let control = ExecutionControl::default();
+    clear_setup_graph_cache_for_test();
+    let full = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    let condition = &full.setup_finder_report().unwrap().hold_conditions()[0];
+    let candidate = condition.candidates().first().expect("one-lock setup");
+    let detail =
+        SetupPathDetail::from_setup_id(candidate.setup_id(), condition.condition_id()).unwrap();
+    let query = query.with_path_detail(detail);
+    clear_setup_graph_cache_for_test();
+    let parallel = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    let conditions = parallel.setup_finder_report().unwrap().hold_conditions();
+    let [target] = conditions[0].candidates() else {
+        panic!("only the requested setup should be returned");
+    };
+    assert_eq!(target.setup_id(), candidate.setup_id());
+    assert_eq!(
+        target.joint_covered_patterns(),
+        candidate.joint_covered_patterns()
+    );
+    assert!(target.solution_paths_complete() && target.solution_path_count() > 0);
+    clear_setup_graph_cache_for_test();
+    let mut serial = super::super::WasmSetupSearchSession::new(&query).unwrap();
+    loop {
+        match serial.advance(8192, &control).unwrap() {
+            super::super::WasmSetupSearchAdvance::Pending => {}
+            super::super::WasmSetupSearchAdvance::Completed(result) => {
+                assert_eq!(
+                    result.setup_finder_report().unwrap().hold_conditions(),
+                    conditions
+                );
+                break;
+            }
+            _ => panic!("unexpected cancellation"),
+        }
+    }
+    clear_setup_graph_cache_for_test();
+}

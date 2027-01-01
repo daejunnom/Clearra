@@ -417,7 +417,14 @@ pub fn solution_probability_pattern_weights(
     weights
         .try_reserve_exact(pattern_count)
         .map_err(|_| SolutionProbabilityPatternWeightsError::PatternWeightSetInvalid)?;
+    // Most serialized bags repeat a single spelling with an optional
+    // distinct last weight. Only byte-identical text can inherit the first
+    // row's canonical parse. Keep explicit storage and summation order.
     for (index, serialized_weight) in serialized.iter().enumerate() {
+        if index != 0 && serialized_weight == &serialized[0] {
+            weights.push(weights[0]);
+            continue;
+        }
         let parsed = serialized_weight
             .parse::<f64>()
             .ok()
@@ -627,6 +634,18 @@ mod normalized_probability_tests {
                 .unwrap()
                 .get(),
             0.75
+        );
+    }
+
+    #[test]
+    fn repeated_serialized_weight_reuse_still_checks_each_spelling() {
+        let weights = solution_probability_pattern_weights(&weighted_result(vec!["0.5", "0.5"]))
+            .unwrap();
+        assert_eq!(weights.len(), 2);
+        assert_eq!(weights.total_weight().get(), 1.0);
+        assert_eq!(
+            solution_probability_pattern_weights(&weighted_result(vec!["0.5", "0.50"])),
+            Err(SolutionProbabilityPatternWeightsError::PatternWeightNotCanonical { index: 1 })
         );
     }
 

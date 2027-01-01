@@ -36,7 +36,7 @@ use crate::portfolio_alternative_store::{
 use super::{
     build_v2_contract::{BuildTargetSearchContract, ValidatedBuildTargetSearchResultAuthority},
     build_v2_options::BuildObjective,
-    validate_build_probability_response, validate_build_solution_probability_reducer_input,
+    validate_build_probability_response,
     BuildSolutionProbabilityResultError,
 };
 
@@ -286,19 +286,15 @@ pub(crate) fn prepare_build_coverage_portfolio_v2_result_with_pins_and_memory_gu
         return Err(BuildCoveragePortfolioResultError::QueryNotPortfolioCapable);
     }
 
-    validate_build_probability_response(
+    let state = validate_build_probability_response(
         query.finesse_request(),
         query.field(),
         query.aggregation(),
         query.solution_probability_policy(),
         result,
     )
-    .map_err(BuildCoveragePortfolioResultError::Producer)?;
-    let state = validate_build_solution_probability_reducer_input(
-        Some(BuildSolutionProbabilityPolicy::Include),
-        result,
-    )
-    .map_err(BuildCoveragePortfolioResultError::Producer)?;
+    .map_err(BuildCoveragePortfolioResultError::Producer)?
+    .ok_or(BuildCoveragePortfolioResultError::IncompleteEvidence)?;
     if !state.requested
         || !state.complete
         || !state.count_complete
@@ -395,7 +391,7 @@ pub(crate) fn prepare_build_coverage_portfolio_v2_result_with_pins_and_memory_gu
     }
     if pinned_candidate_keys
         .iter()
-        .any(|key| !candidate_keys.contains(key))
+        .any(|key| candidate_keys.binary_search(key).is_err())
     {
         return Err(BuildCoveragePortfolioResultError::PinnedCandidateInvalid);
     }
@@ -431,13 +427,14 @@ pub(crate) fn prepare_build_coverage_portfolio_v2_result_with_pins_and_memory_gu
             .checked_add(row.checked_storage_retained_bytes().ok_or_else(overflow)?)
             .ok_or_else(overflow)?;
     }
-    let mut weight_format_bytes = 0_u128;
-    for value in result.postprocess_pattern_weights() {
-        if let Ok(number) = value.parse::<f64>() {
-            weight_format_bytes =
-                weight_format_bytes.max(checked_format_length(format_args!("{number}"))? as u128);
-        }
-    }
+    // The response validator has already checked canonical formatting.
+    // Its original byte length is exactly the formatting scratch size.
+    let weight_format_bytes = result
+        .postprocess_pattern_weights()
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0) as u128;
     // The parsed Vec and immutable Arc slice overlap during conversion. The
     // canonical-format check also owns one bounded temporary decimal string.
     let weights_peak = (result.postprocess_pattern_weights().len() as u128)

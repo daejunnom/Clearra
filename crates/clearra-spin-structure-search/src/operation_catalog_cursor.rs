@@ -35,12 +35,8 @@ pub(crate) struct CatalogCursor {
     read: usize,
     write: usize,
     piece_offsets: [u32; 8],
-    buckets: Vec<GeometryBucket>,
-    row_offsets: Vec<u32>,
     cell_offsets: Vec<u32>,
-    row_cursors: Vec<u32>,
     cell_cursors: Vec<u32>,
-    row_ids: Vec<CatalogOperationId>,
     cell_ids: Vec<CatalogOperationId>,
 }
 
@@ -103,12 +99,8 @@ impl CatalogCursor {
             read: 0,
             write: 0,
             piece_offsets: [0; 8],
-            buckets: Vec::new(),
-            row_offsets: vec![0; usize::from(height) + 1],
             cell_offsets: vec![0; usize::from(height) * 10 + 1],
-            row_cursors: Vec::new(),
             cell_cursors: Vec::new(),
-            row_ids: Vec::new(),
             cell_ids: Vec::new(),
         })
     }
@@ -187,58 +179,27 @@ impl CatalogCursor {
             }
             Phase::Count => {
                 if self.read == self.operations.len() {
-                    for values in [&mut self.row_offsets, &mut self.cell_offsets] {
-                        for index in 1..values.len() {
-                            values[index] = values[index]
-                                .checked_add(values[index - 1])
-                                .ok_or(OperationCatalogError::OperationCountOverflow)?;
-                        }
+                    for index in 1..self.cell_offsets.len() {
+                        self.cell_offsets[index] = self.cell_offsets[index]
+                            .checked_add(self.cell_offsets[index - 1])
+                            .ok_or(OperationCatalogError::OperationCountOverflow)?;
                     }
                     for index in 1..self.piece_offsets.len() {
                         self.piece_offsets[index] += self.piece_offsets[index - 1];
                     }
-                    self.row_cursors = self.row_offsets.clone();
                     self.cell_cursors = self.cell_offsets.clone();
-                    self.row_ids
-                        .reserve_exact(*self.row_offsets.last().unwrap() as usize);
                     self.cell_ids
                         .reserve_exact(*self.cell_offsets.last().unwrap() as usize);
                     self.phase = Phase::Allocate;
                 } else {
                     let operation = self.operations[self.read];
                     self.piece_offsets[piece_index(operation.piece()) + 1] += 1;
-                    let key = OperationGeometryKey::new(
-                        operation.piece(),
-                        operation.rotation(),
-                        operation.x(),
-                    );
-                    if self.buckets.last().is_none_or(|bucket| bucket.key != key) {
-                        self.buckets.push(GeometryBucket {
-                            key,
-                            start: self.read as u32,
-                            end: self.read as u32 + 1,
-                        });
-                    } else {
-                        self.buckets.last_mut().unwrap().end += 1;
-                    }
-                    for row in 0..self.height {
-                        let bits = operation.mask().row_bits(row);
-                        if bits != 0 {
-                            self.row_offsets[usize::from(row) + 1] += 1;
-                        }
-                        for x in 0..10_u8 {
-                            if bits & (1 << x) != 0 {
-                                self.cell_offsets[usize::from(row) * 10 + usize::from(x) + 1] += 1;
-                            }
-                        }
-                    }
+                    for_each_cell(operation.mask(), |key| self.cell_offsets[key + 1] += 1);
                     self.read += 1;
                 }
             }
             Phase::Allocate => {
-                if self.row_ids.len() < *self.row_offsets.last().unwrap() as usize {
-                    self.row_ids.push(CatalogOperationId(0));
-                } else if self.cell_ids.len() < *self.cell_offsets.last().unwrap() as usize {
+                if self.cell_ids.len() < *self.cell_offsets.last().unwrap() as usize {
                     self.cell_ids.push(CatalogOperationId(0));
                 } else {
                     self.read = 0;
@@ -252,22 +213,11 @@ impl CatalogCursor {
                 }
                 let operation = self.operations[self.read];
                 let id = CatalogOperationId(self.read as u32);
-                for row in 0..self.height {
-                    let bits = operation.mask().row_bits(row);
-                    if bits != 0 {
-                        let cursor = &mut self.row_cursors[usize::from(row)];
-                        self.row_ids[*cursor as usize] = id;
-                        *cursor += 1;
-                    }
-                    for x in 0..10_u8 {
-                        if bits & (1 << x) != 0 {
-                            let cursor =
-                                &mut self.cell_cursors[usize::from(row) * 10 + usize::from(x)];
-                            self.cell_ids[*cursor as usize] = id;
-                            *cursor += 1;
-                        }
-                    }
-                }
+                for_each_cell(operation.mask(), |key| {
+                    let cursor = &mut self.cell_cursors[key];
+                    self.cell_ids[*cursor as usize] = id;
+                    *cursor += 1;
+                });
                 self.read += 1;
             }
             Phase::Complete => return Ok(true),
@@ -280,15 +230,10 @@ impl CatalogCursor {
             height: self.height,
             operations: self.operations.into_boxed_slice(),
             piece_offsets: self.piece_offsets,
-            row_index: OperationCsr {
-                offsets: self.row_offsets.into_boxed_slice(),
-                operation_ids: self.row_ids.into_boxed_slice(),
-            },
             cell_index: OperationCsr {
                 offsets: self.cell_offsets.into_boxed_slice(),
                 operation_ids: self.cell_ids.into_boxed_slice(),
             },
-            geometry_buckets: self.buckets.into_boxed_slice(),
         })
     }
 }

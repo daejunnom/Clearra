@@ -300,6 +300,20 @@ impl SpinStructureParallelCoordinator {
         self.result
             .ok_or(Error::InvalidState("spin_source_not_complete"))
     }
+
+    /// A host can drain idle verifiers as well as those that actually
+    /// ran a task. Apply the measured number only after source and order
+    /// verification have finished under the full admitted worker budget.
+    pub fn finish_with_participation(
+        self,
+        workers_used: usize,
+    ) -> Result<SpinStructureParallelResult, Error> {
+        let used = workers_used.clamp(1, self.workers.min(u16::MAX as usize));
+        let mut result = self.finish_with_analysis()?;
+        result.report = result.report.with_workers_used(used as u16);
+        Ok(result)
+    }
+
     pub fn finish_with_analysis(self) -> Result<SpinStructureParallelResult, Error> {
         Ok(SpinStructureParallelResult {
             mode: self.mode,
@@ -526,6 +540,23 @@ mod tests {
         expected.timings = Default::default();
         assert_eq!(actual, expected);
     }
+
+    #[test]
+    fn spin_worker_accounting_keeps_admission_separate_from_participation() {
+        let mut q = query();
+        q.inventory = PieceInventory::from_pieces([PieceKind::T]).unwrap();
+        q.line_requirement = SpinLineRequirement::AtLeast(1);
+        let mut coordinator = SpinStructureParallelCoordinator::new(q, 8).unwrap();
+        assert_eq!(drive_reordered_workers(&mut coordinator, 8), 0);
+        assert_eq!(coordinator.progress().tasks_dispatched, 0);
+        let (report, _) = coordinator
+            .finish_with_participation(1)
+            .unwrap()
+            .into_parts();
+        assert_eq!(report.workers_used(), 1);
+        assert_eq!(report.outcome_count(), 0);
+    }
+
     #[test]
     fn worker_refuses_a_foreign_query_before_doing_catalog_work() {
         let query = query();

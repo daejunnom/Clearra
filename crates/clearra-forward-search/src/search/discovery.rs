@@ -233,7 +233,10 @@ impl Engine {
             };
             needs_lines = need > 0;
             let filter = LockFilter::new(plan, left, need);
-            if needs_lines && !filter.possible(key, q) {
+            // A non-root final lock was already proved geometrically by
+            // its parent's LockFilter::admits on the compacted board.
+            // Keep the physical lock and spin check on this actual edge.
+            if needs_lines && (left != 1 || q.len() == 1) && !filter.possible(key, q) {
                 return Ok(());
             }
             line_filter = filter.for_locks();
