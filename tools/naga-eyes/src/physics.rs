@@ -47,6 +47,9 @@ struct Piece {
     kind: PieceKind,
     spawn: Pose,
     offsets: [Cells; 4],
+    // Canonical orientation and number of cells at each depth in the matrix.
+    aliases: [usize; 4],
+    rows: [[u8; 4]; 4],
     kicks: [[KickOffsetSequence; 4]; 4],
 }
 
@@ -64,6 +67,21 @@ static RULES: LazyLock<[Piece; PIECES.len()]> = LazyLock::new(|| {
             let mut cells = def.shape(r).cells().map(|c| (c.x() + dx, c.y() + dy - 1));
             cells.sort_unstable();
             cells
+        });
+        let normalized = offsets.map(|cells| {
+            let (x0, y0) = cells[0];
+            cells.map(|(x, y)| (x - x0, y - y0))
+        });
+        // Translation aliases (e.g. I in orientations 0 and 2) are equal
+        // exactly when their sorted offsets relative to cell 0 coincide.
+        let aliases =
+            normalized.map(|shape| normalized.iter().position(|&other| other == shape).unwrap());
+        let rows = offsets.map(|cells| {
+            let mut counts = [0; 4];
+            for (_, y) in cells {
+                counts[(-y) as usize] += 1;
+            }
+            counts
         });
         let kicks = RotationState::ALL.map(|from| {
             RotationState::ALL.map(|to| {
@@ -90,6 +108,8 @@ static RULES: LazyLock<[Piece; PIECES.len()]> = LazyLock::new(|| {
                 turn: None,
             },
             offsets,
+            aliases,
+            rows,
             kicks,
         }
     })
@@ -263,28 +283,69 @@ pub fn replay(b: &Board, p: usize, inputs: &str) -> Result<Lock, String> {
 // without a last rotation are separate states. Mini and full both qualify.
 const STATES: usize = (WIDTH as usize + 3) * (HEIGHT as usize + 3) * 4 * 2;
 
+#[derive(Clone, Copy)]
+struct Arrival {
+    pose: Pose,
+    parent: usize,
+    via: u8,
+    first_pose: bool,
+}
+
 struct Frontier {
-    nodes: Vec<(Pose, usize, u8)>,
+    nodes: Vec<Arrival>,
     seen: [u64; STATES.div_ceil(64)],
 }
 
 impl Frontier {
+    fn new(spawn: Pose) -> Self {
+        let mut frontier = Self {
+            nodes: Vec::with_capacity(128),
+            seen: [0; STATES.div_ceil(64)],
+        };
+        frontier.enqueue(spawn, 0, 0);
+        frontier
+    }
+
     fn enqueue(&mut self, p: Pose, parent: usize, via: u8) {
         let origin = p.y as usize * (WIDTH as usize + 3) + (p.x + 3) as usize;
-        let key = (origin * 4 + p.r) * 2 + usize::from(p.turn.is_some());
+        let pair = (origin * 4 + p.r) * 2;
+        let key = pair + usize::from(p.turn.is_some());
         let bit = 1 << (key % 64);
         if self.seen[key / 64] & bit == 0 {
+            // The two arrival bits for a pose are adjacent in the same word.
+            let first_pose = self.seen[key / 64] & (3 << (pair % 64)) == 0;
             self.seen[key / 64] |= bit;
-            self.nodes.push((p, parent, via));
+            self.nodes.push(Arrival {
+                pose: p,
+                parent,
+                via,
+                first_pose,
+            });
+        }
+    }
+
+    fn expand(&mut self, b: &Board, piece: &Piece, head: usize) {
+        let pose = self.nodes[head].pose;
+        // All O orientations occupy the same cells. Its rotations are
+        // stationary and cannot earn a qualifying spin.
+        let moves: &[u8] = if piece.kind == PieceKind::O {
+            b"LR"
+        } else {
+            b"LRCA2"
+        };
+        for &cmd in moves {
+            if let Some(next) = piece.advance(b, pose, cmd) {
+                self.enqueue(next, head, cmd);
+            }
         }
     }
 
     fn path(&self, mut head: usize) -> String {
         let mut path = Vec::new();
         while head != 0 {
-            let (_, parent, via) = self.nodes[head];
-            path.push(via);
-            head = parent;
+            let node = self.nodes[head];
+            path.push(node.via);
+            head = node.parent;
         }
         path.reverse();
         if path.last() == Some(&b'S') {
@@ -329,25 +390,150 @@ pub fn witness(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
         return None;
     }
     // Every terminal H is equivalent to S followed by a stationary H.
-    let mut frontier = Frontier {
-        nodes: Vec::new(),
-        seen: [0; STATES.div_ceil(64)],
-    };
-    frontier.enqueue(piece.spawn, 0, 0);
+    let mut frontier = Frontier::new(piece.spawn);
     let mut head = 0;
     while head < frontier.nodes.len() {
-        let pose = frontier.nodes[head].0;
+        let pose = frontier.nodes[head].pose;
         if origins[pose.r] == Some((pose.x, pose.y)) && (!needs_spin || pose.turn.is_some()) {
             let lock = replay(b, p, &frontier.path(head)).expect("target path must replay");
             assert_eq!(lock.cells, target);
             return Some(lock);
         }
-        for &cmd in b"LRCA2S" {
-            if let Some(next) = piece.advance(b, pose, cmd) {
-                frontier.enqueue(next, head, cmd);
+        frontier.expand(b, piece, head);
+        let drop = piece.advance(b, pose, b'S').expect("legal pose");
+        frontier.enqueue(drop, head, b'S');
+        head += 1;
+    }
+    None
+}
+
+// Adapt clearra-forward-search/src/reachability.rs (one traversal for all
+// locks) and search.rs::SeenLockOutcomes (dense, normalized lock identity).
+// Naga requires an actual spawn and Sonic-only paths. Product sky seeds and
+// downward translations cannot be substituted for these transitions.
+struct Landings {
+    columns: [u32; WIDTH as usize],
+    holes: [u8; crate::HEIGHT],
+    accepted: [[u32; WIDTH as usize]; 4],
+}
+
+impl Landings {
+    fn new(b: &Board) -> Self {
+        let mut columns = [0; WIDTH as usize];
+        for (y, &row) in b.iter().enumerate() {
+            let mut bits = row;
+            while bits != 0 {
+                columns[bits.trailing_zeros() as usize] |= 1 << y;
+                bits &= bits - 1;
+            }
+        }
+        Self {
+            columns,
+            holes: b.map(|row| (FULL ^ row).count_ones() as u8),
+            accepted: [[0; WIDTH as usize]; 4],
+        }
+    }
+
+    // Nearest occupied cell strictly below each mino cell, or the floor.
+    // Masking off the upper column keeps this exact under overhangs too.
+    fn distance(&self, cells: Cells) -> i8 {
+        let mut distance = HEIGHT;
+        for (x, y) in cells {
+            let below = self.columns[x as usize] & ((1 << y) - 1);
+            distance = distance.min(y - (u32::BITS - below.leading_zeros()) as i8);
+            if distance == 0 {
+                break;
+            }
+        }
+        distance
+    }
+
+    // Only called on collision-free, grounded poses. A touched row clears
+    // exactly when this shape occupies all of its remaining holes.
+    fn admit(
+        &mut self,
+        b: &Board,
+        piece: &Piece,
+        pose: Pose,
+        cells: Cells,
+    ) -> Option<(Cells, Option<usize>)> {
+        let (x, y) = cells[0];
+        let seen = &mut self.accepted[piece.aliases[pose.r]][x as usize];
+        let bit = 1 << y;
+        if *seen & bit != 0 {
+            return None;
+        }
+        let mut cleared = None;
+        for (depth, count) in piece.rows[pose.r].into_iter().enumerate() {
+            if count != 0 {
+                let row = pose.y as usize - depth;
+                if self.holes[row] == count && cleared.replace(row).is_some() {
+                    return None;
+                }
+            }
+        }
+        if cleared.is_some() && (pose.turn.is_none() || piece.spin_at(b, pose) == Spin::None) {
+            return None;
+        }
+        // A rejected ordinary arrival must never hide a later spin.
+        *seen |= bit;
+        Some((cells, cleared))
+    }
+}
+
+fn enumerate<T>(
+    b: &Board,
+    p: usize,
+    mut emit: impl FnMut(Cells, Option<usize>, &Frontier, usize) -> T,
+) -> Vec<T> {
+    let Ok(piece) = spawned(b, p) else {
+        return Vec::new();
+    };
+    let mut landings = Landings::new(b);
+    let mut frontier = Frontier::new(piece.spawn);
+    let mut output = Vec::with_capacity(40);
+    let mut head = 0;
+    while head < frontier.nodes.len() {
+        let Arrival {
+            pose, first_pose, ..
+        } = frontier.nodes[head];
+        let cells = piece.cells(pose);
+        let distance = landings.distance(cells);
+        if distance == 0 {
+            if let Some((cells, row)) = landings.admit(b, piece, pose, cells) {
+                output.push(emit(cells, row, &frontier, head));
+            }
+        }
+        // Every effective move overwrites or clears rotation evidence.
+        // Incoming spin classes affect this lock only, never its successors.
+        if first_pose {
+            frontier.expand(b, piece, head);
+            if distance > 0 {
+                let drop = Pose {
+                    y: pose.y - distance,
+                    turn: None,
+                    ..pose
+                };
+                frontier.enqueue(drop, head, b'S');
             }
         }
         head += 1;
     }
-    None
+    output
+}
+
+/// One replayable representative per legal set of four physical cells,
+/// in deterministic arrival order. Full and mini spin singles both qualify.
+pub fn locks(b: &Board, p: usize) -> Vec<Lock> {
+    enumerate(b, p, |cells, row, frontier, head| {
+        let lock = replay(b, p, &frontier.path(head)).expect("enumerated lock must replay");
+        assert_eq!((lock.cells, lock.cleared), (cells, row));
+        lock
+    })
+}
+
+/// Generator projection. Do not build input strings or post-clear boards for
+/// all candidates before their fixed logical slots have even been checked.
+pub(crate) fn placements(b: &Board, p: usize) -> Vec<(Cells, Option<usize>)> {
+    enumerate(b, p, |cells, row, _, _| (cells, row))
 }

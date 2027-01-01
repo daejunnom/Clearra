@@ -7,19 +7,19 @@ use std::sync::OnceLock;
 
 const LOGICAL_ROWS: usize = HEIGHT + 3;
 
-fn validate(plan: &Plan) -> Result<(), String> {
+pub(crate) fn validate(plan: &Plan, partial: bool) -> Result<(), String> {
     validate_board(&plan.start)?;
     if plan.progress >= GOAL || !(1..=3).contains(&plan.lines) || plan.progress + plan.lines > GOAL {
         return Err("expected 0..39 previous singles and 1..3 new singles up to 40".into());
     }
     let mut occupied = [0u16; LOGICAL_ROWS];
     occupied[..HEIGHT].copy_from_slice(&plan.start);
-    if plan.slots.iter().all(Option::is_none) {
+    if !partial && plan.slots.iter().all(Option::is_none) {
         return Err("expected at least one slot".into());
     }
     for slot in &plan.slots {
         let Some(cells) = slot else {
-            if !plan.terminal() {
+            if !partial && !plan.terminal() {
                 return Err("missing nonterminal slot".into());
             }
             continue;
@@ -38,7 +38,7 @@ fn validate(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-fn project(mut cells: Cells, deleted: u32) -> Option<Cells> {
+pub(crate) fn project(mut cells: Cells, deleted: u32) -> Option<Cells> {
     for (_, y) in &mut cells {
         let bit = 1u32 << *y;
         if deleted & bit != 0 {
@@ -52,7 +52,7 @@ fn project(mut cells: Cells, deleted: u32) -> Option<Cells> {
     Some(cells)
 }
 
-fn erase_row(deleted: u32, row: usize) -> u32 {
+pub(crate) fn erase_row(deleted: u32, row: usize) -> u32 {
     let label = (0..LOGICAL_ROWS)
         .filter(|y| deleted & (1 << y) == 0)
         .nth(row)
@@ -63,7 +63,14 @@ fn erase_row(deleted: u32, row: usize) -> u32 {
 /// Every edge adds a bit. With disjoint slots, full logical rows and the
 /// compacted board depend only on the set of used pieces, not on their order.
 pub fn compile(plan: &Plan) -> Result<Graph, String> {
-    validate(plan)?;
+    compile_with(plan, witness)
+}
+
+pub(crate) fn compile_with(
+    plan: &Plan,
+    mut find: impl FnMut(&Board, usize, Cells) -> Option<Lock>,
+) -> Result<Graph, String> {
+    validate(plan, false)?;
     let mut g: Graph = std::array::from_fn(|_| Node::default());
     g[0].present = true;
     g[0].board = plan.start;
@@ -90,7 +97,7 @@ pub fn compile(plan: &Plan) -> Result<Graph, String> {
             let Some(cells) = plan.slots[p].and_then(|slot| project(slot, deleted)) else {
                 continue;
             };
-            let Some(lock) = witness(&board, p, cells) else {
+            let Some(lock) = find(&board, p, cells) else {
                 continue;
             };
             if done == plan.lines && lock.cleared.is_some() {
@@ -158,6 +165,12 @@ pub fn permutations() -> &'static [Queue] {
 /// For each entry, propagate only ranks that can reach (used, hold mode).
 /// The 16 padding bits in the last word are never set.
 pub fn verify(g: &Graph) -> Coverage {
+    propagate(g, None)
+}
+
+pub(crate) type StopMasks = [[Mask; KINDS]; 2];
+
+pub(crate) fn propagate(g: &Graph, mut stops: Option<&mut StopMasks>) -> Coverage {
     let idx = index();
     let mut out = [[[0; WORDS]; 2]; 2];
     for entry in [E, H] {
@@ -174,6 +187,11 @@ pub fn verify(g: &Graph) -> Coverage {
                     continue;
                 }
                 if node.accepting {
+                    if let Some(ref mut masks) = stops {
+                        for (dst, src) in masks[entry][k - 1].iter_mut().zip(active) {
+                            *dst |= src;
+                        }
+                    }
                     for (dst, src) in out[entry][mode].iter_mut().zip(active) {
                         *dst |= src;
                     }

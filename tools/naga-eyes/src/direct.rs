@@ -28,6 +28,8 @@ struct Walk<'a> {
     trail: [Step; KINDS],
     paths: Option<&'a mut Paths>,
     found: [bool; 2],
+    all_depths: bool,
+    stops: u8,
 }
 
 impl Walk<'_> {
@@ -60,6 +62,9 @@ impl Walk<'_> {
         }
         let mode = if state.hold_empty { E } else { H };
         if node.accepting {
+            if depth > 0 {
+                self.stops |= 1 << (depth - 1);
+            }
             if !self.found[mode] {
                 if let Some(paths) = &mut self.paths {
                     paths[mode] = Some(self.trail[..depth].to_vec());
@@ -69,44 +74,65 @@ impl Walk<'_> {
             return Ok(()); // no spawn after the fortieth single
         }
         // Once occupied, the hold can be exchanged but never becomes empty.
-        if depth == KINDS || (self.found[H] && (mode == H || self.found[E])) {
+        if depth == KINDS || (!self.all_depths && self.found[H] && (mode == H || self.found[E])) {
             return Ok(());
         }
-        let apply = |branch, current, next| {
-            state
-                .apply(branch, current, next)
-                .map_err(|e| format!("hold transition failed: {e:?}"))
-        };
-        let i = usize::from(state.cursor);
-        if i == KINDS {
-            if let Some(held) = state.hold_piece {
-                if node.spawns == ALL {
-                    // Every next-bag draw spawns here, and every exchange
-                    // locks the old hold. Even equal kinds require a real swap.
-                    let step = apply(HoldTransition::SwapHeld, held, None)?;
-                    self.play(used, depth, 'B', step)?;
-                }
+        for (action, step) in turns(&self.draws, state, node.spawns)?.into_iter().flatten() {
+            self.play(used, depth, action, step)?;
+            if !self.all_depths && self.found[H] {
+                break;
             }
-            return Ok(());
-        }
-        let current = self.draws[i];
-        if node.spawns & (1 << (piece_tag(current) - 1)) == 0 {
-            return Ok(()); // cannot hold past block-out
-        }
-        let step = apply(HoldTransition::UseCurrent, current, None)?;
-        self.play(used, depth, 'P', step)?;
-        if self.found[H] {
-            return Ok(());
-        }
-        if mode == H {
-            let step = apply(HoldTransition::SwapHeld, current, None)?;
-            self.play(used, depth, 'X', step)?;
-        } else if let Some(&next) = self.draws.get(i + 1) {
-            let step = apply(HoldTransition::StoreCurrentThenUseNext, current, Some(next))?;
-            self.play(used, depth, 'S', step)?;
         }
         Ok(())
     }
+}
+
+// Both discovery and concrete verification start at a real bag boundary.
+// check_route still consumes actual draws independently of this automaton.
+pub(crate) fn initial(draws: &[PieceKind; KINDS], entry: usize) -> HoldAutomatonState {
+    HoldAutomatonState::new(
+        PieceSourceId::new(1),
+        u16::from(entry == H),
+        (entry == H).then_some(draws[0]),
+        0,
+        0,
+        SupplyProvenanceId(1),
+    )
+}
+
+type Turns = [Option<(char, SupplyExecutionStep)>; 2];
+
+pub(crate) fn turns(
+    draws: &[PieceKind; KINDS],
+    state: HoldAutomatonState,
+    spawns: usize,
+) -> Result<Turns, String> {
+    let apply = |branch, current, next| {
+        state.apply(branch, current, next)
+            .map_err(|e| format!("hold transition failed: {e:?}"))
+    };
+    let mut out = [None, None];
+    let i = usize::from(state.cursor);
+    if i == KINDS {
+        if let Some(held) = state.hold_piece {
+            if spawns == ALL {
+                // Equal-kind boundary exchange still locks the old held piece.
+                out[0] = Some(('B', apply(HoldTransition::SwapHeld, held, None)?));
+            }
+        }
+        return Ok(out);
+    }
+    let current = draws[i];
+    if spawns & (1 << (piece_tag(current) - 1)) == 0 {
+        return Ok(out);
+    }
+    out[0] = Some(('P', apply(HoldTransition::UseCurrent, current, None)?));
+    if !state.hold_empty {
+        out[1] = Some(('X', apply(HoldTransition::SwapHeld, current, None)?));
+    } else if let Some(&next) = draws.get(i + 1) {
+        out[1] = Some(('S', apply(HoldTransition::StoreCurrentThenUseNext, current, Some(next))?));
+    }
+    Ok(out)
 }
 
 fn walk(
@@ -114,32 +140,33 @@ fn walk(
     q: &Queue,
     entry: usize,
     paths: Option<&mut Paths>,
-) -> Result<[bool; 2], String> {
+    all_depths: bool,
+) -> Result<([bool; 2], u8), String> {
     validate_queue(q, entry)?;
     let draws = q.map(kind);
-    let state = HoldAutomatonState::new(
-        PieceSourceId::new(1),
-        u16::from(entry == H),
-        (entry == H).then_some(draws[0]),
-        0,
-        0,
-        SupplyProvenanceId(1),
-    );
+    let state = initial(&draws, entry);
     let mut walk = Walk {
         graph: g,
         draws,
         trail: [Step { piece: 0, action: 'P' }; KINDS],
         paths,
         found: [false; 2],
+        all_depths,
+        stops: 0,
     };
     walk.visit(0, 0, state)?;
-    Ok(walk.found)
+    Ok((walk.found, walk.stops))
 }
 
 pub fn direct(g: &Graph, q: &Queue, entry: usize) -> Result<Paths, String> {
     let mut paths = [None, None];
-    walk(g, q, entry, Some(&mut paths))?;
+    walk(g, q, entry, Some(&mut paths), false)?;
     Ok(paths)
+}
+
+/// Concrete depth oracle for checking all terminal alternatives.
+pub fn direct_stops(g: &Graph, q: &Queue, entry: usize) -> Result<u8, String> {
+    Ok(walk(g, q, entry, None, true)?.1)
 }
 
 pub fn reference(g: &Graph) -> Coverage {
@@ -148,7 +175,7 @@ pub fn reference(g: &Graph) -> Coverage {
         for entry in [E, H] {
             // The internal permutation index supplies valid draws. A transition
             // error here is a verifier bug, never a failed queue.
-            let found = walk(g, q, entry, None).expect("valid standard bag transitions");
+            let (found, _) = walk(g, q, entry, None, false).expect("valid standard bag transitions");
             for exit in [E, H] {
                 if found[exit] {
                     result[entry][exit][rank / 64] |= 1 << (rank % 64);

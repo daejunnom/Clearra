@@ -233,3 +233,44 @@ fn different_plans_never_form_one_proof() {
         assert_ne!(contains(&a[E][E], rank), contains(&b[E][E], rank));
     }
 }
+
+#[test]
+fn product_transfer_is_an_upper_bound() {
+    // With all spawns legal and no early stop, both entry modes can choose
+    // either of the first two draws, and the rest follow the same recurrence.
+    let mut seed = 0x81c3u32;
+    let mut saw = [false; 2];
+    for trial in 0..128 {
+        let mut g = open_graph();
+        let mut moves = [0u8; 128];
+        for (s, node) in g.iter_mut().enumerate() {
+            for (p, edge) in node.edges.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if seed >> 24 < trial {
+                    *edge = None;
+                }
+                if edge.is_some() {
+                    moves[s] |= 1 << p;
+                }
+            }
+        }
+        let second = std::array::from_fn(|p| moves[1 << p]);
+        let possible = naga_standard_rules::possible_orders(moves[0], &second, |used, p| {
+            moves[used] & (1 << p) != 0
+        });
+        let exact = verify(&g);
+        for entries in [Modes::Empty, Modes::Held] {
+            assert_eq!(possible, universal(&exact, entries, Modes::Both), "trial {trial}");
+        }
+        saw[usize::from(possible)] = true;
+        for (s, node) in g.iter_mut().enumerate() {
+            if (s + trial as usize) % 11 == 1 {
+                node.spawns &= !(1 << (s % KINDS));
+            }
+        }
+        let blocked = verify(&g);
+        assert!(possible || !universal(&blocked, Modes::Empty, Modes::Both));
+        assert!(possible || !universal(&blocked, Modes::Held, Modes::Both));
+    }
+    assert_eq!(saw, [true, true]);
+}

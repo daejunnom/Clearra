@@ -256,3 +256,55 @@ fn srs_plus_84_transitions_by_61_obstacles() {
     }
     assert_eq!(cases, 5124);
 }
+
+#[test]
+fn all_locks_equal_individually_probed_fixture_targets() {
+    use std::collections::BTreeSet;
+
+    // Independent target universe from the reviewed matrices. Query each
+    // target by scalar Sonic replay, which uses neither the column distance
+    // nor the dense lock aliases or row-deficit filter in bulk enumeration.
+    let mut high = EMPTY;
+    high[20] = 40;
+    high[21] = 64;
+    let boards = [
+        EMPTY,
+        board(&[1007, 0, 8]), // ordinary drop fails, later T spin succeeds
+        board(&[991, 0, 40, 0, 8]), // S mini via fourth kick
+        board(&[1007, 967, 15]), // spin double forbidden
+        board(&[4, 4, 3]), // sealed cave
+        high,
+    ];
+    for (p, name) in "IOTSZJL".chars().enumerate() {
+        let mut targets = BTreeSet::new();
+        for shape in Matrix::load(name).cells {
+            for x in -3..10 {
+                for y in 0..27 {
+                    let mut cells = shape.map(|(dx, dy)| (x + dx, y - dy));
+                    if cells
+                        .iter()
+                        .all(|&(x, y)| (0..10).contains(&x) && (0..24).contains(&y))
+                    {
+                        cells.sort_unstable();
+                        targets.insert(cells);
+                    }
+                }
+            }
+        }
+        assert_eq!(targets.len(), [378, 207, 764, 382, 382, 764, 764][p]);
+        for b in boards {
+            let expected: BTreeSet<_> = targets
+                .iter()
+                .filter_map(|&cells| witness(&b, p, cells).map(|lock| (cells, lock.cleared)))
+                .collect();
+            let actual = locks(&b, p);
+            assert_eq!(actual, locks(&b, p), "nondeterministic {name}");
+            let mut seen = BTreeSet::new();
+            for lock in actual {
+                assert!(seen.insert((lock.cells, lock.cleared)), "duplicate {name}");
+                assert_eq!(lock, replay(&b, p, &lock.inputs).unwrap());
+            }
+            assert_eq!(expected, seen, "{name} on {b:?}");
+        }
+    }
+}

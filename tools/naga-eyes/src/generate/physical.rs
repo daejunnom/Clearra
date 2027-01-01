@@ -1,0 +1,226 @@
+//! Physical work belongs to one generator, across seed queues and line goals.
+//! A cache eviction only redoes a query. No proof is keyed by board alone.
+use super::*;
+use crate::bag::{erase_row, project};
+use std::{cell::OnceCell, collections::HashMap, sync::Arc};
+
+pub(super) type Placement = (Cells, Option<usize>);
+
+#[derive(Default)]
+pub(super) struct Cache {
+    pub stats: Stats,
+    lists: HashMap<(Board, usize), Arc<[Placement]>>,
+    evidence: HashMap<(Board, usize, Cells), Option<Lock>>,
+}
+
+impl Cache {
+    pub fn options(&mut self, b: Board, p: usize) -> Arc<[Placement]> {
+        if let Some(list) = self.lists.get(&(b, p)) {
+            self.stats.list_hits += 1;
+            return list.clone();
+        }
+        self.stats.list_builds += 1;
+        let list: Arc<[Placement]> = physics::placements(&b, p).into();
+        if self.lists.len() >= 4096 {
+            self.lists.clear();
+        }
+        self.lists.insert((b, p), list.clone());
+        list
+    }
+
+    pub fn lock(&mut self, board: &Board, p: usize, cells: Cells) -> Option<Lock> {
+        let key = (*board, p, cells);
+        if let Some(lock) = self.evidence.get(&key) {
+            self.stats.witness_hits += 1;
+            return lock.clone();
+        }
+        self.stats.witness_queries += 1;
+        let lock = witness(board, p, cells);
+        if self.evidence.len() >= 32768 {
+            self.evidence.clear();
+        }
+        self.evidence.insert(key, lock.clone());
+        lock
+    }
+
+    fn legal(&mut self, pos: &Position, p: usize, target: Cells, lines: usize) -> bool {
+        let Some(cells) = project(target, pos.deleted) else {
+            return false;
+        };
+        if let Some(list) = self.lists.get(&(pos.board, p)) {
+            self.stats.list_hits += 1;
+            return list.iter().any(|&(c, row)| c == cells && (row.is_none() || pos.done() < lines));
+        }
+        self.lock(&pos.board, p, cells)
+            .is_some_and(|l| l.cleared.is_none() || pos.done() < lines)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Position {
+    pub board: Board,
+    pub deleted: u32,
+}
+
+impl Position {
+    pub fn done(&self) -> usize {
+        self.deleted.count_ones() as usize
+    }
+
+    // Invert Rows::project before the new row disappears.
+    pub fn lift(&self, mut cells: Cells) -> Cells {
+        if self.deleted != 0 {
+            for (_, y) in &mut cells {
+                let mut rows = self.deleted;
+                while rows != 0 {
+                    if rows.trailing_zeros() > *y as u32 {
+                        break;
+                    }
+                    *y += 1;
+                    rows &= rows - 1;
+                }
+            }
+        }
+        cells
+    }
+
+    pub fn after(mut self, (cells, row): Placement) -> Self {
+        for (x, y) in cells {
+            self.board[y as usize] |= 1 << x;
+        }
+        if let Some(y) = row {
+            self.deleted = erase_row(self.deleted, y);
+            self.board.copy_within(y + 1.., y);
+            self.board[HEIGHT - 1] = 0;
+        }
+        self
+    }
+
+    // The product suffix recurrence visits subsets out of order. Reconstruct
+    // their logical occupancy without assuming that any incoming edge exists.
+    fn subset(plan: &Plan, used: usize) -> Option<Self> {
+        let mut rows = [0; HEIGHT + 3];
+        rows[..HEIGHT].copy_from_slice(&plan.start);
+        for p in bits(used) {
+            for (x, y) in plan.slots[p]? {
+                rows[y as usize] |= 1 << x;
+            }
+        }
+        let mut pos = Self { board: [0; HEIGHT], deleted: 0 };
+        let mut dest = 0;
+        for (src, row) in rows.into_iter().enumerate() {
+            if row == 1023 {
+                pos.deleted |= 1 << src;
+            } else {
+                if dest < HEIGHT {
+                    pos.board[dest] = row;
+                } else if row != 0 {
+                    return None;
+                }
+                dest += 1;
+            }
+        }
+        (pos.done() <= plan.lines).then_some(pos)
+    }
+}
+
+pub(super) struct Openings {
+    pub base: Position,
+    pub by_kind: [HashMap<Cells, Position>; KINDS],
+    pub targets: [Vec<Cells>; KINDS],
+}
+
+impl Openings {
+    pub fn new(start: Board, cache: &mut Cache) -> Self {
+        let base = Position { board: start, deleted: 0 };
+        let mut targets: [Vec<Cells>; KINDS] = std::array::from_fn(|_| Vec::new());
+        let by_kind = std::array::from_fn(|p| {
+            cache.options(start, p).iter().map(|&m| {
+                targets[p].push(m.0);
+                (m.0, base.after(m))
+            }).collect()
+        });
+        Self { base, by_kind, targets }
+    }
+
+    // Generalize discovery::Plan's spin-leading seed to every actual
+    // opening single in the selected physics. Order only, never a cut.
+    pub fn seed_key(&self, p: usize, pin: Option<Cells>) -> (bool, bool, usize, usize) {
+        let choices = &self.by_kind[p];
+        let spin = match pin {
+            Some(cells) => choices.get(&cells).is_some_and(|s| s.done() != 0),
+            None => choices.values().any(|s| s.done() != 0),
+        };
+        (!spin, pin.is_none(), choices.len(), p)
+    }
+}
+
+/// Adapted from discovery/one_bag/opening.rs::Pairs. Each newly assigned
+/// slot changes just one row and column of the directed two-lock relation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Prefix {
+    pub known: usize,
+    first: u8,
+    second: [u8; KINDS],
+}
+
+impl Prefix {
+    pub fn add(
+        &mut self,
+        plan: &Plan,
+        p: usize,
+        root: &Openings,
+        cache: &mut Cache,
+    ) -> bool {
+        let slot = |i: usize| plan.slots[i].expect("assigned slot");
+        let bit = 1 << p;
+        if root.by_kind[p].contains_key(&slot(p)) {
+            self.first |= bit as u8;
+        }
+        let old = self.known;
+        self.known |= bit;
+        if (self.known & !usize::from(self.first)).count_ones() > 1 {
+            return false;
+        }
+        for other in bits(old) {
+            for (a, b) in [(p, other), (other, p)] {
+                let Some(pos) = root.by_kind[a].get(&slot(a)) else {
+                    continue;
+                };
+                // A terminal first lock satisfies every continuation.
+                if (plan.terminal() && pos.done() == plan.lines)
+                    || cache.legal(pos, b, slot(b), plan.lines)
+                {
+                    self.second[a] |= 1 << b;
+                }
+            }
+        }
+        // For opening a,b followed by c, at least one of ab,ba,ac,bc
+        // must work. Quantify only over already assigned slots.
+        for a in bits(self.known) {
+            for b in bits(self.known & ((1 << a) - 1)) {
+                let pair = (1 << a) | (1 << b);
+                let moves = usize::from(self.second[a] | self.second[b]);
+                if moves & pair == 0 && self.known & !(moves | pair) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn needs_starter(self) -> bool {
+        self.known != usize::from(self.first)
+    }
+
+    pub fn possible_orders(self, plan: &Plan, cache: &mut Cache) -> bool {
+        debug_assert!(self.known == ALL && !plan.terminal());
+        let states: [OnceCell<Option<Position>>; 128] = std::array::from_fn(|_| OnceCell::new());
+        naga_standard_rules::possible_orders(self.first, &self.second, |used, p| {
+            let pos = states[used].get_or_init(|| Position::subset(plan, used));
+            pos.as_ref().is_some_and(|pos| {
+                cache.legal(pos, p, plan.slots[p].expect("complete plan"), plan.lines)
+            })
+        })
+    }
+}

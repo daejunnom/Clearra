@@ -1,12 +1,15 @@
-//! Naga Eyes fixed-plan verifier. No candidate generation or product dependencies.
+//! Fixed-plan verification and one-bag candidate generation for Naga Eyes.
 use clearra_core_domain::piece::piece_kind::PieceKind;
 
 pub mod physics;
 pub use physics::{Board, Cells, Lock, can_spawn, replay, validate_board, witness};
 pub mod direct;
-pub use direct::{direct, reference, audit, check_route};
+pub use direct::{audit, check_route, direct, direct_stops, reference};
 mod bag;
-pub use bag::{compile, verify, permutations};
+mod bounds;
+mod generate;
+pub use bag::{compile, permutations, verify};
+pub use generate::{Advance, Candidate, Generator, Stats};
 
 pub const PIECES: &[u8; 7] = b"IOTSZJL";
 pub const KINDS: usize = 7;
