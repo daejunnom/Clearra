@@ -5,6 +5,14 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { seal, verify } from './desktop-cli-product.mjs';
 
+test('the standalone desktop release can link the CLI ThinLTO archives', () => {
+  for (const path of ['Cargo.toml', 'apps/clearra-desktop/src-tauri/Cargo.toml']) {
+    const manifest = readFileSync(new URL('../../' + path, import.meta.url), 'utf8');
+    const profile = manifest.split(/^\[profile\.release\]\s*$/mu)[1]?.split(/^\[/mu)[0];
+    assert.match(profile ?? '', /^lto\s*=\s*"thin"\s*$/mu, path);
+  }
+});
+
 test('Tauri consumes the verified CLI libraries without rebuilding the solver', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/release-cli.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const producer = workflow.split('  windows-cli:\n')[1].split('  windows-gui:\n')[0];

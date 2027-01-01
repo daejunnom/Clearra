@@ -23,3 +23,8 @@ tauri-build = { version = "2", features = [] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# This crate is outside the CLI workspace. Its prebuilt dependencies can
+# contain LLVM bitcode only. Have rustc lower it before the native link.
+[profile.release]
+lto = "thin"
