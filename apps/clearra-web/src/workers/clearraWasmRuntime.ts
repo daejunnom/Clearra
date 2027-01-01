@@ -1357,8 +1357,8 @@ function wrapRawModule(
       setTransfer(partial);
       requireOk(raw.clearra_wasm_distributed_merge_partial());
     },
-    // A dedicated manager takes ownership of UTF-8 bytes. The receiving
-    // runner validates and consumes the same decoded array in one turn.
+    // The source can decode directly from linear memory. Only an adapter
+    // explicitly requesting ownership needs a transferable copy.
     distributed_finish_packet(phase, jobId, work, transfer = false) {
       if (!finishReady(phase, jobId, work)) return null;
       return { payload: transfer ? outputBytes() : outputText(), expected: { ...expectedRuntimeIdentity } };

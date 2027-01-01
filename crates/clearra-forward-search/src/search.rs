@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ops::{Index, IndexMut},
+    sync::Arc,
 };
 
 use clearra_core_domain::{
@@ -315,6 +316,21 @@ struct TraceStep {
 }
 
 impl TraceStep {
+    // Exactly the public damage/REN identity. The two public rotation
+    // fields are identical after materialization.
+    fn outcome_key(self) -> DamagePathStepKey {
+        (
+            self.piece,
+            canonical_result_rotation(self.piece, self.rotation),
+            self.x,
+            self.y,
+            self.hold.label(),
+            self.cleared_lines,
+            self.spin.map(|(piece, mini)| (piece.as_ascii(), mini)),
+            self.damage,
+        )
+    }
+
     fn compact(step: ForwardPathStep) -> Self {
         Self {
             piece: step.piece(),
@@ -332,6 +348,28 @@ impl TraceStep {
             damage: step.damage(),
         }
     }
+}
+
+// Compare in the same order as Vec<ForwardPathStep>. Equal prefixes
+// imply equal cumulative damage and equal boards. At an equal step key
+// only raw rotation can change the placement. Compare its mask first,
+// then the cleared rows and the new board are determined as well.
+fn compare_spin_paths(left: &[TraceStep], right: &[TraceStep]) -> std::cmp::Ordering {
+    for (&a, &b) in left.iter().rev().zip(right.iter().rev()) {
+        let order = a.outcome_key().cmp(&b.outcome_key());
+        if !order.is_eq() {
+            return order;
+        }
+        if a.rotation != b.rotation {
+            let a_mask = trace_placement(a.piece, a.rotation, a.x, a.y).words();
+            let b_mask = trace_placement(b.piece, b.rotation, b.x, b.y).words();
+            let order = a_mask.cmp(&b_mask);
+            if !order.is_eq() {
+                return order;
+            }
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 #[derive(Clone, Debug)]
@@ -1452,6 +1490,12 @@ impl ForwardQueueSession {
         &self,
         control: &ExecutionControl,
     ) -> Result<ForwardSearchReport, ForwardSearchError> {
+        // All witnesses of this rank share a single immutable source.
+        // Empty reports should never have to allocate it.
+        let mut queue: Option<Arc<[PieceKind]>> = None;
+        let mut share_queue = || {
+            Arc::clone(queue.get_or_insert_with(|| Arc::from(self.queue.as_slice())))
+        };
         let outcomes = match self.config.mode {
             ForwardSearchMode::MaximumDamage | ForwardSearchMode::DamageAtLeast(_) => {
                 let mut outcomes = Vec::new();
@@ -1461,32 +1505,19 @@ impl ForwardQueueSession {
                         return Err(ForwardSearchError::Cancelled);
                     }
                     for trace in &best.traces {
-                        self.for_each_reconstructed_path(*trace, control, |path| {
+                        self.for_each_compact_path(*trace, control, |reverse| {
                             let key = DamagePathKey {
                                 board: best.board,
-                                steps: path
-                                    .iter()
-                                    .map(|step| {
-                                        (
-                                            step.piece(),
-                                            step.rotation(),
-                                            step.x(),
-                                            step.y(),
-                                            step.hold_decision(),
-                                            step.cleared_lines(),
-                                            step.spin(),
-                                            step.damage(),
-                                        )
-                                    })
-                                    .collect(),
+                                steps: reverse.iter().rev().map(|s| s.outcome_key()).collect(),
                             };
                             if !seen.insert(key) {
                                 return Ok(());
                             }
+                            let path = self.materialize_reverse_path(reverse, control)?;
                             outcomes.push(ForwardSearchOutcome::new(
                                 outcomes.len() as u64 + 1,
                                 self.source_pattern_index,
-                                self.queue.clone(),
+                                share_queue(),
                                 None,
                                 best.board.words(),
                                 None,
@@ -1513,12 +1544,15 @@ impl ForwardQueueSession {
             }
             ForwardSearchMode::SpinFinder(_) => {
                 let mut outcomes = Vec::with_capacity(self.spin_outcomes.len());
+                let mut best = Vec::new();
+                let mut candidate = Vec::new();
+                let mut evidence_path_count = ExactPathCount::default();
                 for (index, (key, pending)) in self.spin_outcomes.iter().enumerate() {
                     if control.is_cancelled() {
                         return Err(ForwardSearchError::Cancelled);
                     }
-                    let mut evidence_path_count = ExactPathCount::default();
-                    let mut canonical_path: Option<Vec<ForwardPathStep>> = None;
+                    evidence_path_count.limbs.clear();
+                    best.clear();
                     let mut trace = pending.head;
                     while trace != NO_TRACE {
                         if control.is_cancelled() {
@@ -1527,33 +1561,32 @@ impl ForwardQueueSession {
                         let node = self.trace.get(trace);
                         self.trace
                             .add_spin_weight(&mut evidence_path_count, node.parent_head);
-                        let candidate = self.reconstruct_first_path(trace, control)?;
+                        self.first_reverse_path(trace, control, &mut candidate)?;
                         trace = node.next_or_count;
-                        if canonical_path
-                            .as_ref()
-                            .is_none_or(|current| candidate < *current)
-                        {
-                            canonical_path = Some(candidate);
+                        if best.is_empty() || compare_spin_paths(&candidate, &best).is_lt() {
+                            std::mem::swap(&mut best, &mut candidate);
                         }
                     }
-                    let path = canonical_path.expect("spin outcome owns at least one trace");
+                    debug_assert!(!best.is_empty());
+                    let path = self.materialize_reverse_path(&best, control)?;
                     let total_damage = path.last().map_or(0, ForwardPathStep::total_damage);
-                    outcomes.push(
-                        ForwardSearchOutcome::new(
-                            index as u64 + 1,
-                            self.source_pattern_index,
-                            self.queue.clone(),
-                            Some(key.group),
-                            key.board.words(),
-                            Some(key.piece),
-                            key.mini,
-                            key.lines,
-                            None,
-                            total_damage,
-                            path,
-                        )
-                        .with_evidence_path_count(evidence_path_count.decimal()),
+                    let mut outcome = ForwardSearchOutcome::new(
+                        index as u64 + 1,
+                        self.source_pattern_index,
+                        share_queue(),
+                        Some(key.group),
+                        key.board.words(),
+                        Some(key.piece),
+                        key.mini,
+                        key.lines,
+                        None,
+                        total_damage,
+                        path,
                     );
+                    if evidence_path_count.limbs != [1] {
+                        outcome = outcome.with_evidence_path_count(evidence_path_count.decimal());
+                    }
+                    outcomes.push(outcome);
                 }
                 outcomes
             }
@@ -1565,33 +1598,20 @@ impl ForwardQueueSession {
                         return Err(ForwardSearchError::Cancelled);
                     }
                     for trace in &best.traces {
-                        self.for_each_reconstructed_path(*trace, control, |path| {
+                        self.for_each_compact_path(*trace, control, |reverse| {
                             let key = DamagePathKey {
                                 board: best.board,
-                                steps: path
-                                    .iter()
-                                    .map(|step| {
-                                        (
-                                            step.piece(),
-                                            step.rotation(),
-                                            step.x(),
-                                            step.y(),
-                                            step.hold_decision(),
-                                            step.cleared_lines(),
-                                            step.spin(),
-                                            step.damage(),
-                                        )
-                                    })
-                                    .collect(),
+                                steps: reverse.iter().rev().map(|s| s.outcome_key()).collect(),
                             };
                             if !seen.insert(key) {
                                 return Ok(());
                             }
+                            let path = self.materialize_reverse_path(reverse, control)?;
                             let total_damage = path.last().map_or(0, ForwardPathStep::total_damage);
                             outcomes.push(ForwardSearchOutcome::new(
                                 0,
                                 self.source_pattern_index,
-                                self.queue.clone(),
+                                share_queue(),
                                 None,
                                 best.board.words(),
                                 None,
@@ -1623,12 +1643,13 @@ impl ForwardQueueSession {
         ))
     }
 
-    fn reconstruct_first_path(
+    fn first_reverse_path(
         &self,
         mut trace: u32,
         control: &ExecutionControl,
-    ) -> Result<Vec<ForwardPathStep>, ForwardSearchError> {
-        let mut reverse_path = Vec::new();
+        reverse_path: &mut Vec<TraceStep>,
+    ) -> Result<(), ForwardSearchError> {
+        reverse_path.clear();
         loop {
             if control.is_cancelled() {
                 return Err(ForwardSearchError::Cancelled);
@@ -1640,9 +1661,10 @@ impl ForwardQueueSession {
             }
             trace = node.parent_head;
         }
-        self.materialize_reverse_path(&reverse_path, control)
+        Ok(())
     }
 
+    #[cfg(test)]
     fn for_each_reconstructed_path(
         &self,
         trace: u32,
@@ -2705,6 +2727,53 @@ mod tests {
         });
         session.trace.get_mut(left).next_or_count = right;
         left
+    }
+
+    #[test]
+    fn compact_selection_matches_full_step_order_and_damage_identity() {
+        let config = ForwardSearchConfig::from_query(&fixed_queue_query(2));
+        let session = ForwardQueueSession::new(config, vec![PieceKind::O; 2], 0);
+        let control = ExecutionControl::default();
+        let mut paths = vec![vec![compact_o_step(0)]];
+        for piece in PieceKind::STANDARD_TETROMINOES {
+            for rotation in RotationState::ALL {
+                let mut step = TraceStep {
+                    piece,
+                    rotation,
+                    ..compact_o_step(4)
+                };
+                paths.push(vec![step, compact_o_step(0)]);
+                step.hold = TraceHoldDecision::Store;
+                paths.push(vec![step, compact_o_step(0)]);
+                step.spin = Some((piece, true));
+                step.damage = 2;
+                paths.push(vec![step, compact_o_step(0)]);
+            }
+        }
+        let full: Vec<_> = paths
+            .iter()
+            .map(|p| session.materialize_reverse_path(p, &control).unwrap())
+            .collect();
+        for (i, left) in paths.iter().enumerate() {
+            for (j, right) in paths.iter().enumerate() {
+                assert_eq!(compare_spin_paths(left, right), full[i].cmp(&full[j]));
+            }
+            for (step, visible) in left.iter().rev().zip(&full[i]) {
+                assert_eq!(
+                    step.outcome_key(),
+                    (
+                        visible.piece(),
+                        visible.rotation(),
+                        visible.x(),
+                        visible.y(),
+                        visible.hold_decision(),
+                        visible.cleared_lines(),
+                        visible.spin(),
+                        visible.damage(),
+                    )
+                );
+            }
+        }
     }
 
     #[test]

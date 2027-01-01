@@ -2338,11 +2338,11 @@ pub(super) fn solution_coverage_union_matches_global<T>(
 ) -> bool {
     let word_count = pattern_count.div_ceil(u64::BITS as usize);
     global_words.len() == word_count
-        && (0..word_count).all(|word_index| {
-            coverages.iter().fold(0_u64, |union, coverage| {
-                union | covered_patterns(coverage).word_at(word_index)
-            }) == global_words[word_index]
-        })
+        && PatternBitSet::union_words_match(
+            word_count,
+            coverages.iter().map(&covered_patterns),
+            |index| global_words[index],
+        )
 }
 
 pub(super) fn validate_worker_partial_probability_surface(

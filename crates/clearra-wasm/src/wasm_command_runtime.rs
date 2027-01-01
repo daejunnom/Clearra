@@ -1614,12 +1614,34 @@ impl WasmSearchReport {
 }
 
 fn board_words_hex(words: [u64; 4]) -> String {
+    // Emit each limb in place. A path contains two masks per lock and may
+    // include holes between occupied limbs after a line clear.
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let highest = words.iter().rposition(|word| *word != 0).unwrap_or(0);
-    let mut output = format!("0x{:x}", words[highest]);
-    for word in words[..highest].iter().rev() {
-        output.push_str(&format!("{word:016x}"));
+    let first = 16 - (words[highest].leading_zeros() as usize / 4).min(15);
+    let mut output = String::with_capacity(2 + highest * 16 + first);
+    output.push_str("0x");
+    let mut width = first;
+    for &word in words[..=highest].iter().rev() {
+        for shift in (0..width).rev() {
+            output.push(DIGITS[((word >> (4 * shift)) & 15) as usize] as char);
+        }
+        width = 16;
     }
     output
+}
+
+#[test]
+fn board_mask_preserves_hex_width_across_limbs() {
+    assert_eq!(board_words_hex([0; 4]), "0x0");
+    for bit in 0..256 {
+        let mut words = [0_u64; 4];
+        words[bit / 64] = 1 << (bit % 64);
+        words[0] |= 0xa5;
+        let [a, b, c, d] = words;
+        let padded = format!("{d:016x}{c:016x}{b:016x}{a:016x}");
+        assert_eq!(board_words_hex(words), format!("0x{}", padded.trim_start_matches('0')));
+    }
 }
 
 fn try_host_status(status: clearra_app::AppStatus) -> HostAppStatus {

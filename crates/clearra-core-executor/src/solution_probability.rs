@@ -4,7 +4,7 @@ use clearra_core_domain::solution::normalized_tiling_solution::{
 };
 use clearra_coverage::pattern::{
     pattern_bitset::PatternBitSet,
-    weighted_pattern_set::{covered_weight_in_pattern_order, WeightedPatternSet},
+    weighted_pattern_set::WeightedPatternSet,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -357,15 +357,13 @@ pub fn normalized_solution_probability_reports(
         // compact storage representation. Use the same ordered evaluation as
         // the App validator; do not leak uniform-multiply rounding into this
         // otherwise representation-independent evidence.
-        let probability =
-            covered_weight_in_pattern_order(weights.len(), covered_patterns, |pattern| {
-                weights.weight(pattern)
-            })
+        let (probability, covered_count) = weights
+            .ordered_covered_weight_and_count(covered_patterns)
             .ok_or(NormalizedSolutionProbabilityError::PatternWeightMismatch)?;
         reports.push(SolutionProbabilityReport {
             solution_key: solution_key.clone(),
             probability: canonical_probability(probability.get()),
-            covered_pattern_count: covered_patterns.count_ones() as usize,
+            covered_pattern_count: covered_count as usize,
             pattern_count: weights.len(),
             probability_complete: inputs_complete,
         });

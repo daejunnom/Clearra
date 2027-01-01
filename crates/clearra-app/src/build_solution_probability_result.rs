@@ -1408,13 +1408,12 @@ fn validate_normalized_coverage_union(
     {
         return Err(BuildSolutionProbabilityResultError::CoverageUnionMismatch);
     }
-    for (word_index, global_word) in global_words.iter().copied().enumerate() {
-        let union = coverage.iter().fold(0_u64, |union, row| {
-            union | row.covered_patterns().word_at(word_index)
-        });
-        if union != global_word {
-            return Err(BuildSolutionProbabilityResultError::CoverageUnionMismatch);
-        }
+    if !clearra_coverage::pattern::pattern_bitset::PatternBitSet::union_words_match(
+        expected_word_count,
+        coverage.iter().map(|row| row.covered_patterns()),
+        |index| global_words[index],
+    ) {
+        return Err(BuildSolutionProbabilityResultError::CoverageUnionMismatch);
     }
     Ok(())
 }

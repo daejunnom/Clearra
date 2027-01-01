@@ -1,3 +1,4 @@
+import { trailingZeroes, occupiedRows, paintSolutionPage } from './solutionMask.ts';
 import {
   encodeCtk3,
   encodeCtk3Bundle,
@@ -172,7 +173,7 @@ export function parseSolutionKey(key: string): SolutionExportPage | null {
     placements.push(decoded);
   }
   return {
-    height: compact ? Math.max(1, highestOccupiedRow(occupied) + 1) : height,
+    height: compact ? occupiedRows(occupied) : height,
     initialMask,
     placements
   };
@@ -200,17 +201,9 @@ export function renderSolutionBoard(
 ): SolutionExportBoard {
   validatePage(page);
   const requestedHeight = Math.max(1, Math.min(24, Math.trunc(minimumHeight || 1)));
-  const height = Math.max(
-    requestedHeight,
-    page.height,
-    highestOccupiedRow(occupiedMask(page)) + 1
-  );
-  const cells = Array<SolutionBoardCell>(height * BOARD_WIDTH).fill(null);
-  paintDisplayMask(cells, height, page.initialMask, 'G');
-  for (const placement of page.placements) {
-    paintDisplayMask(cells, height, placement.mask, placement.piece);
-  }
-  return { cells, height, page };
+  // validatePage already checked that every occupied bit fits page.height.
+  const height = Math.max(requestedHeight, page.height);
+  return { cells: paintSolutionPage(page, height), height, page };
 }
 
 export function encodeSolution(
@@ -303,7 +296,7 @@ export function finesseWitnessCtkPages(
   }
 
   const expectedOccupied = occupiedMask(selected);
-  let maximumY = highestOccupiedRow(expectedOccupied);
+  let maximumY = occupiedRows(expectedOccupied) - 1;
   const steps = witness.placements.map((placement) => {
     if (!isSolutionPiece(placement.piece) ||
       !Number.isInteger(placement.rotation) || placement.rotation < 0 || placement.rotation > 3 ||
@@ -386,8 +379,7 @@ export function encodeColoredFumenPages(pages: SolutionExportPage[]): string {
     throw new SolutionExportError('fumen-page-limit');
   }
   for (const page of pages) {
-    validatePage(page);
-    const height = Math.max(1, highestOccupiedRow(occupiedMask(page)) + 1);
+    const height = occupiedRows(validatedOccupiedMask(page));
     if (height > FUMEN_HEIGHT) {
       throw new SolutionExportError('fumen-height-unsupported');
     }
@@ -403,12 +395,11 @@ export function encodeColoredFumenPages(pages: SolutionExportPage[]): string {
 }
 
 export function solutionPageToCtk3Page(page: SolutionExportPage): Ctk3Page {
-  validatePage(page);
-  return solutionPageToCtk3PageUnchecked(page);
+  return solutionPageToCtk3PageUnchecked(page, validatedOccupiedMask(page));
 }
 
-function solutionPageToCtk3PageUnchecked(page: SolutionExportPage): Ctk3Page {
-  const height = Math.max(1, highestOccupiedRow(occupiedMask(page)) + 1);
+function solutionPageToCtk3PageUnchecked(page: SolutionExportPage, mask = occupiedMask(page)): Ctk3Page {
+  const height = occupiedRows(mask);
   const cells = Array<Ctk3Color>(height * BOARD_WIDTH).fill(null);
   paintCtkMask(cells, page.initialMask, 'G');
   for (const placement of page.placements) {
@@ -559,6 +550,10 @@ function paintCtkMask(
 }
 
 export function validatePage(page: SolutionExportPage) {
+  validatedOccupiedMask(page);
+}
+
+function validatedOccupiedMask(page: SolutionExportPage): bigint {
   if (!Number.isInteger(page.height) || page.height < 1 || page.height > 24) {
     throw new SolutionExportError('invalid-page');
   }
@@ -578,22 +573,7 @@ export function validatePage(page: SolutionExportPage) {
     }
     occupied |= placement.mask;
   }
-}
-
-function paintDisplayMask(
-  cells: SolutionBoardCell[],
-  height: number,
-  mask: bigint,
-  value: Exclude<SolutionBoardCell, null>
-) {
-  while (mask !== 0n) {
-    const bit = trailingZeroes(mask);
-    const x = bit % BOARD_WIDTH;
-    const y = Math.floor(bit / BOARD_WIDTH);
-    if (y >= height) throw new SolutionExportError('invalid-page');
-    cells[(height - y - 1) * BOARD_WIDTH + x] = value;
-    mask &= mask - 1n;
-  }
+  return occupied;
 }
 
 function occupiedMask(page: SolutionExportPage): bigint {
@@ -601,25 +581,6 @@ function occupiedMask(page: SolutionExportPage): bigint {
     (mask, placement) => mask | placement.mask,
     page.initialMask
   );
-}
-
-function highestOccupiedRow(mask: bigint): number {
-  if (mask === 0n) return 0;
-  let bit = -1;
-  while (mask !== 0n) {
-    mask >>= 1n;
-    bit += 1;
-  }
-  return Math.floor(bit / BOARD_WIDTH);
-}
-
-function trailingZeroes(value: bigint): number {
-  let count = 0;
-  while ((value & 1n) === 0n) {
-    value >>= 1n;
-    count += 1;
-  }
-  return count;
 }
 
 function popcount(value: bigint): number {
@@ -637,7 +598,7 @@ function* parsedFumenPages(
   for (const key of keys) {
     const page = parseSolutionKey(key);
     if (!page) throw new SolutionExportError('invalid-solution-key');
-    const height = Math.max(1, highestOccupiedRow(occupiedMask(page)) + 1);
+    const height = occupiedRows(occupiedMask(page));
     if (height > FUMEN_HEIGHT) {
       throw new SolutionExportError('fumen-height-unsupported');
     }

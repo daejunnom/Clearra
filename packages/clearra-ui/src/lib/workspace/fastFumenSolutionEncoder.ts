@@ -1,3 +1,4 @@
+import { trailingZeroes } from './solutionMask.ts';
 import type {
   SolutionExportPage,
   SolutionPiece
@@ -312,14 +313,4 @@ function formatFumenPayload(payload: string): string {
     parts.push(payload.slice(offset, offset + 47));
   }
   return parts.join('?');
-}
-
-function trailingZeroes(value: bigint): number {
-  let count = 0;
-  let current = value;
-  while ((current & 1n) === 0n) {
-    current >>= 1n;
-    count += 1;
-  }
-  return count;
 }

@@ -557,6 +557,8 @@ pub(super) struct Discovery {
     claim: Option<memo::Ticket>,
     failed: HashSet<ForwardBoard>,
     fields: Fields,
+    // The seed is fixed across every partition handled by this job.
+    report_queue: Option<Arc<[PieceKind]>>,
     completed: Option<ForwardSearchReport>,
 }
 impl Discovery {
@@ -610,6 +612,7 @@ impl Discovery {
             claim: None,
             failed: HashSet::new(),
             fields: Fields::new(),
+            report_queue: None,
             completed: None,
         }
     }
@@ -845,10 +848,13 @@ impl Discovery {
         let spin = step.spin();
         let group =
             spin.map(|_| spin_group(self.plan.config.spin_profile, step.piece().as_ascii()));
+        let queue = self
+            .report_queue
+            .get_or_insert_with(|| Arc::from(self.seed.queue.as_slice()));
         let mut out = ForwardSearchOutcome::new(
             0,
             self.plan.seed_index as u32,
-            self.seed.queue.clone(),
+            Arc::clone(queue),
             group,
             step.board_after(),
             spin.map(|_| step.piece()),
@@ -1213,7 +1219,7 @@ impl Probe {
                     let mut out = ForwardSearchOutcome::new(
                         1,
                         index,
-                        source.to_vec(),
+                        Arc::from(source),
                         spin.then(|| spin_group(self.plan.config.spin_profile, 'T')),
                         b.words(),
                         spin.then_some(PieceKind::T),

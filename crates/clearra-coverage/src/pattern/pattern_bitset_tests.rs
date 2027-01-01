@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn block_union_matches_scalar_words_without_filling_sparse_caches() {
+    let n = 257 * 64 + 3;
+    let rows = [
+        PatternBitSet::from_pattern_indices(n, vec![1, 8191, 8192, 16384]).unwrap(),
+        PatternBitSet::from_contiguous_range(n, 8188..8200).unwrap(),
+        PatternBitSet::from_patterns(n, (0..n).step_by(3).map(PatternId::new)).unwrap(),
+    ];
+    let retained = rows.each_ref().map(PatternBitSet::checked_storage_retained_bytes);
+    let words = rows[0].word_count();
+    let expected = |i| rows.iter().fold(0, |union, row| union | row.word_at(i));
+    assert!(PatternBitSet::union_words_match(words, rows.iter(), expected));
+    for bad in [0, 127, 128, 256, words - 1] {
+        assert!(!PatternBitSet::union_words_match(words, rows.iter(), |i| {
+            expected(i) ^ u64::from(i == bad)
+        }));
+    }
+    for row in &rows {
+        assert!(row.to_owned_words().into_iter().eq((0..words).map(|i| row.word_at(i))));
+    }
+    assert_eq!(retained, rows.each_ref().map(PatternBitSet::checked_storage_retained_bytes));
+}
+
+#[test]
 fn union_uses_or_semantics() {
     let left = PatternBitSet::from_patterns(4, [PatternId::new(0), PatternId::new(2)])
         .expect("valid left");

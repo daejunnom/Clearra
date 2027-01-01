@@ -303,7 +303,7 @@ pub(super) struct ConditionalState {
 /// Try to certify an entire clear-to-empty candidate using only bounded
 /// catalog / row-frame work. Scratch is fixed-size stack storage; there is no
 /// heap allocation, CandidateProjection, BuildOrderGraph or primitive search.
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn compile(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,
@@ -311,7 +311,7 @@ pub(super) fn compile(
     compile_with_guard(catalog, candidate, |_, _, _, _, _| false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn compile_with_guard(
     catalog: &GeometryCatalog,
     candidate: &GeometryCandidate,

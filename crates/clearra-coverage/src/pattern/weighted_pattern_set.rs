@@ -179,12 +179,10 @@ impl WeightedPatternSet {
     /// Reproduce the total of the serialized weight sequence without
     /// allocating an explicit table, including for partial uniform mass.
     pub(crate) fn total_weight_in_pattern_order(&self) -> ProbabilityValue {
-        if matches!(self.storage, WeightStorage::Explicit(_)) {
+        let Some((weight, terminal)) = self.repeated_weights() else {
             return self.total_weight();
-        }
-        let total = (0..self.len())
-            .map(|i| self.weight(PatternId::new(i)).expect("in range").get())
-            .sum();
+        };
+        let total = repeated_sum(weight, terminal, self.len(), true);
         ProbabilityValue::new(normalize_total(total, self.len()))
             .expect("validated weights have bounded mass")
     }
@@ -207,19 +205,28 @@ impl WeightedPatternSet {
         if coverage.pattern_count() != self.len() {
             return None;
         }
-        if coverage.count_ones() as usize == self.len() {
+        let count = coverage.count_ones();
+        self.covered_weight_from_count(coverage, count)
+    }
+
+    pub(crate) fn covered_weight_from_count(
+        &self,
+        coverage: &PatternBitSet,
+        covered: u32,
+    ) -> Option<ProbabilityValue> {
+        if covered as usize == self.len() {
             return Some(self.total_weight());
         }
         let total = match &self.storage {
             WeightStorage::Uniform { weight, .. } => {
-                weight.get() * f64::from(coverage.count_ones())
+                weight.get() * f64::from(covered)
             }
             WeightStorage::UniformWithTerminalRemainder {
                 weight,
                 terminal_weight,
                 count,
             } => {
-                let covered_count = coverage.count_ones() as usize;
+                let covered_count = covered as usize;
                 let includes_terminal = coverage.contains(PatternId::new(*count - 1));
                 if includes_terminal {
                     weight.get() * covered_count.saturating_sub(1) as f64 + terminal_weight.get()
@@ -234,6 +241,111 @@ impl WeightedPatternSet {
         };
         ProbabilityValue::new(total.min(1.0)).ok()
     }
+
+    fn repeated_weights(&self) -> Option<(ProbabilityValue, ProbabilityValue)> {
+        match &self.storage {
+            WeightStorage::Explicit(_) => None,
+            WeightStorage::Uniform { weight, .. } => Some((*weight, *weight)),
+            WeightStorage::UniformWithTerminalRemainder {
+                weight, terminal_weight, ..
+            } => Some((*weight, *terminal_weight)),
+        }
+    }
+
+    /// Ordered wire probability and its cardinality share the same popcount.
+    pub fn ordered_covered_weight_and_count(
+        &self,
+        coverage: &PatternBitSet,
+    ) -> Option<(ProbabilityValue, u32)> {
+        if self.len() != coverage.pattern_count() {
+            return None;
+        }
+        let count = coverage.count_ones();
+        let probability = self.ordered_covered_weight(coverage, count)?;
+        Some((probability, count))
+    }
+
+    pub(crate) fn ordered_covered_weight(
+        &self,
+        coverage: &PatternBitSet,
+        count: u32,
+    ) -> Option<ProbabilityValue> {
+        if let Some(total) = self.repeated_partition(coverage, count as usize, true) {
+            return finish_ordered(total, self.len(), count);
+        }
+        covered_weight_in_pattern_order(self.len(), coverage, |id| self.weight(id))
+    }
+
+    pub(crate) fn repeated_partition(
+        &self,
+        coverage: &PatternBitSet,
+        selected: usize,
+        covered: bool,
+    ) -> Option<f64> {
+        // count_ones saturates at u32::MAX. A larger universe needs the
+        // original ordered iterator, including for its complement.
+        if self.len() > u32::MAX as usize {
+            return None;
+        }
+        let (weight, terminal) = self.repeated_weights()?;
+        let last = coverage.contains(PatternId::new(self.len() - 1)) == covered;
+        Some(repeated_sum(weight, terminal, selected, last))
+    }
+}
+
+fn finish_ordered(total: f64, pattern_count: usize, covered: u32) -> Option<ProbabilityValue> {
+    ProbabilityValue::new(if covered as usize == pattern_count {
+        normalize_total(total, pattern_count)
+    } else {
+        total.min(1.0)
+    })
+    .ok()
+}
+
+/// Exact sum of a validated ordered sequence with one optional final
+/// exceptional weight. Each exponent band has a uniform spacing. In units
+/// of that spacing, adding a constant advances by a fixed integer, except
+/// at a half-way tie where the result always has even parity. Two matching
+/// steps therefore certify the stride through the rest of the band. Never
+/// skip the addition that crosses into a new band.
+fn repeated_sum(
+    weight: ProbabilityValue,
+    terminal: ProbabilityValue,
+    selected: usize,
+    includes_terminal: bool,
+) -> f64 {
+    let add = weight.get();
+    let mut remaining = selected - usize::from(includes_terminal);
+    let mut sum = 0.0_f64;
+    // Small runs are cheaper as a direct chain of additions.
+    const FRACTION: u64 = (1_u64 << 52) - 1;
+    while remaining > 256 {
+        let before = sum.to_bits();
+        sum += add;
+        remaining -= 1;
+        let after = sum.to_bits();
+        if after == before {
+            remaining = 0;
+            break;
+        }
+        if (before ^ after) > FRACTION {
+            continue;
+        }
+        let stride = after - before;
+        if (sum + add).to_bits() - after == stride {
+            let available = (FRACTION - (after & FRACTION)) / stride;
+            let skip = available.min(remaining as u64);
+            sum = f64::from_bits(after + skip * stride);
+            remaining -= skip as usize;
+        }
+    }
+    for _ in 0..remaining {
+        sum += add;
+    }
+    if includes_terminal {
+        sum += terminal.get();
+    }
+    sum
 }
 
 /// Evaluates serialized per-solution probability evidence in ascending pattern
@@ -258,12 +370,7 @@ pub fn covered_weight_in_pattern_order(
     for pattern in coverage.covered_patterns_before(pattern_count) {
         total += weight_at(pattern)?.get();
     }
-    let total = if coverage.count_ones() as usize == pattern_count {
-        normalize_total(total, pattern_count)
-    } else {
-        total.min(1.0)
-    };
-    ProbabilityValue::new(total).ok()
+    finish_ordered(total, pattern_count, coverage.count_ones())
 }
 
 fn canonical_terminal_remainder(

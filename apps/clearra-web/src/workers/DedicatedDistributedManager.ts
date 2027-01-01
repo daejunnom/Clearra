@@ -2,6 +2,8 @@ import type { ClearraWasmWorkerEvent } from '@clearra/ui/wasm';
 import { listenForWasmOwnerTermination } from '@clearra/ui/wasm-lifecycle';
 import {
   ClearraWasmRuntimeError,
+  decodeClearraWasmEvents,
+  type ClearraWasmEventPacket,
   type AcceleratorWorkerRelation,
   type AcceleratorWorkerSynopsis,
   type ClearraDistributedPlan,
@@ -85,6 +87,7 @@ export class DedicatedDistributedManager {
   private lastStreamSample = -Infinity;
   private lastStreamCount = 0;
   private sourceTail: Promise<void> = Promise.resolve();
+  private sourceFinal: Extract<ClearraWasmWorkerEvent, {event: 'final_response'}> | null = null;
 
   constructor(
     private readonly options: DedicatedManagerOptions,
@@ -122,7 +125,20 @@ export class DedicatedDistributedManager {
             if (message.error) reject(fromFailure(message.error));
             else if (!message.terminal || !isTerminal(message.terminal)) reject(new Error('dedicated manager omitted its terminal event'));
             else if (this.cancelled) reject(new Error('distributed search cancelled'));
-            else { onEvent(message.terminal); resolve(message.terminal); }
+            else {
+              const event = message.terminal;
+              const saved = this.sourceFinal;
+              if (saved && (event.event !== saved.event || event.job_id !== saved.job_id)) {
+                reject(new Error('distributed completion does not match its source'));
+                return;
+              }
+              // The manager only adds scheduling/profile metadata. Reattach
+              // the original validated tree after its drain and reset barrier.
+              const result = saved ? { ...saved, ...event, response: saved.response,
+                webgpu_backend: saved.webgpu_backend, search_report: saved.search_report } as ClearraWasmWorkerEvent : event;
+              onEvent(result);
+              resolve(result);
+            }
           }
         };
         const relation = this.options.conditionedPack;
@@ -147,6 +163,7 @@ export class DedicatedDistributedManager {
       // Terminate the manager only after it drained and explicitly closed its
       // children; cancellation/failure also invalidates every queued source RPC.
       this.rejectRun = null;
+      this.sourceFinal = null;
       const worker = this.worker;
       this.worker = null;
       if (worker) {
@@ -226,10 +243,24 @@ export class DedicatedDistributedManager {
         if (!SOURCE_METHODS.includes(request.method)) throw new Error('unknown distributed source operation');
         const method = wasm[request.method];
         if (typeof method !== 'function') throw new Error('distributed source operation is unavailable');
-        // Transfer the original envelope once. Parsing on the source would
-        // also require cloning every outcome and path into this manager.
-        const args = request.method === 'distributed_finish_packet' ? [...request.args, true] : request.args;
-        value = Reflect.apply(method, wasm, args);
+        value = Reflect.apply(method, wasm, request.args);
+        if (request.method === 'distributed_finish_packet' && value !== null) {
+          // Decode once on the WASM owner. Only the completion identity needs
+          // to reach the scheduler. The potentially large result stays local.
+          const packet = value as ClearraWasmEventPacket;
+          const events = decodeClearraWasmEvents(packet);
+          const control = events.map(event => {
+            if (event.event !== 'final_response') return event;
+            if (this.sourceFinal || event.job_id !== this.options.jobId) {
+              throw new Error('unexpected distributed source completion');
+            }
+            this.sourceFinal = event;
+            return { schema_version: event.schema_version, runtime: event.runtime,
+              event: event.event, job_id: event.job_id,
+              response: { runtime_identity: packet.expected } };
+          });
+          value = { payload: JSON.stringify(control), expected: packet.expected };
+        }
         if (request.method === 'distributed_reset') this.sourceOwned = false;
       }
       if (current()) worker.postMessage({ type: 'source-reply', generation: request.generation,

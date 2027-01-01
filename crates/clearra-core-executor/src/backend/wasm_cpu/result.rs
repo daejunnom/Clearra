@@ -2791,15 +2791,14 @@ impl WasmExactSearchSession {
         }
         // Validate the union without allocating a second universe or filling
         // sparse rows' lazy dense caches while the complete source is live.
-        for word_index in 0..outcome.covered_patterns.word_count() {
-            let source_word = outcome.solution_coverage.iter().fold(0_u64, |word, entry| {
-                word | entry.covered_patterns().word_at(word_index)
-            });
-            if source_word != outcome.covered_patterns.word_at(word_index) {
-                return Err(WasmExactSearchError::InvalidProblem(
-                    "wasm_parallel_pc_minimum_source_coverage_mismatch",
-                ));
-            }
+        if !PatternBitSet::union_words_match(
+            outcome.covered_patterns.word_count(),
+            outcome.solution_coverage.iter().map(SolutionCoverage::covered_patterns),
+            |index| outcome.covered_patterns.word_at(index),
+        ) {
+            return Err(WasmExactSearchError::InvalidProblem(
+                "wasm_parallel_pc_minimum_source_coverage_mismatch",
+            ));
         }
         Ok(true)
     }
@@ -5633,17 +5632,15 @@ impl WasmExactSearchSession {
         } else if self.b2b_inventory.is_some() {
             // Match the wire's ordinal addition, including the last draw
             // remainder, without expanding or formatting the weight table.
-            let weights = universe.weights();
-            clearra_coverage::pattern::weighted_pattern_set::covered_weight_in_pattern_order(
-                weights.len(),
-                &self.covered_patterns,
-                |p| weights.weight(p),
-            )
-            .ok_or(WasmExactSearchError::InvalidProblem(
-                "wasm_pc_b2b_weight_mismatch",
-            ))?
-            .get()
-            .to_string()
+            universe
+                .weights()
+                .ordered_covered_weight_and_count(&self.covered_patterns)
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_pc_b2b_weight_mismatch",
+                ))?
+                .0
+                .get()
+                .to_string()
         } else {
             universe
                 .weights()

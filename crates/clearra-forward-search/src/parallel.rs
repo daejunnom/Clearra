@@ -2180,9 +2180,25 @@ fn decode_report(
     let peak_frontier = reader.count()?;
     let outcome_count = reader.collection_count(MIN_OUTCOME_BYTES)?;
     let mut outcomes = Vec::with_capacity(outcome_count);
+    // Equal wire slices have the same decoded source. Keep accepting mixed
+    // queues and validate every byte whenever the source changes.
+    let mut previous: Option<(&[u8], Arc<[PieceKind]>)> = None;
     for _ in 0..outcome_count {
         let source_pattern_index = reader.u32()?;
-        let source_queue = decode_piece_vec(reader)?;
+        let queue_len = reader.collection_count(1)?;
+        let bytes = reader.take(queue_len)?;
+        let source_queue = match &previous {
+            Some((known, queue)) if *known == bytes => Arc::clone(queue),
+            _ => {
+                let queue: Arc<[PieceKind]> = bytes
+                    .iter()
+                    .copied()
+                    .map(piece_from_code)
+                    .collect::<Result<_, _>>()?;
+                previous = Some((bytes, Arc::clone(&queue)));
+                queue
+            }
+        };
         let group = match reader.u8()? {
             0 => None,
             1 => Some(ForwardSpinGroup::T),
@@ -2598,7 +2614,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn decimal_string(&mut self) -> Result<String, ForwardParallelError> {
+    fn decimal_string(&mut self) -> Result<&'a str, ForwardParallelError> {
         let length = self.collection_count(1)?;
         let bytes = self.take(length)?;
         if bytes.is_empty()
@@ -2610,7 +2626,7 @@ impl<'a> Reader<'a> {
                 "forward_decimal_count_invalid",
             ));
         }
-        String::from_utf8(bytes.to_vec())
+        std::str::from_utf8(bytes)
             .map_err(|_| ForwardParallelError::InvalidWire("forward_decimal_count_invalid"))
     }
 
@@ -3453,6 +3469,37 @@ mod tests {
     }
 
     #[test]
+    fn report_wire_reuses_equal_sources_and_checks_changed_sources() {
+        let outcomes = [PieceKind::I, PieceKind::I, PieceKind::O]
+            .into_iter()
+            .map(|piece| {
+                ForwardSearchOutcome::new(
+                    0,
+                    0,
+                    Arc::from([piece]),
+                    None,
+                    [0; 4],
+                    None,
+                    false,
+                    0,
+                    None,
+                    0,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let report = ForwardSearchReport::new(true, [0; 4], 1, 0, 0, 0, outcomes);
+        let mut bytes = Vec::new();
+        encode_report(&mut bytes, &report);
+        let decoded = decode_report(&mut Reader::new(&bytes), false, false).unwrap();
+        assert_eq!(decoded, report);
+        let rows = decoded.outcomes();
+        assert!(std::ptr::eq(rows[0].source_queue(), rows[1].source_queue()));
+        assert_ne!(rows[1].source_queue(), rows[2].source_queue());
+        assert_eq!(rows[0].evidence_path_count(), "1");
+    }
+
+    #[test]
     fn report_wire_preserves_arbitrary_precision_spin_evidence_count() {
         let expected = "340282366920938463463374607431768211456";
         let report = ForwardSearchReport::new(
@@ -3465,7 +3512,7 @@ mod tests {
             vec![ForwardSearchOutcome::new(
                 1,
                 0,
-                vec![PieceKind::T],
+                Arc::from([PieceKind::T]),
                 Some(ForwardSpinGroup::T),
                 [0; 4],
                 Some(PieceKind::T),

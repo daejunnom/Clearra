@@ -547,3 +547,12 @@ test('Build rejects malformed or cross-contract coverage summaries as one unit',
     /solutionCommentReader\(language, projection, finesseView\)/u,
     'solution comments must react to the result family and active language');
 });
+
+test('numbered queues do not displace coverage fields or conceal a duplicate at the end', () => {
+  const report = coverageReport();
+  for (let i = 0; i < 250; i++) report.summary_fields.push(['failed_pattern_' + i, 'IOTS']);
+  assert.equal(production.buildProbabilityCoverageAggregation(report, 'buildability').state, 'authorized');
+  report.summary_fields.push(['covered_pattern_count', '3']);
+  assert.equal(production.buildProbabilityCoverageAggregation(report, 'buildability').reason,
+    'missing-or-duplicate-coverage-field');
+});

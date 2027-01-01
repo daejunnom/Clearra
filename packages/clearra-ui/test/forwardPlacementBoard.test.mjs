@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { replaySetupCompletionBoard, replaySetupPlacementBoard } from '../src/lib/workspace/setupPlacementBoard.ts';
+import { trailingZeroes, occupiedRows } from '../src/lib/workspace/solutionMask.ts';
 
 import {
   forwardCommonFieldBoard,
@@ -96,4 +98,45 @@ test('malformed, incomplete or inconsistent witnesses are never selectable', () 
   assert.equal(forwardCommonFieldBoard(0x3fn, {
     ...valid, source_queue: 'IO', path: [{ ...finishLine, cleared_row_mask: 2 }, placeO]
   }), null);
+});
+
+test('all preview positions preserve low and high bits across 32-bit boundaries', () => {
+  for (let bit = 0; bit < 240; bit++) {
+    const mask = 1n << BigInt(bit);
+    assert.equal(trailingZeroes(mask | (1n << 239n)), bit);
+    assert.equal(occupiedRows(mask), Math.floor(bit / 10) + 1);
+    const board = replayForwardPlacementBoard(mask, 24, []);
+    assert.equal(board.cells[(23 - Math.floor(bit / 10)) * 10 + bit % 10], 'G');
+  }
+});
+
+test('disjoint clears remap following placements without losing the two surviving rows', () => {
+  const initial = 0x3fen | (0x3fen << 20n);
+  const vertical = 1n | (1n << 10n) | (1n << 20n) | (1n << 30n);
+  const next = 0xc03n << 1n;
+  const pieces = [
+    { piece: 'I', rotation: 1, x: 0, y: 0, cleared_lines: 2 },
+    { piece: 'O', rotation: 0, x: 1, y: 0, cleared_lines: 0 }
+  ];
+  const forward = replayForwardPlacementBoard(initial, 4, [
+    { ...pieces[0], placement_mask: String(vertical), cleared_row_mask: 5, board_after_mask: '0x401' },
+    { ...pieces[1], placement_mask: String(next), cleared_row_mask: 0, board_after_mask: String(next | 0x401n) }
+  ]);
+  assert.equal(forward.height, 6);
+  assert.equal(forward.page.placements[1].mask, (6n << 10n) | (6n << 30n));
+  assert.equal(forward.finalMask, next | 0x401n);
+  assert.equal(replaySetupCompletionBoard(String(initial), pieces, 4), null);
+});
+
+test('setup and forward replay retain the same completion after consecutive clears', () => {
+  const initial = 0x3fn | (0x3fn << 10n);
+  const step = { piece: 'I', rotation: 0, x: 6, y: 0, cleared_lines: 1 };
+  const setup = replaySetupCompletionBoard(String(initial), [step, step], 4);
+  const forward = replayForwardPlacementBoard(initial, 'auto', [
+    { ...finishLine, board_after_mask: '0x3f' }, finishLine
+  ]);
+  assert.deepEqual(setup.cells, forward.cells);
+  assert.deepEqual(setup.page, forward.page);
+  assert.equal(replaySetupPlacementBoard('0x0', [step], 4), null);
+  assert.equal(replaySetupCompletionBoard(String(initial), [step], 4), null);
 });

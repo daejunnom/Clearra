@@ -16,7 +16,7 @@ use crate::{
     pattern::{
         pattern_bitset::PatternBitSet,
         pattern_id::PatternId,
-        weighted_pattern_set::{covered_weight_in_pattern_order, WeightedPatternSet},
+        weighted_pattern_set::WeightedPatternSet,
     },
     universe::coverage_universe_guard::CoverageUniverseGuard,
 };
@@ -182,7 +182,8 @@ impl PatternCoverageAggregation {
             );
         }
 
-        let success_pattern_count = usize::try_from(success_coverage.count_ones())
+        let covered = success_coverage.count_ones();
+        let success_pattern_count = usize::try_from(covered)
             .map_err(|_| PatternCoverageAggregationError::CountOverflow)?;
         let failed_pattern_count = authority
             .pattern_count()
@@ -200,11 +201,11 @@ impl PatternCoverageAggregation {
             (ProbabilityValue::ZERO, materialized_probability_mass)
         } else {
             let success_probability = match order {
-                CoverageWeightOrder::Native => weights.covered_weight(success_coverage),
+                CoverageWeightOrder::Native => {
+                    weights.covered_weight_from_count(success_coverage, covered)
+                }
                 CoverageWeightOrder::Serialized => {
-                    covered_weight_in_pattern_order(weights.len(), success_coverage, |id| {
-                        weights.weight(id)
-                    })
+                    weights.ordered_covered_weight(success_coverage, covered)
                 }
             }
             .ok_or(
@@ -215,7 +216,7 @@ impl PatternCoverageAggregation {
             )?;
             (
                 success_probability,
-                uncovered_probability(success_coverage, weights)?,
+                uncovered_probability(success_coverage, weights, failed_pattern_count)?,
             )
         };
         let partitioned = success_probability.get() + failed_probability.get();
@@ -374,15 +375,23 @@ pub fn success_conditional_probability(
 fn uncovered_probability(
     success_coverage: &PatternBitSet,
     weights: &WeightedPatternSet,
+    failed_count: usize,
 ) -> Result<ProbabilityValue, PatternCoverageAggregationError> {
     // Keep the exact order of additions, including any terminal remainder.
-    let mut failed = 0.0_f64;
-    for pattern_index in success_coverage.uncovered_pattern_indices() {
-        failed += weights
-            .weight(PatternId::new(pattern_index))
-            .ok_or(PatternCoverageAggregationError::MissingPatternWeight { pattern_index })?
-            .get();
-    }
+    let mut failed = if let Some(total) =
+        weights.repeated_partition(success_coverage, failed_count, false)
+    {
+        total
+    } else {
+        let mut total = 0.0_f64;
+        for pattern_index in success_coverage.uncovered_pattern_indices() {
+            total += weights
+                .weight(PatternId::new(pattern_index))
+                .ok_or(PatternCoverageAggregationError::MissingPatternWeight { pattern_index })?
+                .get();
+        }
+        total
+    };
     // Match the constructor's bounded summation tolerance, not an arbitrary
     // clamp. A materially invalid sum must still fail the probability guard.
     if failed > 1.0 && failed - 1.0 <= summation_tolerance(weights.len()) {

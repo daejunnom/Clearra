@@ -5,6 +5,32 @@ fn weight(value: f64) -> ProbabilityValue {
 }
 
 #[test]
+fn repeated_weight_runs_match_scalar_bits_across_exponents_and_ties() {
+    for add in [
+        0.0,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::from_bits((1.0 / 131072.0_f64).to_bits() + 1),
+        1.0 / 5040.0,
+        1.0 / 4_233_600.0,
+        0.1,
+    ] {
+        let mut scalar = 0.0_f64;
+        let mut previous = 0;
+        for n in [0, 1, 255, 256, 257, 511, 512, 513, 1025, 5039, 65537] {
+            for _ in previous..n {
+                scalar += add;
+            }
+            previous = n;
+            let actual = repeated_sum(weight(add), weight(0.25), n, false);
+            assert_eq!(actual.to_bits(), scalar.to_bits(), "add={add}, n={n}");
+            let last = repeated_sum(weight(add), weight(0.25), n + 1, true);
+            assert_eq!(last.to_bits(), (scalar + 0.25).to_bits());
+        }
+    }
+}
+
+#[test]
 fn rejects_total_weight_above_one() {
     let result = WeightedPatternSet::new(vec![weight(0.6), weight(0.4), weight(1.0e-12)]);
 
@@ -125,6 +151,9 @@ fn ordered_solution_probability_preserves_uniform_and_terminal_weight_values() {
                 compact.weight(pattern)
             })
             .unwrap();
+            let (fast, covered) = compact.ordered_covered_weight_and_count(&coverage).unwrap();
+            assert_eq!(fast.get().to_bits(), compact_report.get().to_bits());
+            assert_eq!(covered, coverage.count_ones());
             assert_eq!(
                 compact_report.get().to_bits(),
                 explicit.covered_weight(&coverage).unwrap().get().to_bits(),

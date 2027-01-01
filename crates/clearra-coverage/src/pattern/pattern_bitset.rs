@@ -642,12 +642,69 @@ impl PatternBitSet {
         }
     }
 
+    /// Check a union against one word source using bounded scratch. Callers
+    /// validate the universe separately. Within each block a sparse row is
+    /// located once, and a dense row is read sequentially.
+    pub fn union_words_match<'a>(
+        word_count: usize,
+        rows: impl Iterator<Item = &'a Self> + Clone,
+        expected: impl Fn(usize) -> u64,
+    ) -> bool {
+        let mut scratch = [0_u64; 128];
+        for start in (0..word_count).step_by(scratch.len()) {
+            let len = (word_count - start).min(scratch.len());
+            let block = &mut scratch[..len];
+            block.fill(0);
+            for row in rows.clone() {
+                row.union_word_block(start, block);
+            }
+            if block.iter().enumerate().any(|(i, &w)| w != expected(start + i)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn union_word_block(&self, start: usize, block: &mut [u64]) {
+        if start >= self.word_count() {
+            return;
+        }
+        match &self.storage {
+            PatternBitStorage::Dense(words) => {
+                for (dst, &src) in block.iter_mut().zip(&words[start..]) {
+                    *dst |= src;
+                }
+            }
+            PatternBitStorage::Interval(range) => {
+                let first = start.max(range.ranks.start / 64);
+                let end = (start + block.len()).min(range.ranks.end.div_ceil(64));
+                for index in first..end {
+                    block[index - start] |= range.word(index);
+                }
+            }
+            PatternBitStorage::Sparse(storage) => {
+                let ids = &storage.pattern_ids;
+                let first = ids.partition_point(|&id| (id as usize) < start * 64);
+                for &id in &ids[first..] {
+                    let offset = id as usize / 64 - start;
+                    if offset >= block.len() {
+                        break;
+                    }
+                    block[offset] |= 1_u64 << (id % 64);
+                }
+            }
+        }
+    }
+
     /// Copies the canonical dense representation without populating a sparse
     /// bitset's lazy dense cache. The returned vector is the sole new owner.
     pub fn to_owned_words(&self) -> Vec<u64> {
-        (0..self.word_count())
-            .map(|word_index| self.word_at(word_index))
-            .collect()
+        if let PatternBitStorage::Dense(words) = &self.storage {
+            return words.to_vec();
+        }
+        let mut words = vec![0; self.word_count()];
+        self.union_word_block(0, &mut words);
+        words
     }
 
     pub fn shared_words(&self) -> Arc<[u64]> {

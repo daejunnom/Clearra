@@ -1,8 +1,7 @@
+import { PlacementReplay } from './placementReplay.ts';
+import { paintSolutionPage } from './solutionMask.ts';
 import type { ClearraWasmSearchPathStep } from '../wasm/wasmCommandClient';
-import type {
-  SolutionExportPage,
-  SolutionExportPlacement
-} from './solutionExport';
+import type { SolutionExportPage } from './solutionExport';
 
 export type SetupPiece = 'I' | 'O' | 'T' | 'S' | 'Z' | 'J' | 'L';
 export type SetupBoardCell = SetupPiece | 'G' | null;
@@ -81,100 +80,36 @@ function replayPlacementBoard(
   height: number
 ): SetupPlacementBoard | null {
   if (initialMask < 0n || expectedFinalMask < 0n) return null;
-  const logicalRows = emptyRows(height);
-  const displayRows = emptyRows(height);
-  const logicalToDisplay = Array.from({ length: height }, (_, row) => row);
-  const placements: SolutionExportPlacement[] = [];
-  if (!writeInitialBoard(logicalRows, displayRows, initialMask)) return null;
-
+  if (!Number.isInteger(height) || height < 1 || (initialMask >> BigInt(height * BOARD_WIDTH))) {
+    return null;
+  }
+  const replay = new PlacementReplay(initialMask, height);
   for (const step of path) {
     const piece = setupPiece(step.piece);
     const shape = piece && SHAPES[piece][step.rotation];
     if (!piece || !shape) return null;
 
-    let placementMask = 0n;
+    let placement = 0n;
     for (const [dx, dy] of shape) {
       const x = step.x + dx;
       const y = step.y + dy;
-      if (x < 0 || x >= BOARD_WIDTH || y < 0 || y >= logicalRows.length) return null;
-      const displayY = logicalToDisplay[y];
-      if (logicalRows[y][x] !== null || displayRows[displayY][x] !== null) return null;
-      logicalRows[y][x] = piece;
-      displayRows[displayY][x] = piece;
-      placementMask |= 1n << BigInt(displayY * BOARD_WIDTH + x);
+      if (!Number.isInteger(x) || !Number.isInteger(y) ||
+          x < 0 || x >= BOARD_WIDTH || y < 0 || y >= height) return null;
+      placement |= 1n << BigInt(y * BOARD_WIDTH + x);
     }
-    placements.push({ mask: placementMask, piece });
-
-    const fullRows = logicalRows
-      .map((row, index) => (row.every((cell) => cell !== null) ? index : -1))
-      .filter((row) => row >= 0);
-    if (fullRows.length !== step.cleared_lines) return null;
-
-    for (let row = fullRows.length - 1; row >= 0; row -= 1) {
-      logicalRows.splice(fullRows[row], 1);
-      logicalToDisplay.splice(fullRows[row], 1);
-    }
-    for (let row = 0; row < fullRows.length; row += 1) {
-      logicalRows.push(Array<SetupBoardCell>(BOARD_WIDTH).fill(null));
-      logicalToDisplay.push(displayRows.length);
-      displayRows.push(Array<SetupBoardCell>(BOARD_WIDTH).fill(null));
-    }
+    if (replay.lock(piece, placement, step.cleared_lines) === null) return null;
   }
-
-  if (occupiedMask(logicalRows) !== expectedFinalMask) return null;
-  while (
-    displayRows.length > height &&
-    displayRows[displayRows.length - 1].every((cell) => cell === null)
-  ) {
-    displayRows.pop();
-  }
-  const resultHeight = displayRows.length;
-  return {
-    cells: displayRows.slice().reverse().flat(),
-    height: resultHeight,
-    page: { height: resultHeight, initialMask, placements }
-  };
+  return replay.finalMask === expectedFinalMask ? replay.board(height) : null;
 }
 
 export function setupFinalBoard(finalMask: string, height = 4): SetupPlacementBoard {
   const mask = parseMask(finalMask);
-  const cells = Array<SetupBoardCell>(height * BOARD_WIDTH).fill(null);
-  if (mask < 0n) return { cells, height, page: null };
-  for (let bit = 0; bit < cells.length; bit += 1) {
-    if ((mask & (1n << BigInt(bit))) !== 0n) {
-      const x = bit % BOARD_WIDTH;
-      const y = Math.floor(bit / BOARD_WIDTH);
-      cells[(height - 1 - y) * BOARD_WIDTH + x] = 'G';
-    }
+  if (mask < 0n) {
+    return { cells: Array<SetupBoardCell>(height * BOARD_WIDTH).fill(null), height, page: null };
   }
-  return {
-    cells,
-    height,
-    page: { height, initialMask: mask, placements: [] }
-  };
-}
-
-function emptyRows(height: number): SetupBoardCell[][] {
-  return Array.from({ length: height }, () =>
-    Array<SetupBoardCell>(BOARD_WIDTH).fill(null)
-  );
-}
-
-function writeInitialBoard(
-  logicalRows: SetupBoardCell[][],
-  displayRows: SetupBoardCell[][],
-  mask: bigint
-): boolean {
-  const cellCount = logicalRows.length * BOARD_WIDTH;
-  if (mask >> BigInt(cellCount)) return false;
-  for (let bit = 0; bit < cellCount; bit += 1) {
-    if ((mask & (1n << BigInt(bit))) === 0n) continue;
-    const x = bit % BOARD_WIDTH;
-    const y = Math.floor(bit / BOARD_WIDTH);
-    logicalRows[y][x] = 'G';
-    displayRows[y][x] = 'G';
-  }
-  return true;
+  const page = { height, initialMask: mask, placements: [] };
+  const visible = BigInt.asUintN(height * BOARD_WIDTH, mask);
+  return { cells: paintSolutionPage({ ...page, initialMask: visible }, height), height, page };
 }
 
 function setupPiece(value: string): SetupPiece | null {
@@ -195,14 +130,4 @@ function parseMask(value: string): bigint {
   } catch {
     return -1n;
   }
-}
-
-function occupiedMask(rows: SetupBoardCell[][]): bigint {
-  let mask = 0n;
-  for (let y = 0; y < rows.length; y += 1) {
-    for (let x = 0; x < BOARD_WIDTH; x += 1) {
-      if (rows[y][x] !== null) mask |= 1n << BigInt(y * BOARD_WIDTH + x);
-    }
-  }
-  return mask;
 }

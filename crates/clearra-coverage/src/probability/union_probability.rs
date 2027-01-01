@@ -16,7 +16,7 @@ pub fn union_probability(
     weights: &WeightedPatternSet,
 ) -> Result<ProbabilityValue, UnionProbabilityError> {
     let mut total = 0.0;
-    for pattern in covered_patterns.covered_patterns() {
+    for pattern in covered_patterns.covered_patterns_before(covered_patterns.pattern_count()) {
         let weight = weights
             .weight(pattern)
             .ok_or(UnionProbabilityError::MissingWeight {

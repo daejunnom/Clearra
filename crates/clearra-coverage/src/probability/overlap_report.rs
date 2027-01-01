@@ -8,8 +8,7 @@ pub struct OverlapReport {
 impl OverlapReport {
     pub fn between(left: &PatternBitSet, right: &PatternBitSet) -> Self {
         let overlapping_patterns = left
-            .covered_patterns()
-            .into_iter()
+            .covered_patterns_before(left.pattern_count())
             .filter(|pattern| right.contains(*pattern))
             .collect();
         Self {

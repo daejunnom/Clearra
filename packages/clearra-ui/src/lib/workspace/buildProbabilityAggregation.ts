@@ -141,6 +141,21 @@ export function buildProbabilityAggregationAuthority(
   };
 }
 
+const COVERAGE_KEYS = new Set([
+  'coverage_aggregation_contract',
+  'coverage_aggregation_availability',
+  'coverage_aggregation_complete',
+  'coverage_aggregation_source_row_count',
+  'materialized_pattern_count',
+  'covered_pattern_count',
+  'failed_pattern_count',
+  'coverage_probability',
+  'failed_coverage_probability',
+  'materialized_probability_mass',
+  'coverage_probability_denominator',
+  'probability_complete'
+]);
+
 /**
  * Projects the executor-owned, product-neutral PC/Build coverage aggregation.
  *
@@ -165,28 +180,19 @@ export function buildProbabilityCoverageAggregation(
 ): BuildProbabilityCoverageAggregation {
   if (!report) return { state: 'pending', reason: null };
 
-  const exact = (key: string): string | null => {
-    const values = report.summary_fields
-      .filter(([field]) => field === key)
-      .map(([, value]) => value);
-    return values.length === 1 ? values[0] : null;
-  };
-  const requiredKeys = [
-    'coverage_aggregation_contract',
-    'coverage_aggregation_availability',
-    'coverage_aggregation_complete',
-    'coverage_aggregation_source_row_count',
-    'materialized_pattern_count',
-    'covered_pattern_count',
-    'failed_pattern_count',
-    'coverage_probability',
-    'failed_coverage_probability',
-    'materialized_probability_mass',
-    'coverage_probability_denominator',
-    'probability_complete'
-  ] as const;
-  const fields = Object.fromEntries(requiredKeys.map((key) => [key, exact(key)]));
-  if (Object.values(fields).some((value) => value === null)) {
+  // Failed queue reports can carry thousands of numbered rows. Only retain
+  // contract fields and reject duplicates while walking that payload once.
+  const fields: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [key, value] of report.summary_fields) {
+    if (!COVERAGE_KEYS.has(key)) continue;
+    if (Object.hasOwn(fields, key) || value === null) {
+      return { state: 'rejected', reason: 'missing-or-duplicate-coverage-field' };
+    }
+    fields[key] = value;
+    count++;
+  }
+  if (count !== COVERAGE_KEYS.size) {
     return { state: 'rejected', reason: 'missing-or-duplicate-coverage-field' };
   }
   if (

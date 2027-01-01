@@ -257,7 +257,7 @@ pub(super) use experiment_modes::{
     in_strict_prefix_order, record_strict_prefix_work, with_catalog_static_guards,
     with_packed_upper_target, with_strict_prefix_order,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) use experiment_modes::{with_target_reverse, with_upper_bound};
 struct PrefixCompileOptions<'a> {
     target_reverse: bool,

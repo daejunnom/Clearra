@@ -185,21 +185,21 @@ function sourceFixture() {
       supply_semantics_id: 'clearra.supply.projected-terminal-lookahead.v1',
       artifact_schema_version: 'clearra.solution-data.v1'
     };
-    const transferred: ArrayBuffer[] = [];
+    const retained = 'solution'.repeat(10_000);
     for (const jobId of [1, 2]) {
       if (jobId === 2) {
         wasm.distributed_finish_start = wasm.distributed_finish_advance =
           () => { throw new Error('validated finish must drain only once'); };
         wasm.distributed_finish_packet = (phase, id, work, transfer) => {
-          assert.equal(transfer, true);
+          assert.ok(!transfer, 'the source decodes its own envelope');
           assert.equal(id, jobId);
           if (phase === 'start') { assert.equal(work, 3); return null; }
           assert.equal(phase, 'advance');
           assert.equal(work, 128);
-          const payload = new TextEncoder().encode(JSON.stringify([
-            { ...terminal(id), response: { status: 'success', runtime_identity: expected } }
-          ])).buffer;
-          transferred.push(payload);
+          const payload = JSON.stringify([
+            { ...terminal(id), response: { status: 'success', runtime_identity: expected },
+              search_report: { normalized_solution_keys: [retained] } }
+          ]);
           return { payload, expected };
         };
       }
@@ -216,7 +216,9 @@ function sourceFixture() {
       assert.equal((await run).event, 'final_response');
       assert.deepEqual(authority.snapshot().used, { computeUnits: 0, memoryBytes: 0n });
     }
-    assert.deepEqual(transferred.map(bytes => bytes.byteLength), [0], 'manager owns the terminal envelope');
+    assert.ok(!JSON.stringify(realm.lastDone).includes(retained));
+    const last = events.find(event => event.job_id === 2 && event.event === 'final_response');
+    assert.ok(last?.event === 'final_response' && JSON.stringify(last.search_report).includes(retained));
     assert.equal(realm.sourceMethods.filter(method => method === 'distributed_finish_packet').length, 2);
     assert.deepEqual(pool.sizes, [2, 2]);
     assert.deepEqual(sizes, [1, 10, 1, 10], 'stream sizing always reads the live source');

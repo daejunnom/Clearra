@@ -127,6 +127,7 @@ test("the canonical product gate owns publication and archived service workflows
     assert.doesNotMatch(readFileSync(workflow(name), "utf8"), /discord|oracle[-_ ](deploy|runtime|ssh)/iu);
   }
   assert.match(publication, /workflows: \["Publish Product Release"\]/u);
+  assert.ok(publication.includes("!startsWith(github.event.workflow_run.head_commit.message, '[full preflight] [pages only]')"));
   assert.match(publication, /canonical-acceptance-evidence\.mjs verify[\s\S]+git tag --annotate[\s\S]+verify-remote-annotated-tag\.mjs[\s\S]+git cat-file tag[\s\S]+gh release create[\s\S]+release-publication-evidence\.mjs capture/u);
   assert.doesNotMatch(publication, /git push .*--force|git tag .*--force|gh workflow run/u);
 });

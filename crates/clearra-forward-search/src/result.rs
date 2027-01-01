@@ -118,7 +118,7 @@ impl ForwardPathStep {
 pub struct ForwardSearchOutcome {
     id: u64,
     source_pattern_index: u32,
-    source_queue: Vec<PieceKind>,
+    source_queue: Arc<[PieceKind]>,
     group: Option<ForwardSpinGroup>,
     final_board: [u64; 4],
     spin_piece: Option<PieceKind>,
@@ -126,7 +126,8 @@ pub struct ForwardSearchOutcome {
     spin_lines: u8,
     ren_count: Option<u8>,
     total_damage: u32,
-    evidence_path_count: String,
+    // A sole witness needs no decimal allocation, including after wire decode.
+    evidence_path_count: Option<Box<str>>,
     evidence_complete: bool,
     path: Vec<ForwardPathStep>,
 }
@@ -136,7 +137,7 @@ impl ForwardSearchOutcome {
     pub(crate) fn new(
         id: u64,
         source_pattern_index: u32,
-        source_queue: Vec<PieceKind>,
+        source_queue: Arc<[PieceKind]>,
         group: Option<ForwardSpinGroup>,
         final_board: [u64; 4],
         spin_piece: Option<PieceKind>,
@@ -157,7 +158,7 @@ impl ForwardSearchOutcome {
             spin_lines,
             ren_count,
             total_damage,
-            evidence_path_count: "1".to_owned(),
+            evidence_path_count: None,
             evidence_complete: true,
             path,
         }
@@ -200,7 +201,7 @@ impl ForwardSearchOutcome {
     /// search trace DAG; this field reports the exact folded witness count without materializing
     /// an exponentially duplicated result vector.
     pub fn evidence_path_count(&self) -> &str {
-        &self.evidence_path_count
+        self.evidence_path_count.as_deref().unwrap_or("1")
     }
     pub const fn evidence_complete(&self) -> bool {
         self.evidence_complete
@@ -209,12 +210,15 @@ impl ForwardSearchOutcome {
         &self.path
     }
 
-    pub(crate) fn with_evidence_path_count(mut self, count: String) -> Self {
-        debug_assert!(!count.is_empty());
-        debug_assert!(count.bytes().all(|byte| byte.is_ascii_digit()));
-        debug_assert!(count != "0");
-        debug_assert!(!count.starts_with('0'));
-        self.evidence_path_count = count;
+    pub(crate) fn with_evidence_path_count(
+        mut self,
+        count: impl AsRef<str> + Into<Box<str>>,
+    ) -> Self {
+        let digits: &str = count.as_ref();
+        debug_assert!(!digits.is_empty());
+        debug_assert!(digits.bytes().all(|byte| byte.is_ascii_digit()));
+        debug_assert!(!digits.starts_with('0'));
+        self.evidence_path_count = (digits != "1").then(|| count.into());
         self
     }
 
