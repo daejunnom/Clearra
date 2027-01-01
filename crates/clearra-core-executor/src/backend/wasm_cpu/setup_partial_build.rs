@@ -59,16 +59,24 @@ impl<'a> SetupLocks<'a> {
         &mut self,
         workspace: &mut ReachabilityWorkspace,
     ) -> Option<InstantiatedRealization> {
+        let first = self.poses.next()?;
         let frame = LocalRelationRowFrame::new(self.catalog.height(), self.deleted_rows);
+        if workspace.lock_reachable_instantiated_in_frame(
+            self.catalog,
+            self.board,
+            self.piece,
+            first,
+            frame,
+        ) {
+            return Some(first);
+        }
+        // The first miss proves that vertical entry is blocked for this
+        // grounded footprint. Share just that test, as the PC dependency
+        // engine does. Each alternate rotation still needs its own kicks.
         self.poses.find(|&pose| {
             debug_assert_eq!(pose.lock_mask, self.lock_mask);
-            workspace.lock_reachable_instantiated_in_frame(
-                self.catalog,
-                self.board,
-                self.piece,
-                pose,
-                frame,
-            )
+            debug_assert_eq!(pose.lock_y, first.lock_y);
+            workspace.lock_after_shared_drop_miss(self.catalog, self.board, self.piece, pose, frame)
         })
     }
 

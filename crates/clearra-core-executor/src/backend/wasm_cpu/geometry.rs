@@ -778,6 +778,10 @@ impl GeometryCompilerState {
 // A failed mask allocation leaves the exact lookup available without retrying.
 #[derive(Default)]
 struct SetupGeometryPrefixes {
+    // Allocation only. Each residual owns new frames and its own family
+    // references. A complete traversal pops the root, and an interrupted
+    // traversal discards every pending frame before handing storage back.
+    stack: Vec<CompileFrame>,
     counts: Vec<u32>,
     next_piece_masks: Option<Vec<u8>>,
     domain_support_cache: DomainSupportCache,
@@ -1427,6 +1431,9 @@ impl FamilyCompiler {
     ) -> Self {
         let target_depth = targets.first().map_or(0, |target| target.key.total_count());
         let depth = used_counts.iter().copied().sum();
+        let mut stack = prefixes.stack;
+        debug_assert!(stack.is_empty());
+        stack.push(CompileFrame::child(remaining, depth, NO_ROW, 0));
         Self {
             equivalent_inventory: None,
             targets,
@@ -1436,7 +1443,7 @@ impl FamilyCompiler {
             admissible_prefixes: prefixes.counts,
             compile_domain: state.compile_domain,
             used_counts,
-            stack: vec![CompileFrame::child(remaining, depth, NO_ROW, 0)],
+            stack,
             residual_memo: state.residual_memo,
             domain_support_cache: prefixes.domain_support_cache,
             same_tile_parents: SameTileParentMode::from_experiment(),
@@ -1459,7 +1466,8 @@ impl FamilyCompiler {
         }
     }
 
-    fn into_completion_state(self) -> (GeometryCompilerState, SetupGeometryPrefixes) {
+    fn into_completion_state(mut self) -> (GeometryCompilerState, SetupGeometryPrefixes) {
+        self.stack.clear();
         (
             GeometryCompilerState {
                 family: self.family,
@@ -1468,6 +1476,7 @@ impl FamilyCompiler {
                 compile_domain: self.compile_domain,
             },
             SetupGeometryPrefixes {
+                stack: self.stack,
                 counts: self.admissible_prefixes,
                 next_piece_masks: Some(self.next_piece_masks),
                 domain_support_cache: self.domain_support_cache,
@@ -2298,6 +2307,9 @@ mod precomputed_geometry_tests {
         let masks = oracle.geometry_prefixes.next_piece_masks.as_ref().unwrap();
         assert_eq!(masks[0], 0b11);
         let original = masks.as_ptr();
+        let scratch = &oracle.geometry_prefixes.stack;
+        assert!(scratch.is_empty() && scratch.capacity() >= 6);
+        let original_stack = scratch.as_ptr();
         let mut rows = Vec::new();
         oracle
             .collect_available_rows(
@@ -2342,6 +2354,8 @@ mod precomputed_geometry_tests {
             )
             .unwrap();
         assert_eq!(fallback, rows);
+        assert!(oracle.geometry_prefixes.stack.is_empty());
+        assert_eq!(oracle.geometry_prefixes.stack.as_ptr(), original_stack);
         assert_eq!(oracle.available_row_arena.capacity(), 0);
         assert_eq!(oracle.available_row_cache.capacity(), 0);
         assert_eq!(
@@ -2697,6 +2711,7 @@ impl CompleteCandidateFamilyCompiler {
                 compile_domain: FamilyCompileDomain::PermutationClosedGeometry,
             },
             SetupGeometryPrefixes {
+                stack: Vec::new(),
                 counts: self.geometry_prefixes,
                 next_piece_masks: None,
                 domain_support_cache: DomainSupportCache::default(),

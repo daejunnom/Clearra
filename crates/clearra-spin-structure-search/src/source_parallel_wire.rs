@@ -9,6 +9,8 @@ const TASK: u32 = u32::from_le_bytes(*b"SSTK");
 const MANIFEST: u32 = u32::from_le_bytes(*b"SSMF");
 const RESULT: u32 = u32::from_le_bytes(*b"SSRS");
 const ORDERS: u32 = u32::from_le_bytes(*b"SSOR");
+// The existing singleton tags and layouts remain byte-for-byte compatible.
+const RESULTS: u32 = u32::from_le_bytes(*b"SSBR");
 const VERSION: u32 = 2;
 
 pub(super) fn is_init(input: &[u8]) -> bool {
@@ -36,6 +38,14 @@ pub(super) fn task(query: &SpinStructureQuery, task: Task) -> Vec<u8> {
             put_u64(&mut out, ordinal as u64);
             put_operation(&mut out, target);
         }
+        Task::Targets { first, targets } => {
+            out.push(3);
+            put_u64(&mut out, first as u64);
+            out.push(targets.len() as u8);
+            for target in targets {
+                put_operation(&mut out, target);
+            }
+        }
         Task::Orders(task) => {
             out.push(2);
             put_order_task(&mut out, &task);
@@ -54,6 +64,17 @@ pub(super) fn read_task(bytes: &[u8], query: &SpinStructureQuery) -> Result<Task
             target: read.operation()?,
         },
         2 => Task::Orders(read.order_task(query)?),
+        3 => {
+            let first = read.index()?;
+            let count = read.batch_count()?;
+            let mut targets = Vec::with_capacity(count);
+            for _ in 0..count {
+                let target = read.operation()?;
+                validate_operation(target, query)?;
+                targets.push(target);
+            }
+            Task::Targets { first, targets }
+        }
         _ => return Err(wire_error("spin_task_kind_invalid")),
     };
     read.end()?;
@@ -123,17 +144,24 @@ pub(super) struct CompletionEncoder {
     regular: std::vec::IntoIter<SpinStructureOutcome>,
     mini: std::vec::IntoIter<SpinStructureOutcome>,
 }
+pub(super) fn batch_header(query: &SpinStructureQuery, count: usize) -> Vec<u8> {
+    let mut out = header(RESULTS);
+    put_query(&mut out, query);
+    out.push(count as u8);
+    out
+}
+
 impl CompletionEncoder {
-    pub(super) fn new(completion: SpinStructureSourceCompletion) -> Self {
-        let mut out = header(RESULT);
+    pub(super) fn new(completion: SpinStructureSourceCompletion, batch: Option<Vec<u8>>) -> Self {
         let report = completion.report;
-        put_query(
-            &mut out,
-            report
-                .query
-                .as_ref()
-                .expect("private completed source query"),
-        );
+        let mut out = batch.unwrap_or_else(|| {
+            let mut out = header(RESULT);
+            put_query(
+                &mut out,
+                report.query.as_ref().expect("private completed source query"),
+            );
+            out
+        });
         put_u64(&mut out, completion.ordinal as u64);
         put_operation(&mut out, completion.target);
         put_stages(&mut out, report.stages);
@@ -165,7 +193,7 @@ impl CompletionEncoder {
 
 pub(super) enum Decoded {
     Manifest(Vec<StructureOperation>),
-    Completion(SpinStructureSourceCompletion),
+    Completions(Vec<SpinStructureSourceCompletion>),
     Orders(OrderCompletion),
 }
 enum DecodeKind {
@@ -186,6 +214,8 @@ pub(super) struct Decoder {
     bytes: Vec<u8>,
     cursor: usize,
     kind: DecodeKind,
+    remaining: usize,
+    completed: Vec<SpinStructureSourceCompletion>,
 }
 impl Decoder {
     pub(super) fn new(bytes: &[u8], query: &SpinStructureQuery) -> Result<Self, Error> {
@@ -195,6 +225,7 @@ impl Decoder {
             return Err(wire_error("spin_wire_version_unsupported"));
         }
         read.require_query(query)?;
+        let mut remaining = 0;
         let kind = match magic {
             ORDERS => {
                 let task = read.order_task(query)?;
@@ -208,42 +239,11 @@ impl Decoder {
                     targets: Vec::new(),
                 }
             }
-            RESULT => {
-                let ordinal = read.index()?;
-                let target = read.operation()?;
-                let stages = read.stages()?;
-                let minimum = read.u8()?;
-                let layer_count = read.count32(65)?;
-                if layer_count > usize::from(query.placement_limit()) {
-                    return Err(wire_error("spin_layer_count_invalid"));
+            RESULT | RESULTS => {
+                if magic == RESULTS {
+                    remaining = read.batch_count()? - 1;
                 }
-                let mut layers = Vec::with_capacity(layer_count);
-                for _ in 0..layer_count {
-                    layers.push(read.layer()?);
-                }
-                let regular = read.index()?;
-                let mini = read.index()?;
-                let total = regular
-                    .checked_add(mini)
-                    .ok_or_else(|| wire_error("spin_outcome_count_overflow"))?;
-                if total > (bytes.len() - read.cursor) / 150 {
-                    return Err(wire_error("spin_outcome_count_exceeds_packet"));
-                }
-                DecodeKind::Completion {
-                    ordinal,
-                    target,
-                    regular,
-                    mini,
-                    report: Box::new(SpinStructureReport {
-                        query: Some(query.clone()),
-                        stages,
-                        layers,
-                        minimum_placements: (minimum != 0).then_some(minimum),
-                        complete: true,
-                        workers_used: 1,
-                        ..SpinStructureReport::default()
-                    }),
-                }
+                Self::read_completion(&mut read, query)?
             }
             _ => return Err(wire_error("spin_result_kind_invalid")),
         };
@@ -251,7 +251,65 @@ impl Decoder {
             cursor: read.cursor,
             bytes: bytes.to_vec(),
             kind,
+            remaining,
+            completed: Vec::new(),
         })
+    }
+    fn read_completion(
+        read: &mut Reader<'_>,
+        query: &SpinStructureQuery,
+    ) -> Result<DecodeKind, Error> {
+        let ordinal = read.index()?;
+        let target = read.operation()?;
+        let stages = read.stages()?;
+        let minimum = read.u8()?;
+        let layer_count = read.count32(65)?;
+        if layer_count > usize::from(query.placement_limit()) {
+            return Err(wire_error("spin_layer_count_invalid"));
+        }
+        let mut layers = Vec::with_capacity(layer_count);
+        for _ in 0..layer_count {
+            layers.push(read.layer()?);
+        }
+        let regular = read.index()?;
+        let mini = read.index()?;
+        let total = regular
+            .checked_add(mini)
+            .ok_or_else(|| wire_error("spin_outcome_count_overflow"))?;
+        if total > (read.bytes.len() - read.cursor) / 150 {
+            return Err(wire_error("spin_outcome_count_exceeds_packet"));
+        }
+        Ok(DecodeKind::Completion {
+            ordinal,
+            target,
+            regular,
+            mini,
+            report: Box::new(SpinStructureReport {
+                query: Some(query.clone()),
+                stages,
+                layers,
+                minimum_placements: (minimum != 0).then_some(minimum),
+                complete: true,
+                workers_used: 1,
+                ..SpinStructureReport::default()
+            }),
+        })
+    }
+    fn completion(kind: DecodeKind) -> SpinStructureSourceCompletion {
+        let DecodeKind::Completion {
+            ordinal,
+            target,
+            report,
+            ..
+        } = kind
+        else {
+            unreachable!("only completions can be batched")
+        };
+        SpinStructureSourceCompletion {
+            ordinal,
+            target,
+            report: *report,
+        }
     }
     pub(super) fn step(&mut self, query: &SpinStructureQuery) -> Result<bool, Error> {
         let mut read = Reader {
@@ -301,26 +359,30 @@ impl Decoder {
                 }
             }
         };
+        if done && self.remaining != 0 {
+            // One header per cooperative step. A packet is committed only
+            // after its last outcome and its exact end have been validated.
+            let next = Self::read_completion(&mut read, query)?;
+            let previous = std::mem::replace(&mut self.kind, next);
+            self.completed.push(Self::completion(previous));
+            self.remaining -= 1;
+            self.cursor = read.cursor;
+            return Ok(false);
+        }
         if done {
             read.end()?;
         }
         self.cursor = read.cursor;
         Ok(done)
     }
-    pub(super) fn finish(self) -> Decoded {
+    pub(super) fn finish(mut self) -> Decoded {
         match self.kind {
             DecodeKind::Orders(completion) => Decoded::Orders(completion),
             DecodeKind::Manifest { targets, .. } => Decoded::Manifest(targets),
-            DecodeKind::Completion {
-                ordinal,
-                target,
-                report,
-                ..
-            } => Decoded::Completion(SpinStructureSourceCompletion {
-                ordinal,
-                target,
-                report: *report,
-            }),
+            kind @ DecodeKind::Completion { .. } => {
+                self.completed.push(Self::completion(kind));
+                Decoded::Completions(self.completed)
+            }
         }
     }
 }
@@ -525,6 +587,13 @@ impl<'a> Reader<'a> {
         } else {
             Ok(n)
         }
+    }
+    fn batch_count(&mut self) -> Result<usize, Error> {
+        let count = usize::from(self.u8()?);
+        if !(2..=MAX_TARGETS_PER_PACKET).contains(&count) {
+            return Err(wire_error("spin_batch_count_invalid"));
+        }
+        Ok(count)
     }
     fn boolean(&mut self) -> Result<bool, Error> {
         match self.u8()? {

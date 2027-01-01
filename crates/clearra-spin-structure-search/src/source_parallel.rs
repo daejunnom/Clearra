@@ -12,7 +12,7 @@ use crate::{
     StructureOperation,
 };
 use clearra_core_domain::execution_cancellation::ExecutionControl;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[path = "source_parallel_wire.rs"]
 mod wire;
@@ -76,6 +76,10 @@ enum Task {
         ordinal: usize,
         target: StructureOperation,
     },
+    Targets {
+        first: usize,
+        targets: Vec<StructureOperation>,
+    },
     Orders(OrderTask),
 }
 
@@ -95,13 +99,27 @@ impl SpinStructureParallelResult {
     }
 }
 
+const MAX_TARGETS_PER_PACKET: usize = 24;
+
+// Let each ready worker take one target immediately. Later packets amortize
+// the host round trip without handing the last few expensive targets to a
+// single worker. All units in progress reports remain logical target counts.
+fn target_packet_size(next: usize, remaining: usize, workers: usize) -> usize {
+    if next < workers {
+        1
+    } else {
+        (remaining / workers.saturating_mul(4)).clamp(1, MAX_TARGETS_PER_PACKET)
+    }
+}
+
 pub struct SpinStructureParallelCoordinator {
     query: SpinStructureQuery,
     workers: usize,
     bootstrap_issued: bool,
     merger: Option<SpinStructureSourceMerger>,
     next: usize,
-    pending: BTreeSet<usize>,
+    // First ordinal -> number of consecutive target receipts required.
+    pending: BTreeMap<usize, usize>,
     incoming: VecDeque<wire::Decoder>,
     finalizer: Option<SpinStructureSourceMergeCursor>,
     result: Option<SpinStructureReport>,
@@ -127,7 +145,7 @@ impl SpinStructureParallelCoordinator {
             bootstrap_issued: false,
             merger: None,
             next: 0,
-            pending: BTreeSet::new(),
+            pending: BTreeMap::new(),
             incoming: VecDeque::new(),
             finalizer: None,
             result: None,
@@ -195,17 +213,8 @@ impl SpinStructureParallelCoordinator {
                             self.workers,
                         ));
                     }
-                    wire::Decoded::Completion(completion) => {
-                        let ordinal = completion.ordinal();
-                        if !self.pending.contains(&ordinal) {
-                            return Err(Error::InvalidState("spin_source_task_not_pending"));
-                        }
-                        self.merger
-                            .as_mut()
-                            .ok_or(Error::InvalidState("spin_source_manifest_missing"))?
-                            .absorb(completion)?;
-                        self.pending.remove(&ordinal);
-                        self.progress.tasks_completed += 1;
+                    wire::Decoded::Completions(completions) => {
+                        self.absorb_targets(completions)?;
                     }
                     wire::Decoded::Orders(completion) => {
                         self.orders
@@ -268,14 +277,27 @@ impl SpinStructureParallelCoordinator {
         };
         if self.next < merger.target_count() && self.pending.len() < self.workers.saturating_mul(4)
         {
-            let ordinal = self.next;
-            let target = merger.target(ordinal).unwrap();
-            self.next += 1;
-            self.pending.insert(ordinal);
-            self.progress.tasks_dispatched += 1;
+            let first = self.next;
+            let count = target_packet_size(first, merger.target_count() - first, self.workers);
+            let task = if count == 1 {
+                Task::Target {
+                    ordinal: first,
+                    target: merger.target(first).unwrap(),
+                }
+            } else {
+                Task::Targets {
+                    first,
+                    targets: (first..first + count)
+                        .map(|ordinal| merger.target(ordinal).unwrap())
+                        .collect(),
+                }
+            };
+            self.next += count;
+            self.pending.insert(first, count);
+            self.progress.tasks_dispatched += count;
             return Ok((
                 SpinStructureParallelProduce::Batch,
-                wire::task(&self.query, Task::Target { ordinal, target }),
+                wire::task(&self.query, task),
             ));
         }
         if self.next == merger.target_count() && self.pending.is_empty() && self.incoming.is_empty()
@@ -284,6 +306,39 @@ impl SpinStructureParallelCoordinator {
             self.progress.finalizing = true;
         }
         Ok((SpinStructureParallelProduce::Pending, Vec::new()))
+    }
+    fn absorb_targets(
+        &mut self,
+        completions: Vec<SpinStructureSourceCompletion>,
+    ) -> Result<(), Error> {
+        let Some(first) = completions.first().map(SpinStructureSourceCompletion::ordinal) else {
+            return Err(Error::InvalidWire("spin_empty_source_packet"));
+        };
+        let count = completions.len();
+        if self.pending.get(&first) != Some(&count) {
+            return Err(Error::InvalidState("spin_source_task_not_pending"));
+        }
+        let merger = self
+            .merger
+            .as_mut()
+            .ok_or(Error::InvalidState("spin_source_manifest_missing"))?;
+        // Check the whole receipt before accepting any part of it. Pending
+        // intervals are disjoint, so all ordinals must be new and in order.
+        for (offset, item) in completions.iter().enumerate() {
+            if item.ordinal() != first + offset
+                || merger.target(item.ordinal()) != Some(item.target)
+                || item.report.query.as_ref() != Some(&self.query)
+                || !item.report.complete
+            {
+                return Err(Error::InvalidWire("spin_source_packet_mismatch"));
+            }
+        }
+        for item in completions {
+            merger.absorb(item)?;
+        }
+        self.pending.remove(&first);
+        self.progress.tasks_completed += count;
+        Ok(())
     }
     pub fn absorb(&mut self, bytes: &[u8], control: &ExecutionControl) -> Result<(), Error> {
         if control.is_cancelled() {
@@ -330,11 +385,17 @@ enum Encoder {
     Completion(wire::CompletionEncoder),
 }
 
+struct TargetBatch {
+    remaining: std::ops::Range<usize>,
+    output: Vec<u8>,
+}
+
 pub struct SpinStructureParallelWorker {
     query: SpinStructureQuery,
     preparation: Option<SpinStructureSourcePreparation>,
     plan: Option<SpinStructureSourcePlan>,
     task: Option<Task>,
+    batch: Option<TargetBatch>,
     source: Option<SpinStructureSourceWorker>,
     encoder: Option<Encoder>,
     orders: Option<OrderWorker>,
@@ -352,6 +413,7 @@ impl SpinStructureParallelWorker {
             preparation: Some(preparation),
             plan: None,
             task: None,
+            batch: None,
             source: None,
             encoder: None,
             orders: None,
@@ -359,6 +421,7 @@ impl SpinStructureParallelWorker {
     }
     pub fn has_pending_work(&self) -> bool {
         self.task.is_some()
+            || self.batch.is_some()
             || self.source.is_some()
             || self.encoder.is_some()
             || self.orders.is_some()
@@ -409,32 +472,6 @@ impl SpinStructureParallelWorker {
             self.plan = Some(self.preparation.take().unwrap().finish()?);
             return Ok(None);
         }
-        if let Some(encoder) = self.encoder.as_mut() {
-            for _ in 0..budget.max(1) {
-                if control.is_cancelled() {
-                    return Err(SpinStructureError::Cancelled.into());
-                }
-                let done = match encoder {
-                    Encoder::Manifest(encoder) => encoder.step(self.plan.as_ref().unwrap()),
-                    Encoder::Completion(encoder) => encoder.step(),
-                };
-                if done {
-                    return Ok(Some(match self.encoder.take().unwrap() {
-                        Encoder::Manifest(encoder) => encoder.finish(),
-                        Encoder::Completion(encoder) => encoder.finish(),
-                    }));
-                }
-            }
-            return Ok(None);
-        }
-        if let Some(source) = self.source.as_mut() {
-            if source.advance(budget, control)? {
-                self.encoder = Some(Encoder::Completion(wire::CompletionEncoder::new(
-                    self.source.take().unwrap().finish()?,
-                )));
-            }
-            return Ok(None);
-        }
         if let Some(task) = self.task.take() {
             let plan = self
                 .plan
@@ -451,6 +488,66 @@ impl SpinStructureParallelWorker {
                     }
                     self.source = Some(plan.worker(ordinal, control)?);
                 }
+                Task::Targets { first, targets } => {
+                    let end = first
+                        .checked_add(targets.len())
+                        .ok_or(Error::InvalidWire("spin_source_interval_overflow"))?;
+                    if plan.targets().get(first..end) != Some(targets.as_slice()) {
+                        return Err(Error::InvalidWire("spin_worker_target_source_mismatch"));
+                    }
+                    self.source = Some(plan.worker(first, control)?);
+                    self.batch = Some(TargetBatch {
+                        remaining: first + 1..end,
+                        output: wire::batch_header(&self.query, targets.len()),
+                    });
+                }
+            }
+        }
+        // Charge the whole slice even when a source finishes early. This
+        // keeps the original cooperative limit and permits moving directly
+        // to the next target without another host yield for each transition.
+        let mut left = budget.max(1);
+        while left != 0 {
+            if control.is_cancelled() {
+                return Err(SpinStructureError::Cancelled.into());
+            }
+            if let Some(source) = self.source.as_mut() {
+                let slice = left.min(32);
+                left -= slice;
+                if source.advance(slice, control)? {
+                    let out = self
+                        .batch
+                        .as_mut()
+                        .map(|batch| std::mem::take(&mut batch.output));
+                    self.encoder = Some(Encoder::Completion(wire::CompletionEncoder::new(
+                        self.source.take().unwrap().finish()?,
+                        out,
+                    )));
+                }
+                continue;
+            }
+            let Some(encoder) = self.encoder.as_mut() else {
+                break;
+            };
+            left -= 1;
+            let done = match encoder {
+                Encoder::Manifest(encoder) => encoder.step(self.plan.as_ref().unwrap()),
+                Encoder::Completion(encoder) => encoder.step(),
+            };
+            if done {
+                let output = match self.encoder.take().unwrap() {
+                    Encoder::Manifest(encoder) => encoder.finish(),
+                    Encoder::Completion(encoder) => encoder.finish(),
+                };
+                if let Some(batch) = self.batch.as_mut() {
+                    if let Some(ordinal) = batch.remaining.next() {
+                        batch.output = output;
+                        self.source = Some(self.plan.as_ref().unwrap().worker(ordinal, control)?);
+                        continue;
+                    }
+                    self.batch = None;
+                }
+                return Ok(Some(output));
             }
         }
         Ok(None)
@@ -524,6 +621,118 @@ mod tests {
             assert!(ticks < 1_000_000);
         }
         order_receipts
+    }
+
+    #[test]
+    fn spin_packet_schedule_keeps_first_wave_and_tail_individual() {
+        for workers in [1, 2, 6, 8, 32] {
+            for total in [1, 7, 33, 600, 662, 4096] {
+                let mut next = 0;
+                let mut packets = 0;
+                while next < total {
+                    let remaining = total - next;
+                    let count = target_packet_size(next, remaining, workers);
+                    assert!((1..=MAX_TARGETS_PER_PACKET.min(remaining)).contains(&count));
+                    if next < workers || remaining <= workers * 4 {
+                        assert_eq!(count, 1);
+                    }
+                    next += count;
+                    packets += 1;
+                }
+                assert_eq!(next, total);
+                if total >= 600 && workers <= 8 {
+                    assert!(packets < total / 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spin_target_packets_preserve_ordinals_and_reject_partial_receipts() {
+        fn decode(
+            bytes: &[u8],
+            query: &SpinStructureQuery,
+        ) -> Result<Vec<SpinStructureSourceCompletion>, Error> {
+            let mut decoder = wire::Decoder::new(bytes, query)?;
+            while !decoder.step(query)? {}
+            let wire::Decoded::Completions(completions) = decoder.finish() else {
+                panic!("expected target receipts")
+            };
+            Ok(completions)
+        }
+        let query = query();
+        let control = ExecutionControl::default();
+        let mut producer = SpinStructureParallelCoordinator::new(query.clone(), 2).unwrap();
+        let mut worker =
+            SpinStructureParallelWorker::new(&producer.worker_initialization()).unwrap();
+        let (_, bootstrap) = producer.produce(1, &control).unwrap();
+        let mut result = worker.consume(&bootstrap, &control).unwrap();
+        while result.is_none() {
+            result = worker.advance(256, &control).unwrap();
+        }
+        producer.absorb(&result.unwrap(), &control).unwrap();
+        for ordinal in 0..2 {
+            let (_, packet) = producer.produce(4096, &control).unwrap();
+            assert!(matches!(
+                wire::read_task(&packet, &query).unwrap(),
+                Task::Target { ordinal: actual, .. } if actual == ordinal
+            ));
+        }
+        let (_, packet) = producer.produce(1, &control).unwrap();
+        let Task::Targets { first, mut targets } = wire::read_task(&packet, &query).unwrap()
+        else {
+            panic!("expected a multi-target packet")
+        };
+        assert_eq!(first, 2);
+        let count = targets.len();
+        assert_eq!(producer.progress().tasks_dispatched, 2 + count);
+        targets.swap(0, 1);
+        let foreign = wire::task(&query, Task::Targets { first, targets });
+        assert!(worker.consume(&foreign, &control).is_err());
+        // Force a yield inside the batch, then cancel without returning a
+        // partial receipt. Resuming with the original control is deterministic.
+        worker.task = Some(wire::read_task(&packet, &query).unwrap());
+        assert!(worker.advance(1, &control).unwrap().is_none());
+        assert!(worker.has_pending_work());
+        let cancelled = ExecutionControl::default();
+        cancelled.cancellation.handle().cancel();
+        assert_eq!(
+            worker.advance(1, &cancelled),
+            Err(Error::Search(SpinStructureError::Cancelled))
+        );
+        let response = loop {
+            if let Some(bytes) = worker.advance(7, &control).unwrap() {
+                break bytes;
+            }
+        };
+        assert!(!worker.has_pending_work());
+        assert!(decode(&response[..response.len() - 1], &query).is_err());
+        let mut invalid = response.clone();
+        let count_offset = wire::batch_header(&query, count).len() - 1;
+        invalid[count_offset] = 1;
+        assert!(decode(&invalid, &query).is_err());
+        invalid[count_offset] = (MAX_TARGETS_PER_PACKET + 1) as u8;
+        assert!(decode(&invalid, &query).is_err());
+        invalid[count_offset] = (count - 1) as u8;
+        assert!(decode(&invalid, &query).is_err());
+        let mut missing = decode(&response, &query).unwrap();
+        missing.pop();
+        assert!(producer.absorb_targets(missing).is_err());
+        let mut reordered = decode(&response, &query).unwrap();
+        reordered.swap(0, 1);
+        assert!(producer.absorb_targets(reordered).is_err());
+        let mut duplicate = decode(&response, &query).unwrap();
+        duplicate[1].ordinal = first;
+        assert!(producer.absorb_targets(duplicate).is_err());
+        assert_eq!(producer.merger.as_ref().unwrap().completed_tasks(), 0);
+        producer
+            .absorb_targets(decode(&response, &query).unwrap())
+            .unwrap();
+        assert_eq!(producer.progress().tasks_completed, count);
+        assert!(producer
+            .absorb_targets(decode(&response, &query).unwrap())
+            .is_err());
+        assert!(producer.finish().is_err()); // two singleton receipts are still missing
     }
 
     #[test]
