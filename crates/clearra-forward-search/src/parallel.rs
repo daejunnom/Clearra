@@ -294,24 +294,12 @@ pub struct ForwardParallelWorker {
 }
 
 impl ForwardParallelCoordinator {
-    pub fn is_worthwhile(query: &ForwardSearchQuery, workers: usize) -> bool {
-        if workers < 2 {
-            return false;
-        }
-        if query.guarantee().is_some() {
-            // A field task owns locks, not source ranks. A fixed pair and
-            // both orders of the same pair can expose the same wide frontier.
-            return query.piece_source().sequence_len() >= 2;
-        }
-        if query.piece_source().is_pattern() {
-            query
-                .piece_source()
-                .pattern_count()
-                .saturating_mul(query.piece_source().sequence_len())
-                >= 6
-        } else {
-            query.piece_source().sequence_len() >= 4
-        }
+    // Preparation is a user budget, not a function of queue length.
+    // Even a single field lock may offer many independent root actions.
+    // Only actual work is dispatched, and a proven empty search can still
+    // finish before starting any additional workers.
+    pub fn is_worthwhile(_query: &ForwardSearchQuery, workers: usize) -> bool {
+        workers > 1
     }
 
     pub fn new(
@@ -1037,7 +1025,11 @@ fn adaptive_batch_capacity(remaining: usize, target_batches: usize, maximum: usi
 }
 
 fn should_layer_pattern_search(sequence_len: usize, pattern_count: usize, workers: usize) -> bool {
-    sequence_len >= 6 && pattern_count > 0 && pattern_count.saturating_mul(4) <= workers.max(1)
+    // A single rank is the same physical problem as a fixed queue. Split
+    // its parents after the first lock so ready workers can join. Multiple
+    // short queues already expose parallel work through their own ranks.
+    (sequence_len >= 2 && pattern_count == 1 && workers > 1)
+        || (sequence_len >= 6 && pattern_count > 1 && pattern_count.saturating_mul(4) <= workers)
 }
 
 impl ForwardParallelWorker {
@@ -4042,17 +4034,19 @@ mod tests {
     fn broad_pattern_universe_keeps_pattern_level_parallelism() {
         assert!(should_layer_pattern_search(6, 1, 8));
         assert!(should_layer_pattern_search(8, 2, 8));
-        assert!(!should_layer_pattern_search(5, 1, 8));
+        assert!(should_layer_pattern_search(5, 1, 8));
+        assert!(should_layer_pattern_search(2, 1, 2));
+        assert!(!should_layer_pattern_search(1, 1, 8));
         assert!(!should_layer_pattern_search(6, 0, 8));
         assert!(!should_layer_pattern_search(6, 3, 8));
         assert!(!should_layer_pattern_search(7, 5_040, 8));
     }
 
     #[test]
-    fn forward_admission_includes_long_single_and_two_pattern_queries() {
+    fn forward_admission_uses_the_host_budget_even_for_a_single_lock() {
         let long_single = QueuePatternExpression::parse("IIIIII", 8).expect("pattern");
         let two_short = QueuePatternExpression::parse("[IO]!T", 8).expect("pattern");
-        let below_threshold = QueuePatternExpression::parse("IIIII", 8).expect("pattern");
+        let single = QueuePatternExpression::parse("I", 8).expect("pattern");
         let query = |pattern| {
             ForwardSearchQuery::new_with_source(
                 Board256Mask::EMPTY,
@@ -4075,10 +4069,9 @@ mod tests {
             &query(two_short),
             8
         ));
-        assert!(!ForwardParallelCoordinator::is_worthwhile(
-            &query(below_threshold),
-            8
-        ));
+        let single = query(single);
+        assert!(ForwardParallelCoordinator::is_worthwhile(&single, 8));
+        assert!(!ForwardParallelCoordinator::is_worthwhile(&single, 1));
     }
 
     #[test]

@@ -19,6 +19,7 @@
 
   import {
     CPU_ONLY_RUNTIME_WARMUP_POLICY,
+    CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
     HOST_CAPABILITY_SNAPSHOT_CONTEXT,
     automaticWorkerAuthority,
     clearWasmTerminalResult,
@@ -102,7 +103,7 @@
       clearWasmTerminalResult();
       workerController.prewarm(
         workerCount,
-        CPU_ONLY_RUNTIME_WARMUP_POLICY,
+        tool === 'build-100' ? CPU_ONLY_RUNTIME_WARMUP_POLICY : CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
           request.useAllLogicalProcessors
@@ -188,7 +189,7 @@
       if (runtime === 'web') {
         workerController.prewarm(
           workerCount,
-          CPU_ONLY_RUNTIME_WARMUP_POLICY,
+          tool === 'build-100' ? CPU_ONLY_RUNTIME_WARMUP_POLICY : CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
           automaticWorkerAuthority(
             hostCapabilitySnapshot,
             next.useAllLogicalProcessors

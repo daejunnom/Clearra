@@ -580,9 +580,9 @@ test('all runtime policies suppress GPU warmup including legacy worker messages'
   assert.deepEqual(normalized, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
 
   for (const file of [
-    'BuildProbabilityWorkspace.svelte',
+    'SolverWorkspace.svelte',
     'ForwardSearchWorkspace.svelte',
-    'SetupFinderWorkspace.svelte'
+    'SpinStructureWorkspace.svelte'
   ]) {
     const source = readFileSync(
       new URL(`../src/lib/workspace/${file}`, import.meta.url),
@@ -630,7 +630,10 @@ test('serial product warmup preserves requested worker authority and legacy poli
     }
     controller.dispose();
   }
-  for (const file of ['SetupScoreWorkspace.svelte', 'SpinStructureWorkspace.svelte']) {
+  for (const file of [
+    'SetupScoreWorkspace.svelte', 'SetupFinderWorkspace.svelte', 'BuildProbabilityWorkspace.svelte',
+    'BuildV2Workspace.svelte', 'BoundaryRecoveryWorkspace.svelte', 'ForwardSearchWorkspace.svelte'
+  ]) {
     const source = readFileSync(new URL(`../src/lib/workspace/${file}`, import.meta.url), 'utf8');
     assert.match(source, /CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY/u, file);
   }
@@ -686,10 +689,10 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   // A subsequent ordinary/distributed warmup is not mistaken for the root-only one.
   prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
-  assert.deepEqual(peers, [7]);
+  assert.deepEqual(peers, [8]);
   assert.equal(state.requestedPrewarmWorkerCount, 7);
   prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
-  assert.deepEqual(peers, [7]);
+  assert.deepEqual(peers, [8]);
   assert.equal(disposedPools, 0);
 
   failPeers = true;
@@ -701,7 +704,11 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   failPeers = false;
   prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
-  assert.deepEqual(peers, [7, 8, 7]);
+  assert.deepEqual(peers, [8, 9, 8]);
+  prewarm(15, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
+  await state.runtimePrewarm;
+  assert.equal(state.requestedPrewarmWorkerCount, 15, 'foreground budget survives idle warmup');
+  assert.deepEqual(peers, [8, 9, 8, 9], 'idle ceiling includes the control-only source');
 
   // Even at one worker, root readiness must not impersonate verifier readiness.
   state.completedRootOnlyPrewarm = false;
@@ -727,7 +734,7 @@ test('root-only warmup loads WASM without prewarming verifiers and can later exp
   phases.length = 0;
   prewarm(7, production.CPU_ONLY_RUNTIME_WARMUP_POLICY);
   await state.runtimePrewarm;
-  assert.deepEqual(phases, [['started', 7], ['finished', 1]]);
+  assert.deepEqual(phases, [['started', 8], ['finished', 1]]);
   assert.equal(state.completedRootOnlyPrewarm, true);
   assert.equal(state.completedPrewarmWorkerCount, 0);
 });
@@ -785,7 +792,7 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
     if (scenario === 'already-started') {
       resolveLoad({ compiled_module: () => ({}) });
       await Promise.resolve();
-      assert.deepEqual(peers, [7]);
+      assert.deepEqual(peers, [8]);
     }
     api.startRuntimePrewarm(7, ['full-to-root', 'already-started'].includes(scenario) ? rootOnly : full);
     if (scenario === 'latest-only') api.startRuntimePrewarm(7, rootOnly);
@@ -798,7 +805,7 @@ test('in-flight warmup applies only the latest policy and respects worker lifeti
     resolveLoad({ compiled_module: () => ({}) });
     await first;
     if (state.runtimePrewarm) await state.runtimePrewarm;
-    assert.deepEqual(peers, ['root-to-full', 'already-started'].includes(scenario) ? [7] : [], scenario);
+    assert.deepEqual(peers, ['root-to-full', 'already-started'].includes(scenario) ? [8] : [], scenario);
     assert.equal(managerReleases, scenario === 'dispose' ? 1 : 0, scenario);
     if (scenario === 'foreground' || scenario === 'dispose') {
       assert.equal(state.loadedWasm, null, scenario);
@@ -873,7 +880,7 @@ test('active search retains the latest warmup policy, while cancellation remains
     else finishJob({ event: 'final_response', response: { status: 'success' } });
     await running;
     if (state.runtimePrewarm) await state.runtimePrewarm;
-    assert.deepEqual(peers, scenario === 'root-to-full' ? [7] : [], scenario);
+    assert.deepEqual(peers, scenario === 'root-to-full' ? [8] : [], scenario);
     assert.equal(state.workerAuthority.workersEffective, 7);
     if (scenario === 'cancel') assert.equal(state.failClosed, true);
   }

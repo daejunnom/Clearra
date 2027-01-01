@@ -120,8 +120,10 @@ pub struct WasmDistributedCoordinator {
     summary: Option<WasmDistributedGeometrySummary>,
     completed_progress: WasmDistributedProgress,
     forward_completed: bool,
+    // One admission for source, verification and completion. A small or
+    // provisional task family limits active work, never the prepared pool.
+    // The host reports actual participation separately at finish().
     worker_count: usize,
-    requested_compute_workers: usize,
     verification_required: bool,
     webgpu_requested: bool,
     mode: WasmDistributedMode,
@@ -1582,7 +1584,6 @@ impl WasmDistributedCoordinator {
                 completed_progress: WasmDistributedProgress::default(),
                 forward_completed: false,
                 worker_count: workers,
-                requested_compute_workers: workers,
                 verification_required: true,
                 webgpu_requested: false,
                 mode: WasmDistributedMode::CpuMulti,
@@ -1619,7 +1620,6 @@ impl WasmDistributedCoordinator {
                 completed_progress: WasmDistributedProgress::default(),
                 forward_completed: false,
                 worker_count: workers,
-                requested_compute_workers: workers,
                 verification_required: true,
                 webgpu_requested: false,
                 mode: WasmDistributedMode::CpuMulti,
@@ -1663,7 +1663,6 @@ impl WasmDistributedCoordinator {
                 completed_progress: WasmDistributedProgress::default(),
                 forward_completed: false,
                 worker_count,
-                requested_compute_workers: requested_workers,
                 verification_required: true,
                 webgpu_requested: false,
                 mode: WasmDistributedMode::CpuMulti,
@@ -1726,7 +1725,6 @@ impl WasmDistributedCoordinator {
                 completed_progress: WasmDistributedProgress::default(),
                 forward_completed: false,
                 worker_count: workers,
-                requested_compute_workers: workers,
                 verification_required: true,
                 webgpu_requested: false,
                 mode: WasmDistributedMode::CpuMulti,
@@ -1776,10 +1774,6 @@ impl WasmDistributedCoordinator {
         }
         let worker_count =
             score_coordinator_worker_count.unwrap_or_else(|| problem.backend_policy().workers());
-        // An initial source may expose fewer independent roots than requested
-        // compute lanes. That phase's task count cannot bound later score,
-        // replay or exact-minimum work over the completed source.
-        let requested_compute_workers = worker_count;
         let distributed_worthwhile =
             WasmCpuSearchBackend::distributed_execution_is_worthwhile(problem);
         // The generic PC pre-gate rejects fields above six rows because its
@@ -1837,9 +1831,7 @@ impl WasmDistributedCoordinator {
         let preparation_fallback_reason = unavailable_gpu
             .map(|(_, reason)| reason)
             .unwrap_or(WasmDistributedFallbackReason::None);
-        let (producer, mode, worker_count) = if let Some((field, aggregation)) =
-            build_probability_request
-        {
+        let producer = if let Some((field, aggregation)) = build_probability_request {
             let (finesse_metric, finesse_pattern_knowledge) =
                 build_probability_finesse_request.unwrap_or_default();
             let verifier_count = worker_count.saturating_sub(1);
@@ -1867,11 +1859,7 @@ impl WasmDistributedCoordinator {
                         ));
                     }
                 };
-            (
-                DistributedCandidateProducer::BuildProbability(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::BuildProbability(producer)
         } else if full_height_tiling {
             let producer = match pc_tiling_terminal_resource_authority {
                 Some((authority, external)) => {
@@ -1890,11 +1878,7 @@ impl WasmDistributedCoordinator {
                 }
             }
             .map_err(|error| distributed_search_error("E_WASM_DISTRIBUTED_START", error))?;
-            (
-                DistributedCandidateProducer::FullHeightTiling(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::FullHeightTiling(producer)
         } else if full_height_pc {
             let score_authority = prepared
                 .pc_score_terminal_resource_authority()
@@ -1909,11 +1893,7 @@ impl WasmDistributedCoordinator {
                 None => WasmFullHeightPcProducer::new_shared(prepared.problem_arc(), worker_count),
             }
             .map_err(|error| distributed_search_error("E_WASM_DISTRIBUTED_START", error))?;
-            (
-                DistributedCandidateProducer::FullHeightPc(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::FullHeightPc(producer)
         } else if compact_pc_failed_queue {
             let external = prepared
                 .compact_pc_failed_queue_source_retained_bytes()
@@ -1921,11 +1901,7 @@ impl WasmDistributedCoordinator {
             let producer =
                 WasmCpuCandidateProducer::new_failed_queue(prepared.problem_arc(), external)
                     .map_err(|error| distributed_search_error("E_WASM_DISTRIBUTED_START", error))?;
-            (
-                DistributedCandidateProducer::Cpu(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::Cpu(producer)
         } else if WasmPcRootProducer::supports(problem) {
             let producer = WasmPcRootProducer::new_with_workers(problem, worker_count)
                 .map_err(|reason| distributed_error("E_WASM_DISTRIBUTED_START", reason))?;
@@ -1939,11 +1915,7 @@ impl WasmDistributedCoordinator {
             // The PC-root producer is control-only. Keep every admitted
             // compute slot even when only one root is currently available;
             // active participation is reported separately from pool width.
-            (
-                DistributedCandidateProducer::PcRoots(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::PcRoots(producer)
         } else if problem.objective().kind()
             == clearra_core_domain::objective::objective_kind::ObjectiveKind::Tiling
         {
@@ -1972,11 +1944,7 @@ impl WasmDistributedCoordinator {
             // A one-root tiling still owns the requested parallel authority.
             // Collapsing its pool to one and then selecting Serial would send
             // a Fixed(N) request into a single-worker-only terminal session.
-            (
-                DistributedCandidateProducer::Tiling(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::Tiling(producer)
         } else {
             let score_authority = prepared
                 .pc_score_terminal_resource_authority()
@@ -2002,25 +1970,9 @@ impl WasmDistributedCoordinator {
                     ));
                 }
             };
-            (
-                DistributedCandidateProducer::Cpu(producer),
-                WasmDistributedMode::CpuMulti,
-                worker_count,
-            )
+            DistributedCandidateProducer::Cpu(producer)
         };
         let verification_required = producer.verification_required();
-        // Geometry remains streaming, so an exact candidate-family size is not
-        // always available without blocking synchronous preparation. When a
-        // producer already owns an exact size, avoid starting verifier workers
-        // that can never receive a distinct task. Unknown sizes keep the
-        // compile-time work estimate above and are dispatched progressively by
-        // the browser pool as batches become ready.
-        let worker_count = producer
-            .known_parallel_session_capacity()
-            .map_or(worker_count, |capacity| worker_count.min(capacity));
-        if worker_count < 2 {
-            return Ok(WasmDistributedPreparation::Serial);
-        }
         Ok(WasmDistributedPreparation::Coordinator(Self {
             prepared: Some(DistributedPreparedSearch::Core(prepared)),
             producer: Some(producer),
@@ -2030,10 +1982,9 @@ impl WasmDistributedCoordinator {
             completed_progress: WasmDistributedProgress::default(),
             forward_completed: false,
             worker_count,
-            requested_compute_workers,
             verification_required,
             webgpu_requested,
-            mode,
+            mode: WasmDistributedMode::CpuMulti,
             requested_backend: distributed_requested_backend,
             preparation_fallback_reason,
             backend_execution_override,
@@ -2219,7 +2170,7 @@ impl WasmDistributedCoordinator {
     }
 
     pub const fn requested_compute_workers(&self) -> usize {
-        self.requested_compute_workers
+        self.worker_count
     }
 
     pub const fn verification_required(&self) -> bool {
@@ -3006,7 +2957,7 @@ impl WasmDistributedCoordinator {
             coordinator_decline_pending: false,
             last_parallel_task_key: None,
             coordinator_app_memory: None,
-            maximum_compute_workers: self.requested_compute_workers,
+            maximum_compute_workers: self.worker_count,
             parallel_tasks_issued: false,
             parallel_control_only: false,
             parallel_remote_memory_cap: None,
@@ -3656,33 +3607,6 @@ impl DistributedCandidateProducer {
             Self::FullHeightTiling(producer) => producer.validate_external_result_memory(external),
             _ => Ok(()),
         }
-    }
-
-    fn known_parallel_session_capacity(&self) -> Option<usize> {
-        let (candidate_family_count, coordinator_computes) = match self {
-            Self::Cpu(producer) => (producer.progress().candidate_family_count, true),
-            // Preserve the requested full-height pool. A completed small family
-            // may leave a real slot idle, but must not rewrite its admission.
-            Self::FullHeightPc(_) => (None, true),
-            Self::FullHeightTiling(_) => (None, false),
-            // Root producers are management-only; their N compute slots are
-            // already admitted independently of how many roots can be active.
-            Self::PcRoots(_) | Self::Tiling(_) => (None, false),
-            Self::BuildProbability(producer) => (producer.progress().candidate_family_count, true),
-            Self::Forward(_) | Self::Setup(_) | Self::Recovery(_) => (None, true),
-            Self::SpinStructure(_) => (None, false),
-        };
-        let candidate_family_count = candidate_family_count?;
-        // Before the streaming Geometry producer has completed compilation,
-        // zero is a progress value rather than proof that the exact family is
-        // empty. Do not collapse a requested pool to serial on that provisional
-        // value; the producer will expose real batches (or a completed empty
-        // result) under the same coordinator.
-        if candidate_family_count == 0 {
-            return None;
-        }
-        let verifier_capacity = usize::try_from(candidate_family_count).unwrap_or(usize::MAX);
-        Some(verifier_capacity.saturating_add(usize::from(coordinator_computes)))
     }
 
     fn verification_required(&self) -> bool {
@@ -5644,15 +5568,21 @@ mod build_probability_partial_ingress_tests {
 
     use super::*;
 
-    fn admitted_workers_for_host(requested: usize, injected_logical: usize) -> usize {
-        use clearra_pc_graph::request::WorkerPolicy;
+    fn host_limit(injected_logical: usize) -> usize {
+        // Native CI must not pretend that an injected browser profile grants
+        // more physical compute. WASM legitimately uses that browser profile.
         #[cfg(target_family = "wasm")]
         let hardware = injected_logical;
         #[cfg(not(target_family = "wasm"))]
-        let hardware = injected_logical.min(WorkerPolicy::hardware_worker_limit());
-        // Native CI must not pretend that an injected browser profile grants
-        // more physical compute. WASM legitimately uses that browser profile.
-        WorkerPolicy::Fixed(requested).effective_for_hardware_limit(false, hardware)
+        let hardware = injected_logical
+            .min(clearra_pc_graph::request::WorkerPolicy::hardware_worker_limit());
+        hardware.max(1)
+    }
+
+    fn admitted_workers_for_host(requested: usize, injected_logical: usize) -> usize {
+        use clearra_pc_graph::request::WorkerPolicy;
+        WorkerPolicy::Fixed(requested)
+            .effective_for_hardware_limit(false, host_limit(injected_logical))
     }
 
     #[test]
@@ -5673,14 +5603,14 @@ mod build_probability_partial_ingress_tests {
         // not compile a PcExecutionPolicy that re-clamps to this test process's
         // native hardware. These are preparation budgets, not native threads.
         for (worker_argument, expected) in [
+            ("", 7),
             ("--workers 1", 1),
             ("--workers 2", 2),
-            ("--workers 8", 8),
-            ("", 8), // Auto + all uses every advertised logical processor.
+            ("--auto-workers 3", 3),
+            ("--workers 8 --use-all-cpu-threads", 8),
+            ("--use-all-cpu-threads", 8),
         ] {
-            let command = format!(
-                "clearra setup joint --remaining IOT {worker_argument} --use-all-cpu-threads"
-            );
+            let command = format!("clearra setup joint --remaining IOT {worker_argument}");
             let prepared = WasmDistributedCoordinator::prepare(&runtime, &command).unwrap();
             if expected == 1 {
                 assert!(matches!(prepared, WasmDistributedPreparation::Serial));
@@ -6345,7 +6275,6 @@ mod build_probability_partial_ingress_tests {
             completed_progress: WasmDistributedProgress::default(),
             forward_completed: false,
             worker_count: 2,
-            requested_compute_workers: 2,
             verification_required: true,
             webgpu_requested: false,
             mode: WasmDistributedMode::CpuMulti,
@@ -6862,6 +6791,35 @@ mod build_probability_partial_ingress_tests {
             coordinator.finish(workers).unwrap_err().code(),
             "E_WASM_DISTRIBUTED_FINISH"
         );
+    }
+
+    #[test]
+    fn tiny_replay_source_keeps_its_worker_admission_without_claiming_activity() {
+        let runtime = WasmCommandRuntime::default()
+            .with_host_capabilities(crate::WasmHostCapabilities::new(8, false, false));
+        // Two O pieces admit a single tiling of the empty 4x2 rectangle.
+        // Even if this family is known during preparation, completion may
+        // have its own tasks. Only assert admission, never simulated use.
+        let base = "clearra pc path --lines 2 --board-mask 0xfc3f0 --height 2 \
+            --pieces 2 --queue OO --no-hold --rule srs-plus --backend cpu";
+        let hardware = host_limit(8);
+        for (suffix, workers) in [
+            ("", hardware.saturating_sub(1).max(1)),
+            ("--workers 1", 1),
+            ("--workers 8 --use-all-cpu-threads", hardware),
+        ] {
+            let command = format!("{base} {suffix}");
+            let prepared = WasmDistributedCoordinator::prepare(&runtime, &command).unwrap();
+            if workers < 2 {
+                assert!(matches!(prepared, WasmDistributedPreparation::Serial));
+                continue;
+            }
+            let WasmDistributedPreparation::Coordinator(source) = prepared else {
+                panic!("PC replay must retain its admitted source pool");
+            };
+            assert_eq!(source.worker_count(), workers);
+            assert_eq!(source.requested_compute_workers(), workers);
+        }
     }
 
     #[test]

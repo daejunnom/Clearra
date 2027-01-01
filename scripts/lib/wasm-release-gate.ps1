@@ -89,6 +89,7 @@ function Invoke-WasmProductSourceContracts {
             $CargoPath, 'test', '--locked', '-p', 'clearra-wasm', '--lib', '--',
             '--test-threads=1', 'typed_pc_tiling_', 'typed_pc_chance_', 'build_100_',
             'setup_preparation_preserves_fixed_and_all_cpu_budgets_before_graph_work',
+            'tiny_replay_source_keeps_its_worker_admission_without_claiming_activity',
             'original_p7p7_extended_build_prepares_distributed_without_running_search',
             'extended_build_b2b_option_combinations_match_bounded_compact_reference'
         ) 'clearra-wasm WASM host contract execution'

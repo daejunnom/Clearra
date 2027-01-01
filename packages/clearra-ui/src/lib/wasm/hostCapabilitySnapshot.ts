@@ -49,8 +49,9 @@ export const CPU_ONLY_RUNTIME_WARMUP_POLICY: RuntimeWarmupPolicy = Object.freeze
 
 export const DEFAULT_RUNTIME_WARMUP_POLICY = CPU_ONLY_RUNTIME_WARMUP_POLICY;
 
-// Serial browser products still warm the root WASM, but do not speculate on
-// verifier workers. Distributed plans initialize those workers on demand.
+// Serial products only need the root WASM. Streaming plans also start here:
+// the dedicated manager, not this realm, owns and initializes their pool.
+// A speculative source pool would be discarded at the handoff.
 export const CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY: RuntimeWarmupPolicy = Object.freeze({
   ...CPU_ONLY_RUNTIME_WARMUP_POLICY,
   verifierWarmup: false

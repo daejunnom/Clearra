@@ -133,8 +133,21 @@ fn run_parallel_recovery_build(
         let (sender, receiver) = mpsc::channel::<PoolCompletion>();
         let mut senders = Vec::new();
         let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
-        for index in 0..workers {
+        let mut coordinator = Some(Box::new(coordinator));
+        let mut idle = vec![true; workers];
+        for (index, available) in idle.iter_mut().enumerate() {
             let (tx, rx) = mpsc::sync_channel::<WorkerRequest>(1);
+            // A fresh one-slot channel owns the first production request
+            // before its worker starts. Catalog expansion can run while the
+            // manager obtains permits and starts the rest of the pool.
+            if let Some(first) = coordinator.take() {
+                tx.try_send(WorkerRequest::Produce {
+                    coordinator: first,
+                    completed: Vec::new(),
+                })
+                .map_err(|_| Error::InvalidState("recovery initial request unavailable"))?;
+                *available = false;
+            }
             let completion = sender.clone();
             let worker_control = control.clone();
             let init = init.clone();
@@ -234,8 +247,6 @@ fn run_parallel_recovery_build(
             // Exactly one owner moves the coordinator between management and a
             // currently idle compute worker. Catalog preparation and result
             // reduction share the requested N slots with fixed-pair search.
-            let mut coordinator = Some(Box::new(coordinator));
-            let mut idle = vec![true; senders.len()];
             let mut completed = Vec::new();
             let mut waiting_for_results = false;
             let mut next_completion = None;

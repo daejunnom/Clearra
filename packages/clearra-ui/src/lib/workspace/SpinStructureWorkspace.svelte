@@ -19,7 +19,7 @@
     updateDesktopRequest
   } from '../stores';
   import {
-    CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
+    CPU_ONLY_RUNTIME_WARMUP_POLICY,
     HOST_CAPABILITY_SNAPSHOT_CONTEXT,
     automaticWorkerAuthority,
     editedWorkerAuthority,
@@ -100,7 +100,7 @@
     const authority = editedWorkerAuthority(hostCapabilitySnapshot, request, next);
     request = authority ? { ...next, workers: authority.workersRequested } : next;
     if (runtime === 'web' && authority) {
-      workerController.prewarm(request.workers, CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY, authority);
+      workerController.prewarm(request.workers, CPU_ONLY_RUNTIME_WARMUP_POLICY, authority);
     }
   }
 
@@ -124,7 +124,7 @@
   function prewarm() {
     workerController.prewarm(
       request.workers,
-      CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
+      CPU_ONLY_RUNTIME_WARMUP_POLICY,
       automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors)
     );
   }

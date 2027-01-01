@@ -486,19 +486,27 @@ export class DistributedWasmJobRunner {
       );
     };
     const progressTimer = setInterval(emitProgress, PROGRESS_REFRESH_MS);
-    const stopFirstWork = this.pool.observeFirstWork?.(emitProgress);
-    try {
-      latestProducer = await this.wasm.distributed_progress();
-      this.requireActive();
-      onEvent({
-        schema_version: 1,
-        runtime: 'clearra-wasm',
-        event: 'started',
-        job_id: this.jobId
-      });
+    // The existing observer fires once per distinct client with a sealed
+    // consume run grant. Initializing or publishing an empty final packet
+    // establishes readiness, but does not prove task participation.
+    let participatingVerifiers = 0;
+    const stopFirstWork = this.pool.observeFirstWork?.(() => {
+      participatingVerifiers += 1;
       emitProgress();
+    });
+    try {
+      this.requireActive();
       let verifierInitialization: Promise<void> | null = null;
-      if (plan.verificationRequired && !plan.deferredInitialization) {
+      // Run the real pool in its owning realm as soon as the plan and
+      // resource lease are known. Even the first progress RPC may wait
+      // behind source work. Setup produces its initializer later; overlap
+      // WASM instantiation now and reuse each individual client promise.
+      if (plan.verificationRequired && plan.deferredInitialization) {
+        this.poolOwned = true;
+        void this.pool.prewarm(
+          verifierCount, this.wasm.compiled_module(), this.lifecycleOwnerId, this.hostCapabilities
+        ).catch(() => undefined);
+      } else if (plan.verificationRequired) {
         this.poolOwned = true;
         verifierInitialization = this.pool.initialize(
           plan.workerInitialization ?? commandText,
@@ -513,6 +521,15 @@ export class DistributedWasmJobRunner {
         );
         void verifierInitialization.catch(() => undefined);
       }
+      latestProducer = await this.wasm.distributed_progress();
+      this.requireActive();
+      onEvent({
+        schema_version: 1,
+        runtime: 'clearra-wasm',
+        event: 'started',
+        job_id: this.jobId
+      });
+      emitProgress();
       await yieldToWorkerHost();
       this.requireActive();
       lastHostYield = performance.now();
@@ -686,8 +703,11 @@ export class DistributedWasmJobRunner {
       // producer ABI slot. Preserve its exact final counters for this phase.
       finalizingProducer = await this.wasm.distributed_progress();
       emitProgress();
+      // Drain every ready client above, even when only a subset received
+      // work. Keep the ABI's one-worker minimum for empty result sets.
+      const ran = stopFirstWork === undefined ? finishedVerifierCount : participatingVerifiers;
       const workersUsed = plan.verificationRequired
-        ? finishedVerifierCount + Number(sourceCoordinatorComputes)
+        ? Math.max(1, ran + Number(sourceCoordinatorComputes))
         : 1;
       let finalEvents: string | ClearraWasmEventPacket | null;
       if (this.wasm.distributed_finish_start && this.wasm.distributed_finish_advance) {

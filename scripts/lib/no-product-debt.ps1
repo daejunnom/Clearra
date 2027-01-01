@@ -199,6 +199,8 @@ function Invoke-NoProductDebtGate {
                 'retired_pair_never_invents_an_order_or_hides_a_missing_tail'
                 'subset_coverage_matches_explicit_orders_in_every_input_class'
                 'typed_packets_match_wire_transport_with_reversed_completions'
+                'forward_admission_uses_the_host_budget_even_for_a_single_lock'
+                'broad_pattern_universe_keeps_pattern_level_parallelism'
                 'encoded_frontier_bounds_handoffs_and_fills_available_lanes'
             )
         Invoke-NoProductDebtRustCase $CargoPath 'clearra-spin-structure-search' @('--lib') `

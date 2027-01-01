@@ -435,6 +435,35 @@ impl NativeBuildPoolWorker {
         !self.producing && !self.finished && self.delegation.is_none()
     }
 
+    fn start_production(
+        &mut self,
+        sender: &SyncSender<DurableWorkerRequest>,
+        producer: Box<WasmBuildProbabilityCandidateProducer>,
+        field: BuildProbabilityField,
+        aggregation: BuildProbabilityAggregation,
+        source_done: bool,
+    ) -> Result<(), CoreExecutionError> {
+        // A ready worker has one empty request slot. This is also true
+        // before the first receiver starts running.
+        sender
+            .try_send(DurableWorkerRequest::Produce {
+                producer,
+                field,
+                aggregation,
+                initialize: !self.initialized,
+                batch_capacity: if source_done {
+                    0
+                } else {
+                    self.next_batch_capacity()
+                },
+            })
+            .map_err(|_| {
+                durable_runtime_unavailable("native_build_probability_worker_pool_unavailable")
+            })?;
+        self.producing = true;
+        Ok(())
+    }
+
     fn next_batch_capacity(&self) -> usize {
         NATIVE_BUILD_INITIAL_BATCH_CAPACITY
             .checked_shl(self.consumed_batches.min(3) as u32)
@@ -1527,10 +1556,10 @@ fn heartbeat_running_delegations<J: DelegationJournal, C: NativeDurableClock>(
 
 #[allow(clippy::too_many_arguments)]
 fn drive_durable_build_probability<J: DelegationJournal, C: NativeDurableClock>(
-    producer: WasmBuildProbabilityCandidateProducer,
+    mut workers: Vec<NativeBuildPoolWorker>,
     authority: &mut DurableDelegationAuthority<J>,
     durable_identity: &NativeBuildProbabilityDurableIdentity,
-    admitted_peak_bytes: u128,
+    budget: DelegationBudget,
     maximum_task_count: usize,
     field: BuildProbabilityField,
     aggregation: BuildProbabilityAggregation,
@@ -1547,22 +1576,11 @@ fn drive_durable_build_probability<J: DelegationJournal, C: NativeDurableClock>(
     ),
     CoreExecutionError,
 > {
-    let memory_bytes = u64::try_from(admitted_peak_bytes).map_err(|_| {
-        durable_runtime_unavailable("native_build_probability_delegation_budget_overflow")
-    })?;
-    let budget = DelegationBudget::new(1, memory_bytes).ok_or_else(|| {
-        durable_runtime_unavailable("native_build_probability_delegation_budget_invalid")
-    })?;
-    let mut workers = Vec::new();
-    workers
-        .try_reserve_exact(request_senders.len())
-        .map_err(|_| native_coordinator_allocation_unavailable())?;
-    workers.resize_with(request_senders.len(), NativeBuildPoolWorker::default);
     let mut worker_results = Vec::new();
     worker_results
         .try_reserve_exact(request_senders.len())
         .map_err(|_| native_coordinator_allocation_unavailable())?;
-    let mut producer = Some(Box::new(producer));
+    let mut producer = None;
     let mut summary = None;
     let mut sealed = Vec::new();
     let mut ordinal = 0_u64;
@@ -1656,7 +1674,7 @@ fn drive_durable_build_probability<J: DelegationJournal, C: NativeDurableClock>(
                             &request_senders[worker_index],
                             authority,
                             durable_identity,
-                            admitted_peak_bytes,
+                            u128::from(budget.memory_bytes),
                             &mut sealed,
                             clock,
                         )?
@@ -1731,24 +1749,13 @@ fn drive_durable_build_probability<J: DelegationJournal, C: NativeDurableClock>(
                 });
             if let Some(worker_index) = available {
                 let worker = &mut workers[worker_index];
-                request_senders[worker_index]
-                    .send(DurableWorkerRequest::Produce {
-                        producer: producer.take().expect("unique available source owner"),
-                        field,
-                        aggregation,
-                        initialize: !worker.initialized,
-                        batch_capacity: if summary.is_some() {
-                            0
-                        } else {
-                            worker.next_batch_capacity()
-                        },
-                    })
-                    .map_err(|_| {
-                        durable_runtime_unavailable(
-                            "native_build_probability_worker_pool_unavailable",
-                        )
-                    })?;
-                worker.producing = true;
+                worker.start_production(
+                    &request_senders[worker_index],
+                    producer.take().expect("unique available source owner"),
+                    field,
+                    aggregation,
+                    summary.is_some(),
+                )?;
             }
         }
 
@@ -1962,55 +1969,77 @@ fn run_provider_admitted_native_build_probability_coordinator<
     handles
         .try_reserve_exact(worker_threads)
         .map_err(|_| native_coordinator_allocation_unavailable())?;
+    let memory_bytes = u64::try_from(admitted_peak_bytes).map_err(|_| {
+        durable_runtime_unavailable("native_build_probability_delegation_budget_overflow")
+    })?;
+    let budget = DelegationBudget::new(1, memory_bytes).ok_or_else(|| {
+        durable_runtime_unavailable("native_build_probability_delegation_budget_invalid")
+    })?;
+    let mut workers = Vec::new();
+    workers
+        .try_reserve_exact(worker_threads)
+        .map_err(|_| native_coordinator_allocation_unavailable())?;
+    workers.resize_with(worker_threads, NativeBuildPoolWorker::default);
+    let mut producer = Some(Box::new(producer));
     let expected_job_sha256 = sha256_text(&durable_identity.job_id);
-    for worker_index in 0..worker_threads {
-        let worker_id = u32::try_from(worker_index)
-            .ok()
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| {
-                durable_runtime_unavailable("native_build_probability_worker_identity_overflow")
-            })?;
-        let (request_sender, request_receiver) =
-            mpsc::sync_channel(NATIVE_BUILD_REQUEST_CHANNEL_CAPACITY);
-        let worker_completion_sender = completion_sender.clone();
-        let worker_control = control.clone();
-        let thread_name = native_worker_thread_name(worker_index)?;
-        let handle = match thread::Builder::new()
-            .name(thread_name)
-            .stack_size(NATIVE_BUILD_WORKER_STACK_BYTES)
-            .spawn(move || {
-                durable_worker_main(
-                    worker_index,
-                    worker_id,
-                    expected_job_sha256,
-                    request_sha256,
-                    request_receiver,
-                    worker_completion_sender,
-                    worker_control,
-                )
-            }) {
-            Ok(handle) => handle,
-            Err(_) => {
-                drop(request_senders);
-                drop(completion_sender);
-                drop(completion_receiver);
-                let _ = join_workers(handles);
-                return Err(durable_runtime_unavailable(
-                    "native_build_probability_worker_pool_unavailable",
-                ));
+    let launch = (|| {
+        for (worker_index, worker) in workers.iter_mut().enumerate() {
+            let worker_id = u32::try_from(worker_index)
+                .ok()
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| {
+                    durable_runtime_unavailable("native_build_probability_worker_identity_overflow")
+                })?;
+            let (request_sender, request_receiver) =
+                mpsc::sync_channel(NATIVE_BUILD_REQUEST_CHANNEL_CAPACITY);
+            let worker_completion_sender = completion_sender.clone();
+            let worker_control = control.clone();
+            let thread_name = native_worker_thread_name(worker_index)?;
+            // Start the unique source on the first admitted worker while the
+            // manager creates its peers. No verifier may run before its normal
+            // durable offer, publication and execution permit.
+            if let Some(first) = producer.take() {
+                worker.start_production(&request_sender, first, field, aggregation, false)?;
             }
-        };
-        request_senders.push(request_sender);
-        handles.push(handle);
-    }
+            let handle = thread::Builder::new()
+                .name(thread_name)
+                .stack_size(NATIVE_BUILD_WORKER_STACK_BYTES)
+                .spawn(move || {
+                    durable_worker_main(
+                        worker_index,
+                        worker_id,
+                        expected_job_sha256,
+                        request_sha256,
+                        request_receiver,
+                        worker_completion_sender,
+                        worker_control,
+                    )
+                })
+                .map_err(|_| {
+                    durable_runtime_unavailable("native_build_probability_worker_pool_unavailable")
+                })?;
+            request_senders.push(request_sender);
+            handles.push(handle);
+        }
+        Ok::<_, CoreExecutionError>(())
+    })();
     drop(completion_sender);
+    if let Err(error) = launch {
+        // The first producer may already be returning its unique owner
+        // through the rendezvous. Release it before draining the pool.
+        control.cancellation.handle().cancel();
+        drop(request_senders);
+        drop(completion_receiver);
+        let _ = join_workers(handles);
+        return Err(error);
+    }
 
     let mut live_tokens = Vec::new();
     let drive_result = drive_durable_build_probability(
-        producer,
+        workers,
         authority,
         durable_identity,
-        admitted_peak_bytes,
+        budget,
         admission_request.maximum_task_count,
         field,
         aggregation,
@@ -2241,6 +2270,46 @@ mod tests {
         assert!(tokens.capacity() >= 3);
         assert!(reserve_durable_task_slots(&mut tokens, 4, 3).is_err());
         assert!(reserve_durable_task_slots(&mut tokens, 1, 0).is_err());
+    }
+
+    #[test]
+    fn first_admitted_worker_can_produce_before_other_receivers_exist() {
+        let _guard = crate::execution_resource_test_support::execution_resource_test_guard();
+        let control = ExecutionControl::default().with_parallelism(2);
+        let problem = one_piece_problem(2);
+        let request = admission_request(&problem, field(), 2).unwrap();
+        let authority = NativeBuildProbabilityAdmissionAuthority::from_provider_measurement(
+            request,
+            ExactProvider.admit_native_build_probability(request).unwrap(),
+        )
+        .unwrap();
+        let aggregation = BuildProbabilityAggregation::Buildability;
+        let source = WasmBuildProbabilityCandidateProducer::new_with_finesse_for_native_pool_typed(
+            &problem,
+            field(),
+            aggregation,
+            FinesseMetric::Inputs,
+            FinessePatternKnowledge::Both,
+            authority.admitted_peak_bytes(),
+            &control,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::sync_channel(NATIVE_BUILD_REQUEST_CHANNEL_CAPACITY);
+        let mut worker = NativeBuildPoolWorker::default();
+        worker
+            .start_production(&sender, Box::new(source), field(), aggregation, false)
+            .unwrap();
+        assert!(!worker.is_ready());
+        assert!(worker.delegation.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DurableWorkerRequest::Produce {
+                initialize: true,
+                batch_capacity: NATIVE_BUILD_INITIAL_BATCH_CAPACITY,
+                ..
+            })
+        ));
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]

@@ -3930,10 +3930,10 @@ fn build_100_keeps_the_shared_forward_result_and_typed_field_report() {
 }
 
 #[test]
-fn build_100_pair_uses_distributed_roots_and_preserves_the_terminal_wire() {
+fn build_100_short_sources_use_distributed_roots_and_preserve_the_terminal_wire() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
-    for source in ["--queue IO", "--patterns [IO]!"] {
+    for source in ["--queue O", "--patterns O", "--queue IO", "--patterns [IO]!"] {
         let base = format!("clearra build-100 --board-mask 0x3f {source} --hold");
         let serial = runtime
             .run_command_text(&format!("{base} --workers 1"))

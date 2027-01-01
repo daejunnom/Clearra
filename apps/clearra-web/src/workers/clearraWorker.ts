@@ -523,9 +523,13 @@ function startRuntimePrewarm(
     hostCapabilitySnapshot,
     workerCount
   ).workersEffective;
-  const eagerWorkerCount = normalizedWarmupPolicy.verifierWarmup === false
+  // A reusable root pool has a control-only source. Its prewarm API takes
+  // total WASM instances including that source, while the form budgets
+  // compute workers only. Keep the idle memory ceiling and one-worker
+  // callers intact. Foreground initialize() uses the full admitted count.
+  const eagerWorkerCount = normalizedWarmupPolicy.verifierWarmup === false || boundedWorkerCount === 1
     ? 1
-    : Math.min(boundedWorkerCount, MAX_EAGER_PREWARM_TOTAL_WORKERS);
+    : Math.min(boundedWorkerCount + 1, MAX_EAGER_PREWARM_TOTAL_WORKERS);
   requestedPrewarmWorkerCount = boundedWorkerCount;
   if (active) return;
   if (!normalizedWarmupPolicy.cpuWarmup) {

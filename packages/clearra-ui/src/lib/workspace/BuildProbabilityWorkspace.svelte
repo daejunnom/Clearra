@@ -21,7 +21,7 @@
   } from '../stores';
 
   import {
-    CPU_ONLY_RUNTIME_WARMUP_POLICY,
+    CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
     HOST_CAPABILITY_SNAPSHOT_CONTEXT,
     automaticWorkerAuthority,
     clearWasmTerminalResult,
@@ -125,7 +125,7 @@
     if (runtime === 'web') {
       workerController.prewarm(
         workers,
-        CPU_ONLY_RUNTIME_WARMUP_POLICY,
+        CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
           request.useAllLogicalProcessors
@@ -218,7 +218,7 @@
     if (runtime === 'web' && useAllChanged) {
       workerController.prewarm(
         request.workers,
-        CPU_ONLY_RUNTIME_WARMUP_POLICY,
+        CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(
           hostCapabilitySnapshot,
           request.useAllLogicalProcessors

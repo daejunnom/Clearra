@@ -92,7 +92,7 @@ test('idle manager cache suppresses duplicate verifier warmup without reducing t
   assert.equal(worker.messages[0].type, 'dispose');
   api.startRuntimePrewarm(6, policy);
   await api.runtimePrewarm;
-  assert.deepEqual(calls.pools, [6], 'source warmup resumes after manager ownership ends');
+  assert.deepEqual(calls.pools, [7], 'source warmup resumes after manager ownership ends');
   assert.equal(api.requestedPrewarmWorkerCount, 6);
 });
 

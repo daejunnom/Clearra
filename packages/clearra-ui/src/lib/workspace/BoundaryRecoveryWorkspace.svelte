@@ -5,7 +5,7 @@
   import { readWorkspaceLanguage, persistWorkspaceLanguage } from './workspaceLanguagePreference';
   import { cancelDesktopJob, clearDesktopTerminalResult, desktopJobState, disposeDesktopJobPolling,
     resumeDesktopJobPolling, startDesktopJob, updateDesktopRequest } from '../stores';
-  import { CPU_ONLY_RUNTIME_WARMUP_POLICY, HOST_CAPABILITY_SNAPSHOT_CONTEXT, automaticWorkerAuthority,
+  import { CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY, HOST_CAPABILITY_SNAPSHOT_CONTEXT, automaticWorkerAuthority,
     clearWasmTerminalResult, sharedBrowserHostCapabilitySnapshot, updateWasmCommandText,
     wasmWorkerState, WasmTerminalWorkerController, type HostCapabilitySnapshot } from '../wasm';
   import { createRecoveryBuildRequest, recoveryBuildCommand, recoveryBuildDesktopRequest,
@@ -42,7 +42,7 @@
     workerCount = automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors).workersEffective;
     if (runtime === 'web') {
       clearWasmTerminalResult();
-      workerController.prewarm(workerCount, CPU_ONLY_RUNTIME_WARMUP_POLICY,
+      workerController.prewarm(workerCount, CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
         automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors));
     } else {
       clearDesktopTerminalResult();
@@ -82,7 +82,7 @@
     if(active || validation.length || (selection && executedInputKey !== currentInputKey)) return;
     executedInputKey = currentInputKey;
     workerCount = automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors).workersEffective;
-    if (runtime === 'web') workerController.prewarm(workerCount, CPU_ONLY_RUNTIME_WARMUP_POLICY,
+    if (runtime === 'web') workerController.prewarm(workerCount, CPU_ROOT_ONLY_RUNTIME_WARMUP_POLICY,
       automaticWorkerAuthority(hostCapabilitySnapshot, request.useAllLogicalProcessors));
     stopTimer();elapsedMs=0;startedAt=performance.now();timer=setInterval(()=>elapsedMs=performance.now()-startedAt,100);
     if(runtime==='web') { updateWasmCommandText(recoveryBuildCommand(request, workerCount, selection));workerController.run(); }

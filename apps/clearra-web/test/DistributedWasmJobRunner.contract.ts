@@ -258,6 +258,9 @@ for (const { requested, finished } of [{ requested: 2, finished: 2 }, { requeste
 {
   const initializedWorkerCounts: number[] = [];
   const deferredEvents: ClearraWasmWorkerEvent[] = [];
+  const prewarmed: number[] = [];
+  let firstGrant: (() => void) | null = null;
+  let producedBatch = false;
   let producedInitialization = false;
   let finishedWorkers = 0;
   await new DistributedWasmJobRunner({
@@ -267,8 +270,13 @@ for (const { requested, finished } of [{ requested: 2, finished: 2 }, { requeste
     }),
     distributed_produce: () => {
       if (!producedInitialization) {
+        assert.deepEqual(prewarmed, [7], 'WASM preparation must overlap the deferred Setup source');
         producedInitialization = true;
         return { status: 'initialization' as const, initialization: new ArrayBuffer(0) };
+      }
+      if (!producedBatch) {
+        producedBatch = true;
+        return { status: 'batch' as const, batch: new ArrayBuffer(1) };
       }
       return { status: 'completed' as const };
     },
@@ -283,6 +291,16 @@ for (const { requested, finished } of [{ requested: 2, finished: 2 }, { requeste
     transferByteCap: 32 * 1024 * 1024
   }, {
     ...pool,
+    observeFirstWork(observer: () => void) {
+      firstGrant = observer;
+      return () => { firstGrant = null; };
+    },
+    async enqueue() { firstGrant?.(); },
+    async prewarm(count: number) {
+      prewarmed.push(count);
+      // Completing source work must never wait on a collective warmup.
+      await new Promise<void>(() => {});
+    },
     async initialize(_initialization: unknown, count: number) {
       initializedWorkerCounts.push(count);
     },
@@ -292,7 +310,7 @@ for (const { requested, finished } of [{ requested: 2, finished: 2 }, { requeste
     ...plan, workerCount: 8, workerInitialization: null, deferredInitialization: true
   }, event => deferredEvents.push(event));
   assert.deepEqual(initializedWorkerCounts, [7]);
-  assert.equal(finishedWorkers, 8);
+  assert.equal(finishedWorkers, 2, 'only the computing source and one verifier processed work');
   const searching = deferredEvents.find(event => event.event === 'progress' &&
     event.progress.telemetry?.phase === 'searching');
   assert.ok(searching && searching.event === 'progress');
