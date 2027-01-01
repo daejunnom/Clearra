@@ -298,6 +298,28 @@ fn six_deleted_rows_match_unfiltered_queue_intersection() {
     }
 }
 
+#[test]
+fn low_board_packets_preserve_the_full_serial_hold_witness() {
+    let ctl = ExecutionControl::default().with_parallelism(3);
+    for policy in [
+        ForwardLineClearPolicy::Any,
+        ForwardLineClearPolicy::PreserveBackToBack,
+    ] {
+        // Identical first and last pieces allow different hold histories
+        // to reach the same two-lock board within the compact key domain.
+        let q = query("IOI;IIO;OII", 0x3c0ff, 8, Kind::Build, true)
+            .with_line_clear_policy(policy);
+        let mut reference = Discovery::new(&q, &ctl).unwrap();
+        reference.seed.commute_hold = false;
+        while !reference.tick(&q, &ctl).unwrap() {}
+        let fields = std::mem::take(&mut reference.fields);
+        let report = reference.report(1, fields.into_values());
+        let parallel = discover_guaranteed_fields(q, &ctl).unwrap();
+        assert!(!report.outcomes().is_empty());
+        assert_eq!(report.outcomes(), parallel.outcomes());
+        assert_eq!(report.guarantee(), parallel.guarantee());
+    }
+}
 
 #[test]
 fn seed_suffixes_preserve_packet_priority_and_the_unread_draw() {

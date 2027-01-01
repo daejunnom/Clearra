@@ -40,7 +40,6 @@ const MIN_ACTION_BYTES: usize = 1 + 1 + 1 + 11; // REN tag, board, REN, action s
 const MIN_OUTCOME_BYTES: usize = 4 + 4 + 1 + 1 + 4 + 4 + 5 + 1 + 4;
 const MIN_STEP_BYTES: usize = 8 + 8 + 1 + 4 + 1;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
-const MIN_LAYERED_QUEUE_LEN: usize = 4;
 // An independent item is a complete queue, much larger than a frontier node.
 // Amortize worker handoffs without retaining an unbounded set of reports.
 const MAX_PATTERN_TASKS_PER_BATCH: usize = 8;
@@ -304,11 +303,15 @@ impl ForwardParallelCoordinator {
             // both orders of the same pair can expose the same wide frontier.
             return query.piece_source().sequence_len() >= 2;
         }
-        // Fixed sources have one rank. A singleton pattern can expose the
-        // very same frontier, irrespective of its input spelling.
-        let source = query.piece_source();
-        let length = source.sequence_len();
-        length >= MIN_LAYERED_QUEUE_LEN || source.pattern_count().saturating_mul(length) >= 6
+        if query.piece_source().is_pattern() {
+            query
+                .piece_source()
+                .pattern_count()
+                .saturating_mul(query.piece_source().sequence_len())
+                >= 6
+        } else {
+            query.piece_source().sequence_len() >= 4
+        }
     }
 
     pub fn new(
@@ -1034,10 +1037,7 @@ fn adaptive_batch_capacity(remaining: usize, target_batches: usize, maximum: usi
 }
 
 fn should_layer_pattern_search(sequence_len: usize, pattern_count: usize, workers: usize) -> bool {
-    // One task per rank can occupy at most pattern_count lanes. Use the
-    // same layer expansion as fixed queues when that leaves half the pool
-    // idle. Each rank still owns a separate session and ordered report.
-    sequence_len >= MIN_LAYERED_QUEUE_LEN && pattern_count > 0 && pattern_count <= workers / 2
+    sequence_len >= 6 && pattern_count > 0 && pattern_count.saturating_mul(4) <= workers.max(1)
 }
 
 impl ForwardParallelWorker {
@@ -4042,12 +4042,9 @@ mod tests {
     fn broad_pattern_universe_keeps_pattern_level_parallelism() {
         assert!(should_layer_pattern_search(6, 1, 8));
         assert!(should_layer_pattern_search(8, 2, 8));
-        assert!(should_layer_pattern_search(4, 1, 2));
-        assert!(should_layer_pattern_search(5, 2, 4));
-        assert!(!should_layer_pattern_search(3, 1, 8));
+        assert!(!should_layer_pattern_search(5, 1, 8));
         assert!(!should_layer_pattern_search(6, 0, 8));
-        assert!(should_layer_pattern_search(6, 3, 8));
-        assert!(!should_layer_pattern_search(6, 5, 8));
+        assert!(!should_layer_pattern_search(6, 3, 8));
         assert!(!should_layer_pattern_search(7, 5_040, 8));
     }
 
@@ -4055,8 +4052,7 @@ mod tests {
     fn forward_admission_includes_long_single_and_two_pattern_queries() {
         let long_single = QueuePatternExpression::parse("IIIIII", 8).expect("pattern");
         let two_short = QueuePatternExpression::parse("[IO]!T", 8).expect("pattern");
-        let singleton = QueuePatternExpression::parse("IIII", 8).expect("pattern");
-        let below_threshold = QueuePatternExpression::parse("III", 8).expect("pattern");
+        let below_threshold = QueuePatternExpression::parse("IIIII", 8).expect("pattern");
         let query = |pattern| {
             ForwardSearchQuery::new_with_source(
                 Board256Mask::EMPTY,
@@ -4079,50 +4075,10 @@ mod tests {
             &query(two_short),
             8
         ));
-        assert!(ForwardParallelCoordinator::is_worthwhile(
-            &query(singleton),
-            2
-        ));
         assert!(!ForwardParallelCoordinator::is_worthwhile(
             &query(below_threshold),
             8
         ));
-    }
-
-    #[test]
-    fn sparse_layered_patterns_keep_ranked_witnesses_with_and_without_hold() {
-        for expression in ["OOOO", "[IO]OOOO"] {
-            for hold in [false, true] {
-                for representative in [false, true] {
-                    let query = ForwardSearchQuery::new_with_source(
-                        Board256Mask::from_words([0x3fc | (0x3fc << 10), 0, 0, 0]),
-                        2,
-                        ForwardPieceSource::pattern(
-                            QueuePatternExpression::parse(expression, 8).unwrap(),
-                        ),
-                        hold,
-                        RuleProfileId::SrsPlus,
-                        SpinProfileId::TSpins,
-                        None,
-                        None,
-                        ForwardSearchMode::MaximumDamage,
-                    )
-                    .with_representative_per_queue(representative);
-                    let coordinator = ForwardParallelCoordinator::new(query.clone(), 4).unwrap();
-                    assert!(matches!(
-                        coordinator.state,
-                        CoordinatorState::Pattern(PatternCoordinator { layered: true, .. })
-                    ));
-                    // Reverse-order worker replies exercise the rank barrier.
-                    let mut expected = run_serial(query.clone());
-                    canonicalize_outcomes(expected.outcomes_mut(), &ExecutionControl::default())
-                        .unwrap();
-                    let actual = run_parallel(query, 4);
-                    assert!(!actual.outcomes().is_empty());
-                    assert_eq!(actual.outcomes(), expected.outcomes());
-                }
-            }
-        }
     }
 
     #[test]

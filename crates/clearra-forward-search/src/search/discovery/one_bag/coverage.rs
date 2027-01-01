@@ -598,7 +598,6 @@ fn stall_table_matches_every_order_and_external_support_set() {
     }
 }
 
-
 #[test]
 fn retired_pair_never_invents_an_order_or_hides_a_missing_tail() {
     let mut coverage = Coverage {

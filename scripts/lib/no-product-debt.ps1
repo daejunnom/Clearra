@@ -27,12 +27,13 @@ function Invoke-NoProductDebtRustCase {
         [string[]]$TargetArguments,
         [string]$Filter,
         [string]$RequiredTest,
-        [string]$EvidenceId
+        [string]$EvidenceId,
+        [string[]]$AdditionalTests = @()
     )
 
     $arguments = @('test', '--package', $Package) +
         @($TargetArguments) +
-        @($Filter, '--', '--test-threads=1')
+        @($Filter, '--', '--test-threads=1') + $AdditionalTests
     $result = Invoke-AdversarialCargoProcessOnce `
         -CargoPath $CargoPath `
         -Arguments $arguments
@@ -42,9 +43,11 @@ function Invoke-NoProductDebtRustCase {
     }
 
     $output = $result.Output -join "`n"
-    $testPattern = '(?m)^test .*' + [regex]::Escape($RequiredTest) + ' \.\.\. ok\s*$'
-    if ($output -notmatch $testPattern) {
-        throw "NoProductDebt evidence '$EvidenceId' did not execute required test '$RequiredTest'"
+    foreach ($test in (@($RequiredTest) + $AdditionalTests)) {
+        $testPattern = '(?m)^test .*' + [regex]::Escape($test) + ' \.\.\. ok\s*$'
+        if ($output -notmatch $testPattern) {
+            throw "NoProductDebt evidence '$EvidenceId' did not execute required test '$test'"
+        }
     }
     $summary = [regex]::Match($output, 'test result: ok\. (?<passed>[0-9]+) passed; 0 failed;')
     if (-not $summary.Success -or [int]$summary.Groups['passed'].Value -lt 1) {
@@ -186,7 +189,18 @@ function Invoke-NoProductDebtGate {
         Invoke-NoProductDebtRustCase $CargoPath 'clearra-forward-search' @('--lib') `
             'compact_selection_matches_full_step_order_and_damage_identity' `
             'compact_selection_matches_full_step_order_and_damage_identity' `
-            'forward_witness_order'
+            'forward_witness_order' -AdditionalTests @(
+                'every_input_contains_a_retained_language_and_every_bit_matches_concrete_stops'
+                'repeated_opening_removes_only_implied_ranks_across_storage_kinds'
+                'seed_suffixes_preserve_packet_priority_and_the_unread_draw'
+                'low_board_packets_preserve_the_full_serial_hold_witness'
+                'multiclear_starts_charge_prior_deletions_and_keep_first_hits_and_mirrors'
+                'full_hold_orders_include_repeated_t_and_alternative_inputs'
+                'retired_pair_never_invents_an_order_or_hides_a_missing_tail'
+                'subset_coverage_matches_explicit_orders_in_every_input_class'
+                'typed_packets_match_wire_transport_with_reversed_completions'
+                'encoded_frontier_bounds_handoffs_and_fills_available_lanes'
+            )
         Invoke-NoProductDebtRustCase $CargoPath 'clearra-spin-structure-search' @('--lib') `
             'line_supply_uses_distinct_rows_and_retains_the_requested_inventory' `
             'line_supply_uses_distinct_rows_and_retains_the_requested_inventory' `
