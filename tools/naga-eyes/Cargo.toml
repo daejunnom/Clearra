@@ -1,0 +1,22 @@
+[package]
+name = "clearra-naga-eyes"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+# Deliberately outside the product workspace and release graph.
+[workspace]
+exclude = ["standard-rules"]
+
+[dependencies]
+naga-standard-rules = { path = "standard-rules" }
+clearra-core-domain = { path = "../../crates/clearra-core-domain" }
+clearra-piece-registry = { path = "../../crates/clearra-piece-registry" }
+clearra-supply = { path = "../../crates/clearra-supply" }
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+unsafe_code = "forbid"
