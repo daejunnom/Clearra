@@ -30,7 +30,7 @@ test("keeps a duplicate-free list of runnable release regressions", () => {
   );
   assert.ok(
     RELEASE_REGRESSION_TEST_FILES.every((path) =>
-      /^(?:scripts\/release|scripts\/tools|scripts\/windows)\/[a-z0-9./-]+\.test\.mjs$/u.test(path)),
+      /^(?:scripts\/release|scripts\/ci|scripts\/tools|scripts\/windows)\/[a-z0-9./-]+\.test\.mjs$/u.test(path)),
   );
 });
 

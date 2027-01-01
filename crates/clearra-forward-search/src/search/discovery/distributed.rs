@@ -12,6 +12,26 @@ pub(crate) struct FieldTask {
     pub(crate) parts: u8,
 }
 
+fn field_parts(roots: usize, queue_len: usize, workers: usize) -> u8 {
+    if workers <= 1 || queue_len < 2 || roots == 0 {
+        return 1;
+    }
+    // Short continuations only need enough claims to fill available slots.
+    // Longer ones need spare waves for skew. Each pair of additional locks
+    // raises the wave budget, without exceeding the 64-way wire limit.
+    let waves = if queue_len < 4 {
+        1
+    } else {
+        crate::parallel::TARGET_ADAPTIVE_BATCHES_PER_WORKER
+            .saturating_mul((queue_len - 2).div_ceil(2))
+    };
+    workers
+        .saturating_mul(waves)
+        .div_ceil(roots)
+        .min(if queue_len <= 4 { workers } else { 64 })
+        .min(64) as u8
+}
+
 // Shard long continuations without materializing their children on the
 // coordinating thread. These are scheduling choices only: every second
 // lock is owned by exactly one part, regardless of the number of locks.
@@ -20,28 +40,10 @@ pub(super) fn field_tasks(
     queue_len: usize,
     workers: usize,
 ) -> Vec<FieldTask> {
-    // Even four locks can produce large witness batches. Aim for the
-    // ordinary forward pool's wave count across *all* first locks. For
-    // very short queues only fill narrow frontiers. Keep the finer split
-    // of long subtrees and the same 64-part packet bound.
-    let parts = if workers <= 1 || queue_len < 2 {
-        1
-    } else if queue_len >= 5 {
-        workers
-            .saturating_mul(if queue_len >= 7 { 6 } else { 2 })
-            .min(64) as u8
-    } else {
-        let waves = if queue_len == 4 {
-            crate::parallel::TARGET_ADAPTIVE_BATCHES_PER_WORKER
-        } else {
-            1
-        };
-        workers
-            .saturating_mul(waves)
-            .div_ceil(roots.len().max(1))
-            .min(workers)
-            .min(64) as u8
-    };
+    // Budget packets over the entire frontier. Applying the desired wave
+    // count independently to every root creates many empty intervals and
+    // pays the durable worker round trip even when a lock has no children.
+    let parts = field_parts(roots.len(), queue_len, workers);
     let mut tasks = Vec::with_capacity(roots.len() * usize::from(parts));
     for action in roots.into_iter().rev() {
         if let ExpandedAction::Child {

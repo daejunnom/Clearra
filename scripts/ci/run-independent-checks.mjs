@@ -22,13 +22,14 @@ export async function runIndependentChecks(checks, { execute = executeCommand, r
   for (const [index, argv] of checks.entries()) {
     const name = `check-${index + 1}`;
     report(`::group::${name} ${argv.map(escapeAnnotation).join(' ')}`);
+    const started = performance.now();
     let result;
     try { result = await execute(argv); }
     catch (error) { result = { code: 1, error: error.message }; }
     const cancelled = result.cancelled || ['SIGINT', 'SIGTERM'].includes(result.signal) || [130, 143].includes(result.code);
     const status = cancelled ? 'cancelled' : result.code === 0 ? 'passed' : 'failed';
     outcomes.push({ name, argv, status, code: result.code ?? null, signal: result.signal ?? null });
-    report(`independent_check=${name} status=${status} code=${result.code ?? 'none'}`);
+    report(`independent_check=${name} status=${status} code=${result.code ?? 'none'} elapsed_ms=${Math.round(performance.now() - started)}`);
     if (result.error) report(`::error::${name}: ${escapeAnnotation(result.error)}`);
     if (status !== 'passed') report(`::error::${name} ${status}: ${argv.map(escapeAnnotation).join(' ')}`);
     report('::endgroup::');

@@ -11,6 +11,9 @@ function Invoke-WasmReleaseCommand {
     if ($result.ExitCode -ne 0) {
         throw "$Label failed with exit code $($result.ExitCode) after $($timer.ElapsedMilliseconds)ms`n$($result.Output -join "`n")"
     }
+    foreach ($line in (($result.Output -join "`n") -split "`n")) {
+        if ($line.StartsWith('independent_check=')) { Write-Output $line.TrimEnd() }
+    }
     Write-Output "wasm_stage=$Label status=passed duration_ms=$($timer.ElapsedMilliseconds)"
 }
 
@@ -325,20 +328,8 @@ function Invoke-WasmBuildTestGate {
         Invoke-WasmReleaseCommand $nodeCommand.Source $browserInstallArgs 'clearra-browser Chromium preparation'
         $env:CLEARRA_BROWSER_TOOLS_ROOT = $browserTools
         Invoke-WasmReleaseCommand $nodeCommand.Source @(
-            (Join-Path $Root 'scripts/tools/workspace-controls-browser-acceptance.mjs')
-        ) 'clearra-browser native control acceptance'
-        Invoke-WasmReleaseCommand $nodeCommand.Source @(
-            (Join-Path $Root 'scripts/tools/recovery-editor-browser-acceptance.mjs')
-        ) 'clearra-browser recovery editor acceptance'
-        Invoke-WasmReleaseCommand $nodeCommand.Source @(
-            (Join-Path $Root 'scripts/tools/recovery-workspace-browser-acceptance.mjs')
-        ) 'clearra-browser recovery request owner acceptance'
-        Invoke-WasmReleaseCommand $nodeCommand.Source @(
-            (Join-Path $Root 'scripts/tools/recovery-result-browser-acceptance.mjs')
-        ) 'clearra-browser paired recovery result acceptance'
-        Invoke-WasmReleaseCommand $nodeCommand.Source @(
-            (Join-Path $Root 'scripts/tools/solution-toolbar-browser-acceptance.mjs')
-        ) 'clearra-browser solution toolbar acceptance'
+            (Join-Path $Root 'scripts/ci/run-browser-component-checks.mjs')
+        ) 'clearra-browser component acceptance'
         if (Test-Path -LiteralPath $webPublicDir) {
             Remove-Item -LiteralPath $webPublicDir -Recurse -Force
         }
@@ -420,7 +411,8 @@ function Invoke-WasmBuildTestGate {
             (Join-Path $Root 'apps/clearra-web/build')
         ) 'clearra-browser operational acceptance'
         $buildSource = if ($acceptedProducer) { 'accepted-producer' } else { 'inline' }
-        Write-Output "wasm_build_test=passed host_tests=executed runtime_tests=executed wasm32=compiled bindgen_runtime=staged frontend=built build_source=$buildSource"
+        $hostTests = if ($acceptedProducer -or $CandidateWebOnly) { 'sibling-jobs' } else { 'executed' }
+        Write-Output "wasm_build_test=passed host_tests=$hostTests runtime_tests=executed wasm32=compiled bindgen_runtime=staged frontend=built build_source=$buildSource"
     }
     finally {
         if ([string]::IsNullOrWhiteSpace($previousBrowserTools)) {

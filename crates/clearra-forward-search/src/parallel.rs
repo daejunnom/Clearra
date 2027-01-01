@@ -3213,6 +3213,32 @@ mod tests {
     }
 
     #[test]
+    fn field_packets_scale_with_worker_waves_across_the_frontier() {
+        for length in 4..=9 {
+            let query = field_query(
+                ForwardPieceSource::fixed_queue(vec![PieceKind::O; length]),
+                false,
+                0,
+            );
+            let roots = ForwardParallelCoordinator::new(query.clone(), 1)
+                .unwrap()
+                .progress()
+                .layer_total;
+            for workers in [2, 4, 9] {
+                let packets = ForwardParallelCoordinator::new(query.clone(), workers)
+                    .unwrap()
+                    .progress()
+                    .layer_total;
+                let target = workers * TARGET_ADAPTIVE_BATCHES_PER_WORKER
+                    * (length - 2).div_ceil(2);
+                assert!(packets >= roots && packets >= workers);
+                assert!(packets < target + roots);
+                assert_eq!(packets % roots, 0);
+            }
+        }
+    }
+
+    #[test]
     fn field_intervals_reuse_second_locks_across_gaps_and_rebuild_late_parts() {
         let q = field_query(
             ForwardPieceSource::fixed_queue(vec![PieceKind::O; 4]),

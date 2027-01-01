@@ -51,7 +51,7 @@ to a small source edit.
 
 | Changed path or contract | Focused developer verification |
 | --- | --- |
-| `.github/workflows/release-cli.yml`, release publication helpers, or their release policy docs | `node scripts/tools/validate-release-cli-smokes.mjs` and `node scripts/tools/run-focused-js-tests.mjs scripts/tools/validate-release-cli-smokes.test.mjs`; append only named sibling files owned by the changed helper, for example `scripts/release/pages-rollback-authority.test.mjs` |
+| `.github/workflows/release-cli.yml`, release publication helpers, or their release policy docs | `node scripts/tools/run-focused-js-tests.mjs scripts/release/canonical-acceptance-evidence.test.mjs scripts/release/release-failure-summary.test.mjs`; append only named sibling files owned by the changed helper, for example `scripts/release/pages-rollback-authority.test.mjs` |
 | One Rust crate or one named Rust integration test | `scripts/run-rust-test.ps1 -Package <package> -Lib -ExecutionSurface Trusted` or `-Test <target>`; use `-Filter <name>` when one regression owns the change |
 | `packages/clearra-ui/**` | Run the exact owning files, for example `node scripts/tools/run-focused-js-tests.mjs packages/clearra-ui/test/uiRuntimeContracts.test.mjs packages/clearra-ui/test/productResultPager.contract.ts` |
 | `apps/clearra-web/**` | Run the exact owning contracts, for example `node scripts/tools/run-focused-js-tests.mjs apps/clearra-web/test/ClearraWasmRuntime.contract.ts` |
@@ -74,17 +74,16 @@ building or launching a generated executable.
 
 ### Non-publishing candidate feedback and full gate
 
-`Candidate Preflight` is isolated to `codex/v0.8.0-preflight-20260906-rng`. A push to that
-branch selects focused Rust/WASM, CLI build/startup and UI compile feedback.
-The Rust selection is a closed list of the nine observed App regressions plus
-the new minimum continuations, source guards and normalized-query contracts;
-each selection must actually run at least one passing test. It is not a full
-workspace test run. A manual dispatch on that exact branch defaults to
-`full_gate=true`, running the existing full eight-stage `ReleaseAcceptance`
-command once on `windows-latest`, the hosted runner family used by canonical
-acceptance. Full runs skip all three focused jobs to avoid duplicate work.
-No local UMCI policy is changed,
-and native execution policy errors remain fatal on the selected runner.
+A manual `Candidate Preflight` dispatch can select any development branch.
+The legacy `codex/v0.8.0-preflight-20260906-rng` push selects focused checks.
+On `codex/chromium-tools-20261231`, a commit subject beginning with
+`[full preflight]` explicitly requests the full nonpublishing matrix.
+Other pushes to this branch leave the jobs skipped.
+
+Full preflight runs the Windows WASM source and native host contracts in
+separate jobs while Linux prepares the browser build. Every matrix entry
+must succeed. The product CLI is built once for the candidate end-to-end
+checks. The three focused jobs stay disabled during full runs.
 
 The token is contents-read-only, checkout credentials are not persisted, and
 this workflow has no production environment, secret, accepted-run receipt,
@@ -187,11 +186,19 @@ to the later owners. The public standalone tasks remain self-contained and
 still execute their historical evidence when they are run outside
 `ReleaseAcceptance`.
 
-Native FFI/exact Rust tests, renderer goldens, sanitizer/aggregate C tests, and
-packaged CLI smokes remain serial where their process-global state, shared build
-surface, exact output evidence, or ordered product contract requires it. Their
-Cargo/CMake compilation continues to receive the bounded runner CPU count; this
-metadata optimization does not weaken deterministic execution evidence.
+The default Rust suite retains the independent probability and dependency
+oracles. Two overlapping search matrices run during local algorithm A/B.
+Their 28 test bodies and test-only helpers are preserved. Run them on the
+compute host after changing static influence or structural order logic.
+
+```sh
+cargo test --locked -p clearra-core-executor --features local-search-ab --lib -- --test-threads=1 static_influence_integration_tests structural_graph_probability_tests
+```
+
+Serial test processes isolate the native leases. The two-slot pool can
+refill either slot as soon as a child exits. Renderer goldens reuse that
+Cargo target after the Rust suite. The sanitizer and packaged CLI smoke
+tests retain their separate build and artifact ownership.
 
 Canonical Actions builds the verified WASM product once in the dedicated
 `release-acceptance-wasm-build` producer. Its receipt closes the complete file

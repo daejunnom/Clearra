@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const ACTIONS_TEST_WORKER_CAP = 4;
 
 export const RELEASE_REGRESSION_TEST_FILES = Object.freeze([
+  "scripts/ci/run-independent-checks.test.mjs",
   "scripts/release/accepted-wasm-build.test.mjs",
   "scripts/release/reusable-accepted-wasm-build.test.mjs",
   "scripts/release/accepted-pages-build.test.mjs",

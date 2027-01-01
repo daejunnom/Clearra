@@ -1,6 +1,6 @@
 # Canonical ReleaseAcceptance Parallelism
 
-## Measured baseline
+## Historical baseline
 
 The latest successful canonical run measured before this change is GitHub
 Actions run `34303596352`. Its accepted-WASM producer job lasted about 22 minutes
@@ -55,17 +55,18 @@ the tracked `-ReleaseAcceptanceShard` parameter:
 | RustProduct | `ProductE2E` | exact accepted CTK3 distribution and source/run/attempt-bound shipping Windows CLI |
 | Pages | `WasmBuildTest` | exact accepted WASM build, source/run/attempt, and Pages base path |
 
-Three sibling prerequisite jobs replace serial production and duplicate
-ProductE2E compilation:
+Four independent jobs prepare contracts and products after metadata.
 
-1. `release-acceptance-wasm-contracts` runs on Windows. It combines compatible
-   package checks into one Cargo invocation and compatible integration tests
-   into one Cargo invocation, while retaining the terminal-supply and host
-   contracts.
-2. `release-acceptance-wasm-build` runs on Linux. It only builds the accepted
+1. `release-acceptance-wasm-contracts` owns the Windows WASM library tests,
+   terminal supply, host wire tests and the localized-output probe. Testing
+   the probe here reuses the already linked WASM harness.
+2. `release-acceptance-native-contracts` owns CLI input, validation, extended
+   app tiling, native worker ownership and the library score matrix.
+
+3. `release-acceptance-wasm-build` runs on Linux. It only builds the accepted
    WASM artifact, seals the closed receipt, and uploads the source/run/attempt-
    bound artifact. It does not repeat the native source/host contract suite.
-3. `windows-cli` runs as soon as metadata is bound. It builds and smokes the
+4. `windows-cli` runs as soon as metadata is bound. It builds and smokes the
    release-profile Rust CLI once, uploads exactly the executable that will
    ship, and separately uploads a receipt binding its name, size, digest,
    recipe, version, and source/run/attempt. `RustExact` also starts from
@@ -121,7 +122,10 @@ publication and is forbidden. A build performed before comparing bytes also
 cannot shorten compilation, so post-build equality is verification rather than
 the hotpath predicate.
 
-The Pages shard depends on both siblings, downloads the artifact, verifies the
+Pages can begin as soon as metadata, CTK3 and the WASM artifact are ready.
+Both contract jobs are direct prerequisites of the acceptance fan-in. A
+failure in either prevents publication even when Pages finishes successfully.
+The Pages shard downloads the artifact, verifies the
 receipt before and after copying it into the Pages staging tree, and does not
 install Rust targets, restore a build cache, or invoke a WASM build. Its probes
 and frontend tests therefore exercise the exact producer bytes. A missing file,
@@ -135,14 +139,36 @@ host Rust, Cargo, CMake, and PowerShell remain receipt-bound but are not
 incorrectly required to equal the consumer host tools. The accepted Pages
 identity includes the receipt as a deployable file. The final acceptance fan-in
 consumes exactly seven shard reports and reconstructs the original eight-stage
-order. The three prerequisite jobs are required job evidence, not new
-release stages.
+order. The four prerequisite jobs are checked separately in required job evidence.
 
 The shard selector remains invalid for every task other than one explicit
 `ReleaseAcceptance` request. No shard, contract prerequisite, or artifact
 producer is a standalone release pass. Missing, duplicate, renamed, reordered,
 cross-run, cross-SHA, or hash-tampered evidence fails before canonical
 acceptance evidence is materialized.
+
+## Hosted test costs and work sharing
+
+In canonical run `53122165021`, RustExact spent 887.651 s compiling in a
+968.88 s stage. Candidate `53119907882` spent 990.348 s of 1085.86 s on
+compilation. The hosted test profile uses optimization level zero and 64
+code generation units. Debug assertions and overflow checks remain enabled.
+This profile applies only to test compilation. Product builds keep their
+release settings.
+
+One Cargo invocation emits all eight native library test harnesses. Their
+inventories are split into disjoint groups of up to 64 exact names, with
+a separate command length bound. At most two processes run at once. Each
+process uses one test thread, including when two partitions come from the
+same library. The pool checks each exit status and executed plus ignored
+count, then checks the inventory total and the named safety cases. The
+local A/B groups are listed in `docs/test-policy.md`.
+
+Five source-only browser fixtures share one Chromium installation. Controls
+and toolbar both require port 4194 and run in order. Recovery fixtures with
+separate output roots run concurrently, with at most two browser processes.
+Single-CPU runners run all five serially. The compiled product test follows
+the frontend build.
 
 ## Compiler parallelism and the `workers 1` log
 

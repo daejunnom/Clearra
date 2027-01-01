@@ -65,3 +65,31 @@ test('real child exits are retained while a later child can still run', async ()
   assert.deepEqual(result.outcomes.map(outcome => outcome.code), [7, 0]);
   assert.equal(result.exitCode, 1);
 });
+
+test('component lanes share no listener and join both failures and late successes', async () => {
+  const { runBrowserChecks } = await import('./run-browser-component-checks.mjs');
+  for (const workers of [1, 4]) {
+    const attempts = [];
+    let active = 0;
+    let peak = 0;
+    let fixedPort = 0;
+    let portPeak = 0;
+    const code = await runBrowserChecks({ workers, report: () => {}, execute: async ([node, path]) => {
+      const name = path.split(/[\\/]/u).at(-1).replace('-browser-acceptance.mjs', '');
+      attempts.push(name);
+      const ownsPort = ['workspace-controls', 'solution-toolbar'].includes(name);
+      peak = Math.max(peak, ++active);
+      if (ownsPort) portPeak = Math.max(portPeak, ++fixedPort);
+      await new Promise(resolve => setImmediate(resolve));
+      if (ownsPort) fixedPort--;
+      active--;
+      return { code: node !== process.execPath || name === 'recovery-workspace' ? 1 : 0 };
+    } });
+    assert.equal(code, 1);
+    assert.equal(active, 0);
+    assert.equal(peak, Math.min(2, workers));
+    assert.equal(portPeak, 1);
+    assert.deepEqual(attempts.sort(), ['recovery-editor', 'recovery-result', 'recovery-workspace',
+      'solution-toolbar', 'workspace-controls']);
+  }
+});
