@@ -113,6 +113,101 @@ pub(super) fn covered_backwards(
 
 pub(super) const MAX_RANKS: usize = 65_536;
 
+// Compare two actual inputs, X^k Y tail and X^r Y X^(k-r) tail (r < k).
+// Empty hold forces the first k-1 locks of the former to be X. The latter
+// can replay them, storing Y if necessary. Both then offer {X,Y} and the
+// identical unread tail. Every successful lock order for the former proves
+// the latter too, including a stop before the join. We only reduce universal
+// obligations: discovery still emits the original seed's complete witness.
+fn implied_by_run(q: &[PieceKind], explicit: &[Vec<PieceKind>]) -> bool {
+    let [a, b, c, ..] = q else {
+        return false;
+    };
+    // k=1 is already handled by the unordered first pair. For k>=2
+    // the repeated kind is the unique majority of the first three draws.
+    let x = if a == b || a == c {
+        a
+    } else if b == c {
+        b
+    } else {
+        return false;
+    };
+    let Some(r) = q.iter().position(|p| p != x) else {
+        return false;
+    };
+    for k in (r + 1).max(2)..q.len() {
+        if q[k] != *x {
+            break;
+        }
+        // A union can omit intervening variants. Test the full input
+        // including the suffix, on either side of this source ordinal.
+        if explicit
+            .binary_search_by(|p| {
+                p.iter().cmp(
+                    std::iter::repeat_n(x, k)
+                        .chain(std::iter::once(&q[r]))
+                        .chain(&q[k + 1..]),
+                )
+            })
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct OpeningBlock {
+    suffix: usize,
+    radix: usize,
+    repeated: Option<usize>,
+}
+
+impl OpeningBlock {
+    // Fixed inventory makes every visible atom a complete permutation.
+    // A displaced Y can only trade places with X inside the same atom.
+    // Without replacement the only strict case is a fixed run of X
+    // followed by a permutation beginning YX. Its XY sibling always exists.
+    fn compile(source: &ForwardPieceSource) -> Option<Self> {
+        let ForwardPieceSource::Pattern(expr) = source else {
+            return None;
+        };
+        let mut run = None;
+        for (i, atom) in expr.factorized_shape()?.atoms().enumerate() {
+            if i + 2 > source.sequence_len() {
+                break;
+            }
+            if atom.draw_count() >= 2 {
+                return Some(Self {
+                    suffix: block_size(source, i + 2),
+                    radix: atom.choices().len() - 1,
+                    repeated: match run {
+                        Some(x) => Some(atom.choices().iter().position(|&p| p == x)?),
+                        None => None,
+                    },
+                });
+            }
+            let x = atom.choices()[0];
+            if run.is_some_and(|p| p != x) {
+                break;
+            }
+            run = Some(x);
+        }
+        None
+    }
+
+    fn keeps(&self, rank: usize) -> bool {
+        let head = rank / self.suffix;
+        let first = head / self.radix;
+        let reduced = head % self.radix;
+        let second = reduced + usize::from(reduced >= first);
+        match self.repeated {
+            Some(x) => second != x,
+            None => first < second,
+        }
+    }
+}
+
 pub(super) struct Orders {
     // (step, occurrence slot) -> queues with that occurrence already available.
     ready: Vec<u64>,
@@ -145,14 +240,15 @@ impl Orders {
         // empty hold preserves every playable order, including short stops.
         // Only omit a rank when its representative is present in this input.
         let pair = hold && width >= 2;
-        let pair_atom = expr
-            .factorized_shape()
-            .and_then(|shape| shape.atoms().next())
-            .filter(|atom| pair && atom.draw_count() >= 2);
-        let capacity = if pair_atom.is_some() {
-            count / 2
+        let opening = if pair {
+            OpeningBlock::compile(source)
         } else {
-            count
+            None
+        };
+        let capacity = match &opening {
+            Some(block) if block.repeated.is_some() => count - count / (block.radix + 1),
+            Some(_) => count / 2,
+            None => count,
         };
         // Bound the rank vector before filtering. Larger products retain
         // the streaming verifier, never a sampled input universe.
@@ -185,18 +281,12 @@ impl Orders {
                 {
                     continue;
                 }
-                ranks.push(i);
+                if !pair || !implied_by_run(q, explicit) {
+                    ranks.push(i);
+                }
             }
-        } else if let Some(atom) = pair_atom {
-            // One permutation atom supplies both draws without replacement.
-            // For first index a and second index b in the reduced alphabet,
-            // the first draw precedes the second exactly when a <= b.
-            let radix = atom.choices().len() - 1;
-            let suffix = block_size(source, 2);
-            ranks.extend((0..count).map(|i| i * stride).filter(|index| {
-                let head = index / suffix;
-                head / radix <= head % radix
-            }));
+        } else if let Some(block) = opening {
+            ranks.extend((0..count).map(|i| i * stride).filter(|&i| block.keeps(i)));
         } else {
             ranks.extend((0..count).map(|i| i * stride));
         }

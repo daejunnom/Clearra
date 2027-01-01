@@ -271,6 +271,48 @@ impl Engine {
     }
 }
 
+// In a fixed seed after k locks, k+1 draws have supplied k pieces and
+// exactly one survivor. The next draw (if present) is fixed by k. The
+// survivor is the reserve after a store/swap, or the active piece when
+// hold is empty, including the final automatic release. Either playable
+// choice leaves the other piece as the next survivor. By induction the
+// entire continuation language is determined by (field, k, survivor).
+// This key is for pure build only: B2B preservation is an edge predicate.
+// The first witness keeps its actual hold decisions and score counters.
+#[derive(Default)]
+struct SeedSuffixes {
+    keys: HashSet<u128>,
+    rank: Option<usize>,
+}
+
+impl SeedSuffixes {
+    fn partition(&mut self, rank: Option<usize>) {
+        // A worker may resume a different packet after a gap. Only fully
+        // drained, strictly earlier packets can own a preferred witness.
+        if !matches!((self.rank, rank), (Some(old), Some(new)) if old < new) {
+            self.keys.clear();
+        }
+        self.rank = rank;
+    }
+
+    #[inline]
+    fn insert(&mut self, state: StateKey, depth: usize) -> Option<bool> {
+        // A first lock can be split between multiple packets. Only the
+        // children of the second and later locks own their full suffix.
+        let [lo, hi, c, d] = state.board.words();
+        if depth < 2 || depth >= 8192 || c | d | (hi >> 48) != 0 {
+            return None;
+        }
+        let survivor = state.hold.unwrap_or(state.active);
+        let tag = (depth << 3) | crate::reachability::piece_index(survivor);
+        let key = u128::from(lo) | (u128::from(hi) << 64) | ((tag as u128) << 112);
+        if self.keys.len() >= 65536 {
+            self.keys.clear();
+        }
+        Some(self.keys.insert(key))
+    }
+}
+
 #[derive(Default)]
 struct Walk {
     queue: Vec<PieceKind>,
@@ -278,6 +320,7 @@ struct Walk {
     free: Vec<Vec<ExpandedAction>>,
     path: Vec<ForwardPathStep>,
     seen: HashSet<(StateKey, u32)>,
+    suffixes: SeedSuffixes,
     // Only the seed of a complete common-build traversal may discard
     // work owned by an earlier root (possibly on a different worker).
     commute_hold: bool,
@@ -299,6 +342,7 @@ impl Walk {
     ) -> Result<(), ForwardSearchError> {
         self.free.append(&mut self.stack);
         self.seen.clear();
+        self.suffixes.partition(None);
         self.path.clear();
         self.queue = q;
         let c = plan.config;
@@ -469,7 +513,12 @@ impl Walk {
                     }
                 }
             }
-            if self.seen.insert((identity, score)) {
+            let fresh = if self.commute_hold && target.is_none() {
+                self.suffixes.insert(key, self.path.len())
+            } else {
+                None
+            };
+            if fresh.unwrap_or_else(|| self.seen.insert((identity, score))) {
                 let mut a = self.free.pop().unwrap_or_default();
                 engine.expand(plan, &self.queue, key, state, control, &mut a, target)?;
                 self.pending += a.len();
@@ -719,6 +768,23 @@ impl Discovery {
                         }
                     }
                     if let (Some(bag), Some(bits)) = (&self.proof.bag, frame) {
+                        // Every opening pair in the actual supply must have a
+                        // legal first lock whose surviving rows fit one target
+                        // orientation. Multi-clear covers used to bypass this
+                        // necessary condition in the compact inverse solver.
+                        if self.proof.first.needs_multi_check(
+                            cells(self.plan.config.board),
+                            count,
+                            self.seed.queue.len(),
+                        ) && !self.proof.first.possible(&Target::new(
+                            pair,
+                            self.plan.config,
+                            self.seed.queue.len(),
+                            false,
+                        )) {
+                            self.refuted(pair[0]);
+                            return Ok(false);
+                        }
                         // A successful exact cover has already proved every
                         // input. Never build a second target or start a probe.
                         let solver = self

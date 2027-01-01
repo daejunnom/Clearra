@@ -297,3 +297,33 @@ fn six_deleted_rows_match_unfiltered_queue_intersection() {
         compare(keep, false);
     }
 }
+
+
+#[test]
+fn seed_suffixes_preserve_packet_priority_and_the_unread_draw() {
+    let mut known = SeedSuffixes::default();
+    let mut key = StateKey {
+        board: column(0, 4),
+        cursor: 3,
+        active: PieceKind::I,
+        hold: None,
+        combo: None,
+        back_to_back: None,
+    };
+    known.partition(Some(2));
+    assert_eq!(known.insert(key, 1), None);
+    assert_eq!(known.insert(key, 2), Some(true));
+    // Active I with next O, or active O and held I.
+    key.active = PieceKind::O;
+    key.hold = Some(PieceKind::I);
+    key.cursor = 4;
+    known.partition(Some(7));
+    assert_eq!(known.insert(key, 2), Some(false));
+    assert_eq!(known.insert(key, 3), Some(true));
+    key.hold = Some(PieceKind::T);
+    assert_eq!(known.insert(key, 2), Some(true));
+    known.partition(Some(3));
+    assert_eq!(known.insert(key, 2), Some(true));
+    key.board = column(0, 24);
+    assert_eq!(known.insert(key, 2), None);
+}

@@ -286,6 +286,7 @@ pub(super) struct Coverage {
     orders: [[u64; 7]; 7],
     starters: u8,
     checked: usize,
+    redundant: [u8; 7],
 }
 
 impl Coverage {
@@ -367,6 +368,36 @@ impl Coverage {
         changed && self.complete()
     }
 
+    // For triple {a,b,c} and a fixed tail, let X,Y,Z be the proven
+    // first locks. Another path beginning ab can only add X. It cannot
+    // help if X is already true, or if Y and Z already cover all three
+    // opening pairs. When this holds for every c and tail, the entire
+    // ab suffix can be retired permanently. Never propagate this fact as
+    // a physical win: the exact masks also feed the reflection test.
+    #[inline]
+    fn needs_second(&mut self, a: usize, b: usize) -> bool {
+        if self.orders[a][b] == FIVE || self.redundant[a] & (1 << b) != 0 {
+            return false;
+        }
+        // For sparse covers the regular suffix DP is usually cheaper.
+        if self.starters.count_ones() < 6 {
+            return true;
+        }
+        for c in 0..7 {
+            if c == a || c == b {
+                continue;
+            }
+            let missing = TAILS & !self.start(a, b, c);
+            if missing != 0
+                && (missing & self.start(b, a, c) & self.start(c, a, b)) != missing
+            {
+                return true;
+            }
+        }
+        self.redundant[a] |= 1 << b;
+        false
+    }
+
     pub(super) fn include<T>(
         &mut self,
         active: u8,
@@ -410,7 +441,7 @@ impl Coverage {
                 let y = second.isolate_lowest_one();
                 second ^= y;
                 let b = y.trailing_zeros() as usize;
-                if self.orders[a][b] == FIVE {
+                if !self.needs_second(a, b) {
                     continue;
                 }
                 let mask = local.solve(x | y, after | tiles[b], &mut choices, &mut confirm);
@@ -565,4 +596,24 @@ fn stall_table_matches_every_order_and_external_support_set() {
             assert_eq!(compact(set, locked), expected);
         }
     }
+}
+
+
+#[test]
+fn retired_pair_never_invents_an_order_or_hides_a_missing_tail() {
+    let mut coverage = Coverage {
+        starters: 0b1111110,
+        ..Coverage::default()
+    };
+    // For every third piece c, both 1 and c win independently of 0.
+    for c in 2..7 {
+        coverage.orders[1][c] = FIVE;
+        coverage.orders[c][1] = FIVE;
+    }
+    coverage.orders[2][1] = 0;
+    assert!(coverage.needs_second(0, 1));
+    coverage.orders[2][1] = FIVE;
+    assert!(!coverage.needs_second(0, 1));
+    assert_eq!(coverage.orders[0][1], 0);
+    assert!(coverage.needs_second(0, 2));
 }

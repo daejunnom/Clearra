@@ -77,13 +77,17 @@ fn table(expr: QueuePatternExpression, hold: bool) -> (Orders, ForwardPieceSourc
 }
 
 #[test]
-fn same_class_exactly_when_all_concrete_stops_agree() {
+fn every_input_contains_a_retained_language_and_every_bit_matches_concrete_stops() {
     for (pattern, width) in [
         ("I", 1),
         ("II", 2),
         ("I[O]!", 2),
         ("OI", 2), // descending, but the swapped rank is absent
         ("OITI;IOIT;OIIT;IITO", 4),
+        ("IOIO;IOIT;OIIJ;IIOT", 3), // duplicate visible rank and displaced O
+        ("IOI;OII", 3), // the stricter IIO source is absent
+        ("OIIIIT;IIIITO;IIIIOT;IIIOIT", 6), // non-adjacent and unequal tails
+        ("IOOOT;OOOIT", 5), // the seed itself can be redundant for proof
         ("IOST;IOJL;OIST;OIJL", 2),
         ("[IO]![TS]!", 4),
         ("[IO]![SZ]!", 2), // projection duplicates both orders
@@ -99,25 +103,29 @@ fn same_class_exactly_when_all_concrete_stops_agree() {
             let all: Vec<_> = (0..source.pattern_count())
                 .map(|rank| concrete(&source.sequence_at(rank), hold))
                 .collect();
-            let mut bits = Vec::new();
             for language in &all {
-                let mut matches = orders
-                    .ranks
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &rank)| &all[rank] == language);
-                bits.push(matches.next().expect("all inputs have a representative").0);
-                assert!(matches.next().is_none(), "{pattern}, hold={hold}");
+                assert!(
+                    orders.ranks.iter().any(|&r| all[r].is_subset(language)),
+                    "{pattern}, hold={hold}"
+                );
+            }
+            for &rank in &orders.ranks {
+                assert!(
+                    orders.ranks.iter().all(|&other| {
+                        other == rank || !all[other].is_subset(&all[rank])
+                    }),
+                    "{pattern}, hold={hold}, rank={rank}"
+                );
             }
             let mut scratch = Vec::new();
             let mut missing = Vec::new();
             for order in all.iter().flatten() {
                 orders.reset(&mut missing);
                 orders.prove(&mut missing, order.iter().copied(), &mut scratch);
-                for (language, &bit) in all.iter().zip(&bits) {
+                for (bit, &rank) in orders.ranks.iter().enumerate() {
                     assert_eq!(
                         missing[bit / 64] & (1 << (bit % 64)) == 0,
-                        language.contains(order),
+                        all[rank].contains(order),
                         "{pattern} hold={hold} order={order:?}"
                     );
                 }
@@ -133,7 +141,7 @@ fn ranked_heads_preserve_original_ordinals_and_hidden_suffixes() {
         ("[IO]!P7", 2, 5040, 1),
         ("[IO]![TS]!P7", 4, 5040, 2),
         ("I[O]!P7", 2, 5040, 1),
-        ("I[IO]!P7", 3, 5040, 2), // first two are in different atoms
+        ("I[OT]!P7", 3, 5040, 2), // first two are in different atoms
         ("[IOT]!P7", 3, 5040, 3),
         ("[IOSZ]!P7", 4, 5040, 12),
     ] {
@@ -155,5 +163,41 @@ fn ranked_heads_preserve_original_ordinals_and_hidden_suffixes() {
             );
         }
         assert!(retained.is_empty());
+    }
+}
+
+#[test]
+fn repeated_opening_removes_only_implied_ranks_across_storage_kinds() {
+    // Project identical hidden completions from the factorized product.
+    // Compare raw ranks including the ordinal of a displaced seed.
+    for (visible, width, kept) in [
+        ("I[IO]!", 3, 1),
+        ("OO[IO]!", 4, 1),
+        ("TTT[IOT]!", 6, 4),
+        ("OO[IOT]![SZ]!", 7, 8),
+        ("IO[IOT]!", 5, 6),
+    ] {
+        let plain = QueuePatternExpression::parse(visible, 0).unwrap();
+        let product = QueuePatternExpression::parse(&format!("{visible}P7"), 0)
+            .unwrap()
+            .prefix(width);
+        assert!(plain.explicit_sequences().is_some() && product.is_factorized());
+        for hold in [false, true] {
+            let (a, original) = table(plain.clone(), hold);
+            let (b, projected) = table(product.clone(), hold);
+            let count = original.pattern_count();
+            assert_eq!(projected.pattern_count(), count * 5040);
+            assert_eq!(a.ranks.len(), if hold { kept } else { count });
+            assert_eq!(a.ranks.len(), b.ranks.len());
+            for &rank in &a.ranks {
+                assert!(b.ranks.contains(&(rank * 5040)));
+            }
+            let all: Vec<_> = (0..count)
+                .map(|r| concrete(&original.sequence_at(r), hold))
+                .collect();
+            for language in &all {
+                assert!(a.ranks.iter().any(|&r| all[r].is_subset(language)));
+            }
+        }
     }
 }

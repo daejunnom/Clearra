@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDownToLine, SearchX } from '@lucide/svelte';
+  import { SearchX } from '@lucide/svelte';
   import { createEventDispatcher, onDestroy } from 'svelte';
 
   import type {
@@ -318,9 +318,23 @@
       {:else}
         <div class="outcome-grid">
           {#each preparedResults.slice(0, visibleCount) as result, index}
+            {@const heading = label(guarantee ? 'forwardField' : tool === 'damage' ? 'damageRoute' : tool === 'spin-finder' ? 'spinResult' : 'renResult', { number: index + 1 })}
             <article class:selectable={!!guarantee && !!result.board}>
               <div class="card-heading">
-                <strong>{guarantee ? label('forwardField', { number: index + 1 }) : tool === 'damage' ? label('damageRoute', { number: index + 1 }) : tool === 'spin-finder' ? label('spinResult', { number: index + 1 }) : label('renResult', { number: index + 1 })}</strong>
+                <strong>
+                  {#if guarantee && result.board}
+                    {@const finalMask = result.board.finalMask}
+                    <button
+                      type="button"
+                      class="select-field"
+                      title={label('forwardFinalBoard')}
+                      aria-label={label('forwardSelectField', { number: index + 1 })}
+                      on:click={() => dispatch('selectField', finalMask)}
+                    >{heading}</button>
+                  {:else}
+                    {heading}
+                  {/if}
+                </strong>
                 <div class="card-actions">
                   {#if tool === 'damage'}
                     <b>{result.outcome.total_damage} {label('damage')}</b>
@@ -350,18 +364,6 @@
                   <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
                 {/each}
               </ol>
-              {#if guarantee && result.board}
-                {@const finalMask = result.board.finalMask}
-                <button
-                  type="button"
-                  class="select-field"
-                  title={label('forwardFinalBoard')}
-                  aria-label={label('forwardSelectField', { number: index + 1 })}
-                  on:click={() => dispatch('selectField', finalMask)}
-                >
-                  <ArrowDownToLine size={15} strokeWidth={1.8} />{label('useAsNextBase')}
-                </button>
-              {/if}
             </article>
           {/each}
         </div>
@@ -390,7 +392,7 @@
   .outcome-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); margin-top: 20px; }
   article { border: 1px solid #d3dbd6; border-radius: 6px; min-width: 0; padding: 14px; }
   article.selectable { isolation: isolate; position: relative; }
-  .select-field { align-items: center; background: #fff; border: 1px solid #aebbb5; border-radius: 5px; color: #27403a; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 700; gap: 7px; justify-content: center; margin-top: 10px; min-height: 34px; padding: 7px 10px; position: static; width: 100%; }
+  .select-field { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; position: static; }
   .select-field::after { border-radius: 6px; content: ''; inset: 0; position: absolute; }
   .select-field:hover::after, .select-field:focus-visible::after { outline: 2px solid #086c64; }
   .selectable .card-actions :global(button), .selectable ol { position: relative; z-index: 1; }

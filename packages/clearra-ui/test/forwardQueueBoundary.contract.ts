@@ -65,6 +65,14 @@ assert.ok(!('height' in common));
 assert.ok(common.tool === 'build-100');
 assert.equal(forwardEditorHeight(common), 8);
 assert.equal(common.buildLines, 'any');
+assert.equal(common.holdEnabled, true);
+for (const holdEnabled of [true, false]) {
+  const request = { ...common, queue: '[IOSZ]!', holdEnabled };
+  const tokens = buildForwardSearchCommandArguments(request, 9);
+  assert.deepEqual(tokens.filter(token => token === '--hold' || token === '--no-hold'),
+    [holdEnabled ? '--hold' : '--no-hold']);
+  assert.deepEqual(forwardSearchRequestForDesktop(request, 'ko', 9).arguments, tokens);
+}
 const benchmark = decodeInterchangeField('ctk3_w0kCMBigf7tgAgOp', 24);
 assert.equal(benchmark.boardMask, 0x260bb7fan);
 assert.equal(buildLineOptionLimit(benchmark.boardMask, 7, 'any'), 4);

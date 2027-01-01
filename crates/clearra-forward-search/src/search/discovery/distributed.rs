@@ -272,6 +272,7 @@ impl Discovery {
         self.start_root(query, task, control)?;
         #[cfg(test)]
         if let Some(w) = window {
+            self.seed.suffixes.partition(None);
             return w.finish(self, query, control);
         }
         while !self.advance_root(query, usize::MAX, control)? {}
@@ -306,6 +307,7 @@ impl Discovery {
         let mut root = self.seed.free.pop().unwrap_or_default();
         root.clear();
         self.seed.seen.clear();
+        self.seed.suffixes.partition(self.packet_rank);
         let parent = match &task.action {
             ExpandedAction::Child {
                 key,

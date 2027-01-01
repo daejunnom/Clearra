@@ -814,7 +814,11 @@ try {
           assert.equal(await dimension.count(), 1);
           assert.equal(await dimension.inputValue(), '8', `${tool}: default editor height`);
           assert.equal(await readPaintedMask(page, 0, 8), 0n);
+          const forwardHold = workspace.getByRole('checkbox', { name: 'Hold', exact: true });
+          if (tool === 'spin-finder') await forwardHold.uncheck();
           if (tool === 'build-100') {
+            assert.ok(await forwardHold.isChecked(), 'a fresh build must not inherit disabled hold from spin');
+            await forwardHold.uncheck();
             assert.equal(await workspace.locator('.workspace-controls option[value="within"]').count(), 0);
             assert.doesNotMatch(await workspace.locator('.workspace-controls').innerText(), /mirror/iu);
           }
@@ -826,6 +830,7 @@ try {
             await assertRunState(workspace, enabled, `${tool}: ${pattern || 'cleared'}`);
           }
           if (tool === 'build-100') {
+            assert.equal(await forwardHold.isChecked(), false, 'queue edits preserve explicit no-hold');
             // A vertical I on the ninth-row support must be selectable at row 13.
             const support = 1n << 80n;
             const tall = support | (1n << 90n) | (1n << 100n) | (1n << 110n) | (1n << 120n);
@@ -844,6 +849,7 @@ try {
             assert.equal(await tallest.locator('.solution-board .piece-I').count(), 4);
             assert.equal(await tallest.locator('.solution-board .garbage').count(), 1);
             assert.doesNotMatch(await tallest.innerText(), /100\s*%/u);
+            assert.match(await tallest.locator('.select-field').innerText(), /^Field [0-9]+$/u);
             await tallest.locator('.select-field').click();
             assert.equal(await readPaintedMask(page, 0, 24), tall);
             assert.equal(await cards.count(), count, 'selection must keep the completed search mounted');
@@ -851,6 +857,7 @@ try {
             await page.waitForFunction(() => document.querySelectorAll('.board-tool .board button.existing').length === 1);
             assert.equal(await readPaintedMask(page, 0, 24), support);
             assert.equal(await cards.count(), count);
+            assert.equal(await forwardHold.isChecked(), false, 'back navigation preserves explicit no-hold');
             results.push({ case: 'Common fields above eight rows and back navigation', result: 'passed', count });
           }
         }

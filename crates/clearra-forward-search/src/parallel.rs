@@ -40,12 +40,19 @@ const MIN_ACTION_BYTES: usize = 1 + 1 + 1 + 11; // REN tag, board, REN, action s
 const MIN_OUTCOME_BYTES: usize = 4 + 4 + 1 + 1 + 4 + 4 + 5 + 1 + 4;
 const MIN_STEP_BYTES: usize = 8 + 8 + 1 + 4 + 1;
 const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
+const MIN_LAYERED_QUEUE_LEN: usize = 4;
 // An independent item is a complete queue, much larger than a frontier node.
 // Amortize worker handoffs without retaining an unbounded set of reports.
 const MAX_PATTERN_TASKS_PER_BATCH: usize = 8;
 const PATTERN_REORDER_WAVES: usize = 2;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
 pub(crate) const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BatchTransport {
+    Native,
+    Encoded,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ForwardParallelBatchPolicy {
@@ -297,15 +304,11 @@ impl ForwardParallelCoordinator {
             // both orders of the same pair can expose the same wide frontier.
             return query.piece_source().sequence_len() >= 2;
         }
-        if query.piece_source().is_pattern() {
-            query
-                .piece_source()
-                .pattern_count()
-                .saturating_mul(query.piece_source().sequence_len())
-                >= 6
-        } else {
-            query.piece_source().sequence_len() >= 4
-        }
+        // Fixed sources have one rank. A singleton pattern can expose the
+        // very same frontier, irrespective of its input spelling.
+        let source = query.piece_source();
+        let length = source.sequence_len();
+        length >= MIN_LAYERED_QUEUE_LEN || source.pattern_count().saturating_mul(length) >= 6
     }
 
     pub fn new(
@@ -506,7 +509,8 @@ impl ForwardParallelCoordinator {
         capacity: usize,
         control: &ExecutionControl,
     ) -> Result<(ForwardParallelProduce, Vec<u8>), ForwardParallelError> {
-        let (status, batch) = self.produce_batch(capacity, control)?;
+        let (status, batch) =
+            self.produce_for_transport(capacity, control, BatchTransport::Encoded)?;
         let bytes = if status == ForwardParallelProduce::Batch {
             encode_tasks(&batch.0)
         } else {
@@ -519,6 +523,15 @@ impl ForwardParallelCoordinator {
         &mut self,
         capacity: usize,
         control: &ExecutionControl,
+    ) -> Result<(ForwardParallelProduce, ForwardParallelBatch), ForwardParallelError> {
+        self.produce_for_transport(capacity, control, BatchTransport::Native)
+    }
+
+    fn produce_for_transport(
+        &mut self,
+        capacity: usize,
+        control: &ExecutionControl,
+        transport: BatchTransport,
     ) -> Result<(ForwardParallelProduce, ForwardParallelBatch), ForwardParallelError> {
         if control.is_cancelled() {
             return Ok((
@@ -554,7 +567,7 @@ impl ForwardParallelCoordinator {
             CoordinatorState::Pattern(_) | CoordinatorState::Fields { .. } => {}
         }
         let capacity = self
-            .selected_batch_capacity(capacity)
+            .selected_batch_capacity(capacity, transport)
             .min(available_capacity);
         let mut tasks = Vec::with_capacity(capacity);
         match &mut self.state {
@@ -938,19 +951,19 @@ impl ForwardParallelCoordinator {
         }
     }
 
-    fn selected_batch_capacity(&self, requested_capacity: usize) -> usize {
+    fn selected_batch_capacity(&self, requested_capacity: usize, transport: BatchTransport) -> usize {
         if self.batch_policy == ForwardParallelBatchPolicy::Fixed {
             return requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH);
         }
         // Terminal layers cannot grow a successor frontier. Amortize
         // transport over more parents without increasing the outstanding
         // state budget. Small layers and tails still shrink below the cap.
-        let terminal = match &self.state {
+        let frontier = match &self.state {
             CoordinatorState::Fixed(f) => Some(&f.session),
             CoordinatorState::Pattern(p) if p.layered => p.active_session.as_ref(),
             _ => None,
-        }
-        .is_some_and(|s| s.layer_index.saturating_add(1) == s.queue.len());
+        };
+        let terminal = frontier.is_some_and(|s| s.layer_index.saturating_add(1) == s.queue.len());
         let ceiling = if terminal { 3 } else { 2 };
         let mut maximum = requested_capacity.clamp(1, MAX_FIXED_TASKS_PER_BATCH * ceiling);
         let counts = |session: &ForwardQueueSession| {
@@ -979,6 +992,9 @@ impl ForwardParallelCoordinator {
             }
             CoordinatorState::Fields { .. } => return 1,
         };
+        if transport == BatchTransport::Encoded && frontier.is_some() {
+            return encoded_frontier_capacity(layer, remaining, self.parallel_workers, maximum);
+        }
         let target_batches = self
             .parallel_workers
             .saturating_mul(TARGET_ADAPTIVE_BATCHES_PER_WORKER)
@@ -987,6 +1003,25 @@ impl ForwardParallelCoordinator {
         // the last two waves to limit both queue traffic and stragglers.
         let steady = adaptive_batch_capacity(layer, target_batches, maximum);
         adaptive_batch_capacity(remaining, self.parallel_workers.saturating_mul(2), steady)
+    }
+}
+
+// A browser handoff journals the entire packet, even for a single parent.
+// Size two waves of independent expansions and halve packets in the last
+// wave, without a long series of tiny final transactions. Only change the
+// cuts between consecutive parent IDs. The same layer barriers, pending
+// window, damage floor and ordered retirement still govern every parent.
+fn encoded_frontier_capacity(
+    layer: usize,
+    remaining: usize,
+    workers: usize,
+    maximum: usize,
+) -> usize {
+    let steady = adaptive_batch_capacity(layer, workers.saturating_mul(2), maximum);
+    if remaining <= workers.saturating_mul(steady) {
+        steady.div_ceil(2).min(remaining.max(1))
+    } else {
+        steady
     }
 }
 
@@ -999,7 +1034,10 @@ fn adaptive_batch_capacity(remaining: usize, target_batches: usize, maximum: usi
 }
 
 fn should_layer_pattern_search(sequence_len: usize, pattern_count: usize, workers: usize) -> bool {
-    sequence_len >= 6 && pattern_count > 0 && pattern_count.saturating_mul(4) <= workers.max(1)
+    // One task per rank can occupy at most pattern_count lanes. Use the
+    // same layer expansion as fixed queues when that leaves half the pool
+    // idle. Each rank still owns a separate session and ordered report.
+    sequence_len >= MIN_LAYERED_QUEUE_LEN && pattern_count > 0 && pattern_count <= workers / 2
 }
 
 impl ForwardParallelWorker {
@@ -3960,12 +3998,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fixed.max_outstanding_tasks, workers * 4);
-        assert_eq!(fixed.selected_batch_capacity(256), 32);
+        assert_eq!(fixed.selected_batch_capacity(256, BatchTransport::Native), 32);
         let serial = run_serial(query.clone());
         assert!(!serial.outcomes().is_empty());
         let mut coordinator = ForwardParallelCoordinator::new(query, workers).unwrap();
         assert_eq!(coordinator.max_outstanding_tasks, workers * 2 * 8);
-        assert_eq!(coordinator.selected_batch_capacity(3), 3);
+        assert_eq!(coordinator.selected_batch_capacity(3, BatchTransport::Native), 3);
         let ctl = ExecutionControl::default();
         let mut worker = ForwardParallelWorker::new(&coordinator.worker_initialization()).unwrap();
         let mut pending = Vec::new();
@@ -4004,9 +4042,12 @@ mod tests {
     fn broad_pattern_universe_keeps_pattern_level_parallelism() {
         assert!(should_layer_pattern_search(6, 1, 8));
         assert!(should_layer_pattern_search(8, 2, 8));
-        assert!(!should_layer_pattern_search(5, 1, 8));
+        assert!(should_layer_pattern_search(4, 1, 2));
+        assert!(should_layer_pattern_search(5, 2, 4));
+        assert!(!should_layer_pattern_search(3, 1, 8));
         assert!(!should_layer_pattern_search(6, 0, 8));
-        assert!(!should_layer_pattern_search(6, 3, 8));
+        assert!(should_layer_pattern_search(6, 3, 8));
+        assert!(!should_layer_pattern_search(6, 5, 8));
         assert!(!should_layer_pattern_search(7, 5_040, 8));
     }
 
@@ -4014,7 +4055,8 @@ mod tests {
     fn forward_admission_includes_long_single_and_two_pattern_queries() {
         let long_single = QueuePatternExpression::parse("IIIIII", 8).expect("pattern");
         let two_short = QueuePatternExpression::parse("[IO]!T", 8).expect("pattern");
-        let below_threshold = QueuePatternExpression::parse("IIIII", 8).expect("pattern");
+        let singleton = QueuePatternExpression::parse("IIII", 8).expect("pattern");
+        let below_threshold = QueuePatternExpression::parse("III", 8).expect("pattern");
         let query = |pattern| {
             ForwardSearchQuery::new_with_source(
                 Board256Mask::EMPTY,
@@ -4037,10 +4079,72 @@ mod tests {
             &query(two_short),
             8
         ));
+        assert!(ForwardParallelCoordinator::is_worthwhile(
+            &query(singleton),
+            2
+        ));
         assert!(!ForwardParallelCoordinator::is_worthwhile(
             &query(below_threshold),
             8
         ));
+    }
+
+    #[test]
+    fn sparse_layered_patterns_keep_ranked_witnesses_with_and_without_hold() {
+        for expression in ["OOOO", "[IO]OOOO"] {
+            for hold in [false, true] {
+                for representative in [false, true] {
+                    let query = ForwardSearchQuery::new_with_source(
+                        Board256Mask::from_words([0x3fc | (0x3fc << 10), 0, 0, 0]),
+                        2,
+                        ForwardPieceSource::pattern(
+                            QueuePatternExpression::parse(expression, 8).unwrap(),
+                        ),
+                        hold,
+                        RuleProfileId::SrsPlus,
+                        SpinProfileId::TSpins,
+                        None,
+                        None,
+                        ForwardSearchMode::MaximumDamage,
+                    )
+                    .with_representative_per_queue(representative);
+                    let coordinator = ForwardParallelCoordinator::new(query.clone(), 4).unwrap();
+                    assert!(matches!(
+                        coordinator.state,
+                        CoordinatorState::Pattern(PatternCoordinator { layered: true, .. })
+                    ));
+                    // Reverse-order worker replies exercise the rank barrier.
+                    let mut expected = run_serial(query.clone());
+                    canonicalize_outcomes(expected.outcomes_mut(), &ExecutionControl::default())
+                        .unwrap();
+                    let actual = run_parallel(query, 4);
+                    assert!(!actual.outcomes().is_empty());
+                    assert_eq!(actual.outcomes(), expected.outcomes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_frontier_bounds_handoffs_and_fills_available_lanes() {
+        for workers in [2, 3, 6, 9, 16] {
+            for layer in [1, 2, 26, 32, 304, 3207, 8192] {
+                for limit in [1, 5, 64, 96] {
+                    let mut remaining = layer;
+                    let mut packets = 0;
+                    while remaining > 0 {
+                        let count = encoded_frontier_capacity(layer, remaining, workers, limit);
+                        assert!((1..=remaining.min(limit)).contains(&count));
+                        remaining -= count;
+                        packets += 1;
+                    }
+                    assert!(packets >= workers.min(layer));
+                    assert!(packets <= layer.div_ceil(limit) + 3 * workers);
+                }
+            }
+        }
+        assert_eq!(encoded_frontier_capacity(304, 304, 6, 64), 26);
+        assert_eq!(encoded_frontier_capacity(304, 104, 6, 64), 13);
     }
 
     #[test]

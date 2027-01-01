@@ -424,6 +424,15 @@ impl FirstLocks {
         Some(d)
     }
 
+    // Zero/one-clear covers already have specialized opening filters.
+    // Above erase_all each pair has a start that can vanish completely
+    // in the relaxed embedding, so there is no information to gain.
+    pub(super) fn needs_multi_check(&self, start: usize, end: usize, len: usize) -> bool {
+        self.erase_all > 2
+            && last_stop(start, end, len)
+                .is_some_and(|(_, d)| (2..self.erase_all).contains(&d))
+    }
+
     pub(super) fn possible(&self, target: &Target) -> bool {
         if !target.compiled() && target.max_deletions >= self.erase_all {
             return true;

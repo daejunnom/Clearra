@@ -3768,6 +3768,7 @@ fn build_100_lines_apply_to_the_full_queue_across_hosts() {
                 };
                 let query = cmd.query();
                 assert_eq!(query.build_lines(), expected);
+                assert_eq!(query.hold_enabled(), !command.contains("--no-hold"));
                 assert!(query.guarantee().unwrap().all_locks);
             }
         }
