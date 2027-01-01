@@ -485,6 +485,9 @@ export class IndexedDbDelegationJournal implements DelegationJournal {
             eventSha256: event.eventSha256
           };
           transaction.objectStore(META_STORE).put(head);
+          // No further requests can follow the new head. Start the commit
+          // without another trip through the host's request callback queue.
+          transaction.commit?.();
           // All events and the head commit together. Neither in-memory history nor
           // authority state may advance until transaction.oncomplete.
           await completed;

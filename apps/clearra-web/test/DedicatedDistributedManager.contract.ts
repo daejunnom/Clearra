@@ -304,12 +304,22 @@ for (const split of [false, true]) {
     assert.equal(bytes, grant.memoryBytes);
     return true;
   };
-  wasm.distributed_finish_parallel_prepare = () => {
+  let blankSteps = 0;
+  let checked = false;
+  wasm.distributed_finish_parallel_prepare = (_job, _partitions, signalOnly) => {
+    assert.equal(signalOnly, true);
+    assert.equal(checked, false, 'do not prepare twice for a single advance');
+    checked = true;
+    if (split && blankSteps < 6) return null;
     if (queryPublished) return null;
     queryPublished = true;
-    return Uint8Array.of(1).buffer;
+    return new ArrayBuffer(0);
   };
-  wasm.distributed_finish_parallel_guarded_query = () => Uint8Array.of(2).buffer;
+  wasm.distributed_finish_parallel_guarded_query = () => {
+    assert.equal(admissions, 1);
+    assert.equal(checked, true);
+    return Uint8Array.of(2).buffer;
+  };
   let unclaimedChild = false;
   let yieldedBeforeClaim = false;
   wasm.distributed_finish_parallel_task = () => {
@@ -343,6 +353,26 @@ for (const split of [false, true]) {
     assert.deepEqual(proofs, split ? [1, 2, 3] : [1, 2]);
     return JSON.stringify([terminal(job)]);
   };
+  if (split) {
+    const expected: ClearraProductBuildIdentity = {
+      source_commit: 'a'.repeat(40), engine_build_id: 'a'.repeat(40),
+      contract_schema_version: 'clearra.search.contract.v2',
+      supply_semantics_id: 'clearra.supply.projected-terminal-lookahead.v1',
+      artifact_schema_version: 'clearra.solution-data.v1'
+    };
+    wasm.distributed_finish_packet = (phase, job, work) => {
+      if (phase === 'start') return null;
+      assert.equal(work, 128);
+      assert.equal(checked, true, 'prepare must run before every completion step');
+      checked = false;
+      if (blankSteps++ < 6) return null;
+      assert.deepEqual(proofs, [1, 2, 3]);
+      if (blankSteps === 7) return null; // A second source turn after draining.
+      return { payload: JSON.stringify([
+        { ...terminal(job), response: { status: 'success', runtime_identity: expected } }
+      ]), expected };
+    };
+  }
   const runner = new ClearraProductJobRunner(wasm, 5, '', host, authority, 100,
     null, null, { create: options => new DedicatedDistributedManager(options, () => realm as unknown as Worker),
       release: () => realm.terminate() });
@@ -352,6 +382,14 @@ for (const split of [false, true]) {
     assert.equal(admissions, 1);
     assert.equal(state.resets, 1);
     assert.ok(realm.sourceMethods.includes('take_exact_task'));
+    assert.equal(realm.sourceMethods.filter(name => name === 'merge_exact_receipt').length, proofs.length);
+    assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_found'));
+    assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_merge'));
+    if (split) {
+      assert.equal(blankSteps, 8);
+      assert.ok(realm.sourceMethods.includes('advance_until_query'));
+      assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_prepare'));
+    }
     assert.ok(assistCalls > 0);
     assert.ok(!realm.sourceMethods.includes('distributed_finish_parallel_assist'),
       'a split and its child claim must not be separated by a reply turn');

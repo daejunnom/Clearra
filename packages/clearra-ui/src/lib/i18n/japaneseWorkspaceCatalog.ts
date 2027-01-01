@@ -593,7 +593,6 @@ export const japaneseWorkspaceMessages = Object.freeze({
   forwardPatterns: '確認したミノ順',
   forwardCommonFields: '共通の盤面',
   forwardField: '盤面 {number}',
-  forwardWitness: '代表ミノ順',
   forwardNoCommon: 'すべてのミノ順で条件を満たす共通の盤面はありません。',
   forwardFinalBoard: 'ライン消去後の盤面',
   resultLimited: '全{total}件のうち{count}件の解法を表示しています。',

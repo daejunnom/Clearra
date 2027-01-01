@@ -350,7 +350,9 @@
                   />
                 </div>
               </div>
-              <p class="source-queue">{label(guarantee ? 'forwardWitness' : 'sourceQueue')} · <b>{result.outcome.source_queue}</b></p>
+              {#if !guarantee}
+                <p class="source-queue">{label('sourceQueue')} · <b>{result.outcome.source_queue}</b></p>
+              {/if}
               {#if tool === 'spin-finder' && result.outcome.evidence_complete && result.outcome.evidence_path_count !== '1'}
                 <p class="evidence-count">{label('foldedEvidencePaths', { count: evidencePathCount(result.outcome) })}</p>
               {/if}
@@ -359,11 +361,13 @@
                 ariaLabel={label('solutionBoard', { number: index + 1 })}
                 invalidLabel={label('invalidSolutionKey')}
               />
-              <ol aria-label={label('minoPlacement')}>
-                {#each result.outcome.path as step}
-                  <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
-                {/each}
-              </ol>
+              {#if !guarantee}
+                <ol aria-label={label('minoPlacement')}>
+                  {#each result.outcome.path as step}
+                    <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
+                  {/each}
+                </ol>
+              {/if}
             </article>
           {/each}
         </div>
@@ -395,7 +399,7 @@
   .select-field { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; position: static; }
   .select-field::after { border-radius: 6px; content: ''; inset: 0; position: absolute; }
   .select-field:hover::after, .select-field:focus-visible::after { outline: 2px solid #086c64; }
-  .selectable .card-actions :global(button), .selectable ol { position: relative; z-index: 1; }
+  .selectable .card-actions :global(button) { position: relative; z-index: 1; }
   .card-heading { align-items: center; display: flex; font-size: 11px; gap: 12px; justify-content: space-between; margin-bottom: 10px; }
   .card-heading b { color: #086c64; }
   .card-actions { align-items: center; display: flex; gap: 6px; }

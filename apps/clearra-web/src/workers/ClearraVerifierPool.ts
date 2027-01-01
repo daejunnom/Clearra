@@ -2,6 +2,7 @@
 // workers and aggregating their bounded availability and exactness telemetry.
 import {
   ClearraWasmRuntimeError,
+  shareWasmGeneration,
   type AcceleratorWorkerRelation,
   type AcceleratorWorkerSynopsis,
   type ClearraDistributedVerifierProgress,
@@ -64,7 +65,7 @@ type VerifierResponse =
 type PendingRequest = {
   resolve: (response: DelegatedVerifierResponse) => void;
   reject: (error: Error) => void;
-  partials: ArrayBuffer[];
+  partials: PendingPartial[];
   operation: 'consume' | 'finish';
   stallDeadlineAt: number;
   delegation: ActiveDelegation;
@@ -292,7 +293,7 @@ class VerifierClient {
       try {
         worker.postMessage({
           type: 'prewarm',
-          compiledModule,
+          ...(compiledModule && shareWasmGeneration(compiledModule)),
           lifecycleOwnerId: this.lifecycleOwnerId,
           hostCapabilities,
           workerId: this.clientId
@@ -516,7 +517,7 @@ class VerifierClient {
 
   async consume(
     batch: ArrayBuffer,
-    onPartial?: (partial: ArrayBuffer) => void
+    payloadHash?: Promise<string>
   ): Promise<VerifierConsumeResult> {
     this.currentExactCancellationRequested = false;
     this.busy = false;
@@ -530,7 +531,7 @@ class VerifierClient {
       const delegated = await this.request(
         { type: 'consume', batch: workerBatch },
         [workerBatch],
-        onPartial,
+        payloadHash,
         () => {
           this.busy = true;
           this.batchStartedAt = performance.now();
@@ -666,7 +667,7 @@ class VerifierClient {
   private async request(
     message: { type: 'consume'; batch: ArrayBuffer } | { type: 'finish' },
     transfer: Transferable[] = [],
-    _onPartial?: (partial: ArrayBuffer) => void,
+    payloadHash?: Promise<string>,
     onExecutablePosted?: () => void
   ): Promise<DelegatedVerifierResponse> {
     const worker = this.requireWorker();
@@ -675,7 +676,7 @@ class VerifierClient {
     const delegation = await this.publishExecutableDelegation(
       worker,
       message.type,
-      this.transportProfile.measure('payload_hash', message.type, () => sha256Hex(payload)),
+      payloadHash ?? this.transportProfile.measure('payload_hash', message.type, () => sha256Hex(payload)),
       message.type === 'consume' ? message.batch.byteLength : 0
     );
     this.requirePublishedWorker(worker, delegation);
@@ -801,7 +802,9 @@ class VerifierClient {
       }
       if (response.type === 'partial') {
         pending.stallDeadlineAt = this.requestStallDeadline(pending.operation);
-        pending.partials.push(response.partial);
+        // Hash the transferred bytes while the worker computes later chunks.
+        // Only the sealed reply may commit these chunks, in arrival order.
+        pending.partials.push(describePartial(response.partial));
         return;
       }
       if (response.type === 'failed') {
@@ -1305,7 +1308,7 @@ export class ClearraVerifierPool {
   }
 
   async enqueue(batch: ArrayBuffer, consumePartial: PartialConsumer) {
-    await this.enqueueFromSource(() => batch, consumePartial);
+    await this.enqueueWork(batch, consumePartial);
   }
 
   /** Reserve a ready executor before issuing an exact task from its owner.
@@ -1315,10 +1318,24 @@ export class ClearraVerifierPool {
     consumePartial: PartialConsumer,
     taskKey?: () => ArrayBuffer | Promise<ArrayBuffer>
   ): Promise<boolean> {
+    return this.enqueueWork(takeTask, consumePartial, taskKey);
+  }
+
+  private async enqueueWork(
+    source: ArrayBuffer | (() => ArrayBuffer | null | Promise<ArrayBuffer | null>),
+    consumePartial: PartialConsumer,
+    taskKey?: () => ArrayBuffer | Promise<ArrayBuffer>
+  ): Promise<boolean> {
     const generation = this.generation;
     this.assertActive(generation);
     this.assertIssuanceOpen();
     let client = this.findAvailableClient();
+    // The producer already handed us this one owned packet. Overlap its
+    // digest with backpressure. Exact sources still issue only after leasing.
+    const hash = !client && typeof source !== 'function'
+      ? this.transportProfile.measure('payload_hash', 'consume', () => sha256Hex(source))
+      : undefined;
+    void hash?.catch(() => undefined); // Cancellation can retire this waiter.
     const readyWait = this.transportProfile.start('ready_client_wait');
     while (!client) {
       await new Promise<void>((resolve, reject) =>
@@ -1341,7 +1358,7 @@ export class ClearraVerifierPool {
     try {
       // A remote source retains its compute state. Reserve this executor while
       // the source answers and fence ownership again after every async boundary.
-      const taken = takeTask();
+      const taken = typeof source === 'function' ? source() : source;
       if (isPromise(taken)) retainAdmission();
       batch = isPromise(taken) ? await taken : taken;
       this.assertActive(generation);
@@ -1374,7 +1391,7 @@ export class ClearraVerifierPool {
       this.wakeNextWaiter();
       return false;
     }
-    const operation = this.consumeLease(client, batch, consumePartial, generation);
+    const operation = this.consumeLease(client, batch, consumePartial, generation, hash);
     this.inFlight.add(operation);
     const succeeded = () => {
       this.inFlight.delete(operation);
@@ -1604,14 +1621,14 @@ export class ClearraVerifierPool {
   }
 
   private async consumeLease(
-    initialClient: VerifierClient,
+    client: VerifierClient,
     batch: ArrayBuffer,
     consumePartial: PartialConsumer,
-    generation: number
+    generation: number,
+    hash?: Promise<string>
   ): Promise<void> {
-    let client = initialClient;
     try {
-      const result = await client.consume(batch);
+      const result = await client.consume(batch, hash);
       await this.commitResult(result.sealed, consumePartial, generation);
     } finally {
       if (generation === this.generation) {
@@ -1902,25 +1919,30 @@ function commitPartial(
   }
 }
 
+type PendingPartial = { bytes: ArrayBuffer; hash: Promise<string> };
+
+function describePartial(bytes: ArrayBuffer): PendingPartial {
+  const hash = sha256Hex(bytes);
+  // A cancelled request may be dropped without ever reaching the sealer.
+  // The original promise still rejects if sealing is attempted.
+  void hash.catch(() => undefined);
+  return { bytes, hash };
+}
+
 async function sealVerifierResponse(
   operation: 'initialize' | 'consume' | 'finish',
   delegation: ActiveDelegation,
-  streamedPartials: readonly ArrayBuffer[],
+  streamedPartials: readonly PendingPartial[],
   response: VerifierResponse
 ): Promise<DelegatedVerifierResponse> {
-  const partials = [...streamedPartials];
   const hashing = delegation.profile.start('result_hash', operation);
-  if (response.type === 'consumed' && response.partial && response.partial.byteLength > 0) {
-    partials.push(response.partial);
+  const chunks = [...streamedPartials];
+  if ((response.type === 'consumed' || response.type === 'finished') && response.partial?.byteLength) {
+    chunks.push(describePartial(response.partial));
   }
-  if (response.type === 'finished' && response.partial.byteLength > 0) {
-    partials.push(response.partial);
-  }
+  const partials = chunks.map(({ bytes }) => bytes);
   const partialDescriptors = await Promise.all(
-    partials.map(async (partial) => ({
-      byte_length: partial.byteLength,
-      sha256: await sha256Hex(partial)
-    }))
+    chunks.map(async ({ bytes, hash }) => ({ byte_length: bytes.byteLength, sha256: await hash }))
   );
   const [resultSha256, workerReplySha256] = await Promise.all([
     sha256Hex(JSON.stringify({

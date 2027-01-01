@@ -80,7 +80,7 @@ export type ClearraWasmModule = {
   distributed_finish: (jobId: number, workersUsed: number) => string;
   distributed_finish_start?: (jobId: number, workersUsed: number) => string | null;
   distributed_finish_advance?: (jobId: number, maximumWork: number) => string | null;
-  distributed_finish_parallel_prepare?: (jobId: number, targetPartitions: number) => ArrayBuffer | null;
+  distributed_finish_parallel_prepare?: (jobId: number, targetPartitions: number, signalOnly?: boolean) => ArrayBuffer | null;
   distributed_finish_parallel_configure?: (jobId: number, hostCompute: number, hostMemory: bigint) => void;
   distributed_finish_parallel_admit?: (jobId: number, remoteCount: number, controlOnly: boolean, hostCompute: number, hostMemory: bigint) => boolean;
   distributed_finish_parallel_guarded_query?: (jobId: number) => ArrayBuffer;
@@ -558,6 +558,30 @@ function isCanonicalDecimal(value: unknown): value is string {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
+// A worker receiving only a compiled module would still fetch a mutable
+// manifest on each startup. Keep each validated generation with the module
+// that instantiated it. No memory, output handles or host grants are shared.
+const moduleManifests = new WeakMap<WebAssembly.Module, ClearraWasmArtifactManifest>();
+
+export function shareWasmGeneration(compiledModule: WebAssembly.Module) {
+  return { compiledModule, artifactManifest: moduleManifests.get(compiledModule) };
+}
+
+export function receiveWasmGeneration(compiledModule: WebAssembly.Module, manifest?: unknown) {
+  if (manifest === undefined) return compiledModule;
+  if (!isArtifactManifest(manifest)) throw new Error('Clearra WASM manifest is invalid');
+  const prior = moduleManifests.get(compiledModule);
+  if (prior && !sameWasmGeneration(prior, manifest)) throw new Error('Clearra WASM generation changed');
+  moduleManifests.set(compiledModule, manifest);
+  return compiledModule;
+}
+
+function sameWasmGeneration(left: ClearraWasmArtifactManifest, right: ClearraWasmArtifactManifest) {
+  return left.build.source_sha256 === right.build.source_sha256 &&
+    left.wasm.sha256 === right.wasm.sha256 && left.bindings.sha256 === right.bindings.sha256 &&
+    productBuildIdentitiesEqual(left.build.runtime_identity, right.build.runtime_identity);
+}
+
 export async function loadClearraWasmModule(
   sharedCompiledModule?: WebAssembly.Module,
   hostCapabilities: ClearraWasmHostCapabilities = CONSERVATIVE_HOST_CAPABILITIES
@@ -579,12 +603,13 @@ export async function loadClearraWasmModule(
 async function loadClearraWasmArtifactGeneration(
   sharedCompiledModule?: WebAssembly.Module
 ): Promise<ClearraWasmModule> {
+  const pinned = sharedCompiledModule && moduleManifests.get(sharedCompiledModule);
   let firstFailure: unknown = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const wasmRoot = `${deploymentBaseFromWorkerLocation(self.location.pathname)}/wasm`;
       const manifestUrl = new URL(`${wasmRoot}/clearra_wasm.manifest.json`, self.location.origin);
-      const manifest = await withArtifactDeadline(
+      const manifest = attempt === 0 && pinned ? pinned : await withArtifactDeadline(
         'Clearra WASM manifest fetch',
         ARTIFACT_NETWORK_TIMEOUT_MS,
         async (signal) => {
@@ -598,6 +623,11 @@ async function loadClearraWasmArtifactGeneration(
       if (!isArtifactManifest(manifest)) {
         throw new Error('Clearra WASM manifest is invalid');
       }
+      // A fresh retry may observe a new release. Do not combine a module
+      // from the owner with bindings or a response identity from that release.
+      if (pinned && !sameWasmGeneration(pinned, manifest)) {
+        throw new Error('Clearra WASM generation changed during retry');
+      }
       const bindingsUrl = new URL(`${wasmRoot}/${manifest.bindings.path}`, self.location.origin);
       const wasmUrl = new URL(`${wasmRoot}/${manifest.wasm.path}`, self.location.origin);
       bindingsUrl.searchParams.set('v', manifest.bindings.sha256);
@@ -606,15 +636,18 @@ async function loadClearraWasmArtifactGeneration(
         bindingsUrl.searchParams.set('retry', String(attempt));
         wasmUrl.searchParams.set('retry', String(attempt));
       }
-      const bindings = await importClearraWasmBindings(bindingsUrl, manifest.bindings);
-      const compiledModule =
-        sharedCompiledModule ?? (await compileClearraWasmModule(wasmUrl, manifest.wasm));
+      const [bindings, compiledModule] = await Promise.all([
+        importClearraWasmBindings(bindingsUrl, manifest.bindings),
+        sharedCompiledModule ?? compileClearraWasmModule(wasmUrl, manifest.wasm)
+      ]);
       const raw = await withArtifactDeadline(
         'Clearra WASM instantiation',
         ARTIFACT_MODULE_TIMEOUT_MS,
         () => bindings.default({ module_or_path: compiledModule })
       );
-      return wrapRawModule(raw, compiledModule, manifest.build.runtime_identity);
+      const module = wrapRawModule(raw, compiledModule, manifest.build.runtime_identity);
+      if (!sharedCompiledModule) moduleManifests.set(compiledModule, manifest);
+      return module;
     } catch (error) {
       if (isArtifactTimeout(error)) throw error;
       if (attempt !== 0) {
@@ -991,7 +1024,7 @@ function wrapRawModule(
       raw.clearra_wasm_output_release();
     }
   };
-  const outputBytes = () => {
+  const outputBytes = (signalOnly = false) => {
     try {
       requireExactLength(
         raw.clearra_wasm_output_len_exact(),
@@ -1000,7 +1033,8 @@ function wrapRawModule(
       );
       const ptr = raw.clearra_wasm_output_ptr() >>> 0;
       const len = raw.clearra_wasm_output_len() >>> 0;
-      return new Uint8Array(raw.memory.buffer, ptr, len).slice().buffer;
+      const source = new Uint8Array(raw.memory.buffer, ptr, len);
+      return signalOnly ? new ArrayBuffer(0) : source.slice().buffer;
     } finally {
       raw.clearra_wasm_output_release();
     }
@@ -1383,12 +1417,14 @@ function wrapRawModule(
       typeof raw.clearra_wasm_distributed_finish_parallel_worker_start === 'function' &&
       typeof raw.clearra_wasm_distributed_finish_parallel_worker_advance === 'function' &&
       typeof raw.clearra_wasm_distributed_finish_parallel_worker_cancel === 'function' ? {
-      distributed_finish_parallel_prepare(jobId: number, targetPartitions: number) {
+      distributed_finish_parallel_prepare(jobId: number, targetPartitions: number, signalOnly = false) {
         const status = raw.clearra_wasm_distributed_finish_parallel_prepare!(jobId, targetPartitions);
         requireOk(status);
         if (status === 0) return null;
         if (status !== 1) throw new Error('invalid exact query status');
-        return outputBytes();
+        // A guarded consumer must obtain the admitted query after preparation.
+        // Only signal its presence here. Never copy the discarded first wire.
+        return outputBytes(signalOnly);
       },
       distributed_finish_parallel_task(jobId: number) {
         const status = raw.clearra_wasm_distributed_finish_parallel_task!(jobId);

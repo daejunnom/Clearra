@@ -736,9 +736,23 @@ export class DistributedWasmJobRunner {
             this.wasm.distributed_finish_parallel_task &&
             this.wasm.distributed_finish_parallel_merge) {
             const preparationStarted = captureSchedulingProfile ? performance.now() : 0;
-            let query = await this.wasm.distributed_finish_parallel_prepare(
-              this.jobId, minimumTopology.partitions
-            );
+            let query: ArrayBuffer | null;
+            if (this.wasm.advanceUntilQuery) {
+              const step = await this.wasm.advanceUntilQuery(this.jobId, minimumTopology.partitions, guardedExact, 128);
+              this.requireActive();
+              if (step.query === null) {
+                // A remote turn already yielded to the host and either advanced
+                // the completion or returned a validated terminal packet.
+                finalEvents = step.packet;
+                lastCompletionYield = performance.now();
+                continue;
+              }
+              query = step.query;
+            } else {
+              query = await this.wasm.distributed_finish_parallel_prepare(
+                this.jobId, minimumTopology.partitions, guardedExact
+              );
+            }
             if (query !== null) {
               if (guardedExact) {
                 if (!minimumAdmitted) {
@@ -792,8 +806,8 @@ export class DistributedWasmJobRunner {
               };
               let releaseLocalDrain!: () => void;
               const localDrained = new Promise<void>((resolve) => { releaseLocalDrain = resolve; });
-              const cancelSatisfiedSiblings = async () => {
-                const found = await this.wasm.distributed_finish_parallel_found?.(this.jobId);
+              const cancelSatisfiedSiblings = async (mergedWitness?: boolean) => {
+                const found = mergedWitness ?? await this.wasm.distributed_finish_parallel_found?.(this.jobId);
                 if (found) {
                   if (!proofCancellationRequested) {
                     proofCancellationRequested = true;
@@ -876,8 +890,12 @@ export class DistributedWasmJobRunner {
                       wave.last_receipt_ms = now - waveStarted;
                       wave.task_round_trip_max_ms = Math.max(wave.task_round_trip_max_ms, now - taskIssued);
                     }
-                    await this.wasm.distributed_finish_parallel_merge!(this.jobId, receipt);
-                    await cancelSatisfiedSiblings();
+                    if (this.wasm.mergeExactReceipt) {
+                      await cancelSatisfiedSiblings(await this.wasm.mergeExactReceipt(this.jobId, receipt));
+                    } else {
+                      await this.wasm.distributed_finish_parallel_merge!(this.jobId, receipt);
+                      await cancelSatisfiedSiblings();
+                    }
                   }, idleAssistAvailable ? () => {
                     if (!issuedTaskKey) throw new Error('issued exact task omitted its routing key');
                     return issuedTaskKey;

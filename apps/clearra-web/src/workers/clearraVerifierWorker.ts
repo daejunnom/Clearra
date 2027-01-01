@@ -1,6 +1,7 @@
 import {
   ClearraWasmRuntimeError,
   loadClearraWasmModule,
+  receiveWasmGeneration,
   type ClearraDistributedVerifierConsume,
   type ClearraDistributedVerifierProgress,
   type ClearraWasmHostCapabilities,
@@ -32,6 +33,7 @@ type VerifierRequest =
   | {
       type: 'prewarm';
       compiledModule?: WebAssembly.Module;
+      artifactManifest?: unknown;
       lifecycleOwnerId?: string;
       hostCapabilities?: ClearraWasmHostCapabilities;
       workerId: string;
@@ -237,7 +239,7 @@ async function handleRequest(request: VerifierRequest) {
       }
       workerId = request.workerId;
       wasm ??= await loadClearraWasmModule(
-        request.compiledModule,
+        request.compiledModule && receiveWasmGeneration(request.compiledModule, request.artifactManifest),
         request.hostCapabilities
       );
       post({ type: 'prewarmed' });

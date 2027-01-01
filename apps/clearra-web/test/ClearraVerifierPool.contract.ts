@@ -1552,6 +1552,25 @@ class ControlledConsumeVerifierWorker extends FakeVerifierWorker {
   }
 }
 
+// An already-produced buffer may be hashed during backpressure, but it
+// cannot claim a new lease or execute past the terminal issuance fence.
+{
+  const worker = new ControlledConsumeVerifierWorker();
+  const pool = new ClearraVerifierPool(() => worker as unknown as Worker);
+  await pool.initialize(new ArrayBuffer(0), 1, undefined, 'queued-packet-fence');
+  await pool.enqueue(Uint8Array.of(2).buffer, () => undefined);
+  await bounded('first packet occupies worker', worker.consumeStarted.promise);
+  const queued = pool.enqueue(Uint8Array.of(8).buffer, () => undefined);
+  const rejection = assert.rejects(queued, /issuance is closed/);
+  const applied: number[] = [];
+  const finishing = pool.finish(partial => applied.push(new Uint8Array(partial)[0]));
+  await bounded('queued packet rejected', rejection);
+  worker.releaseConsume();
+  await bounded('only the issued packet drains', finishing);
+  assert.deepEqual(applied, [2]);
+  pool.cancel();
+}
+
 class MultiPartialFinishWorker extends FakeVerifierWorker {
   constructor() { super(false); }
   protected override handleExecutable(message: WorkerMessage) {

@@ -64,3 +64,65 @@ test('retired GPU mode cannot start workers and the terminal App response keeps 
   assert.equal(plan.selectedBackend, 'wasm-cpu');
   assert.equal(plan.verificationRequired, false);
 });
+
+
+test('one validated manifest follows a module through manager and verifier boundaries', async () => {
+  // Exercise the loader itself with controlled network, compilation and binding
+  // endpoints. Structured cloning changes the module identity at each hop.
+  const moduleCode = stripTypeScriptTypes(source + `
+    const self = { location: { origin: 'https://test.invalid', pathname: '/app/_app/worker.js' } };
+    let fetch;
+    export function setup(io) {
+      fetch = io.fetch;
+      compileClearraWasmModule = io.compile;
+      importClearraWasmBindings = io.bindings;
+    }
+    export { loadClearraWasmArtifactGeneration as load, REQUIRED_WASM_CAPABILITIES_SHA256 as caps };
+  `, { mode: 'transform' });
+  const loader = await import(`data:text/javascript;base64,${Buffer.from(moduleCode).toString('base64')}`);
+  const digest = '1'.repeat(64);
+  const manifest = {
+    schema_version: 1,
+    build: {
+      contract_version: 2, source_sha256: digest, source_file_count: 1, capabilities_sha256: loader.caps,
+      runtime_identity: {
+        source_commit: digest.slice(0, 40), engine_build_id: digest.slice(0, 40),
+        contract_schema_version: 'clearra.search.contract.v2',
+        supply_semantics_id: 'clearra.supply.projected-terminal-lookahead.v1',
+        artifact_schema_version: 'clearra.solution-data.v1'
+      }
+    },
+    wasm: { path: 'clearra_wasm_bg.wasm', sha256: digest, bytes: 8 },
+    bindings: { path: 'clearra_wasm.js', sha256: digest, bytes: 42 }
+  };
+  let reads = 0, compilations = 0, failures = 0;
+  const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+  loader.setup({
+    fetch: async () => { reads++; return { ok: true, json: () => structuredClone(manifest) }; },
+    compile: async () => { compilations++; return module; },
+    bindings: async () => {
+      if (failures) { failures--; throw new Error('temporary import failure'); }
+      return { default: abi };
+    }
+  });
+  const root = await loader.load();
+  const forward = compiled => {
+    const wire = structuredClone(loader.shareWasmGeneration(compiled));
+    return loader.receiveWasmGeneration(wire.compiledModule, wire.artifactManifest);
+  };
+  const manager = forward(root.compiled_module());
+  const verifier = forward(manager);
+  assert.notEqual(verifier, module);
+  assert.equal((await loader.load(verifier)).compiled_module(), verifier);
+  assert.deepEqual([reads, compilations], [1, 1]);
+  await loader.load(structuredClone(module));
+  assert.deepEqual([reads, compilations], [2, 1], 'an unregistered module requests its own manifest');
+  failures = 1;
+  await loader.load(verifier);
+  assert.equal(reads, 3, 'a failed import refreshes the manifest');
+  failures = 1;
+  manifest.wasm.sha256 = '2'.repeat(64);
+  await assert.rejects(loader.load(verifier), error => /generation changed/.test(error.cause?.message));
+  assert.throws(() => loader.receiveWasmGeneration(verifier, manifest), /generation changed/);
+  assert.throws(() => loader.receiveWasmGeneration(verifier, {}), /manifest is invalid/);
+});

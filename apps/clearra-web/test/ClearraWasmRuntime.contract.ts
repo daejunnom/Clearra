@@ -218,7 +218,12 @@ assert.match(
   /function wrapRawModule\([\s\S]*assertClearraWasmAvailabilityExactnessExports\(raw\)/u
 );
 const outputTextReader = runtimeSource.indexOf('const outputText = () => {');
-const outputBytesReader = runtimeSource.indexOf('const outputBytes = () => {');
+const outputBytesReader = runtimeSource.indexOf('const outputBytes = (signalOnly = false) => {');
+assert.match(
+  runtimeSource.slice(outputBytesReader, runtimeSource.indexOf('const lastPanic = () => {')),
+  /requireExactLength\([\s\S]*new Uint8Array\(raw\.memory\.buffer, ptr, len\)[\s\S]*signalOnly \? new ArrayBuffer\(0\) : source\.slice\(\)\.buffer/u,
+  'an admission signal checks output bounds without copying the unguarded query'
+);
 const outputTextRelease = runtimeSource.indexOf(
   'raw.clearra_wasm_output_release();',
   outputTextReader

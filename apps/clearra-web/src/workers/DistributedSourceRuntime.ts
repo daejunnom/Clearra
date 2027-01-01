@@ -1,4 +1,4 @@
-import type { ClearraDistributedCoreProgress, ClearraDistributedProducerResult, ClearraWasmModule } from './clearraWasmRuntime';
+import type { ClearraDistributedCoreProgress, ClearraDistributedProducerResult, ClearraWasmEventPacket, ClearraWasmModule } from './clearraWasmRuntime';
 
 /** The same source instance can be local or owned by a dedicated compute worker.
  * Compiled code is immutable and shared once; mutable WASM handles never move. */
@@ -18,6 +18,12 @@ export type DistributedSourceRuntime = {
     progress: ClearraDistributedCoreProgress | null;
     produced: ClearraDistributedProducerResult;
   }>;
+  /** Each completion step must check for a new parallel query before advancing. */
+  advanceUntilQuery?: (jobId: number, partitions: number, guarded: boolean, work: number) => Promise<{
+    query: ArrayBuffer | null;
+    packet: ClearraWasmEventPacket | null;
+  }>;
+  mergeExactReceipt?: (jobId: number, receipt: ArrayBuffer) => Promise<boolean>;
   /** Capture the mutable routing key in the same source turn as issuance. */
   takeExactTask?: (jobId: number, allowAssist: boolean) => DistributedSourceTask | Promise<DistributedSourceTask>;
 };

@@ -2,6 +2,8 @@ import type { ClearraWasmWorkerEvent } from '@clearra/ui/wasm';
 import { listenForWasmOwnerTermination } from '@clearra/ui/wasm-lifecycle';
 import {
   ClearraWasmRuntimeError,
+  receiveWasmGeneration,
+  shareWasmGeneration,
   decodeClearraWasmEvents,
   type ClearraWasmEventPacket,
   type AcceleratorWorkerRelation,
@@ -33,7 +35,7 @@ const SOURCE_METHODS = [
   'distributed_cancel', 'distributed_reset', 'profile_start', 'profile_finish'
 ] as const satisfies readonly (keyof ClearraWasmModule)[];
 type SourceMethod = typeof SOURCE_METHODS[number];
-type RpcMethod = SourceMethod | 'produce_stream' | 'take_exact_task' | 'conditioned_queries';
+type RpcMethod = SourceMethod | 'produce_stream' | 'take_exact_task' | 'merge_exact_receipt' | 'advance_until_query' | 'conditioned_queries';
 type Failure = { name: string; message: string } & (
   | { kind: 'wasm'; diagnosticCode: string; resourceReport: ClearraWasmRuntimeError['resourceReport'] }
   | { kind: 'availability'; availability: SharedExecutionAvailabilityError['availability'];
@@ -46,7 +48,7 @@ type Start = {
   type: 'run'; generation: number; jobId: number; lifecycleOwnerId: string;
   commandText: string; plan: ClearraDistributedPlan;
   host: ClearraWasmHostCapabilities; grant: SharedExecutionResourceCapacity;
-  compiledModule: WebAssembly.Module; methods: SourceMethod[];
+  compiledModule: WebAssembly.Module; artifactManifest?: unknown; methods: SourceMethod[];
   synopsis: AcceleratorWorkerSynopsis | null; relation: RelationWire | null;
   transportProfile: boolean;
 };
@@ -150,7 +152,7 @@ export class DedicatedDistributedManager {
           type: 'run', generation, jobId: this.options.jobId,
           lifecycleOwnerId: this.options.lifecycleOwnerId, commandText, plan,
           host: this.options.hostCapabilities, grant,
-          compiledModule: wasm.compiled_module(),
+          ...shareWasmGeneration(wasm.compiled_module()),
           methods: SOURCE_METHODS.filter(method => typeof wasm[method] === 'function'),
           synopsis: synopsis ? { ...synopsis, wire: synopsis.wire.slice(0) } : null,
           relation: relation ? { profile: relation.profile, seed: relation.seed.slice(0),
@@ -195,6 +197,23 @@ export class DedicatedDistributedManager {
     this.cancel();
   }
 
+  private completionControl(packet: ClearraWasmEventPacket): ClearraWasmEventPacket {
+    // Decode once on the WASM owner. Only the completion identity needs
+    // to reach the scheduler. The potentially large result stays local.
+    const events = decodeClearraWasmEvents(packet);
+    const control = events.map(event => {
+      if (event.event !== 'final_response') return event;
+      if (this.sourceFinal || event.job_id !== this.options.jobId) {
+        throw new Error('unexpected distributed source completion');
+      }
+      this.sourceFinal = event;
+      return { schema_version: event.schema_version, runtime: event.runtime,
+        event: event.event, job_id: event.job_id,
+        response: { runtime_identity: packet.expected } };
+    });
+    return { payload: JSON.stringify(control), expected: packet.expected };
+  }
+
   private async answerSource(worker: Worker, request: SourceRequest): Promise<void> {
     const current = () => this.worker === worker && request.generation === this.generation;
     if (!current()) return;
@@ -233,6 +252,31 @@ export class DedicatedDistributedManager {
         }
         // Publish the last counters on drain, even for a sub-frame search.
         value = { progress: produced.status === 'completed' ? wasm.distributed_progress() : progress, produced };
+      } else if (request.method === 'advance_until_query') {
+        const [jobId, partitions, guarded, work] = request.args as [number, number, boolean, number];
+        if (jobId !== this.options.jobId || !wasm.distributed_finish_packet || !wasm.distributed_finish_parallel_prepare) {
+          throw new Error('completion source owner mismatch');
+        }
+        // Never advance through an unpublished query. Keep each prepare/advance
+        // on its source, and stop at either boundary or the normal host yield.
+        const started = performance.now();
+        let query: ArrayBuffer | null = null;
+        let packet: ClearraWasmEventPacket | null = null;
+        for (let step = 0; step < MAX_SOURCE_STEPS; step++) {
+          query = wasm.distributed_finish_parallel_prepare(jobId, partitions, guarded);
+          if (query !== null) break;
+          packet = wasm.distributed_finish_packet('advance', jobId, work);
+          if (packet !== null || performance.now() - started >= HOST_YIELD_BUDGET_MS) break;
+        }
+        value = { query, packet: packet && this.completionControl(packet) };
+      } else if (request.method === 'merge_exact_receipt') {
+        const [jobId, receipt] = request.args as [number, ArrayBuffer];
+        if (jobId !== this.options.jobId || !(receipt instanceof ArrayBuffer) ||
+            !wasm.distributed_finish_parallel_merge || !wasm.distributed_finish_parallel_found) {
+          throw new Error('exact receipt source owner mismatch');
+        }
+        wasm.distributed_finish_parallel_merge(jobId, receipt);
+        value = wasm.distributed_finish_parallel_found(jobId);
       } else if (request.method === 'take_exact_task') {
         const jobId = request.args[0] as number;
         if (jobId !== this.options.jobId || !wasm.distributed_finish_parallel_task) throw new Error('exact source task owner mismatch');
@@ -257,21 +301,7 @@ export class DedicatedDistributedManager {
         if (typeof method !== 'function') throw new Error('distributed source operation is unavailable');
         value = Reflect.apply(method, wasm, request.args);
         if (request.method === 'distributed_finish_packet' && value !== null) {
-          // Decode once on the WASM owner. Only the completion identity needs
-          // to reach the scheduler. The potentially large result stays local.
-          const packet = value as ClearraWasmEventPacket;
-          const events = decodeClearraWasmEvents(packet);
-          const control = events.map(event => {
-            if (event.event !== 'final_response') return event;
-            if (this.sourceFinal || event.job_id !== this.options.jobId) {
-              throw new Error('unexpected distributed source completion');
-            }
-            this.sourceFinal = event;
-            return { schema_version: event.schema_version, runtime: event.runtime,
-              event: event.event, job_id: event.job_id,
-              response: { runtime_identity: packet.expected } };
-          });
-          value = { payload: JSON.stringify(control), expected: packet.expected };
+          value = this.completionControl(value as ClearraWasmEventPacket);
         }
         if (request.method === 'distributed_reset') this.sourceOwned = false;
       }
@@ -336,18 +366,27 @@ export function installDedicatedDistributedManager(
         pending.set(requestId, { resolve, reject });
         // Merges and immutable query packets are consumed by their source.
         // Exact routing keys remain borrowed from the pool and must not detach.
-        const transfer = ['distributed_merge_partial', 'distributed_finish_parallel_merge',
+        const transfer = ['distributed_merge_partial', 'distributed_finish_parallel_merge', 'merge_exact_receipt',
           'conditioned_queries'].includes(method) ? ownedBuffers(args) : [];
         try { scope.postMessage({ type: 'source', generation: start.generation, requestId, method, args }, transfer); }
         catch (error) { pending.delete(requestId); reject(asError(error)); }
       });
     };
-    const source: Record<string, unknown> = { compiled_module: () => start.compiledModule };
+    const source: Record<string, unknown> = {
+      compiled_module: () => receiveWasmGeneration(start.compiledModule, start.artifactManifest)
+    };
     for (const method of start.methods) source[method] = (...args: unknown[]) => call(method, args);
     if (!start.plan.rootTaskParallel && start.methods.includes('distributed_produce') &&
         start.methods.includes('distributed_progress')) {
       source.produceStream = (budget: number, verifiers: number, dispatched: number) =>
         call('produce_stream', [budget, verifiers, dispatched]);
+    }
+    if (start.methods.includes('distributed_finish_parallel_prepare') && start.methods.includes('distributed_finish_packet')) {
+      source.advanceUntilQuery = (jobId: number, partitions: number, guarded: boolean, work: number) =>
+        call('advance_until_query', [jobId, partitions, guarded, work]);
+    }
+    if (start.methods.includes('distributed_finish_parallel_merge') && start.methods.includes('distributed_finish_parallel_found')) {
+      source.mergeExactReceipt = (jobId: number, receipt: ArrayBuffer) => call('merge_exact_receipt', [jobId, receipt]);
     }
     if (start.methods.includes('distributed_finish_parallel_task')) {
       source.takeExactTask = (jobId: number, allowAssist: boolean) => call('take_exact_task', [jobId, allowAssist]) as Promise<DistributedSourceTask>;

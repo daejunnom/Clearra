@@ -848,8 +848,9 @@ try {
             assert.equal(await tallest.count(), 1);
             assert.equal(await tallest.locator('.solution-board .piece-I').count(), 4);
             assert.equal(await tallest.locator('.solution-board .garbage').count(), 1);
-            assert.doesNotMatch(await tallest.innerText(), /100\s*%/u);
-            assert.match(await tallest.locator('.select-field').innerText(), /^Field [0-9]+$/u);
+            assert.equal(await cards.locator('.source-queue, ol').count(), 0,
+              'common fields show the board without the example queue or step list');
+            assert.match((await tallest.innerText()).trim(), /^Field [0-9]+$/u);
             await tallest.locator('.select-field').click();
             assert.equal(await readPaintedMask(page, 0, 24), tall);
             assert.equal(await cards.count(), count, 'selection must keep the completed search mounted');
