@@ -492,6 +492,29 @@ fn compact_negative_proofs_support_a_full_fifteen_lock_window() {
 }
 
 #[test]
+fn physical_prefix_marks_preserve_pre_b2b_rows_and_digest() {
+    let _guard = session_test_guard();
+    let query = mixed_query(0x90_747d_83e5).with_objective(
+        ObjectivePolicy::unique().with_back_to_back_preservation(SpinProfileSelection::TSpins),
+    );
+    let problem = compile(&query, SearchOutputPolicy::Summary);
+    let catalog = GeometryCatalog::compile(&problem).unwrap();
+    assert_eq!(
+        physical_pc_prefix_mode(&problem, &catalog),
+        PhysicalPrefixMode::MarkCandidates
+    );
+    // A physically impossible prefix has no witness even before the
+    // constraint. Check both raw candidate evidence and all producer rows.
+    let raw = serial(&problem, PhysicalPrefixMode::Disabled);
+    let marked = serial(&problem, PhysicalPrefixMode::MarkCandidates);
+    assert_result_parity(&raw, &marked);
+    assert_eq!(
+        marked.bool_field("packing_candidate_set_digest_calculated"),
+        Some(true)
+    );
+}
+
+#[test]
 fn physical_prefix_gate_preserves_richer_options_and_budget_boundaries() {
     let query = mixed_query(0x90_747d_83e5);
     let base = compile(&query, SearchOutputPolicy::Summary);
@@ -538,16 +561,6 @@ fn physical_prefix_gate_preserves_richer_options_and_budget_boundaries() {
                 &query
                     .clone()
                     .with_objective(ObjectivePolicy::unique().with_score_summary()),
-                SearchOutputPolicy::Summary,
-            ),
-        ),
-        (
-            "B2B",
-            compile(
-                &query.clone().with_objective(
-                    ObjectivePolicy::unique()
-                        .with_back_to_back_preservation(SpinProfileSelection::TSpins),
-                ),
                 SearchOutputPolicy::Summary,
             ),
         ),
