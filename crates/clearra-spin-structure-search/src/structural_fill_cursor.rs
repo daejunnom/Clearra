@@ -79,8 +79,9 @@ impl FillCursor {
         let created = full_rows(target_base, query.height) & !initial_full_rows;
         let required = target.need_deleted_rows() & !initial_full_rows;
         let forced = created | required;
-        let variable = eligible & !forced;
-        let invalid = query.validate().is_err()
+        let candidates = affordable_rows(&query, target_base, forced, eligible & !forced);
+        let variable = candidates.unwrap_or_default();
+        let invalid = candidates.is_none() || query.validate().is_err()
             || catalog.height() != query.height
             || catalog.operations().binary_search(&target).is_err()
             || remaining.is_none()

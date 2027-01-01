@@ -283,6 +283,9 @@ fn prepare_query(mut query: SpinStructureQuery) -> Result<SpinStructureQuery, Sp
 }
 
 fn partition_prepared(query: SpinStructureQuery) -> Vec<SpinStructureTask> {
+    if !crate::structural_fill::supply_can_clear(&query) {
+        return Vec::new();
+    }
     let catalog = structural_search::compile_catalog(&query);
     structural_search::target_operations(&query, &catalog)
         .into_iter()
@@ -298,6 +301,9 @@ fn partition_prepared_with_control(
     query: SpinStructureQuery,
     control: &ExecutionControl,
 ) -> Result<Vec<SpinStructureTask>, SpinStructureError> {
+    if !crate::structural_fill::supply_can_clear(&query) {
+        return Ok(Vec::new());
+    }
     let catalog = std::sync::Arc::new(
         crate::operation_catalog::LogicalOperationCatalog::compile_with_control(
             query.height,

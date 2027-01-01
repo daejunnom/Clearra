@@ -30,7 +30,14 @@ pub struct SpinStructureSourcePlan {
 impl SpinStructureSourcePreparation {
     pub fn new(query: SpinStructureQuery) -> Result<Self, SpinStructureError> {
         let query = SpinStructureSearcher::normalize_query(query)?;
-        let cursor = CatalogCursor::new(query.height, query.initial_board, query.inventory)
+        // An empty catalog follows the same manifest, merge and order
+        // coverage protocol. Keep the complete original query in the plan.
+        let inventory = if crate::structural_fill::supply_can_clear(&query) {
+            query.inventory
+        } else {
+            crate::PieceInventory::EMPTY
+        };
+        let cursor = CatalogCursor::new(query.height, query.initial_board, inventory)
             .map_err(|_| {
                 SpinStructureError::ParallelExecutionFailed("spin_catalog_prepare_failed")
             })?;
@@ -522,6 +529,31 @@ impl SpinStructureSourceMergeCursor {
 mod tests {
     use super::*;
     use crate::{PieceInventory, SpinLineRequirement, SpinStructureMode, StructureBoard};
+    #[test]
+    fn line_supply_uses_distinct_rows_and_retains_the_requested_inventory() {
+        let mut query = SpinStructureQuery::new(
+            PieceInventory::parse("TOI").unwrap(),
+            SpinStructureMode::AllSpin,
+        );
+        query.height = 4;
+        query.fill_top = 4;
+        query.max_placements = Some(2);
+        query.line_requirement = SpinLineRequirement::AtLeast(2);
+        query.initial_board = StructureBoard::from_rows(&[0x3f, 0x1f]).unwrap();
+        let control = ExecutionControl::default();
+        let mut preparation = SpinStructureSourcePreparation::new(query.clone()).unwrap();
+        while !preparation.advance(16, &control).unwrap() {}
+        let plan = preparation.finish().unwrap();
+        assert_eq!(plan.query(), &query);
+        assert_eq!(plan.task_count(), 0);
+        assert!(SpinStructureSearcher::partition(query.clone()).unwrap().is_empty());
+        query.initial_board = StructureBoard::from_rows(&[0x3f, 0x3f]).unwrap();
+        assert!(crate::structural_fill::supply_can_clear(&query));
+        query.fill_bottom = 1;
+        assert!(!crate::structural_fill::supply_can_clear(&query));
+        query.line_requirement = SpinLineRequirement::Exact(0);
+        assert!(crate::structural_fill::supply_can_clear(&query));
+    }
     #[test]
     fn source_workers_yield_and_merge_reversed_ordinals_to_the_native_report() {
         let mut query = SpinStructureQuery::new(

@@ -10,6 +10,64 @@ use crate::{
     operation_catalog::LogicalOperationCatalog,
 };
 
+/// On a normalized field every new full logical row needs all its missing
+/// cells. The cheapest k rows are a lower bound for any k-line spin, even
+/// when the build spends pieces on other clears or support first.
+pub(crate) fn supply_can_clear(query: &SpinStructureQuery) -> bool {
+    let mut needed = query.line_requirement.lower_bound();
+    if needed == 0 {
+        return true;
+    }
+    let mut budget = u32::from(query.placement_limit()) * 4;
+    let mut histogram = [0_u8; 11];
+    for y in query.fill_bottom..query.fill_top {
+        let holes = 10 - query.initial_board.row_bits(y).count_ones();
+        histogram[holes as usize] += 1;
+    }
+    for (cost, count) in histogram.into_iter().enumerate().skip(1) {
+        let take = count.min(needed);
+        let cells = cost as u32 * u32::from(take);
+        if cells > budget {
+            return false;
+        }
+        budget -= cells;
+        needed -= take;
+        if needed == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reserve one lock for the target and pay for every mandatory gap row.
+/// A variable row must be affordable even in isolation. The residual set
+/// is still searched by exact cover, preserving the original subset order.
+fn affordable_rows(
+    query: &SpinStructureQuery,
+    base: StructureBoard,
+    forced: u32,
+    mut variable: u32,
+) -> Option<u32> {
+    let mut budget = u32::from(query.placement_limit().checked_sub(1)?) * 4;
+    let mut rows = forced;
+    while rows != 0 {
+        let y = rows.trailing_zeros() as u8;
+        budget = budget.checked_sub(10 - base.row_bits(y).count_ones())?;
+        rows &= rows - 1;
+    }
+    if budget < 10 {
+        rows = variable;
+        while rows != 0 {
+            let y = rows.trailing_zeros() as u8;
+            if 10 - base.row_bits(y).count_ones() > budget {
+                variable &= !(1 << y);
+            }
+            rows &= rows - 1;
+        }
+    }
+    Some(variable)
+}
+
 /// A geometry-complete fill candidate with the reserved target operation
 /// included in its canonical operation set.
 ///
@@ -179,7 +237,12 @@ fn enumerate_fill_seeds_inner(
         return Vec::new();
     }
     let forced_new_rows = target_created_rows | target_required_new;
-    let variable_new_rows = eligible_new_rows & !forced_new_rows;
+    let Some(variable_new_rows) = affordable_rows(
+        query, target_base, forced_new_rows, eligible_new_rows & !forced_new_rows,
+    ) else {
+        metrics.targets_rejected += 1;
+        return Vec::new();
+    };
     let mut selected_variable_rows = variable_new_rows;
     let mut seeds = Vec::new();
 

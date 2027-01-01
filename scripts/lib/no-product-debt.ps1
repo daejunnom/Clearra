@@ -183,6 +183,18 @@ function Invoke-NoProductDebtGate {
             'parallel::tests::field_' `
             'field_intervals_reuse_second_locks_across_gaps_and_rebuild_late_parts' `
             'forward_parallel_field_witness'
+        Invoke-NoProductDebtRustCase $CargoPath 'clearra-forward-search' @('--lib') `
+            'compact_selection_matches_full_step_order_and_damage_identity' `
+            'compact_selection_matches_full_step_order_and_damage_identity' `
+            'forward_witness_order'
+        Invoke-NoProductDebtRustCase $CargoPath 'clearra-spin-structure-search' @('--lib') `
+            'line_supply_uses_distinct_rows_and_retains_the_requested_inventory' `
+            'line_supply_uses_distinct_rows_and_retains_the_requested_inventory' `
+            'spin_structure_supply_bound'
+        Invoke-NoProductDebtRustCase $CargoPath 'clearra-spin-structure-search' @('--lib') `
+            'cooperative_fill_matches_every_recursive_seed_and_metric' `
+            'cooperative_fill_matches_every_recursive_seed_and_metric' `
+            'spin_structure_fill_consistency'
         if ($isReleaseAcceptance) {
             Write-Output 'no_product_debt_evidence=wasm_real_app_response status=deferred owner=WasmSourceContracts reason=shared-harness'
             Write-Output 'no_product_debt_evidence=max_score_nonzero_profile_matrix status=deferred owner=NativeHostContracts reason=shared-harness'
