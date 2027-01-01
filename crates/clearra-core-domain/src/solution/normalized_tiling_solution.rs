@@ -476,6 +476,21 @@ pub fn normalized_tiling_solution_set_hash_from_sorted_standard_board64_identiti
 pub fn normalized_tiling_solution_set_hash_from_sorted_standard_board64_identity_iter(
     identities: impl IntoIterator<Item = StandardBoard64TilingIdentity>,
 ) -> String {
+    hash_sorted_identities(identities).finish()
+}
+
+/// Same canonical bytes as the identity stream, with the key-set audit
+/// namespace. Keep the pre-filter audit independent of retained CTK1 text.
+pub fn normalized_tiling_solution_key_set_hash_from_sorted_standard_board64_identities(
+    identities: &[StandardBoard64TilingIdentity],
+) -> String {
+    let hash = hash_sorted_identities(identities.iter().copied());
+    format!("ctks1:{:016x}", hash.hasher.finish())
+}
+
+fn hash_sorted_identities(
+    identities: impl IntoIterator<Item = StandardBoard64TilingIdentity>,
+) -> NormalizedTilingSolutionSetHasher {
     let mut hasher = NormalizedTilingSolutionSetHasher::default();
     for identity in identities {
         hasher.update_canonical_placements(
@@ -487,7 +502,7 @@ pub fn normalized_tiling_solution_set_hash_from_sorted_standard_board64_identity
             }),
         );
     }
-    hasher.finish()
+    hasher
 }
 
 pub fn try_normalized_tiling_solution_set_hash_from_sorted_standard_board64_identity_iter<E>(

@@ -290,6 +290,15 @@ fn physical_prefix_first_clear_keeps_grounded_o_witness_and_unknown_inputs() {
 
 #[test]
 fn incompatible_union_left_skips_the_pending_product_before_a_stack_push() {
+    check_incompatible_union(true);
+}
+
+#[test]
+fn physical_prefix_digest_marks_dead_product_before_the_live_sibling() {
+    check_incompatible_union(false);
+}
+
+fn check_incompatible_union(skip: bool) {
     let catalog =
         GeometryCatalog::compile_for_required_cells_on_dimensions(4, 4, 0, 0xffff).unwrap();
     let mut family = GeometrySolutionFamily::new();
@@ -312,9 +321,27 @@ fn incompatible_union_left_skips_the_pending_product_before_a_stack_push() {
     let (mut walk, weight) =
         FamilyEnumerator::from_completed_family(Arc::from([]), family, root, 4, Some(&mut counts));
     assert_eq!(weight, Some(4));
-    Arc::get_mut(&mut walk.family)
-        .unwrap()
-        .annotate_orders(&catalog);
+    walk.prefix.mode = if skip {
+        PhysicalPrefixMode::SkipSubtrees
+    } else {
+        PhysicalPrefixMode::MarkCandidates
+    };
+    walk.prepare_order_pruning(&catalog);
+    if !skip {
+        assert!(matches!(
+            walk.next_candidate_impl::<true, false, true>(&catalog, 2, None),
+            Ok(FamilyEnumerationAdvance::Pending)
+        ));
+        let active = walk.active_task.unwrap();
+        assert_eq!(active.family, dead);
+        assert_ne!(active.physical_prefix_state & PREFIX_IMPOSSIBLE, 0);
+        let sibling = walk.tasks.last().unwrap();
+        assert_eq!(sibling.family, live);
+        assert_eq!(sibling.physical_prefix_state & PREFIX_IMPOSSIBLE, 0);
+        assert_eq!(walk.prefix.raw_candidates, 0);
+        assert_eq!(walk.prefix.stats.skipped_candidates, 0);
+        return;
+    }
     walk.prefix_counts = counts.map(Arc::new);
     assert!(matches!(
         walk.next_candidate_impl::<true, true, true>(&catalog, 2, None),

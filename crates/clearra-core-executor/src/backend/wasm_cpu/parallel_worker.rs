@@ -373,6 +373,7 @@ pub(super) struct WorkerAggregate {
     // All workers use the same immutable catalog. Keep only its original
     // row numbers until the family and the private search arenas are gone.
     pub packed_identities: Option<PackedWorkerRows>,
+    pub b2b_inventory: Vec<StandardBoard64TilingIdentity>,
     pub solution_coverage: BTreeMap<StandardBoard64TilingIdentity, PatternBitSet>,
     pub coverage_row_count: usize,
     pub pattern_verified_execution_count: usize,
@@ -407,7 +408,8 @@ impl WorkerAggregate {
         if let Some(runs) = &self.archive {
             return runs.bytes().0;
         }
-        self.buildable_identities.capacity() * core::mem::size_of::<StandardBoard64TilingIdentity>()
+        (self.buildable_identities.capacity() + self.b2b_inventory.capacity())
+            * core::mem::size_of::<StandardBoard64TilingIdentity>()
             + self
                 .packed_identities
                 .as_ref()
@@ -419,7 +421,8 @@ impl WorkerAggregate {
         if let Some(runs) = &self.archive {
             return runs.bytes().1;
         }
-        self.buildable_identities.len() * core::mem::size_of::<StandardBoard64TilingIdentity>()
+        (self.buildable_identities.len() + self.b2b_inventory.len())
+            * core::mem::size_of::<StandardBoard64TilingIdentity>()
             + self
                 .packed_identities
                 .as_ref()
@@ -573,6 +576,12 @@ impl WorkerAggregate {
             self.buildable_identities
                 .append(&mut other.buildable_identities);
         }
+        self.b2b_inventory
+            .try_reserve(other.b2b_inventory.len())
+            .map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_pc_b2b_audit_storage_unavailable")
+            })?;
+        self.b2b_inventory.append(&mut other.b2b_inventory);
         if self.solution_coverage.is_empty() {
             // A BTreeMap ownership transfer also preserves canonical key order.
             self.solution_coverage = other.solution_coverage;
@@ -780,6 +789,9 @@ fn run_branch_worker_inner(
         request: shared_request,
     } = inputs;
     let mut workspace = BuildUpWorkspace::default();
+    if super::pc_chance_constraints::dual_pc_b2b(problem) {
+        workspace.b2b_inventory = Some(Vec::new());
+    }
     #[cfg(feature = "local-search-ab")]
     if let Some(experiment) = &shared_request.operation_masks {
         workspace.begin_operation_mask_worker(experiment);
@@ -869,6 +881,7 @@ fn run_branch_worker_inner(
     if let Some(experiment) = &shared_request.operation_masks {
         workspace.finish_operation_mask_worker(experiment)?;
     }
+    aggregate.b2b_inventory = workspace.b2b_inventory.take().unwrap_or_default();
     aggregate.candidate_digest_retained_bytes = outcomes
         .iter()
         .map(|branch: &BranchSearchOutcome| branch.candidate_digest.retained_bytes())
@@ -1123,23 +1136,6 @@ fn run_branch(
     };
     #[cfg(feature = "placement-dependency-pc")]
     let publish_shared = shared_saturation_scope || coverage_only_count.is_some();
-    // Partial final bags can need complementary queue evidence from several
-    // workers. With a shared cache allowance, waiting for one worker to
-    // saturate locally also repeats symbolic work across recycling epochs.
-    #[cfg(feature = "placement-dependency-pc")]
-    let publish_partial = shared_saturation_scope
-        && (super::supports_digest_free_pc_roots(problem)
-            // The root-receipt gate above only accepts explicit bag resets.
-            // The continuous 7-bag source has the same partial final bag.
-            || (!problem.retains_candidate_digest()
-                && problem.exact_pieces() == Some(10)
-                && problem.initial_hold().hold_empty()
-                && problem.supply().hold_enabled()
-                && problem
-                    .piece_source()
-                    .materialized_universe()
-                    .and_then(|u| u.canonical_bag_permutations())
-                    == Some((11, 0))));
     #[cfg(any(feature = "search-stage-profiling", feature = "wasm-stage-profiling"))]
     let mut geometry_advance_calls = 0_usize;
     loop {
@@ -1383,12 +1379,17 @@ fn run_branch(
                     result,
                     solution_coverage,
                     retain_identity,
-                    problem.output_policy().retains_representative_trace(),
+                    problem.output_policy().retains_representative_trace()
+                        && workspace.b2b_inventory.is_none(),
                 )?;
                 #[cfg(feature = "placement-dependency-pc")]
                 if publish_shared {
+                    // Partial unions prove only request-wide queue coverage.
+                    // Every raw candidate still reaches digest and ordinal
+                    // accounting. The owner meters partial publication by
+                    // word cost and merge count, independently of root reuse.
                     workspace.publish_early_standard_bag_saturation(
-                        publish_partial,
+                        shared_saturation_scope,
                         shared_coverage,
                         control,
                     )?;

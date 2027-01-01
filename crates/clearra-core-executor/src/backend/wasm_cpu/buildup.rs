@@ -997,6 +997,9 @@ impl TerminalInventory {
 
 #[derive(Default)]
 pub(super) struct BuildUpWorkspace {
+    // Local PC producer only. Includes pre-constraint identities, never
+    // pre-constraint pattern rows. Drained before a branch worker retires.
+    pub(super) b2b_inventory: Option<Vec<StandardBoard64TilingIdentity>>,
     candidate_ilc_work: CandidateIlcWork,
     realization_feasibility: RealizationFeasibilityWorkspace,
     piece_order_languages: PieceOrderLanguageCache,
@@ -2777,6 +2780,7 @@ pub(super) fn verify_candidate_for_completion_mode(
     #[cfg(feature = "placement-dependency-pc")]
     if !finesse_requested
         && !finesse_spin_coverage_requested
+        && workspace.b2b_inventory.is_none()
         && placement_dependency::supports_candidate(catalog, candidate)
     {
         use placement_dependency::ProductScope;
@@ -4142,7 +4146,7 @@ fn verify_candidate_with_projection(
         .then(|| finesse_b2b_policy(problem))
         .flatten();
     #[cfg(any(test, feature = "local-search-ab"))]
-    if !use_pose_product(workspace) {
+    if workspace.b2b_inventory.is_none() && !use_pose_product(workspace) {
         return compact_reference::verify(
             problem,
             catalog,

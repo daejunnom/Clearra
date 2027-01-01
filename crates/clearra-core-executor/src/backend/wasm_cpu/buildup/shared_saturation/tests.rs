@@ -94,7 +94,16 @@ fn shared_saturation_reverifies_the_representative_with_a_fresh_owner() {
 
 #[test]
 fn partial_publication_needs_the_other_workers_exact_complement() {
-    let problem = problem(PcSolutionProbabilityPolicy::Omit);
+    let problem =
+        problem(PcSolutionProbabilityPolicy::Omit).with_output_policy(SearchOutputPolicy::Summary);
+    assert!(problem.retains_candidate_digest());
+    check_partial_publication(problem.clone());
+    check_partial_publication(problem.without_candidate_digest());
+}
+
+fn check_partial_publication(problem: SearchProblem) {
+    let eligible = BuildUpWorkspace::shared_saturation_request_eligible(&problem, false);
+    assert!(eligible);
     let control = ExecutionControl::default();
     let request = Arc::new(SharedStandardBagRequest::default());
     let shared = SharedCoverage::for_standard_bag_request(5_040, Arc::clone(&request));
@@ -104,7 +113,7 @@ fn partial_publication_needs_the_other_workers_exact_complement() {
     for _ in 1..256 {
         worker.merge_standard_bag_coverage(root).unwrap();
         assert!(!worker
-            .publish_early_standard_bag_saturation(true, &shared, &control)
+            .publish_early_standard_bag_saturation(eligible, &shared, &control)
             .unwrap());
     }
     assert!(shared.to_bitset().unwrap().is_empty());
@@ -114,11 +123,11 @@ fn partial_publication_needs_the_other_workers_exact_complement() {
         .unwrap());
     assert!(shared.to_bitset().unwrap().is_empty());
     assert!(worker
-        .publish_early_standard_bag_saturation(true, &shared, &control)
+        .publish_early_standard_bag_saturation(eligible, &shared, &control)
         .unwrap());
     assert_eq!(shared.to_bitset().unwrap(), expected);
     assert!(!worker
-        .publish_early_standard_bag_saturation(true, &shared, &control)
+        .publish_early_standard_bag_saturation(eligible, &shared, &control)
         .unwrap());
     assert!(!worker
         .adopt_shared_standard_bag_saturation(&shared, &control)

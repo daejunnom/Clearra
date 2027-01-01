@@ -2792,7 +2792,7 @@ struct FamilyEnumerator {
 
 impl FamilyEnumerator {
     fn prepare_order_pruning(&mut self, catalog: &GeometryCatalog) {
-        if self.prefix.mode != PhysicalPrefixMode::SkipSubtrees || catalog.height() > 6 {
+        if self.prefix.mode == PhysicalPrefixMode::Disabled || catalog.height() > 6 {
             return;
         }
         #[cfg(feature = "local-search-ab")]
@@ -2801,8 +2801,8 @@ impl FamilyEnumerator {
         {
             return;
         }
-        // Only a count that fits the traversal ordinal qualifies for
-        // subtree skipping. Annotate after that decision and before sharing.
+        // Both physical modes reuse the immutable row-order proof. A raw
+        // digest still visits every leaf, including certified negatives.
         if let Some(family) = Arc::get_mut(&mut self.family) {
             family.annotate_orders(catalog);
         }
@@ -3063,7 +3063,7 @@ impl FamilyEnumerator {
             self.prefix_counts = None;
             return Ok(FamilyEnumerationAdvance::Complete);
         }
-        let use_orders = SKIP && self.family.has_orders();
+        let use_orders = PHYSICAL && self.family.has_orders();
         let mut work = 0_usize;
         while let Some(mut task) = if YIELD {
             self.active_task.take().or_else(|| self.tasks.pop())
@@ -3226,19 +3226,27 @@ impl FamilyEnumerator {
                         }
                     }
                     FamilyNodeKind::Union => {
-                        if use_orders {
+                        if use_orders && task.physical_prefix_state & PREFIX_IMPOSSIBLE == 0 {
                             // If P = C & (L | R) is the live parent mask,
                             // P & L = C & L. If that is empty, P = C & R:
-                            // account the left ordinal range and descend
-                            // directly into the right child, with no stack
-                            // push, replay, or second intersection.
+                            // right inherits the parent proof unchanged.
                             self.prefix.stats.dependency_checks += 1;
                             let left = task.orders & self.family.orders(node.left);
                             if left == 0 {
                                 self.prefix.stats.negative_prefixes += 1;
-                                task.family = node.left;
-                                self.skip_branch(task)?;
-                                task.family = node.right;
+                                if SKIP {
+                                    task.family = node.left;
+                                    self.skip_branch(task)?;
+                                    task.family = node.right;
+                                } else {
+                                    // Emit the dead range first in canonical
+                                    // order without repeating physical checks.
+                                    let mut right = task;
+                                    right.family = node.right;
+                                    self.push_task(right)?;
+                                    task.family = node.left;
+                                    task.physical_prefix_state |= PREFIX_IMPOSSIBLE;
+                                }
                                 continue;
                             }
                             let mut right = task;

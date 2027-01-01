@@ -50,6 +50,7 @@ pub(super) enum ParallelSearchDecision {
 pub(super) struct ParallelSearchOutcome {
     pub geometry: GeometrySearch,
     pub covered_patterns: PatternBitSet,
+    pub b2b_inventory: Option<Vec<StandardBoard64TilingIdentity>>,
     pub buildable_identities: Vec<StandardBoard64TilingIdentity>,
     pub row_runs: Vec<Vec<crate::tiling_solution_store::PackedTilingRows>>,
     pub single_inventory: bool,
@@ -830,6 +831,8 @@ fn merge_results(
         covered_patterns,
         row_runs,
         single_inventory: targets.len() == 1,
+        b2b_inventory: super::pc_chance_constraints::dual_pc_b2b(problem)
+            .then_some(merged.b2b_inventory),
         buildable_identities: merged.buildable_identities,
         solution_coverage: merged
             .solution_coverage

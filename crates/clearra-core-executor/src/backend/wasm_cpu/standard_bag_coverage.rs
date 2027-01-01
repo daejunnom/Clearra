@@ -13,7 +13,7 @@ use super::{
     WasmExactSearchError,
 };
 use clearra_core_domain::{execution_cancellation::ExecutionControl, piece::piece_kind::PieceKind};
-use clearra_coverage::pattern::pattern_bitset::PatternBitSet;
+use clearra_coverage::pattern::pattern_bitset::{PatternBitSet, PatternBitSetStorageLayout};
 use clearra_supply::{
     bag::BagState,
     execution_automaton::{SupplyBranchKind, SupplyExecutionAutomaton, SupplyExecutionState},
@@ -284,6 +284,11 @@ const _: () = assert!(core::mem::size_of::<DecisionNode>() == 32);
 struct DecisionSummary {
     covered_pattern_count: u64,
     first_pattern_offset: u64,
+}
+
+enum RankDestination<'a> {
+    Words(&'a mut [u64]),
+    Indices { ids: &'a mut Vec<u32>, bound: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1599,6 +1604,41 @@ impl StandardBagCoverage {
                 return Ok(interval);
             }
         }
+        // The summary counts the complete language. Clipping to an original
+        // lexicographic prefix can only decrease it. Select the same layout
+        // as from_words, retaining its conservative union admission above.
+        let count = self.materialized_pattern_count;
+        let source = self.tables.cursor_transitions.root;
+        if count as u128 <= u32::MAX as u128 + 1 {
+            let summary = self.summary(root, source)?;
+            if let Ok(bound) = usize::try_from(summary.covered_pattern_count) {
+                if PatternBitSet::checked_allocation_projection(count, bound, bound)
+                    .is_some_and(|p| p.layout == PatternBitSetStorageLayout::Sparse)
+                {
+                    let mut ids = Vec::new();
+                    ids.try_reserve_exact(bound).map_err(|_| {
+                        WasmExactSearchError::InvalidProblem(
+                            "wasm_standard_bag_coverage_storage_unavailable",
+                        )
+                    })?;
+                    self.accumulate_ranges(
+                        root,
+                        source,
+                        0,
+                        count as u128,
+                        &mut RankDestination::Indices {
+                            ids: &mut ids,
+                            bound,
+                        },
+                    )?;
+                    return PatternBitSet::from_pattern_indices(count, ids).map_err(|_| {
+                        WasmExactSearchError::InvalidProblem(
+                            "wasm_standard_bag_coverage_shape_mismatch",
+                        )
+                    });
+                }
+            }
+        }
         let mut words = Vec::new();
         words.try_reserve_exact(word_count).map_err(|_| {
             WasmExactSearchError::InvalidProblem("wasm_standard_bag_coverage_storage_unavailable")
@@ -2760,12 +2800,44 @@ impl StandardBagCoverage {
         limit: u128,
         words: &mut [u64],
     ) -> Result<(), WasmExactSearchError> {
+        self.accumulate_ranges(
+            root,
+            source,
+            base,
+            limit,
+            &mut RankDestination::Words(words),
+        )
+    }
+
+    fn accumulate_ranges(
+        &self,
+        root: u32,
+        source: SourceState,
+        base: u128,
+        limit: u128,
+        destination: &mut RankDestination<'_>,
+    ) -> Result<(), WasmExactSearchError> {
         if root == REJECT || base >= limit {
             return Ok(());
         }
         if root == ACCEPT {
             let end = base.saturating_add(self.suffix_count(source)).min(limit);
-            set_range_count_new(words, base as usize, end as usize);
+            let ranks = base as usize..end as usize;
+            match destination {
+                RankDestination::Words(words) => {
+                    set_range_count_new(words, ranks.start, ranks.end);
+                }
+                RankDestination::Indices { ids, bound } => {
+                    // Child rank blocks are ordered and disjoint. Never grow
+                    // beyond the pre-admitted summary, even on malformed input.
+                    if ranks.len() > bound.saturating_sub(ids.len()) {
+                        return Err(WasmExactSearchError::InvalidProblem(
+                            "wasm_standard_bag_coverage_shape_mismatch",
+                        ));
+                    }
+                    ids.extend(ranks.map(|rank| rank as u32));
+                }
+            }
             return Ok(());
         }
         if source.depth >= self.sequence_len {
@@ -2785,7 +2857,9 @@ impl StandardBagCoverage {
                 continue;
             }
             let next = self.advance_source(source, piece_index)?;
-            self.accumulate_into(child, next, child_base, limit, words)?;
+            if child != REJECT {
+                self.accumulate_ranges(child, next, child_base, limit, destination)?;
+            }
             child_base = child_base.saturating_add(self.suffix_count(next));
             if child_base >= limit {
                 break;
@@ -3631,6 +3705,78 @@ mod supply_automaton_tests {
             SupplyProvenanceId(0x77),
         );
         (universe, initial)
+    }
+
+    #[test]
+    fn sparse_root_matches_independent_dense_union_for_clipped_suffixes() {
+        let (_, initial) = request_fixture(7);
+        for limit in [2497, 2571, 2639, 5040] {
+            let universe = PatternUniverseMaterializer::standard_7_bag(7, limit, 0x77).unwrap();
+            let mut owner = StandardBagCoverage::for_universe(&universe, initial, false, false)
+                .unwrap()
+                .unwrap();
+            let start = owner.tables.cursor_transitions.root;
+            let first = owner.advance_source(start, 3).unwrap();
+            let second = owner.advance_source(first, 4).unwrap();
+            let mut suffixes = [REJECT; 7];
+            for i in [0, 2, 6] {
+                suffixes[i] = ACCEPT;
+            }
+            let mut root = owner
+                .intern_node(2, second.bag_remainder, suffixes)
+                .unwrap();
+            for (state, piece) in [(first, 4), (start, 3)] {
+                let mut children = [REJECT; 7];
+                children[piece] = root;
+                root = owner
+                    .intern_node(state.depth, state.bag_remainder, children)
+                    .unwrap();
+            }
+            // Accepted blocks have 4! ranks each. Prefix clipping can keep
+            // no ranks, part of a block, or all three disjoint blocks.
+            assert_eq!(
+                owner.summary(root, start).unwrap().covered_pattern_count,
+                72
+            );
+            let row = owner.materialize_root(root).unwrap();
+            assert_eq!(row.pattern_count(), limit);
+            owner.allocate_global_words().unwrap();
+            let count = owner
+                .accumulate_global(root, start, 0, limit as u128)
+                .unwrap();
+            assert_eq!(row.count_ones() as usize, count);
+            assert_eq!(row.to_owned_words(), owner.global_words);
+            assert_eq!(
+                row.retained_bytes(),
+                PatternBitSet::from_words(limit, owner.global_words.clone())
+                    .unwrap()
+                    .retained_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_root_keeps_union_memory_admission_and_mixed_radix_ranks() {
+        let (universe, initial) = factorized_universe("P1P7");
+        let mut owner = StandardBagCoverage::for_universe(&universe, initial, false, false)
+            .unwrap()
+            .unwrap();
+        let mut languages = PieceOrderLanguageCache::default();
+        let count = universe.pattern_count();
+        let last = universe.sequence_at(count - 1);
+        let root = cover_chain(&mut owner, &mut languages, &last).root;
+        let future =
+            PatternBitSet::checked_external_words_materialize_union_future_bytes(count).unwrap();
+        let cap = owner.retained_bytes() as u128 + future;
+        owner.set_resource_boundary(ExecutionMemoryBound::for_test_cap(cap - 1), 0);
+        assert!(matches!(
+            owner.materialize_root(root),
+            Err(WasmExactSearchError::ResourceAdmission(_))
+        ));
+        owner.set_resource_boundary(ExecutionMemoryBound::for_test_cap(cap), 0);
+        let row = owner.materialize_root(root).unwrap();
+        assert_eq!(row.count_ones(), 1);
+        assert_eq!(row.first_pattern().unwrap().index(), count - 1);
     }
 
     #[test]

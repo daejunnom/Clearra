@@ -123,16 +123,46 @@ impl SharedCoverage {
                 "wasm_parallel_coverage_universe_mismatch",
             ));
         }
+        // Validate the request and universe before taking the absorbing-set
+        // shortcut. Calling words() even once pins a dense cache to a row.
+        if self.complete.load(Ordering::Acquire) || coverage.is_empty() {
+            return Ok(());
+        }
         if let Some(range) = coverage.stored_interval() {
-            if range.is_empty() {
-                return Ok(());
-            }
             if range == (0..self.pattern_count) {
                 self.complete.store(true, Ordering::Release);
                 return Ok(());
             }
+            let words = self.word_storage();
+            let tail = words.len() - 1;
+            let end = range.end.div_ceil(64).min(tail);
+            for (index, word) in words[..end].iter().enumerate().skip(range.start / 64) {
+                Self::merge_word(word, coverage.word_at(index));
+            }
+            self.finish_publication(&words[tail], coverage.word_at(tail));
+        } else if coverage.storage_component_count() > 1 {
+            // A nonempty sparse row owns both the ID slice and its header.
+            // Coalesce its sorted IDs into one OR per touched word.
+            let words = self.word_storage();
+            let tail = words.len() - 1;
+            let (mut index, mut mask) = (0, 0_u64);
+            for id in coverage.covered_patterns_before(self.pattern_count) {
+                let rank = id.index();
+                if rank / 64 != index {
+                    Self::merge_word(&words[index], mask);
+                    index = rank / 64;
+                    mask = 0;
+                }
+                mask |= 1_u64 << (rank % 64);
+            }
+            if index != tail {
+                Self::merge_word(&words[index], mask);
+                mask = 0;
+            }
+            self.finish_publication(&words[tail], mask);
+        } else {
+            self.union_valid_words(coverage.words());
         }
-        self.union_valid_words(coverage.words());
         Ok(())
     }
 
@@ -207,14 +237,22 @@ impl SharedCoverage {
             return;
         };
         for (shared, word) in destinations.iter().zip(coverage.iter().copied()) {
-            // Other workers may have published the same ranks already.
-            // Bits are monotone, so a stale load can only cause an extra OR.
-            if word != 0 && shared.load(Ordering::Relaxed) & word != word {
-                shared.fetch_or(word, Ordering::AcqRel);
-            }
+            Self::merge_word(shared, word);
         }
-        // Match PatternBitSet::from_words when the borrowed source spans only
-        // part of its last storage word.
+        self.finish_publication(last_destination, last_word);
+    }
+
+    #[inline]
+    fn merge_word(shared: &AtomicU64, word: u64) {
+        // Bits are monotone, so a stale load can only cause an extra OR.
+        if word != 0 && shared.load(Ordering::Relaxed) & word != word {
+            shared.fetch_or(word, Ordering::AcqRel);
+        }
+    }
+
+    fn finish_publication(&self, last_destination: &AtomicU64, last_word: u64) {
+        // Even when this row misses the tail, all publishers must join the
+        // same AcqRel sequence before scanning for a complete union.
         last_destination.fetch_or(last_word & self.tail_mask(), Ordering::AcqRel);
         if self.is_complete() {
             self.complete.store(true, Ordering::Release);
@@ -238,6 +276,14 @@ impl SharedCoverage {
                 let mask = required.word_at(index);
                 words[index].load(Ordering::Acquire) & mask == mask
             });
+        }
+        if required.storage_component_count() > 1 || required.is_empty() {
+            return required
+                .covered_patterns_before(self.pattern_count)
+                .all(|id| {
+                    let rank = id.index();
+                    words[rank / 64].load(Ordering::Acquire) & (1_u64 << (rank % 64)) != 0
+                });
         }
         words
             .iter()
@@ -373,6 +419,9 @@ mod tests {
         let proof = shared.standard_bag_complete_proof().unwrap();
         assert!(Arc::ptr_eq(proof.request(), &request));
         assert_eq!(proof.pattern_count(), 129);
+        assert!(shared
+            .union_for_request(Some(&foreign), &PatternBitSet::all(129))
+            .is_err());
         assert_eq!(shared.to_bitset().unwrap(), PatternBitSet::all(129));
         let unbound = SharedCoverage::new(129);
         unbound.union(&PatternBitSet::all(129)).unwrap();
@@ -389,10 +438,73 @@ mod tests {
         shared
             .union(&PatternBitSet::from_contiguous_range(129, 0..129).unwrap())
             .unwrap();
+        let sparse = PatternBitSet::from_pattern_indices(129, vec![0, 128]).unwrap();
+        let before = (some.retained_bytes(), sparse.retained_bytes());
         shared.union(&some).unwrap();
+        shared.union(&sparse).unwrap();
         assert!(shared.is_superset(&some));
+        assert_eq!(before, (some.retained_bytes(), sparse.retained_bytes()));
+        assert!(matches!(
+            shared.union(&PatternBitSet::all(128)),
+            Err(WasmExactSearchError::InvalidProblem(
+                "wasm_parallel_coverage_universe_mismatch"
+            ))
+        ));
         assert!(shared.words.get().is_none());
         assert_eq!(shared.to_bitset().unwrap(), PatternBitSet::all(129));
+    }
+
+    #[test]
+    fn sparse_and_interval_publications_preserve_owners_and_exact_ranks() {
+        let shared = SharedCoverage::new(513);
+        let ranks = vec![0, 1, 62, 63, 64, 129, 448, 512];
+        let sparse = PatternBitSet::from_pattern_indices(513, ranks.clone()).unwrap();
+        let interval = PatternBitSet::from_contiguous_range(513, 127..201).unwrap();
+        let empty = PatternBitSet::from_pattern_indices(513, vec![]).unwrap();
+        let before = [
+            sparse.retained_bytes(),
+            interval.retained_bytes(),
+            empty.retained_bytes(),
+        ];
+        shared.union(&empty).unwrap();
+        assert!(shared.words.get().is_none());
+        shared.union(&sparse).unwrap();
+        assert!(shared.is_superset(&sparse));
+        assert!(!shared.is_superset(&interval));
+        assert!(shared.is_superset(&empty));
+        shared.union(&interval).unwrap();
+        shared.union(&sparse).unwrap();
+        let expected =
+            PatternBitSet::from_pattern_indices(513, ranks.into_iter().chain(127..201).collect())
+                .unwrap();
+        assert_eq!(shared.to_bitset().unwrap(), expected);
+        assert!(!shared.complete.load(Ordering::Acquire));
+        assert_eq!(
+            before,
+            [
+                sparse.retained_bytes(),
+                interval.retained_bytes(),
+                empty.retained_bytes()
+            ]
+        );
+    }
+
+    #[test]
+    fn sparse_publishers_can_complete_different_nontail_words() {
+        let shared = SharedCoverage::new(513);
+        let mut words = vec![u64::MAX; 9];
+        words[0] ^= 1 << 1;
+        words[7] ^= 1 << 63;
+        shared.union_original_words(513, Some(&words)).unwrap();
+        assert!(!shared.complete.load(Ordering::Acquire));
+        let a = PatternBitSet::from_pattern_indices(513, vec![1]).unwrap();
+        let b = PatternBitSet::from_pattern_indices(513, vec![511]).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| shared.union(&a).unwrap());
+            shared.union(&b).unwrap();
+        });
+        assert!(shared.complete.load(Ordering::Acquire));
+        assert_eq!(shared.into_bitset().unwrap(), PatternBitSet::all(513));
     }
 
     #[test]

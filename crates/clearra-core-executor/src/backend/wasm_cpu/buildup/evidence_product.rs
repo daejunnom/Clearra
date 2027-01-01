@@ -256,6 +256,72 @@ pub(super) fn verify(
         policy,
         control,
     )?;
+    let mut pieces = [PieceKind::I; super::super::MAX_BOARD64_PIECES];
+    let pieces = &mut pieces[..candidate.row_ids().len()];
+    for (piece, &row) in pieces.iter_mut().zip(candidate.row_ids()) {
+        *piece = catalog.skeleton(row).piece;
+    }
+    // A B2B proof is an intersection of the physical edge language with
+    // the permitted locks, before projection onto supply. Cutting after
+    // projection would lose the distinction between two locks of one piece.
+    // Snapshot the original language while all poses are still live. Only
+    // membership is needed for both pre-B2B identity audits.
+    let dual = workspace.b2b_inventory.is_some();
+    let mut audit_work = (0, 0);
+    let policy = if dual && poses.live(0) {
+        let raw = if let Some(index) = target.pattern_index.as_deref() {
+            indexed_product_result(evaluator.evaluate_poses(
+                &poses,
+                pieces,
+                &workspace.graph_subset_queue,
+                &workspace.graph_subset_node_ids,
+                index,
+                problem,
+                None,
+                control,
+            )?)
+        } else {
+            let root = workspace.piece_order_languages.canonicalize_poses(
+                &poses,
+                pieces,
+                &workspace.graph_subset_queue,
+                &workspace.graph_subset_node_ids,
+            )?;
+            let proof = workspace
+                .cover_standard_bag_language(problem, root, Some(target.key.counts()), control)?
+                .ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_pc_b2b_source_missing",
+                ))?;
+            certified_language_result(Some(proof))
+        };
+        audit_work = (
+            raw.coverage_product_states,
+            raw.coverage_product_edge_checks,
+        );
+        if raw.buildable {
+            let inventory = workspace.b2b_inventory.as_mut().expect("active B2B audit");
+            inventory.try_reserve(1).map_err(|_| {
+                WasmExactSearchError::InvalidProblem("wasm_pc_b2b_audit_storage_unavailable")
+            })?;
+            inventory.push(candidate.identity);
+            Some(
+                finesse_b2b_policy(problem).ok_or(WasmExactSearchError::InvalidProblem(
+                    "wasm_pc_b2b_policy_missing",
+                ))?,
+            )
+        } else {
+            // Restriction cannot create a witness. No unfiltered root can
+            // reach the union on this path.
+            poses.restrict(0, 0);
+            poses.refresh_liveness(
+                &workspace.graph_subset_queue,
+                &workspace.graph_subset_node_ids,
+            );
+            None
+        }
+    } else {
+        policy
+    };
     let frame = Frame {
         catalog,
         candidate,
@@ -292,11 +358,6 @@ pub(super) fn verify(
         ExecutorSearchStage::WasmCoverageLanguageProduct,
         profile_scale,
     );
-    let mut pieces = [PieceKind::I; super::super::MAX_BOARD64_PIECES];
-    let pieces = &mut pieces[..candidate.row_ids().len()];
-    for (piece, &row) in pieces.iter_mut().zip(candidate.row_ids()) {
-        *piece = catalog.skeleton(row).piece;
-    }
     let observe = !finesse_requested
         && problem
             .queue_observation_policy()
@@ -372,6 +433,10 @@ pub(super) fn verify(
         }
         result
     };
+    result.coverage_product_states = result.coverage_product_states.saturating_add(audit_work.0);
+    result.coverage_product_edge_checks = result
+        .coverage_product_edge_checks
+        .saturating_add(audit_work.1);
     coverage_span.finish(result.coverage_product_edge_checks as u64);
     if let Some(pattern) = result.witness_pattern_id.filter(|_| retain_trace) {
         let universe = problem.piece_source().materialized_universe().ok_or(
@@ -418,6 +483,11 @@ pub(super) fn verify(
         .saturating_sub(before);
     // This public counter tracks logical prefixes independently of storage.
     result.graph_nodes = poses.len();
+    if dual && target.pattern_index.is_none() && result.symbolic_coverage_root.is_none() {
+        // Failed B2B candidates never visit merge_standard_bag_coverage.
+        // Their original proof may still have populated either interner.
+        workspace.recycle_symbolic_caches_if_needed()?;
+    }
     Ok(result)
 }
 

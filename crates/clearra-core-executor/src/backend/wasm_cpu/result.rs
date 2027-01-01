@@ -1098,6 +1098,14 @@ pub(super) fn physical_pc_prefix_mode(
         return PhysicalPrefixMode::Disabled;
     }
     let backend = problem.backend_request();
+    // Physical impossibility implies rejection before *both* B2B
+    // checkpoints. Keep the original ordinal/digest stream as for unique.
+    let constraints = problem.objective().execution_constraints();
+    let unique = if constraints.preserves_back_to_back() {
+        ObjectivePolicy::unique().with_back_to_back_preservation(constraints.spin_profile())
+    } else {
+        ObjectivePolicy::unique()
+    };
     let cells = u32::from(catalog.width()) * u32::from(catalog.height());
     if cells == 0 || cells > 64 || catalog.height() > 16 {
         return PhysicalPrefixMode::Disabled;
@@ -1117,7 +1125,7 @@ pub(super) fn physical_pc_prefix_mode(
         // packed placement graph still has its own, narrower depth limit.
         || required / 4 > MAX_BOARD64_PIECES
         || problem.exact_pieces() != Some(required / 4)
-        || problem.objective() != ObjectivePolicy::unique()
+        || problem.objective() != unique
         || problem.count_policy() != PcCountPolicy::CountUnique
         || problem.pc_chance_evidence_policy() != PcChanceEvidencePolicy::Disabled
         || !matches!(problem.output_policy(), SearchOutputPolicy::Trace | SearchOutputPolicy::Summary | SearchOutputPolicy::CoverageSummary)
@@ -1226,6 +1234,7 @@ pub(crate) struct WasmExactSearchSession {
     parallel_decision_reason: &'static str,
     #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
     native_tiling_parallel_pending: bool,
+    b2b_inventory: Option<Vec<StandardBoard64TilingIdentity>>,
     distributed_execution_constraint_materialized: bool,
     cpu_warmup_requested: bool,
     cpu_warmup_performed: bool,
@@ -2216,6 +2225,7 @@ impl WasmExactSearchSession {
                 && !external_geometry
                 && problem.output_policy() == SearchOutputPolicy::TilingOnly
                 && problem.backend_policy().workers() > 1,
+            b2b_inventory: None,
             distributed_execution_constraint_materialized: false,
             cpu_warmup_requested: problem.backend_policy().cpu_warmup(),
             cpu_warmup_performed: false,
@@ -2431,6 +2441,7 @@ impl WasmExactSearchSession {
         mut outcome: ParallelSearchOutcome,
         terminal_identity_move: bool,
     ) -> Result<Option<TerminalIdentities>, WasmExactSearchError> {
+        self.b2b_inventory = outcome.b2b_inventory.take();
         let move_terminal_identities =
             terminal_identity_move && self.can_move_terminal_parallel_identities(&outcome);
         let canonical_minimum_source_complete =
@@ -3246,6 +3257,12 @@ impl WasmExactSearchSession {
             self.buildable_identities.capacity(),
             core::mem::size_of::<TilingIdentityEntry>(),
         )?;
+        if let Some(inventory) = &self.b2b_inventory {
+            bytes = bytes.checked_add(
+                (inventory.capacity() as u128)
+                    .checked_mul(core::mem::size_of::<StandardBoard64TilingIdentity>() as u128)?,
+            )?;
+        }
         if let Some(identities) = &self.compact_tiling_identities {
             bytes = bytes.checked_add(
                 (identities.capacity() as u128)
@@ -5111,6 +5128,7 @@ impl WasmExactSearchSession {
         let result_span = SearchStageSpan::begin(ExecutorSearchStage::WasmResultCanonicalize);
         let scoring_requested = self.problem.objective().score().requested();
         let scoring_batch = if source == ScoringSource::Local
+            && self.b2b_inventory.is_none()
             && exact_execution_evidence_requested(&self.problem)
         {
             Some(self.prepare_exact_scoring_execution_batch()?)
@@ -5612,6 +5630,20 @@ impl WasmExactSearchSession {
         };
         let coverage_probability = if tiling_only {
             "not-calculated".to_owned()
+        } else if self.b2b_inventory.is_some() {
+            // Match the wire's ordinal addition, including the last draw
+            // remainder, without expanding or formatting the weight table.
+            let weights = universe.weights();
+            clearra_coverage::pattern::weighted_pattern_set::covered_weight_in_pattern_order(
+                weights.len(),
+                &self.covered_patterns,
+                |p| weights.weight(p),
+            )
+            .ok_or(WasmExactSearchError::InvalidProblem(
+                "wasm_pc_b2b_weight_mismatch",
+            ))?
+            .get()
+            .to_string()
         } else {
             universe
                 .weights()
@@ -5833,7 +5865,15 @@ impl WasmExactSearchSession {
                 && count_complete
                 && covers_all_identities(&identities, &solution_coverages));
         let solution_probabilities: Vec<SolutionProbabilityReport> =
-            if solution_probabilities_requested && !visible_seven_policy {
+            if solution_probabilities_requested && self.b2b_inventory.is_some() {
+                crate::normalized_solution_probability_reports(
+                    &normalized_keys,
+                    &normalized_solution_coverages,
+                    universe.weights(),
+                    solution_probability_complete,
+                )
+                .map_err(|e| WasmExactSearchError::InvalidProblem(e.reason()))?
+            } else if solution_probabilities_requested && !visible_seven_policy {
                 probability_reports(
                     &identities,
                     &solution_coverages,
@@ -5855,7 +5895,8 @@ impl WasmExactSearchSession {
         let score_policy = self.problem.objective().score();
         let execution_constraints = self.problem.objective().execution_constraints();
         let execution_constraint_requested = execution_constraints.requested();
-        let execution_constraint_materialized = self.distributed_execution_constraint_materialized
+        let execution_constraint_materialized = self.b2b_inventory.is_some()
+            || self.distributed_execution_constraint_materialized
             || filters_pc_chance_constraints(&self.problem);
         let save_execution_requested = self
             .problem
@@ -5865,7 +5906,8 @@ impl WasmExactSearchSession {
             .problem
             .pc_chance_evidence_policy()
             .retains_pc_path_v2_evidence();
-        let scoring_execution_complete = source == ScoringSource::VerifiedWorkers
+        let scoring_execution_complete = self.b2b_inventory.is_some()
+            || source == ScoringSource::VerifiedWorkers
             || scoring_batch
                 .as_ref()
                 .is_some_and(ExactScoringExecutionBatch::complete);
@@ -6859,7 +6901,9 @@ impl WasmExactSearchSession {
             fields.extend(replacements);
         }
         let pattern_weights = if score_policy.requested()
-            || (execution_constraint_requested && !filters_pc_chance_constraints(&self.problem))
+            || (execution_constraint_requested
+                && !filters_pc_chance_constraints(&self.problem)
+                && (self.b2b_inventory.is_none() || solution_probabilities_requested))
             || save_execution_requested
         {
             let mut weights: Vec<String> = Vec::new();
@@ -7091,6 +7135,9 @@ impl WasmExactSearchSession {
         }
         if filters_pc_chance_constraints(&self.problem) {
             result = mark_filtered_pc_chance_constraints(result, &self.problem)?;
+        }
+        if let Some(inventory) = self.b2b_inventory.take() {
+            result = super::pc_chance_constraints::finish_dual_pc_b2b(result, inventory)?;
         }
         if let Some(evidence) = path_supply_evidence {
             result = result.with_pc_path_supply_evidence(evidence);
@@ -8284,6 +8331,42 @@ mod tests {
                     actual_rows.sort();
                     expected_rows.sort();
                     assert_eq!(actual_rows, expected_rows, "{rule:?}/{spin:?}/hold={hold}");
+                    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+                    {
+                        let dual = tiny_chance_problem(hold, rule.clone(), Some(spin), 2);
+                        assert!(super::super::pc_chance_constraints::dual_pc_b2b(&dual));
+                        let filtered = WasmExactSearchSession::new(&dual)
+                            .unwrap()
+                            .execute_parallel_if_worthwhile(2, &control)
+                            .unwrap()
+                            .unwrap();
+                        assert!(filtered.exact_scoring_execution_batches().is_empty());
+                        let mut from_poses = filtered
+                            .solution_coverages()
+                            .iter()
+                            .map(|row| row.covered_patterns().to_owned_words())
+                            .collect::<Vec<_>>();
+                        from_poses.sort();
+                        assert_eq!(from_poses, expected_rows);
+                        assert_eq!(
+                            filtered.coverage_pattern_words(),
+                            late.covered_patterns().words()
+                        );
+                        for audit in [
+                            filtered.pre_b2b_produced_solution_audit_checkpoint(),
+                            filtered.pre_b2b_solution_audit_checkpoint(),
+                        ] {
+                            let checkpoint = audit.unwrap();
+                            assert_eq!(
+                                checkpoint.count(),
+                                Some(reference.normalized_solution_keys().len())
+                            );
+                            assert_eq!(
+                                checkpoint.identity_hash(),
+                                Some(clearra_core_domain::solution::normalized_tiling_solution::normalized_tiling_solution_key_set_hash_from_sorted_strings(reference.normalized_solution_keys()).as_str())
+                            );
+                        }
+                    }
                     assert_eq!(result.field("covered_pattern_count"), Some("1"));
                     assert_eq!(result.field("coverage_probability"), Some("0.5"));
                     assert!(result.exact_scoring_execution_batches().is_empty());
