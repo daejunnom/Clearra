@@ -1,3 +1,10 @@
+import {
+  sharedBrowserHostCapabilitySnapshot,
+  resolveWorkerAuthority,
+  automaticWorkerAuthority
+} from '@clearra/ui/wasm-host';
+import { productIdentity } from './product-evidence.mjs';
+
 const params = new URLSearchParams(location.search);
 const commandText = params.get('command');
 const status = document.querySelector<HTMLPreElement>('#status');
@@ -15,6 +22,25 @@ if (
   throw new Error('benchmark command or prewarm worker count is required');
 }
 
+const sampleKind = params.get('sampleKind');
+const hostCapabilitySnapshot = sharedBrowserHostCapabilitySnapshot();
+const explicit = commandText?.match(/(?:^|\s)--(?:workers|cpu-threads)(?:=|\s+)(\d+)(?=\s|$)/u);
+const cap = commandText?.match(/(?:^|\s)--auto-workers(?:=|\s+)(\d+)(?=\s|$)/u);
+const automatic = automaticWorkerAuthority(
+  hostCapabilitySnapshot, /(?:^|\s)--use-all-cpu-threads(?:\s|$)/u.test(commandText ?? '')
+);
+const workerAuthority = explicit
+  ? resolveWorkerAuthority(hostCapabilitySnapshot, Number(explicit[1]))
+  : cap
+    ? resolveWorkerAuthority(hostCapabilitySnapshot, Math.min(Number(cap[1]), automatic.workersEffective))
+    : automatic;
+const runMessage = {
+  type: 'run_command_text', commandText, hostCapabilitySnapshot, workerAuthority,
+  prewarmWorkerCount: workerAuthority.workersEffective
+};
+let peakActive = 0;
+let peakPool = 0;
+let fallback = false;
 const started = performance.now();
 const worker =
   prewarmWorkerCount === null
@@ -51,15 +77,18 @@ worker.onmessage = (message: MessageEvent<Record<string, unknown>>) => {
     } else if (event.phase === 'finished') {
       runtimePrewarmElapsedMs = performance.now() - runtimePrewarmStarted;
       runStarted = performance.now();
-      worker.postMessage({
-        type: 'run_command_text',
-        commandText,
-        prewarmWorkerCount: runtimePrewarmWorkerCount
-      });
+      worker.postMessage(runMessage);
     }
     return;
   }
   if (event.event === 'progress') {
+    const progress = event.progress as {
+      telemetry?: { active_workers?: number; worker_count?: number };
+      backend_status?: { fallback_used?: boolean };
+    } | undefined;
+    peakActive = Math.max(peakActive, progress?.telemetry?.active_workers ?? 0);
+    peakPool = Math.max(peakPool, progress?.telemetry?.worker_count ?? 0);
+    fallback ||= progress?.backend_status?.fallback_used === true;
     status.textContent = JSON.stringify(
       {
         state: 'running',
@@ -73,14 +102,20 @@ worker.onmessage = (message: MessageEvent<Record<string, unknown>>) => {
     return;
   }
   if (!['final_response', 'failed', 'cancelled'].includes(String(event.event))) return;
-  const elapsedMs = performance.now() - started;
+  const ended = performance.now();
+  if (sampleKind) {
+    void finishSample(event, ended);
+    return;
+  }
+  const elapsedMs = ended - started;
   void complete({
     surface: 'browser-wasm-product-worker',
     elapsed_ms: elapsedMs,
-    run_elapsed_ms: performance.now() - runStarted,
+    run_elapsed_ms: ended - runStarted,
     runtime_prewarm_elapsed_ms: runtimePrewarmElapsedMs,
     capabilities: browserCapabilities(),
     command: commandText,
+    worker_authority: workerAuthority, peak_active: peakActive, peak_pool: peakPool, fallback,
     event: compactTerminalEvent(event)
   });
 };
@@ -105,15 +140,37 @@ worker.onerror = (event) => {
 
 if (prewarmWorkerCount === null) {
   if (runtimePrewarmWorkerCount === null) {
-    worker.postMessage({ type: 'run_command_text', commandText });
+    runStarted = performance.now();
+    worker.postMessage(runMessage);
   } else {
     worker.postMessage({
       type: 'prewarm_runtime',
-      workerCount: runtimePrewarmWorkerCount
+      workerCount: runtimePrewarmWorkerCount,
+      hostCapabilitySnapshot,
+      workerAuthority: resolveWorkerAuthority(hostCapabilitySnapshot, runtimePrewarmWorkerCount)
     });
   }
 } else {
   worker.postMessage({ workerCount: prewarmWorkerCount });
+}
+
+async function finishSample(event: Record<string, unknown>, ended: number) {
+  completed = true;
+  const report = event.search_report as { workers_used?: number } | undefined;
+  const result = {
+    surface: 'browser-wasm-product-worker', command: commandText, capabilities: browserCapabilities(),
+    elapsed_ms: ended - started, run_elapsed_ms: ended - runStarted,
+    worker_authority: workerAuthority, peak_active: peakActive, peak_pool: peakPool,
+    reported_workers: report?.workers_used ?? null, fallback
+  };
+  let identity: string;
+  try {
+    identity = await productIdentity(sampleKind, event, true);
+  } catch (error) {
+    await complete({ ...result, error: String(error) });
+    return;
+  }
+  await complete({ ...result, identity });
 }
 
 async function complete(result: Record<string, unknown>) {

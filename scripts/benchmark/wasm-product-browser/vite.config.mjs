@@ -4,6 +4,7 @@ import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, version as viteVersion } from 'vite';
+import { frontendUiSourceAliases } from '../../tools/clearra-frontend-paths.mjs';
 import { finesseSourceSnapshot } from '../finesse-source-snapshot.mjs';
 
 const configRoot = dirname(fileURLToPath(import.meta.url));
@@ -36,15 +37,8 @@ export default defineConfig({
   publicDir: stagedWasmRoot === null
     ? resolve(repository, 'apps/clearra-web/static')
     : false,
-  resolve: {
-    alias: {
-      '@clearra/ui/wasm-lifecycle': resolve(
-        repository,
-        'packages/clearra-ui/src/lib/wasm/wasmWorkerLifecycle.ts'
-      ),
-      '@clearra/ui/wasm': resolve(repository, 'packages/clearra-ui/src/lib/wasm/index.ts')
-    }
-  },
+  resolve: { alias: frontendUiSourceAliases(repository) },
+  worker: { format: 'es' },
   plugins: stagedWasmRoot === null
     ? []
     : [benchmarkArtifactProvenancePlugin(

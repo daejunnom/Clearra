@@ -78,6 +78,7 @@ try {
       }
       const url = new URL(`http://127.0.0.1:${address.port}/`);
       if (options.command) url.searchParams.set('command', options.command);
+      if (options['sample-kind']) url.searchParams.set('sampleKind', options['sample-kind']);
       if (options['prewarm-workers']) {
         url.searchParams.set('prewarmWorkers', options['prewarm-workers']);
       }
