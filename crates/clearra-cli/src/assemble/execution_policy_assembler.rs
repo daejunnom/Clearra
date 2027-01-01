@@ -150,8 +150,8 @@ pub fn assemble_policy(
     assemble_policy_on(PcExecutionPolicy::mvp_default(), input)
 }
 
-/// The Discord job host opts out in its child process. Ordinary CLI JSON
-/// consumers, including diagnostics, retain the raw candidate digest.
+// CLI JSON includes the raw candidate digest by default. A host that only
+// needs the solution set can explicitly skip the candidate digest.
 use crate::skip_candidate_digest;
 
 fn assemble_policy_on(

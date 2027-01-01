@@ -1,5 +1,7 @@
 # Clearra GUI 제품과 CLI·Chromium 실행 경로
 
+[CLI·Chromium 측정과 결과 일치 검사](cli-web-execution-2027-01-01.md) · [Windows 배포 빌드](desktop-cli-link-2027-01-01.md)
+
 2027년 1월 1일에 `c90dddc`의 제품 구성을 기준으로 입력 폼, 요청 생성 코드, Rust 파서와 실행 분기를 대조했다. [공통 라우터](../../packages/clearra-ui/src/lib/workspace/workspaceMode.ts)에 등록된 **20개 도구**를 [데스크톱 메뉴](../../packages/clearra-ui/src/lib/workspace/ProductModeTabs.svelte)에서 선택할 수 있다. [웹 메뉴](../../apps/clearra-web/src/routes/+page.svelte)는 이 중 **9개**를 노출한다. 표의 ‘링크’는 웹에서 `?tool=도구명`으로 직접 열 수 있는 화면이다. 편집기와 플레이어는 로컬 기능과 기존 탐색 명령을 조합한다.
 
 ## 입력과 결과

@@ -7,7 +7,7 @@ const BOTTOM_EDGE = 4;
 const RIGHT_EDGE = 8;
 const ALL_EDGES = TOP_EDGE | LEFT_EDGE | BOTTOM_EDGE | RIGHT_EDGE;
 
-// Kept byte-for-byte aligned with the bounded Discord viewer palette.
+// Keep replay colors stable across the editor and exported frames.
 export const PALETTE = [
   [30, 41, 39],
   [63, 74, 72],
