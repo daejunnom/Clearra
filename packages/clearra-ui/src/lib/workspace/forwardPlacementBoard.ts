@@ -6,17 +6,13 @@ import type {
 import type { ForwardTool } from './forwardSearchModel';
 import { forwardFieldRows, MAX_FORWARD_HEIGHT } from './forwardSearchLimits.ts';
 import type {
-  SolutionExportPage,
-  SolutionExportPlacement
+  SolutionBoardCell,
+  SolutionExportBoard,
+  SolutionExportPlacement,
+  SolutionPiece
 } from './solutionExport';
 
-export type ForwardPiece = 'I' | 'O' | 'T' | 'S' | 'Z' | 'J' | 'L';
-export type ForwardBoardCell = ForwardPiece | 'G' | null;
-export type ForwardPlacementBoard = {
-  cells: ForwardBoardCell[];
-  height: number;
-  page: SolutionExportPage;
-};
+export type ForwardPlacementBoard = SolutionExportBoard & { finalMask: bigint };
 
 const BOARD_WIDTH = 10;
 
@@ -33,28 +29,33 @@ export function matchesForwardReport(
 }
 
 export function forwardCommonFieldBoard(
-  outcome: Pick<ClearraForwardSearchOutcome, 'final_board_mask' | 'source_queue'>
+  initialMask: bigint,
+  outcome: Pick<ClearraForwardSearchOutcome, 'final_board_mask' | 'source_queue' | 'path'>
 ): ForwardPlacementBoard | null {
-  // Rendering, export and selection use the same post-clear field. Keep short
-  // previews legible, but fit each taller field independently of the editor.
+  // The guarantee is about the final field. The preview and copy show one
+  // complete witness, including blocks removed during intermediate clears.
   if (!/^0x[0-9a-f]{1,64}$/i.test(outcome.final_board_mask)) return null;
-  const mask = BigInt(outcome.final_board_mask);
-  const height = Math.max(4, forwardFieldRows(mask));
-  if (height > MAX_FORWARD_HEIGHT) return null;
-  const board = replayForwardPlacementBoard(mask, height, []);
-  if (board) board.page.comment = outcome.source_queue;
+  if (!outcome.path?.length || outcome.path.length !== outcome.source_queue.length) return null;
+  const finalMask = BigInt(outcome.final_board_mask);
+  if (forwardFieldRows(finalMask) > MAX_FORWARD_HEIGHT) return null;
+  const board = replayForwardPlacementBoard(initialMask, 'auto', outcome.path);
+  if (!board || board.finalMask !== finalMask) return null;
+  board.page.comment = outcome.source_queue;
   return board;
 }
 
 export function replayForwardPlacementBoard(
   initialMask: bigint,
-  height: number,
+  height: number | 'auto',
   path: ClearraForwardPathStep[]
 ): ForwardPlacementBoard | null {
-  const logicalRows = emptyRows(height);
-  const displayRows = emptyRows(height);
-  const logicalToDisplay = Array.from({ length: height }, (_, row) => row);
+  // Common fields are not limited by the height of the input editor.
+  const logicalHeight = height === 'auto' ? MAX_FORWARD_HEIGHT : height;
+  const logicalRows = emptyRows(logicalHeight);
+  const displayRows = emptyRows(logicalHeight);
+  const logicalToDisplay = Array.from({ length: logicalHeight }, (_, row) => row);
   const placements: SolutionExportPlacement[] = [];
+  let finalMask = initialMask;
 
   if (!writeInitialBoard(logicalRows, displayRows, initialMask)) return null;
 
@@ -86,31 +87,38 @@ export function replayForwardPlacementBoard(
       logicalToDisplay.splice(row, 1);
     }
     for (let row = 0; row < fullRows.length; row += 1) {
-      logicalRows.push(Array<ForwardBoardCell>(BOARD_WIDTH).fill(null));
+      logicalRows.push(Array<SolutionBoardCell>(BOARD_WIDTH).fill(null));
       logicalToDisplay.push(displayRows.length);
-      displayRows.push(Array<ForwardBoardCell>(BOARD_WIDTH).fill(null));
+      displayRows.push(Array<SolutionBoardCell>(BOARD_WIDTH).fill(null));
     }
 
-    if (occupiedMask(logicalRows) !== parseMask(step.board_after_mask)) return null;
+    finalMask = occupiedMask(logicalRows);
+    if (finalMask !== parseMask(step.board_after_mask)) return null;
   }
 
+  if (height === 'auto') {
+    while (displayRows.length > 4 && displayRows.at(-1)!.every((cell) => cell === null)) {
+      displayRows.pop();
+    }
+  }
   const resultHeight = displayRows.length;
   return {
-    cells: displayRows.slice().reverse().flat(),
+    cells: displayRows.reverse().flat(),
     height: resultHeight,
+    finalMask,
     page: { height: resultHeight, initialMask, placements }
   };
 }
 
-function emptyRows(height: number): ForwardBoardCell[][] {
+function emptyRows(height: number): SolutionBoardCell[][] {
   return Array.from({ length: height }, () =>
-    Array<ForwardBoardCell>(BOARD_WIDTH).fill(null)
+    Array<SolutionBoardCell>(BOARD_WIDTH).fill(null)
   );
 }
 
 function writeInitialBoard(
-  logicalRows: ForwardBoardCell[][],
-  displayRows: ForwardBoardCell[][],
+  logicalRows: SolutionBoardCell[][],
+  displayRows: SolutionBoardCell[][],
   mask: bigint
 ): boolean {
   for (let bit = 0; bit < logicalRows.length * BOARD_WIDTH; bit += 1) {
@@ -124,11 +132,11 @@ function writeInitialBoard(
 }
 
 function writePlacement(
-  logicalRows: ForwardBoardCell[][],
-  displayRows: ForwardBoardCell[][],
+  logicalRows: SolutionBoardCell[][],
+  displayRows: SolutionBoardCell[][],
   logicalToDisplay: number[],
   mask: bigint,
-  piece: ForwardPiece
+  piece: SolutionPiece
 ): bigint | null {
   if (mask >> BigInt(logicalRows.length * BOARD_WIDTH)) return null;
   let displayMask = 0n;
@@ -145,7 +153,7 @@ function writePlacement(
   return displayMask;
 }
 
-function forwardPiece(value: string): ForwardPiece | null {
+function forwardPiece(value: string): SolutionPiece | null {
   return value === 'I' ||
     value === 'O' ||
     value === 'T' ||
@@ -174,7 +182,7 @@ function popcount(value: bigint): number {
   return count;
 }
 
-function occupiedMask(rows: ForwardBoardCell[][]): bigint {
+function occupiedMask(rows: SolutionBoardCell[][]): bigint {
   let mask = 0n;
   for (let y = 0; y < rows.length; y += 1) {
     for (let x = 0; x < BOARD_WIDTH; x += 1) {

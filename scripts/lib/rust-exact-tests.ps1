@@ -146,23 +146,33 @@ function Get-RustExactHarnessInventory {
     return @($names)
 }
 
-function New-RustExactHarnessArguments {
-    param(
-        [int]$TestThreads,
-        [AllowEmptyString()][string]$Filter = '',
-        [string[]]$SkipFilters = @()
-    )
+function New-RustExactHarnessPartitions {
+    param([object]$Spec, [string]$Executable, [string[]]$Inventory)
 
-    $arguments = New-Object System.Collections.Generic.List[string]
-    $arguments.Add("--test-threads=$TestThreads")
-    foreach ($skipFilter in $SkipFilters) {
-        $arguments.Add('--skip')
-        $arguments.Add($skipFilter)
+    if ($Inventory.Count -eq 0) { throw "Empty Rust test inventory for $($Spec.Package)" }
+    # Split slow, process-global harnesses by exact names. Never run two
+    # tests concurrently inside a lease-owning process. Bound the quoted
+    # command well below CreateProcess's 32K UTF-16 limit.
+    for ($start = 0; $start -lt $Inventory.Count; ) {
+        $end = $start
+        $size = 0
+        while ($end -lt $Inventory.Count -and $end -lt ($start + 64)) {
+            $size += $Inventory[$end].Length + 3
+            if ($size -gt 24000) { break }
+            $end++
+        }
+        if ($end -eq $start) { throw 'Rust test name exceeds process argument budget' }
+        [pscustomobject]@{
+            Package = $Spec.Package
+            Executable = $Executable
+            Partition = if ($Spec.SerialWholePackage) { 'global-resource' } else { 'parallel-safe' }
+            TestThreads = 1
+            ExpectedTests = $end - $start
+            First = $start
+            Names = @($Inventory[$start..($end - 1)])
+        }
+        $start = $end
     }
-    if (-not [string]::IsNullOrWhiteSpace($Filter)) {
-        $arguments.Add($Filter)
-    }
-    return @($arguments.ToArray())
 }
 
 function ConvertFrom-RustExactHarnessProcessResult {
@@ -209,41 +219,10 @@ function ConvertFrom-RustExactHarnessProcessResult {
     }
 }
 
-function Invoke-RustExactHarnessPartition {
-    param(
-        [string]$Package,
-        [string]$Executable,
-        [string]$Partition,
-        [int]$TestThreads,
-        [int]$ExpectedTests,
-        [AllowEmptyString()][string]$Filter = '',
-        [string[]]$SkipFilters = @()
-    )
-
-    $timer = [System.Diagnostics.Stopwatch]::StartNew()
-    $result = Invoke-AdversarialCargoProcessOnce `
-        -CargoPath $Executable `
-        -Arguments @(New-RustExactHarnessArguments `
-            -TestThreads $TestThreads `
-            -Filter $Filter `
-            -SkipFilters $SkipFilters)
-    $timer.Stop()
-    return ConvertFrom-RustExactHarnessProcessResult `
-        -Package $Package `
-        -Partition $Partition `
-        -TestThreads $TestThreads `
-        -ExpectedTests $ExpectedTests `
-        -Result $result `
-        -ElapsedMilliseconds $timer.ElapsedMilliseconds
-}
-
 function Start-RustExactHarnessPartitionProcess {
     param([object]$Request)
 
-    $arguments = @(New-RustExactHarnessArguments `
-        -TestThreads $Request.TestThreads `
-        -Filter $Request.Filter `
-        -SkipFilters @($Request.SkipFilters))
+    $arguments = @('--test-threads=1', '--exact') + $Request.Names
     $quotedArguments = $arguments | ForEach-Object {
         '"' + $_.Replace('"', '\"') + '"'
     }
@@ -299,29 +278,35 @@ function Invoke-RustExactHarnessPartitionPool {
     )
 
     $results = New-Object System.Collections.Generic.List[object]
-    for ($offset = 0; $offset -lt $Requests.Count; $offset += $MaxConcurrency) {
-        $last = [Math]::Min($Requests.Count - 1, $offset + $MaxConcurrency - 1)
-        $running = New-Object System.Collections.Generic.List[object]
-        try {
-            foreach ($request in @($Requests[$offset..$last])) {
-                $running.Add((Start-RustExactHarnessPartitionProcess -Request $request))
+    $running = New-Object System.Collections.Generic.List[object]
+    $next = 0
+    try {
+        while ($next -lt $Requests.Count -or $running.Count -gt 0) {
+            while ($running.Count -lt $MaxConcurrency -and $next -lt $Requests.Count) {
+                $running.Add((Start-RustExactHarnessPartitionProcess -Request $Requests[$next]))
+                $next++
             }
-        } catch {
-            foreach ($started in $running) {
-                try {
-                    if (-not $started.Process.HasExited) {
-                        $started.Process.Kill()
-                    }
-                    $started.Process.WaitForExit()
-                } catch {
-                } finally {
-                    $started.Process.Dispose()
-                }
+            # Refill a free slot immediately, even while the oldest child runs.
+            $index = 0
+            while ($index -lt $running.Count -and -not $running[$index].Process.HasExited) { $index++ }
+            if ($index -eq $running.Count) {
+                [void]$running[0].Process.WaitForExit(10)
+                continue
             }
-            throw
+            $finished = $running[$index]
+            $running.RemoveAt($index)
+            $result = Complete-RustExactHarnessPartitionProcess -Running $finished
+            $result | Add-Member -NotePropertyName First -NotePropertyValue $finished.Request.First
+            $results.Add($result)
         }
-        foreach ($process in $running) {
-            $results.Add((Complete-RustExactHarnessPartitionProcess -Running $process))
+    } finally {
+        foreach ($started in $running) {
+            try {
+                if (-not $started.Process.HasExited) { $started.Process.Kill() }
+                $started.Process.WaitForExit()
+            } finally {
+                $started.Process.Dispose()
+            }
         }
     }
     return @($results.ToArray())
@@ -402,58 +387,20 @@ function Invoke-RustExactTestsGate {
         } | Measure-Object -Sum).Sum
         $parallelTestThreads = [Math]::Min(2, [Math]::Max(1, $Workers))
 
-        # App and executor tests can reach the same process-global lease through
-        # product code even when a test body has no explicit guard. Keep each
-        # affected harness internally serial, but run independent processes in
-        # a two-wide pool. This removes in-process lease convoys without turning
-        # package order into a new tail.
-        $resourceRequests = @($packageSpecs | Where-Object SerialWholePackage | ForEach-Object {
-            [pscustomobject]@{
-                Package = $_.Package
-                Executable = $compiled.Executables[$_.Package]
-                Partition = 'global-resource-isolated'
-                TestThreads = 1
-                ExpectedTests = @($inventories[$_.Package]).Count
-                Filter = ''
-                SkipFilters = @()
-            }
+        # The two-process limit applies to the union of all packages. The
+        # pool never waits at an app/executor or global/safe batch boundary.
+        $requests = @($packageSpecs | ForEach-Object {
+            New-RustExactHarnessPartitions -Spec $_ -Executable $compiled.Executables[$_.Package] `
+                -Inventory $inventories[$_.Package]
         })
-        $resourceRuns = @(Invoke-RustExactHarnessPartitionPool `
-            -Requests $resourceRequests `
-            -MaxConcurrency $parallelTestThreads)
-        foreach ($run in $resourceRuns) {
+        $runs = @(Invoke-RustExactHarnessPartitionPool -Requests $requests -MaxConcurrency $parallelTestThreads)
+        foreach ($run in $runs) {
             $run.Output | ForEach-Object { $allOutput.Add([string]$_) }
-            Write-Output "rust_exact_phase=global-resource package=$($run.Package) tests=$($run.ExpectedTests) test_threads=1 process_pool=$parallelTestThreads elapsed_ms=$($run.ElapsedMilliseconds)"
+            Write-Output "rust_exact_phase=$($run.Partition) package=$($run.Package) first=$($run.First) tests=$($run.ExpectedTests) test_threads=1 process_pool=$parallelTestThreads elapsed_ms=$($run.ElapsedMilliseconds)"
             $passed += $run.Passed
             $observedTests += $run.Observed
             if ($null -ne $run.Failure) {
-                $failures.Add("$($run.Package):global-resource-isolated:$($run.Failure)")
-            }
-        }
-
-        # All remaining packages have no product path to the process-global
-        # lease. Each harness owns one small pool; harnesses remain ordered so
-        # independent packages do not oversubscribe the Windows runner.
-        foreach ($spec in $packageSpecs) {
-            if ($spec.SerialWholePackage) {
-                continue
-            }
-            $inventory = @($inventories[$spec.Package])
-            if ($inventory.Count -lt 1) {
-                throw "Rust exact parallel-safe partition is empty for package '$($spec.Package)'."
-            }
-            $run = Invoke-RustExactHarnessPartition `
-                -Package $spec.Package `
-                -Executable $compiled.Executables[$spec.Package] `
-                -Partition 'parallel-safe' `
-                -TestThreads $parallelTestThreads `
-                -ExpectedTests $inventory.Count
-            $run.Output | ForEach-Object { $allOutput.Add([string]$_) }
-            Write-Output "rust_exact_phase=parallel-safe package=$($spec.Package) tests=$($inventory.Count) test_threads=$parallelTestThreads elapsed_ms=$($run.ElapsedMilliseconds)"
-            $passed += $run.Passed
-            $observedTests += $run.Observed
-            if ($null -ne $run.Failure) {
-                $failures.Add("$($spec.Package):parallel-safe:$($run.Failure)")
+                $failures.Add("$($run.Package):$($run.Partition):$($run.First):$($run.Failure)")
             }
         }
 
@@ -478,7 +425,7 @@ function Invoke-RustExactTestsGate {
         }
         Write-Output 'adversarial_rust_tests=executed owner=RustExactTests'
         Write-Output 'no_product_debt_evidence=complete_required_keeps_candidate status=passed source=rust-test owner=RustExactTests'
-        Write-Output "rust_exact_tests=passed tests=$passed inventory=$observedTests packages=$($packages.Count) parallel_safe_threads=$parallelTestThreads"
+        Write-Output "rust_exact_tests=passed tests=$passed inventory=$observedTests packages=$($packages.Count) process_pool=$parallelTestThreads"
     }
     finally {
         if ([string]::IsNullOrWhiteSpace($previousCargoTargetDir)) {

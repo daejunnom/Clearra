@@ -32,37 +32,68 @@ test('only the build screen accepts common-field results from the damage engine'
   }), false);
 });
 
-test('the selectable and copied board contains only the cells left after clearing', () => {
-  const path = [
-    { piece: 'I', placement_mask: '0x3c0', cleared_lines: 1, cleared_row_mask: 1, board_after_mask: '0x0' },
-    { piece: 'O', placement_mask: '0xc03', cleared_lines: 0, cleared_row_mask: 0, board_after_mask: '0xc03' }
-  ];
+const finishLine = {
+  piece: 'I', placement_mask: '0x3c0', cleared_lines: 1, cleared_row_mask: 1, board_after_mask: '0x0'
+};
+const placeO = {
+  piece: 'O', placement_mask: '0xc03', cleared_lines: 0, cleared_row_mask: 0, board_after_mask: '0xc03'
+};
+
+test('the common-field preview and copy retain all placements while selection uses the cleared field', () => {
+  const path = [finishLine, placeO];
+  // The I is played first using hold. The queue comment must stay in source order.
+  const board = forwardCommonFieldBoard(0x3fn, { source_queue: 'OI', final_board_mask: '0xc03', path });
   const witness = replayForwardPlacementBoard(0x3fn, 4, path);
-  assert.equal(witness.page.initialMask, 0x3fn);
-  assert.equal(witness.page.placements.length, 2);
-  assert.equal(witness.height, 5);
-  const board = forwardCommonFieldBoard({ source_queue: 'IO', final_board_mask: '0xc03', path });
   assert.equal(board.height, 4);
-  assert.deepEqual(board.page, { height: 4, initialMask: 0xc03n, placements: [], comment: 'IO' });
-  assert.deepEqual(board.cells.flatMap((cell, index) => cell === 'G' ? [index] : []), [20, 21, 30, 31]);
+  assert.equal(board.finalMask, 0xc03n);
+  assert.deepEqual(board.page, {
+    height: 4,
+    initialMask: 0x3fn,
+    placements: [{ piece: 'I', mask: 0x3c0n }, { piece: 'O', mask: 0xc03n << 10n }],
+    comment: 'OI'
+  });
+  assert.deepEqual(board.page.placements, witness.page.placements);
+  assert.deepEqual(board.cells, witness.cells.slice(-40));
+  for (const [cell, count] of [['G', 6], ['I', 4], ['O', 4]]) {
+    assert.equal(board.cells.filter((value) => value === cell).length, count);
+  }
 });
 
-test('common fields fit each occupied row through bit 239, independent of input height', () => {
-  for (let rows = 0; rows <= 24; ++rows) {
-    const mask = rows === 0 ? 0n : (1n << BigInt(rows * 10 - 1)) | 1n;
-    const board = forwardCommonFieldBoard({
-      source_queue: 'I', final_board_mask: '0x' + mask.toString(16).padStart(64, '0')
+test('a perfect clear keeps the witness visible and selects an empty field', () => {
+  const board = forwardCommonFieldBoard(0x3fn, {
+    source_queue: 'I', final_board_mask: '0x0', path: [finishLine]
+  });
+  assert.equal(board.finalMask, 0n);
+  assert.equal(board.page.initialMask, 0x3fn);
+  assert.deepEqual(board.page.placements, [{ piece: 'I', mask: 0x3c0n }]);
+  assert.equal(board.cells.filter((cell) => cell === 'I').length, 4);
+});
+
+test('common fields fit occupied rows through bit 239, independent of input height', () => {
+  for (let rows = 1; rows <= 24; ++rows) {
+    const mask = 0x3c0n << BigInt((rows - 1) * 10);
+    const final_board_mask = '0x' + mask.toString(16).padStart(64, '0');
+    const board = forwardCommonFieldBoard(0n, {
+      source_queue: 'I', final_board_mask,
+      path: [{ piece: 'I', placement_mask: final_board_mask, cleared_lines: 0,
+        cleared_row_mask: 0, board_after_mask: final_board_mask }]
     });
     assert.equal(board.height, Math.max(4, rows));
     assert.equal(board.page.height, board.height);
     assert.equal(board.cells.length, board.height * 10);
-    if (rows) assert.equal(board.cells[(board.height - rows) * 10 + 9], 'G');
-    assert.equal(board.page.initialMask, mask);
+    assert.equal(board.cells[(board.height - rows) * 10 + 9], 'I');
+    assert.equal(board.finalMask, mask);
   }
 });
 
-test('a malformed or out-of-bounds final field cannot become a selectable card', () => {
-  for (const final_board_mask of ['', ' ', '0xz', '-1', '0x' + (1n << 240n).toString(16)]) {
-    assert.equal(forwardCommonFieldBoard({ source_queue: 'I', final_board_mask }), null);
+test('malformed, incomplete or inconsistent witnesses are never selectable', () => {
+  const valid = { source_queue: 'O', final_board_mask: '0xc03', path: [placeO] };
+  for (const final_board_mask of ['', ' ', '0xz', '-1', '0x0', '0x' + (1n << 240n).toString(16)]) {
+    assert.equal(forwardCommonFieldBoard(0n, { ...valid, final_board_mask }), null);
   }
+  assert.equal(forwardCommonFieldBoard(0n, { ...valid, path: [] }), null);
+  assert.equal(forwardCommonFieldBoard(0n, { ...valid, source_queue: 'OI' }), null);
+  assert.equal(forwardCommonFieldBoard(0x3fn, {
+    ...valid, source_queue: 'IO', path: [{ ...finishLine, cleared_row_mask: 2 }, placeO]
+  }), null);
 });

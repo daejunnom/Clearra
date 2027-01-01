@@ -14,6 +14,7 @@
     replayForwardPlacementBoard
   } from './forwardPlacementBoard';
   import ResultWorkspaceFrame from './ResultWorkspaceFrame.svelte';
+  import SolutionBoardPreview from './SolutionBoardPreview.svelte';
   import SolutionCopyButton from './SolutionCopyButton.svelte';
   import SolutionCopyFormatControl from './SolutionCopyFormatControl.svelte';
   import type {
@@ -121,7 +122,7 @@
     outcome: ClearraForwardSearchOutcome
   ) {
     return tool === 'build-100'
-      ? forwardCommonFieldBoard(outcome)
+      ? forwardCommonFieldBoard(boardMask, outcome)
       : replayForwardPlacementBoard(boardMask, boardHeight, outcome.path);
   }
 
@@ -230,7 +231,9 @@
       throwIfAborted(signal);
       const end = Math.min(outcomes.length, offset + RESULT_BATCH_SIZE);
       for (let index = offset; index < end; index += 1) {
-        const board = outcomeBoard(resultInitialBoardMask, height, outcomes[index]);
+        const board = index < preparedResults.length
+          ? preparedResults[index].board
+          : outcomeBoard(resultInitialBoardMask, height, outcomes[index]);
         if (board) pages.push(board.page);
       }
       if (end < outcomes.length) await nextPaint();
@@ -258,9 +261,9 @@
   statusLabel={label(status)}
   elapsedLabel={label('elapsed')}
   elapsedText={`${(elapsedMs / 1000).toFixed(1)}s`}
-  progressProfile={tool === 'build-100' ? 'build' : tool === 'spin-finder' ? 'spin' : tool}
+  progressProfile={tool === 'spin-finder' ? 'spin' : tool}
   progressMode={tool === 'build-100'
-    ? 'buildability'
+    ? 'default'
     : tool === 'damage'
       ? (damageAggregation === 'at-least' ? 'damage-at-least' : 'damage-maximum')
       : tool === 'spin-finder' ? 'spin' : 'ren'}
@@ -279,7 +282,7 @@
       <div class="empty"><SearchX size={20} strokeWidth={1.7} /><p>{label('noForwardResult')}</p></div>
     {:else}
       <header class="result-header">
-      <h2>{label(forwardToolLabel[tool])}</h2>
+      <h2>{label(guarantee ? 'forwardCommonFields' : forwardToolLabel[tool])}</h2>
       <dl>
         {#if tool !== 'ren'}
           <div><dt>{label('preserveB2B')}</dt><dd>{label(preserveB2B ? 'enabled' : 'disabled')}</dd></div>
@@ -289,7 +292,7 @@
             <div><dt>{label('spinLines')}</dt><dd>{buildLines.endsWith('+') ? buildLines.slice(0, -1) + ' ' + label('orMoreLines') : buildLines}</dd></div>
           {/if}
           <div><dt>{label('forwardPatterns')}</dt><dd>{guarantee.total_patterns.toLocaleString(language)}</dd></div>
-          <div><dt>{label('forwardCommonFields')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>
+          <div><dt>{label('solutions')}</dt><dd>{guarantee.covered_fields.toLocaleString(language)}</dd></div>
         {:else if tool === 'damage'}
           <div><dt>{label('maximumDamage')}</dt><dd>{matchedReport.maximum_damage ?? '-'}</dd></div>
           {#if damageAggregation === 'at-least'}<div><dt>{label('minimumDamage')}</dt><dd>{minimumDamage}</dd></div>{/if}
@@ -319,7 +322,13 @@
               <div class="card-heading">
                 <strong>{guarantee ? label('forwardField', { number: index + 1 }) : tool === 'damage' ? label('damageRoute', { number: index + 1 }) : tool === 'spin-finder' ? label('spinResult', { number: index + 1 }) : label('renResult', { number: index + 1 })}</strong>
                 <div class="card-actions">
-                  {#if guarantee}<b>100%</b>{:else if tool === 'damage'}<b>{result.outcome.total_damage} {label('damage')}</b>{:else if tool === 'spin-finder'}<b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>{:else}<b>{result.outcome.ren_count ?? 0} REN</b>{/if}
+                  {#if tool === 'damage'}
+                    <b>{result.outcome.total_damage} {label('damage')}</b>
+                  {:else if tool === 'spin-finder'}
+                    <b>{groupLabel(result.outcome)} · {result.outcome.spin_lines}L{result.outcome.spin_mini ? ` · ${label('mini')}` : ''}</b>
+                  {:else if tool === 'ren'}
+                    <b>{result.outcome.ren_count ?? 0} REN</b>
+                  {/if}
                   <SolutionCopyButton
                     page={result.board?.page ?? null}
                     format={copyFormat}
@@ -331,29 +340,27 @@
               {#if tool === 'spin-finder' && result.outcome.evidence_complete && result.outcome.evidence_path_count !== '1'}
                 <p class="evidence-count">{label('foldedEvidencePaths', { count: evidencePathCount(result.outcome) })}</p>
               {/if}
-              {#if result.board}
-                <div class="board" style={`--rows:${result.board.height};aspect-ratio:${10 / result.board.height}`} aria-label={label(guarantee ? 'forwardFinalBoard' : 'minoPlacement')}>
-                  {#each result.board.cells as cell}
-                    <i class:empty={cell === null} class:existing={cell === 'G'} class={`piece-${cell ?? 'empty'}`}></i>
-                  {/each}
-                </div>
-              {/if}
+              <SolutionBoardPreview
+                board={result.board}
+                ariaLabel={label('solutionBoard', { number: index + 1 })}
+                invalidLabel={label('invalidSolutionKey')}
+              />
+              <ol aria-label={label('minoPlacement')}>
+                {#each result.outcome.path as step}
+                  <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
+                {/each}
+              </ol>
               {#if guarantee && result.board}
-                {@const finalMask = result.board.page.initialMask}
+                {@const finalMask = result.board.finalMask}
                 <button
                   type="button"
                   class="select-field"
+                  title={label('forwardFinalBoard')}
                   aria-label={label('forwardSelectField', { number: index + 1 })}
                   on:click={() => dispatch('selectField', finalMask)}
                 >
                   <ArrowDownToLine size={15} strokeWidth={1.8} />{label('useAsNextBase')}
                 </button>
-              {:else if !guarantee}
-                <ol>
-                  {#each result.outcome.path as step}
-                    <li><span>{step.piece} · R{step.rotation} · ({step.x}, {step.y})</span><em>{step.cleared_lines}L{step.spin_piece ? ` · ${step.spin_piece}${step.spin_mini ? ' mini' : ''}` : ''}{tool === 'damage' ? ` · +${step.damage}` : ''}</em></li>
-                  {/each}
-                </ol>
               {/if}
             </article>
           {/each}
@@ -386,7 +393,7 @@
   .select-field { align-items: center; background: #fff; border: 1px solid #aebbb5; border-radius: 5px; color: #27403a; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 700; gap: 7px; justify-content: center; margin-top: 10px; min-height: 34px; padding: 7px 10px; position: static; width: 100%; }
   .select-field::after { border-radius: 6px; content: ''; inset: 0; position: absolute; }
   .select-field:hover::after, .select-field:focus-visible::after { outline: 2px solid #086c64; }
-  .selectable .card-actions :global(button) { position: relative; z-index: 1; }
+  .selectable .card-actions :global(button), .selectable ol { position: relative; z-index: 1; }
   .card-heading { align-items: center; display: flex; font-size: 11px; gap: 12px; justify-content: space-between; margin-bottom: 10px; }
   .card-heading b { color: #086c64; }
   .card-actions { align-items: center; display: flex; gap: 6px; }
@@ -394,18 +401,7 @@
   .source-queue b { color: #23433e; overflow-wrap: anywhere; }
   .guarantee-summary { font-size: 12px; color: #52645e; }
   .evidence-count { color: #52645e; font-size: 10px; margin: -3px 0 9px; }
-  .board { background: #111918; display: grid; gap: 0; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(var(--rows), minmax(0, 1fr)); margin: 0 auto; overflow: hidden; width: min(100%, 230px); }
-  .board i { background: var(--cell-color); box-shadow: 0 0 0 .5px var(--cell-color); min-height: 0; min-width: 0; }
-  .board i.empty { --cell-color: #1d2927; box-shadow: inset 0 0 0 1px rgba(216,226,222,.16); }
-  .board i.existing { --cell-color: #78817e; }
-  .piece-I { --cell-color: #60d6db; }
-  .piece-O { --cell-color: #f2cb52; }
-  .piece-T { --cell-color: #c47bdc; }
-  .piece-S { --cell-color: #70c982; }
-  .piece-Z { --cell-color: #ec7771; }
-  .piece-J { --cell-color: #6d91e5; }
-  .piece-L { --cell-color: #eaa05d; }
-  ol { display: grid; gap: 4px; list-style: none; margin: 12px 0 0; max-height: 122px; overflow: auto; padding: 0; }
+  ol { display: grid; gap: 4px; line-height: 12px; list-style: none; margin: 12px 0 0; max-height: 192px; overflow: auto; padding: 0; }
   li { align-items: center; background: #f1f4f2; color: #34423e; display: flex; font-size: 10px; gap: 8px; justify-content: space-between; padding: 6px 7px; }
   li em { color: #60706a; font-style: normal; text-align: right; }
   .empty { align-items: center; color: #77827d; display: flex; gap: 9px; justify-content: center; min-height: 130px; }

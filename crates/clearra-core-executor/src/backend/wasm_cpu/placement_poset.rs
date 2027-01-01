@@ -75,7 +75,7 @@ fn record_projection_work(update: impl FnOnce(&mut ConditionalProjectionWork)) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn with_conditional_work_comparison<T>(
     reuse_lock: bool,
     reuse_deltas: bool,
@@ -96,7 +96,7 @@ pub(super) fn with_conditional_work_comparison<T>(
     (output, PROJECTION_COMPARISON.get().unwrap().2)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn with_joint_clear_admission<T>(enabled: bool, action: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

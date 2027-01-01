@@ -53,6 +53,15 @@ function Invoke-NoProductDebtRustCase {
     Write-Output "no_product_debt_evidence=$EvidenceId status=passed source=rust-test"
 }
 
+function Invoke-NoProductDebtWasmProbe {
+    param([string]$CargoPath)
+
+    Invoke-NoProductDebtRustCase $CargoPath 'clearra-wasm' @('--lib') `
+        'wasm_output_keys_are_not_localized' `
+        'wasm_output_keys_are_not_localized' `
+        'wasm_real_app_response'
+}
+
 function Invoke-NoProductDebtMaxScoreProbe {
     param([string]$CargoPath)
 
@@ -169,15 +178,20 @@ function Invoke-NoProductDebtGate {
             'explicit_c_reference_without_linked_native_runtime_reports_unavailable' `
             'explicit_c_reference_without_linked_native_runtime_reports_unavailable' `
             'native_unavailable_explicit_error'
-        Invoke-NoProductDebtRustCase $CargoPath 'clearra-wasm' @('--lib') `
-            'wasm_output_keys_are_not_localized' `
-            'wasm_output_keys_are_not_localized' `
-            'wasm_real_app_response'
+        # Reuse the default-feature executor graph for the forward scheduler.
+        Invoke-NoProductDebtRustCase $CargoPath 'clearra-forward-search' @('--lib') `
+            'parallel::tests::field_' `
+            'field_intervals_reuse_second_locks_across_gaps_and_rebuild_late_parts' `
+            'forward_parallel_field_witness'
         if ($isReleaseAcceptance) {
+            Write-Output 'no_product_debt_evidence=wasm_real_app_response status=deferred owner=WasmSourceContracts reason=shared-harness'
+            Write-Output 'no_product_debt_evidence=max_score_nonzero_profile_matrix status=deferred owner=NativeHostContracts reason=shared-harness'
             Write-Output 'no_product_debt_evidence=complete_required_keeps_candidate status=deferred owner=RustExactTests reason=single-release-suite'
             Write-Output 'no_product_debt_evidence=renderer_png_artifact status=deferred owner=RenderGolden reason=single-release-suite'
             Write-Output 'no_product_debt_evidence=renderer_gif_artifact status=deferred owner=RenderGolden reason=single-release-suite'
         } else {
+            Invoke-NoProductDebtWasmProbe $CargoPath
+            Invoke-NoProductDebtMaxScoreProbe $CargoPath
             Invoke-NoProductDebtRustCase $CargoPath 'clearra-core-domain' @('--lib') `
                 'complete_required_capacity_keeps_candidate' `
                 'complete_required_capacity_keeps_candidate' `
@@ -198,7 +212,6 @@ function Invoke-NoProductDebtGate {
         } else {
             Invoke-NoProductDebtDesktopProbe $CargoPath
         }
-        Invoke-NoProductDebtMaxScoreProbe $CargoPath
     }
     finally {
         if ([string]::IsNullOrWhiteSpace($previousCargoTargetDir)) {

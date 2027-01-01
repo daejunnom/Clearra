@@ -44,7 +44,7 @@ use crate::{
         encode_partial_results_with_memory_guard, encode_tiling_root_chunk, is_tiling_root_chunk,
         GuardedDistributedWireError,
     },
-    json_event_envelope::{serialize_governed_worker_events, serialize_worker_events},
+    json_event_envelope::{serialize_governed_worker_events, serialize_worker_completion},
     BackendStatus, GovernedWasmExecutionResult, GovernedWasmJson, GovernedWasmWorkerEvents,
     JobProgress, WasmCommandRuntime, WasmCommandRuntimeError, WasmExecutionResult,
     WasmWorkerJobEvent, WasmWorkerJobId,
@@ -4938,20 +4938,13 @@ pub fn serialize_distributed_final_events(
     result: &WasmExecutionResult,
 ) -> Result<String, WasmCommandRuntimeError> {
     let job_id = WasmWorkerJobId::new(job_id);
-    serialize_worker_events(&[
-        WasmWorkerJobEvent::Progress {
-            job_id,
-            progress: JobProgress::new(2, 2, "AppResponse completed").with_backend_status(
-                BackendStatus::from_execution(result.app_response(), result.webgpu_backend()),
-            ),
-        },
-        WasmWorkerJobEvent::FinalResponse {
-            job_id,
-            response: result.app_response().clone(),
-            webgpu_backend: result.webgpu_backend().clone(),
-            search_report: result.search_report().cloned(),
-        },
-    ])
+    let progress = WasmWorkerJobEvent::Progress {
+        job_id,
+        progress: JobProgress::new(2, 2, "AppResponse completed").with_backend_status(
+            BackendStatus::from_execution(result.app_response(), result.webgpu_backend()),
+        ),
+    };
+    serialize_worker_completion(&progress, job_id, result)
 }
 
 fn raw_distributed_requests_finite_memory(command_text: &str) -> bool {

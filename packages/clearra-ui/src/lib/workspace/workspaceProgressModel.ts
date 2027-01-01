@@ -9,7 +9,7 @@ import {
 } from './workspaceNativeSearchProgress.ts';
 import type { WorkspaceRuntimeStatus } from './workspaceRuntime';
 
-export type WorkspaceProgressProfile = 'pc' | 'tiling' | 'setup' | 'build' | 'damage' | 'spin' | 'ren' | 'recovery-build';
+export type WorkspaceProgressProfile = 'pc' | 'tiling' | 'setup' | 'build' | 'build-100' | 'damage' | 'spin' | 'ren' | 'recovery-build';
 export type WorkspaceProgressMode =
   | 'default'
   | 'pc-all'
@@ -71,6 +71,10 @@ const COMMON_AGGREGATE: StageDefinition = {
   id: 'finalize',
   labelKey: 'progressStageAggregate'
 };
+const FORWARD_STAGE: StageDefinition = {
+  id: 'forward',
+  labelKey: 'progressStageForwardSearch'
+};
 
 const GEOMETRY_STAGE: StageDefinition = {
   id: 'geometry',
@@ -121,24 +125,25 @@ function profileStages(
       }
     ];
   }
+  if (profile === 'build-100') return [COMMON_PREPARE, FORWARD_STAGE, COMMON_AGGREGATE];
   if (profile === 'damage') {
     return [
       COMMON_PREPARE,
-      { id: 'forward', labelKey: 'progressStageForwardSearch' },
+      FORWARD_STAGE,
       { id: 'classify', labelKey: 'progressStageDamage' }
     ];
   }
   if (profile === 'ren') {
     return [
       COMMON_PREPARE,
-      { id: 'forward', labelKey: 'progressStageForwardSearch' },
+      FORWARD_STAGE,
       { id: 'classify', labelKey: 'progressStageRen' }
     ];
   }
   return [
     COMMON_PREPARE,
     { id: 'patterns', labelKey: 'progressStagePatterns' },
-    { id: 'forward', labelKey: 'progressStageForwardSearch' },
+    FORWARD_STAGE,
     { id: 'classify', labelKey: 'progressStageSpin' }
   ];
 }
@@ -173,7 +178,7 @@ export function buildWorkspaceProgressModel(
         ? parallel.layer_total : input.progressTotal;
       applyMetric(stages[1], pairsDone, pairsTotal > 0 ? pairsTotal : null);
     }
-  } else if (input.profile === 'damage' || input.profile === 'spin' || input.profile === 'ren') {
+  } else if (stage(stages, 'forward')) {
     applyForwardProgress(stages, input);
   } else if (input.profile === 'setup') {
     applySetupProgress(stages, input);
@@ -581,11 +586,15 @@ function applyForwardProgress(stages: WorkspaceProgressStage[], input: Workspace
     addMetric(patterns, 'progressMetricPatterns', done, rawTotal > 0 ? total : null);
   }
   if (forward) {
+    const fieldRoots = input.profile === 'build-100';
+    // All roots can be dispatched while workers still own unfinished searches.
+    // Only their drain barrier (producer_complete) starts common-field merging.
     const forwardDone = telemetry !== null && (
       telemetry.producer_complete ||
-      telemetry.phase === 'draining' ||
+      (!fieldRoots && telemetry.phase === 'draining') ||
       isFinalizingPhase(telemetry.phase)
     );
+    if (fieldRoots && forwardDone) markOrderedStage(stages, 'finalize');
     forward.status =
       forwardDone
         ? 'complete'
@@ -593,7 +602,15 @@ function applyForwardProgress(stages: WorkspaceProgressStage[], input: Workspace
           ? 'running'
           : 'pending';
     if (telemetry) {
-      if (telemetry.availability.layer_count && telemetry.layer_count > 0) {
+      if (fieldRoots && telemetryPositive(telemetry, 'layer_total', telemetry.layer_total)) {
+        // The single distributed field layer counts completed root partitions.
+        // Neither the layer index (always 1/1) nor queue count measures work.
+        applyMetric(
+          forward,
+          telemetryCount(telemetry, 'layer_done', telemetry.layer_done),
+          telemetryCount(telemetry, 'layer_total', telemetry.layer_total)
+        );
+      } else if (!fieldRoots && telemetry.availability.layer_count && telemetry.layer_count > 0) {
         const currentLayerRaw = Math.min(
           telemetry.layer_index + 1,
           telemetry.layer_count

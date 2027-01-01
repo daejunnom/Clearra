@@ -442,17 +442,46 @@ fn write_parity_report_page(object: &mut JsonObject<'_>, page: &ParityReportPage
     object.boolean("page_handle_available", page.page_handle_available());
 }
 
+// The distributed coordinator already owns the response and all forward
+// witnesses. Borrow them for both JSON passes instead of cloning every path
+// after the pool has drained. Keep the ordinary event schema and byte checks.
+pub(crate) fn serialize_worker_completion(
+    progress: &WasmWorkerJobEvent,
+    job_id: crate::WasmWorkerJobId,
+    result: &crate::WasmExecutionResult,
+) -> Result<String, WasmCommandRuntimeError> {
+    serialize_json(|output| {
+        output.push('[');
+        write_worker_event(output, |object| write_event(object, progress));
+        output.push(',');
+        write_worker_event(output, |object| {
+            write_final_response(
+                object,
+                job_id,
+                result.app_response(),
+                result.webgpu_backend(),
+                result.search_report(),
+            )
+        });
+        output.push(']');
+    })
+}
+
+fn write_worker_event(output: &mut JsonSink, write_body: impl FnOnce(&mut JsonObject<'_>)) {
+    let mut object = JsonObject::begin(output);
+    object.number("schema_version", 1);
+    object.string("runtime", "clearra-wasm");
+    write_body(&mut object);
+    object.finish();
+}
+
 fn write_worker_events(output: &mut JsonSink, events: &[WasmWorkerJobEvent]) {
     output.push('[');
     for (index, event) in events.iter().enumerate() {
         if index != 0 {
             output.push(',');
         }
-        let mut object = JsonObject::begin(&mut *output);
-        object.number("schema_version", 1);
-        object.string("runtime", "clearra-wasm");
-        write_event(&mut object, event);
-        object.finish();
+        write_worker_event(output, |object| write_event(object, event));
     }
     output.push(']');
 }
@@ -782,6 +811,22 @@ pub fn serialize_search_report_from_app_response(
     .ok()
 }
 
+fn write_final_response(
+    object: &mut JsonObject<'_>,
+    job_id: crate::WasmWorkerJobId,
+    response: &AppResponse,
+    webgpu_backend: &WebGpuBackendReport,
+    search_report: Option<&WasmSearchReport>,
+) {
+    object.string("event", "final_response");
+    object.number("job_id", job_id.get());
+    object.object("response", |nested| write_app_response(nested, response));
+    object.object("webgpu_backend", |nested| {
+        write_webgpu_report(nested, webgpu_backend)
+    });
+    object.optional_object("search_report", search_report, write_search_report);
+}
+
 fn write_event(object: &mut JsonObject<'_>, event: &WasmWorkerJobEvent) {
     match event {
         WasmWorkerJobEvent::Started { job_id } => {
@@ -815,17 +860,13 @@ fn write_event(object: &mut JsonObject<'_>, event: &WasmWorkerJobEvent) {
             response,
             webgpu_backend,
             search_report,
-        } => {
-            object.string("event", "final_response");
-            object.number("job_id", job_id.get());
-            object.object("response", |nested| write_app_response(nested, response));
-            object.object("webgpu_backend", |nested| {
-                write_webgpu_report(nested, webgpu_backend)
-            });
-            object.optional_object("search_report", search_report.as_ref(), |nested, report| {
-                write_search_report(nested, report)
-            });
-        }
+        } => write_final_response(
+            object,
+            *job_id,
+            response,
+            webgpu_backend,
+            search_report.as_ref(),
+        ),
         WasmWorkerJobEvent::Failed {
             job_id,
             diagnostics,

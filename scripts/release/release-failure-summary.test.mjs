@@ -23,8 +23,19 @@ test('all-success summary never creates acceptance authority', () => {
   const report = collectReleaseFailureSummary(allSuccess());
   assert.equal(report.status, 'all-jobs-succeeded');
   assert.equal(report.release_authority, false);
-  assert.equal(report.jobs.length, 16);
+  assert.equal(report.jobs.length, 17);
   assert.match(renderReleaseFailureSummary(report), /cannot authorize acceptance or publication/);
+});
+
+test('both source partitions gate acceptance independently of the Pages build', () => {
+  for (const job of ['release-acceptance-wasm-contracts', 'release-acceptance-native-contracts']) {
+    const needs = allSuccess();
+    needs[job].result = 'failure';
+    needs['release-acceptance'].result = needs['canonical-evidence'].result = 'skipped';
+    const report = collectReleaseFailureSummary(needs);
+    assert.deepEqual(report.jobs.find(item => item.name === 'release-acceptance').blocked_by, [job]);
+    assert.deepEqual(report.jobs.find(item => item.name === 'release-acceptance-pages').blocked_by, []);
+  }
 });
 
 test('independent failures and downstream blocks are all visible', () => {

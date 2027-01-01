@@ -207,7 +207,10 @@ const REQUIRED_JOBS = Object.freeze(new Map([
     "Upload canonical release acceptance RustProduct shard",
   ])],
   ["release-acceptance-wasm-contracts", Object.freeze([
-    "Run WASM source and host contracts",
+    "Run WASM source contracts",
+  ])],
+  ["release-acceptance-native-contracts", Object.freeze([
+    "Run native host and score contracts",
   ])],
   ["release-acceptance-wasm-build", Object.freeze([
     "Run verified WASM build producer",

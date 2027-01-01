@@ -52,79 +52,74 @@ function Invoke-WasmProductSourceContracts {
     param(
         [string]$Root,
         [string]$CargoPath,
-        [string]$NodePath
+        [string]$NodePath,
+        [ValidateSet('All', 'Wasm', 'Host')][string]$Partition = 'All'
     )
 
-    Invoke-WasmReleaseCommand $NodePath @(
-        '--test',
-        (Join-Path $Root 'scripts/tools/wasm-product-terminal-contract.test.mjs')
-    ) 'clearra-wasm product terminal contract'
-    Invoke-WasmReleaseCommand $CargoPath @(
-        'check', '--locked',
-        '-p', 'clearra-cli-command',
-        '-p', 'clearra-wasm',
-        '--lib', '--tests'
-    ) 'clearra-wasm source contract compilation'
-    # Cargo stops after a failing integration-test executable. Keep independent
-    # host and cross-surface input contracts observable when one process aborts;
-    # the shared runner preserves failure and Cargo reuses the native build.
-    # These long-supply cases validate lowering and compiler bounds without
-    # enumerating the empty 24-line search space.
-    Invoke-WasmReleaseCommand $NodePath @(
-        (Join-Path $Root 'scripts/ci/run-independent-checks.mjs'), '--',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--test', 'terminal_supply_public_contract',
-        '--', '--test-threads=1', '--nocapture',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--test', 'wasm_host_contract',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--lib', 'typed_pc_tiling_',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--lib', 'setup_preparation_preserves_fixed_and_all_cpu_budgets_before_graph_work',
-        '--', '--test-threads=1',
-        ':::',
-        # Keep the original long-input preparation failure and the bounded
-        # constrained serial/distributed parity matrix in every product gate.
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--lib', 'original_p7p7_extended_build_prepares_distributed_without_running_search',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--lib', 'extended_build_b2b_option_combinations_match_bounded_compact_reference',
-        '--', '--test-threads=1',
-        ':::',
-        # Probability requests must execute their bounded distributed and
-        # B2B contract regressions, not only compile with the other lib tests.
-        $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
-        '--lib', 'typed_pc_chance_',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-cli-command',
-        '--test', 'extended_pc_surfaces',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-validation',
-        '--lib', 'pc_query_validator::tests',
-        '--', '--test-threads=1',
-        ':::',
-        $CargoPath, 'test', '--locked', '-p', 'clearra-app',
-        '--features', 'bitmap-render,parallel',
-        '--test', 'extended_pc_tiling', 'tiling_option_combinations',
-        '--', '--test-threads=1',
-        ':::',
-        # Keep the native source-owner regressions in the required gate. Both
-        # use small residual fields and reuse the preceding app feature build.
-        $CargoPath, 'test', '--locked', '-p', 'clearra-app',
-        '--features', 'bitmap-render,parallel',
-        '--test', 'extended_pc_tiling', '--test', 'native_continue_worker_ownership',
-        'native_product_parallel_',
-        '--', '--test-threads=1'
-    ) 'clearra-wasm source and host contract execution'
+    # Each host owns its Cargo target. Keep all selectors for the same lib
+    # in one invocation, with the same serial harness and fail-closed probes.
+    if ($Partition -ne 'Host') {
+        Invoke-WasmReleaseCommand $NodePath @(
+            '--test',
+            (Join-Path $Root 'scripts/tools/wasm-product-terminal-contract.test.mjs')
+        ) 'clearra-wasm product terminal contract'
+        Invoke-WasmReleaseCommand $CargoPath @(
+            'check', '--locked',
+            '-p', 'clearra-wasm',
+            '--lib', '--tests'
+        ) 'clearra-wasm WASM source contract compilation'
+        # Cargo stops after a failing integration-test executable. Keep independent
+        # host and cross-surface input contracts observable when one process aborts;
+        # the shared runner preserves failure and Cargo reuses the native build.
+        # These long-supply cases validate lowering and compiler bounds without
+        # enumerating the empty 24-line search space.
+        Invoke-WasmReleaseCommand $NodePath @(
+            (Join-Path $Root 'scripts/ci/run-independent-checks.mjs'), '--',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
+            '--test', 'terminal_supply_public_contract',
+            '--', '--test-threads=1', '--nocapture',
+            ':::',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-wasm',
+            '--test', 'wasm_host_contract',
+            '--', '--test-threads=1',
+            ':::',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-wasm', '--lib', '--',
+            '--test-threads=1', 'typed_pc_tiling_', 'typed_pc_chance_', 'build_100_',
+            'setup_preparation_preserves_fixed_and_all_cpu_budgets_before_graph_work',
+            'original_p7p7_extended_build_prepares_distributed_without_running_search',
+            'extended_build_b2b_option_combinations_match_bounded_compact_reference'
+        ) 'clearra-wasm WASM host contract execution'
+        Invoke-NoProductDebtWasmProbe $CargoPath
+    }
+    if ($Partition -ne 'Wasm') {
+        Invoke-WasmReleaseCommand $CargoPath @(
+            'check', '--locked', '-p', 'clearra-cli-command', '--lib', '--tests'
+        ) 'clearra-cli source contract compilation'
+        Invoke-WasmReleaseCommand $NodePath @(
+            (Join-Path $Root 'scripts/ci/run-independent-checks.mjs'), '--',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-cli-command',
+            '--test', 'extended_pc_surfaces',
+            '--', '--test-threads=1',
+            ':::',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-validation',
+            '--lib', 'pc_query_validator::tests',
+            '--', '--test-threads=1',
+            ':::',
+            $CargoPath, 'test', '--locked', '-p', 'clearra-app',
+            '--features', 'bitmap-render,parallel',
+            '--test', 'extended_pc_tiling', 'tiling_option_combinations',
+            '--', '--test-threads=1',
+            ':::',
+            # Keep the native source-owner regressions in the required gate. Both
+            # use small residual fields and reuse the preceding app feature build.
+            $CargoPath, 'test', '--locked', '-p', 'clearra-app',
+            '--features', 'bitmap-render,parallel',
+            '--test', 'extended_pc_tiling', '--test', 'native_continue_worker_ownership',
+            'native_product_parallel_',
+            '--', '--test-threads=1'
+        ) 'clearra native host contract execution'
+        Invoke-NoProductDebtMaxScoreProbe $CargoPath
+    }
 }
 
 function Invoke-WasmProductArtifactBuild {
@@ -145,7 +140,8 @@ function Invoke-WasmBuildContractsGate {
     param(
         [string]$Root,
         [string]$CargoPath,
-        [string]$CargoTargetDir
+        [string]$CargoTargetDir,
+        [ValidateSet('All', 'Wasm', 'Host')][string]$Partition = 'All'
     )
 
     $nodeCommand = Get-Command 'node' -ErrorAction SilentlyContinue
@@ -160,8 +156,9 @@ function Invoke-WasmBuildContractsGate {
         Invoke-WasmProductSourceContracts `
             -Root $Root `
             -CargoPath $CargoPath `
-            -NodePath $nodeCommand.Source
-        Write-Output 'wasm_build_contracts=passed artifact_built=false'
+            -NodePath $nodeCommand.Source `
+            -Partition $Partition
+        Write-Output "wasm_build_contracts=passed artifact_built=false partition=$Partition"
     }
     finally {
         if ([string]::IsNullOrWhiteSpace($previousCargoTargetDir)) {
@@ -279,7 +276,8 @@ function Invoke-WasmBuildTestGate {
     param(
         [string]$Root,
         [string]$CargoPath,
-        [string]$CargoTargetDir
+        [string]$CargoTargetDir,
+        [switch]$CandidateWebOnly
     )
 
     $previousCargoTargetDir = $env:CARGO_TARGET_DIR
@@ -365,10 +363,11 @@ function Invoke-WasmBuildTestGate {
                 -DestinationDirectory $stagedWasm
         } else {
             Write-WasmCargoSchedulerEvidence 'inline-product-verification'
-            Invoke-WasmProductSourceContracts `
-                -Root $Root `
-                -CargoPath $CargoPath `
-                -NodePath $nodeCommand.Source
+            # The non-publishing matrix has two mandatory sibling jobs.
+            # Standalone WasmBuildTest and local ReleaseAcceptance keep both.
+            if (-not $CandidateWebOnly) {
+                Invoke-WasmProductSourceContracts -Root $Root -CargoPath $CargoPath -NodePath $nodeCommand.Source
+            }
             Invoke-WasmProductArtifactBuild `
                 -Root $Root `
                 -NodePath $nodeCommand.Source `

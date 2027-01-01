@@ -384,7 +384,7 @@ mod experiment {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(crate) use experiment::with_mode;
 #[cfg(any(test, feature = "local-search-ab"))]
 pub(super) use experiment::{enabled, StaticInfluenceCache};

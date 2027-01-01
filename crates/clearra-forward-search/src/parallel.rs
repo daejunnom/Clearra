@@ -45,7 +45,7 @@ const MAX_FIXED_TASKS_PER_BATCH: usize = 32;
 const MAX_PATTERN_TASKS_PER_BATCH: usize = 8;
 const PATTERN_REORDER_WAVES: usize = 2;
 const MAX_REORDER_BATCHES_PER_WORKER: usize = 4;
-const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
+pub(crate) const TARGET_ADAPTIVE_BATCHES_PER_WORKER: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ForwardParallelBatchPolicy {
@@ -293,10 +293,9 @@ impl ForwardParallelCoordinator {
             return false;
         }
         if query.guarantee().is_some() {
-            // Tiny fixed boards finish faster than initializing more Wasm instances.
-            return query.piece_source().sequence_len() >= 3
-                || query.piece_source().sequence_len() >= 2
-                    && query.piece_source().pattern_count() >= 3;
+            // A field task owns locks, not source ranks. A fixed pair and
+            // both orders of the same pair can expose the same wide frontier.
+            return query.piece_source().sequence_len() >= 2;
         }
         if query.piece_source().is_pattern() {
             query
@@ -3211,6 +3210,55 @@ mod tests {
             kind: crate::ForwardGuaranteeKind::Build,
             all_locks,
         })
+    }
+
+    #[test]
+    fn field_intervals_reuse_second_locks_across_gaps_and_rebuild_late_parts() {
+        let q = field_query(
+            ForwardPieceSource::fixed_queue(vec![PieceKind::O; 4]),
+            false,
+            0,
+        );
+        let ctl = ExecutionControl::default();
+        let mut coordinator = ForwardParallelCoordinator::new(q.clone(), 4).unwrap();
+        let init = coordinator.worker_initialization();
+        let mut worker = ForwardParallelWorker::new(&init).unwrap();
+        let mut packets = Vec::new();
+        for part in 0..3 {
+            let (status, packet) = coordinator.produce(1, &ctl).unwrap();
+            assert_eq!(status, ForwardParallelProduce::Batch);
+            let mut tasks = decode_tasks(&packet).unwrap();
+            let WireTask::Field { task, .. } = tasks.pop().unwrap() else {
+                panic!("field task")
+            };
+            assert_eq!(task.part, part);
+            packets.push(packet);
+        }
+        // The first and third intervals land on the same worker. The
+        // second arrives late, after its actions have been discarded.
+        let run = |worker: &mut ForwardParallelWorker, index: usize| {
+            let (_, result) = worker.consume(&packets[index], &ctl).unwrap();
+            let mut reports = decode_results(&result, false).unwrap();
+            let WireResult::Field { report, .. } = reports.pop().unwrap() else {
+                panic!("field report")
+            };
+            report
+        };
+        for index in [0, 2, 1] {
+            let reference = run(&mut ForwardParallelWorker::new(&init).unwrap(), index);
+            let actual = run(&mut worker, index);
+            assert_eq!(actual.outcomes(), reference.outcomes());
+            assert_eq!(
+                actual.visited_states() + u64::from(index == 2),
+                reference.visited_states()
+            );
+        }
+        let serial = run_serial(q.clone());
+        let wire = run_parallel(q.clone(), 3);
+        let native = crate::discover_guaranteed_fields(q, &ctl.with_parallelism(4)).unwrap();
+        assert!(!serial.outcomes().is_empty());
+        assert_eq!(wire.outcomes(), serial.outcomes());
+        assert_eq!(native.outcomes(), serial.outcomes());
     }
 
     #[test]

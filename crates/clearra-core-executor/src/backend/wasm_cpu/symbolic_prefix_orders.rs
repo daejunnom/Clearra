@@ -892,7 +892,7 @@ impl SymbolicPrefixOrders {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "local-search-ab"))]
     pub(super) fn local_edge_permission(&self, prefix: usize, operation: usize) -> Option<bool> {
         let relation = match &self.relation {
             PrefixRelation::Packed(relation) => relation,

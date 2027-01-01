@@ -18,6 +18,10 @@ env:
   CARGO_INCREMENTAL: '0'
   # Match candidate test artifact sizing without changing release binaries.
   CARGO_PROFILE_TEST_DEBUG: '0'
+  # Test harnesses retain debug assertions and checked arithmetic.
+  CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+  CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
+  RUST_MIN_STACK: '16777216'
 
 jobs:
   metadata:
@@ -538,8 +542,38 @@ jobs:
           key: release-acceptance-native-v4-${{ runner.os }}-bindgen-0.2.126-${{ hashFiles('Cargo.lock', 'apps/clearra-desktop/src-tauri/Cargo.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
           restore-keys: |
             release-acceptance-native-v4-${{ runner.os }}-bindgen-0.2.126-${{ hashFiles('Cargo.lock', 'apps/clearra-desktop/src-tauri/Cargo.lock', 'pnpm-lock.yaml') }}-
-      - name: Run WASM source and host contracts
-        run: powershell -NoProfile -File scripts/clearra.ps1 -Task WasmBuildContracts -ExecutionSurface Trusted -RuntimeEnvironment windows
+      - name: Run WASM source contracts
+        run: powershell -NoProfile -File scripts/clearra.ps1 -Task WasmSourceContracts -ExecutionSurface Trusted -RuntimeEnvironment windows
+
+  release-acceptance-native-contracts:
+    if: github.event_name == 'workflow_dispatch'
+    needs: metadata
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+      - name: Configure host contract compile parallelism
+        shell: pwsh
+        run: |
+          $cargoJobs = [Math]::Max(1, [Environment]::ProcessorCount)
+          "CARGO_BUILD_JOBS=$cargoJobs" >> $env:GITHUB_ENV
+          "native_compile_context=host-contracts task_workers=1 cargo_jobs=$cargoJobs"
+      - id: release_toolchain_cache
+        name: Restore canonical release toolchain cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/tools/cargo/wasm-bindgen-cli/0.2.126
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: release-acceptance-native-v4-${{ runner.os }}-bindgen-0.2.126-${{ hashFiles('Cargo.lock', 'apps/clearra-desktop/src-tauri/Cargo.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            release-acceptance-native-v4-${{ runner.os }}-bindgen-0.2.126-${{ hashFiles('Cargo.lock', 'apps/clearra-desktop/src-tauri/Cargo.lock', 'pnpm-lock.yaml') }}-
+      - name: Run native host and score contracts
+        run: powershell -NoProfile -File scripts/clearra.ps1 -Task NativeHostContracts -ExecutionSurface Trusted -RuntimeEnvironment windows
 
   release-acceptance-wasm-build:
     if: github.event_name == 'workflow_dispatch'
@@ -655,7 +689,8 @@ jobs:
 
   release-acceptance-pages:
     if: github.event_name == 'workflow_dispatch'
-    needs: [metadata, ctk3, release-acceptance-wasm-contracts, release-acceptance-wasm-build]
+    # Pages needs only the sealed WASM artifact. Both source jobs gate acceptance below.
+    needs: [metadata, ctk3, release-acceptance-wasm-build]
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -747,7 +782,7 @@ jobs:
   release-acceptance:
     if: github.event_name == 'workflow_dispatch'
     needs:
-      [metadata, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-pages]
+      [metadata, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-wasm-contracts, release-acceptance-native-contracts, release-acceptance-pages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1011,7 +1046,7 @@ jobs:
   release-failure-summary:
     if: always() && github.event_name == 'workflow_dispatch'
     needs:
-      [metadata, ctk3, linux-cli, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-wasm-contracts, release-acceptance-wasm-build, release-acceptance-pages, release-acceptance, windows-cli, windows-gui, canonical-evidence]
+      [metadata, ctk3, linux-cli, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-wasm-contracts, release-acceptance-native-contracts, release-acceptance-wasm-build, release-acceptance-pages, release-acceptance, windows-cli, windows-gui, canonical-evidence]
     runs-on: ubuntu-latest
     permissions:
       contents: read

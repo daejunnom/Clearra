@@ -112,9 +112,11 @@ mod setup_representative;
 mod setup_suffix_coverage;
 mod standard_bag_coverage;
 mod standard_bag_product_memo;
-#[cfg(test)]
+// Keep the cross-profile and physical-oracle comparisons with the local A/B
+// switches they exercise. The product graph and dependency tests run by default.
+#[cfg(all(test, feature = "local-search-ab"))]
 mod static_influence_integration_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 mod structural_graph_probability_tests;
 #[cfg(any(test, feature = "local-search-ab"))]
 mod structural_order;

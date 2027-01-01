@@ -131,6 +131,15 @@ function Invoke-ClearraTask([string]$TaskName, [string]$Root) {
                 (Get-ClearraCargoTargetDir) `
                 $Workers
         }
+        "WasmSourceContracts" {
+            Invoke-WasmBuildContractsGate $Root $CargoPath (Get-ClearraCargoTargetDir) -Partition Wasm
+        }
+        "NativeHostContracts" {
+            Invoke-WasmBuildContractsGate $Root $CargoPath (Get-ClearraCargoTargetDir) -Partition Host
+        }
+        "CandidateWeb" {
+            Invoke-WasmBuildTestGate $Root $CargoPath (Get-ClearraCargoTargetDir) -CandidateWebOnly
+        }
         "WasmBuildContracts" {
             Invoke-WasmBuildContractsGate `
                 $Root `

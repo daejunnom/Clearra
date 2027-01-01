@@ -2,7 +2,7 @@ name: Candidate Preflight
 
 on:
   push:
-    branches: ["codex/v0.8.0-preflight-20260906-rng"]
+    branches: ["codex/v0.8.0-preflight-20260906-rng", "codex/chromium-tools-20261231"]
   workflow_dispatch:
     inputs:
       full_gate:
@@ -32,9 +32,13 @@ concurrency:
 # evidence and cannot publish a release or change Pages traffic.
 jobs:
   candidate-source:
-    # Manual, read-only preflight can verify any exact branch source. The only
-    # automatic push trigger remains the legacy preflight branch above.
-    if: github.ref_type == 'branch'
+    # Full checks on the active development branch require an explicit
+    # commit marker. Ordinary development pushes do not start a runner.
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.ref_name == 'codex/v0.8.0-preflight-20260906-rng' ||
+       startsWith(github.event.head_commit.message, '[full preflight]'))
     runs-on: ubuntu-latest
     outputs:
       full_gate: ${{ steps.source.outputs.full_gate }}
@@ -52,7 +56,13 @@ jobs:
           [[ "$GITHUB_REF_TYPE" == 'branch' ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           case "$GITHUB_EVENT_NAME" in
-            push) echo 'full_gate=false' >> "$GITHUB_OUTPUT" ;;
+            push)
+              if [[ "$GITHUB_REF_NAME" == 'codex/chromium-tools-20261231' ]]; then
+                echo 'full_gate=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'full_gate=false' >> "$GITHUB_OUTPUT"
+              fi
+              ;;
             workflow_dispatch)
               [[ "$REQUEST_FULL_GATE" == 'true' || "$REQUEST_FULL_GATE" == 'false' ]]
               echo "full_gate=$REQUEST_FULL_GATE" >> "$GITHUB_OUTPUT"
@@ -99,13 +109,21 @@ jobs:
             task: ReleaseAcceptance
             shard: FoundationDesktopHost
             pnpm: true
+          - suite: wasm-contracts
+            task: WasmSourceContracts
+            shard: Full
+            pnpm: false
+          - suite: native-contracts
+            task: NativeHostContracts
+            shard: Full
+            pnpm: false
           - suite: wasm
-            task: ReleaseAcceptance
-            shard: Pages
+            task: CandidateWeb
+            shard: Full
             pnpm: true
     # Native suites retain Windows execution-policy checks. The browser suite
     # compiles the same WASM target on the Linux/Chromium host used by the
-    # product-worker readback; canonical Windows source contracts remain separate.
+    # product-worker readback. Both source jobs use the canonical Windows host.
     runs-on: ${{ matrix.suite == 'wasm' && 'ubuntu-24.04' || 'windows-latest' }}
     timeout-minutes: 120
     env:
@@ -115,6 +133,9 @@ jobs:
       # The independent native test runners need assertions, not full PDBs.
       # Leave release compilation and the managed slot's capacity unchanged.
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # Test harnesses retain debug assertions and checked arithmetic.
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: '64'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -180,6 +201,10 @@ jobs:
           . ./scripts/lib/clearra-path-helpers.ps1
           Ensure-ClearraBuildArtifactCache -RepositoryRoot $env:GITHUB_WORKSPACE -Purpose experiment
           try {
+            if ($env:CANDIDATE_SUITE -eq 'no-product-debt') {
+              & pwsh -NoProfile -File scripts/test_release_acceptance_shards.ps1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
             $candidateWorkers = [Math]::Max(1, [Environment]::ProcessorCount)
             $candidateShell = if ($IsWindows) { 'powershell' } else { 'pwsh' }
             $candidateRuntime = if ($IsWindows) { 'windows' } else { 'wasm' }

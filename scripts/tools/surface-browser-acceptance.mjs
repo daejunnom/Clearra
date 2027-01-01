@@ -839,8 +839,11 @@ try {
             const cards = workspace.locator('.outcome-grid article');
             const count = await cards.count();
             assert.equal(await cards.locator('.select-field').count(), count);
-            const tallest = cards.filter({ has: page.locator('.board > i:nth-child(130)') });
+            const tallest = cards.filter({ has: page.locator('.solution-board > .cell:nth-child(130)') });
             assert.equal(await tallest.count(), 1);
+            assert.equal(await tallest.locator('.solution-board .piece-I').count(), 4);
+            assert.equal(await tallest.locator('.solution-board .garbage').count(), 1);
+            assert.doesNotMatch(await tallest.innerText(), /100\s*%/u);
             await tallest.locator('.select-field').click();
             assert.equal(await readPaintedMask(page, 0, 24), tall);
             assert.equal(await cards.count(), count, 'selection must keep the completed search mounted');

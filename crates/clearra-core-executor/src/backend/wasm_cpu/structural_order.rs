@@ -158,7 +158,7 @@ thread_local! {
     static CONDITIONAL_FALLBACK: Cell<Option<(usize, bool, ConditionalFallbackWork)>> = const { Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn with_conditional_fallback_work<T>(
     cap: usize,
     carry: bool,
@@ -721,7 +721,7 @@ pub(super) fn with_mode<T>(
     (output, METRICS.with(Cell::get))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-search-ab"))]
 pub(super) fn with_translation_interval_mode<T>(enabled: bool, action: impl FnOnce() -> T) -> T {
     struct Restore(Option<bool>);
     impl Drop for Restore {
@@ -795,6 +795,7 @@ pub(super) fn with_conditional_order_mode<T>(enabled: bool, action: impl FnOnce(
     action()
 }
 
+#[cfg(feature = "local-search-ab")]
 pub(super) fn with_conditional_ordered_negative<T>(enabled: bool, action: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -806,6 +807,7 @@ pub(super) fn with_conditional_ordered_negative<T>(enabled: bool, action: impl F
     action()
 }
 
+#[cfg(feature = "local-search-ab")]
 pub(super) fn with_conditional_ordered_negative_reuse<T>(
     enabled: bool,
     action: impl FnOnce() -> T,

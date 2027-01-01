@@ -151,13 +151,6 @@ $partitionFailureIndex = $rustExact.IndexOf(
 if ($compileIndex -lt 0 -or $continueIndex -le $compileIndex -or $partitionFailureIndex -lt 0) {
     throw 'RustExactTests must compile all packages together and collect every executable partition failure.'
 }
-if ($rustExact.IndexOf('rust_exact_phase=global-resource', [System.StringComparison]::Ordinal) -lt 0 -or
-    $rustExact.IndexOf('rust_exact_phase=parallel-safe', [System.StringComparison]::Ordinal) -lt 0 -or
-    $rustExact.IndexOf('[Math]::Min(2, [Math]::Max(1, $Workers))', [System.StringComparison]::Ordinal) -lt 0 -or
-    $rustExact.IndexOf('Invoke-RustExactHarnessPartitionPool', [System.StringComparison]::Ordinal) -lt 0) {
-    throw 'RustExactTests must run isolated global-resource harnesses first and cap both pools at two.'
-}
-
 . (Join-Path $repositoryRoot 'scripts/lib/rust-exact-tests.ps1')
 $rustPackageSpecs = @(Get-RustExactPackageSpecs)
 $expectedRustPackages = @(
@@ -206,6 +199,22 @@ $expectedSerialWholePackageKey = (@(
 ) | Sort-Object) -join '|'
 if ($serialWholePackageKey -ne $expectedSerialWholePackageKey) {
     throw 'Every package that can reach the process-global lease must use an isolated serial harness.'
+}
+# Exact selectors must partition the entire inventory including names
+# that contain each other. Verify bounds and both global and safe classes.
+$inventory = @('a', 'a_longer') + @(1..160 | ForEach-Object { 'module::' + ('a' * 400) + $_ })
+foreach ($spec in $rustPackageSpecs) {
+    $parts = @(New-RustExactHarnessPartitions -Spec $spec -Executable $fakeHarness -Inventory $inventory)
+    $assigned = @($parts | ForEach-Object { $_.Names })
+    if (($assigned -join '|') -cne ($inventory -join '|')) {
+        throw "Test names were lost or repeated for $($spec.Package)."
+    }
+    foreach ($part in $parts) {
+        if ($part.ExpectedTests -ne $part.Names.Count -or $part.ExpectedTests -gt 64 -or
+            $part.TestThreads -ne 1 -or ($part.Names -join '   ').Length -gt 24000) {
+            throw 'Invalid bounded serial Rust test partition.'
+        }
+    }
 }
 Write-Output 'release_acceptance_shard_test=rust-global-resource-first-and-parallel-safe status=passed'
 

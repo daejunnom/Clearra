@@ -83,7 +83,7 @@ assert.equal(producing.stages.find((stage) => stage.id === 'verify')?.status, 'p
 
 // Aggregate workers belong to the stable heading, not to one pipeline stage:
 // Geometry and Build verification can be active at the same time.
-for (const profile of ['pc', 'tiling', 'setup', 'build', 'damage', 'spin', 'ren'] as const) {
+for (const profile of ['pc', 'tiling', 'setup', 'build', 'build-100', 'damage', 'spin', 'ren'] as const) {
   const live = telemetry({ active_workers: 7, worker_count: 11, candidates_verified: 1 });
   const model = buildWorkspaceProgressModel(input(profile, live));
   assert.equal(
@@ -481,3 +481,29 @@ const draining = mergeNativeSearchProgress(computing, 'forward-search-workers', 
 assert.equal(workspaceActiveWorkerCount(draining, 'running'), 1);
 assert.equal(workspaceActiveWorkerCount(draining, 'completed'), 0);
 assert.equal(workspaceWorkerCapacity(draining), 9);
+
+// A common field is proved by all roots together. The single layer is not a
+// completed queue, and reaching producer EOF does not mean all workers are idle.
+const fieldRoots = telemetry({
+  execution_mode: 'distributed', phase: 'draining', layer_count: 1,
+  layer_done: 30, layer_total: 40, geometry_nodes: 200, active_workers: 3, worker_count: 9
+});
+const fieldProgress = buildWorkspaceProgressModel(input('build-100', fieldRoots));
+assert.deepEqual(fieldProgress.stages.map(({ id, status }) => [id, status]), [
+  ['prepare', 'complete'], ['forward', 'running'], ['finalize', 'pending']
+]);
+assert.equal(fieldProgress.stages[1].done, '30');
+assert.equal(fieldProgress.stages[1].total, '40');
+assert.equal(fieldProgress.stages[1].percent, 75);
+assert.equal(fieldProgress.stages[1].metrics.find(metric => metric.labelKey === 'progressMetricStates')?.value, '200');
+assert.equal(workspaceActiveWorkerCount(fieldRoots, 'running'), 3);
+const fieldMerge = buildWorkspaceProgressModel(input('build-100', {
+  ...fieldRoots, producer_complete: true, phase: 'merging', layer_done: 40, active_workers: 0
+}));
+assert.equal(fieldMerge.stages[1].status, 'complete');
+assert.equal(fieldMerge.stages[2].status, 'running');
+assert.equal(fieldMerge.stages[2].labelKey, 'progressStageAggregate');
+const fieldNative = buildWorkspaceProgressModel(input('build-100', computing!));
+assert.equal(fieldNative.stages[1].done, '120');
+assert.equal(fieldNative.stages[1].total, null);
+assert.equal(fieldNative.stages[1].percent, null);

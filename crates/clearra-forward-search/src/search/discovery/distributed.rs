@@ -20,12 +20,27 @@ pub(super) fn field_tasks(
     queue_len: usize,
     workers: usize,
 ) -> Vec<FieldTask> {
-    let parts = if queue_len >= 5 && workers > 1 {
+    // Even four locks can produce large witness batches. Aim for the
+    // ordinary forward pool's wave count across *all* first locks. For
+    // very short queues only fill narrow frontiers. Keep the finer split
+    // of long subtrees and the same 64-part packet bound.
+    let parts = if workers <= 1 || queue_len < 2 {
+        1
+    } else if queue_len >= 5 {
         workers
             .saturating_mul(if queue_len >= 7 { 6 } else { 2 })
             .min(64) as u8
     } else {
-        1
+        let waves = if queue_len == 4 {
+            crate::parallel::TARGET_ADAPTIVE_BATCHES_PER_WORKER
+        } else {
+            1
+        };
+        workers
+            .saturating_mul(waves)
+            .div_ceil(roots.len().max(1))
+            .min(workers)
+            .min(64) as u8
     };
     let mut tasks = Vec::with_capacity(roots.len() * usize::from(parts));
     for action in roots.into_iter().rev() {
@@ -216,6 +231,34 @@ impl FieldPartitions {
     }
 }
 
+// A worker may receive several intervals of the same root. Keep just its
+// unconsumed second locks. A gap belongs to another worker, and a late
+// lower interval can always rebuild the original expansion.
+pub(super) struct SecondLocks {
+    parent: (StateKey, TetrioDamageState),
+    total: usize,
+    remaining: Vec<ExpandedAction>,
+}
+
+impl SecondLocks {
+    fn take(&mut self, part: u8, parts: u8, output: &mut Vec<ExpandedAction>) -> bool {
+        // DFS pops from the back. Offsets always refer to the *original*
+        // length, including when intervening parts ran on other workers.
+        let n = self.total;
+        let parts = usize::from(parts);
+        let offset = |i: usize| n / parts * i + (n % parts).min(i);
+        let part = usize::from(part);
+        let end = n - offset(part);
+        if end > self.remaining.len() {
+            return false;
+        }
+        self.remaining.truncate(end);
+        output.clear();
+        output.extend(self.remaining.drain(n - offset(part + 1)..));
+        true
+    }
+}
+
 impl Discovery {
     pub(super) fn run_root(
         &mut self,
@@ -258,30 +301,62 @@ impl Discovery {
         if control.is_cancelled() {
             return Err(ForwardSearchError::Cancelled);
         }
-        self.seed.pending = 1;
         let mut root = self.seed.free.pop().unwrap_or_default();
         root.clear();
+        self.seed.seen.clear();
+        let parent = match &task.action {
+            ExpandedAction::Child {
+                key,
+                damage_state,
+                step,
+            } if task.parts > 1 => {
+                let parent = (*key, *damage_state);
+                // Only part zero may check the first lock as a target.
+                // A later part can resume directly after that lock. Keep
+                // its actual step for the hold transcript and witness.
+                // No descendant can revisit the parent: each lock consumes
+                // one more piece, even when the last piece came from hold.
+                if task.part != 0
+                    && self.plan.condition.all_locks
+                    && self.second_locks.as_mut().is_some_and(|cache| {
+                        cache.parent == parent && cache.take(task.part, task.parts, &mut root)
+                    })
+                {
+                    self.seed.path.clear();
+                    self.seed.path.push(step.clone());
+                    self.seed.pending = root.len();
+                    let mut exhausted = self.seed.free.pop().unwrap_or_default();
+                    exhausted.clear();
+                    self.seed.stack.push(exhausted);
+                    self.seed.stack.push(root);
+                    return Ok(());
+                }
+                Some(parent)
+            }
+            _ => None,
+        };
+        self.seed.pending = 1;
         root.push(task.action);
         self.seed.stack.push(root);
-        self.seed.seen.clear();
-        if task.parts > 1 {
-            // Only the first part checks a successful first-lock prefix.
-            // Others still reconstruct the same path and child states.
+        if let Some(parent) = parent {
             if task.part == 0 {
                 self.tick(query, control)?;
             } else {
                 self.seed.step(self.plan, None, &mut self.engine, control)?;
             }
             if let Some(actions) = self.seed.stack.get_mut(1) {
-                // The DFS pops from the back, so the earliest part owns
-                // the high end. Give any remainder to the first parts.
-                let n = actions.len();
-                let parts = usize::from(task.parts);
-                let offset = |i: usize| n / parts * i + (n % parts).min(i);
-                let part = usize::from(task.part);
-                actions.truncate(n - offset(part));
-                actions.drain(..n - offset(part + 1));
+                let mut cache = SecondLocks {
+                    parent,
+                    total: actions.len(),
+                    remaining: std::mem::take(actions),
+                };
+                if let Some(previous) = self.second_locks.take() {
+                    *actions = previous.remaining;
+                }
+                let present = cache.take(task.part, task.parts, actions);
+                debug_assert!(present);
                 self.seed.pending = actions.len();
+                self.second_locks = Some(cache);
             }
         }
         Ok(())

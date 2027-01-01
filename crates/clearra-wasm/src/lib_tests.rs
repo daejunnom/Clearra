@@ -3930,6 +3930,46 @@ fn build_100_keeps_the_shared_forward_result_and_typed_field_report() {
 }
 
 #[test]
+fn build_100_pair_uses_distributed_roots_and_preserves_the_terminal_wire() {
+    let runtime = WasmCommandRuntime::default()
+        .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
+    for source in ["--queue IO", "--patterns [IO]!"] {
+        let base = format!("clearra build-100 --board-mask 0x3f {source} --hold");
+        let serial = runtime
+            .run_command_text(&format!("{base} --workers 1"))
+            .unwrap();
+        let result = run_distributed_cpu(&runtime, &format!("{base} --workers 2"));
+        let report = result.search_report().unwrap();
+        assert!(report.cpu_parallel_execution);
+        assert!(!report.forward_outcomes.is_empty());
+        assert_eq!(
+            report.forward_outcomes,
+            serial.search_report().unwrap().forward_outcomes
+        );
+        let job_id = WasmWorkerJobId::new(13);
+        let owned = crate::json_event_envelope::serialize_worker_events(&[
+            WasmWorkerJobEvent::Progress {
+                job_id,
+                progress: JobProgress::new(2, 2, "AppResponse completed").with_backend_status(
+                    BackendStatus::from_execution(result.app_response(), result.webgpu_backend()),
+                ),
+            },
+            WasmWorkerJobEvent::FinalResponse {
+                job_id,
+                response: result.app_response().clone(),
+                webgpu_backend: result.webgpu_backend().clone(),
+                search_report: result.search_report().cloned(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            serialize_distributed_final_events(job_id.get(), &result).unwrap(),
+            owned
+        );
+    }
+}
+
+#[test]
 fn build_100_distributed_workers_keep_cumulative_lines_with_b2b() {
     let runtime = WasmCommandRuntime::default()
         .with_host_capabilities(WasmHostCapabilities::new(4, false, false));
