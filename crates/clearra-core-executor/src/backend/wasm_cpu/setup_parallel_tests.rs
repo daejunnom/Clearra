@@ -1098,18 +1098,19 @@ fn distributed_visible_setup_matches_serial_including_witnesses() {
 fn cold_visible_setup_detail_preserves_target_coverage_and_paths() {
     let query = SetupSearchQuery::default()
         .with_remaining_pieces(vec![PieceKind::I, PieceKind::O, PieceKind::T])
+        .with_queue_based_pieces(vec![PieceKind::S, PieceKind::Z])
         .with_max_setup_pieces(1)
         .with_queue_observation_policy(QueueObservationPolicy::VisibleSeven);
     let control = ExecutionControl::default();
     clear_setup_graph_cache_for_test();
-    let full = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    let full = crate::WasmSetupParallelCoordinator::execute_native(&query, 2, &control).unwrap();
     let condition = &full.setup_finder_report().unwrap().hold_conditions()[0];
     let candidate = condition.candidates().first().expect("one-lock setup");
     let detail =
         SetupPathDetail::from_setup_id(candidate.setup_id(), condition.condition_id()).unwrap();
     let query = query.with_path_detail(detail);
     clear_setup_graph_cache_for_test();
-    let parallel = execute_setup_parallel_native(&query, 2, &control).unwrap();
+    let parallel = crate::WasmSetupParallelCoordinator::execute_native(&query, 2, &control).unwrap();
     let conditions = parallel.setup_finder_report().unwrap().hold_conditions();
     let [target] = conditions[0].candidates() else {
         panic!("only the requested setup should be returned");
@@ -1120,6 +1121,36 @@ fn cold_visible_setup_detail_preserves_target_coverage_and_paths() {
         candidate.joint_covered_patterns()
     );
     assert!(target.solution_paths_complete() && target.solution_path_count() > 0);
+    clear_setup_graph_cache_for_test();
+    // The browser drives a second observation sweep after the complete
+    // information filter. Each worker still receives the full graph.
+    let mut producer = WasmSetupParallelCoordinator::new(&query, 2).unwrap();
+    let mut workers = Vec::new();
+    let mut index = 0;
+    let mut targets = 0;
+    loop {
+        match producer.advance(8192, 4, &control).unwrap() {
+            WasmSetupParallelProduce::Initialization(init) => {
+                workers = (0..2)
+                    .map(|_| WasmSetupParallelWorker::new(&init).unwrap())
+                    .collect();
+            }
+            WasmSetupParallelProduce::Batch(packet) => {
+                targets += decode_tasks(&packet).unwrap().into_iter()
+                    .filter(|task| task.word_start & OBSERVATION_TARGET != 0)
+                    .count();
+                let partial = workers[index % 2].consume(&packet, &control).unwrap().1;
+                producer.absorb(&partial).unwrap();
+                index += 1;
+            }
+            WasmSetupParallelProduce::Pending => {}
+            WasmSetupParallelProduce::Completed => break,
+            WasmSetupParallelProduce::Cancelled => panic!("unexpected cancellation"),
+        }
+    }
+    assert_eq!(targets, 1);
+    let browser = producer.finish_with_control(2, &control).unwrap();
+    assert_eq!(browser.setup_finder_report().unwrap().hold_conditions(), conditions);
     clear_setup_graph_cache_for_test();
     let mut serial = super::super::WasmSetupSearchSession::new(&query).unwrap();
     loop {
