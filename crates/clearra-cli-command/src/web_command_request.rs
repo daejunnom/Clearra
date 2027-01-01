@@ -1329,6 +1329,66 @@ impl WebCommandRequest {
             })
     }
 
+    fn pc_execution_policy(&self) -> PcExecutionPolicy {
+        let mut policy = PcExecutionPolicy::mvp_default()
+            .with_worker_hardware_limit(self.worker_hardware_limit)
+            .with_runtime_webgpu_available(self.runtime_webgpu_available)
+            .with_requested_backend(self.backend)
+            .with_gpu_device(self.gpu_device.clone())
+            .with_allow_backend_fallback(self.allow_backend_fallback)
+            .with_use_all_logical_processors(self.use_all_logical_processors)
+            .with_cpu_warmup(self.cpu_warmup)
+            .with_gpu_warmup(self.gpu_warmup)
+            .with_precompute_build_dependencies(self.precompute_build_dependencies)
+            .with_exact_legal_board_enabled(self.exact_legal_board_enabled)
+            .with_conditioned_reachability_enabled(self.conditioned_reachability_enabled);
+        if !self.candidate_digest_requested {
+            policy = policy.without_candidate_digest();
+        }
+        if let Some(max_patterns) = self.max_patterns {
+            policy = policy.with_max_patterns(max_patterns);
+        }
+        if let Some(max_nodes) = self.max_nodes {
+            policy = policy.with_max_nodes(max_nodes);
+        }
+        if let Some(max_frontier_states) = self.max_frontier_states {
+            policy = policy.with_max_frontier_states(max_frontier_states);
+        }
+        if let Some(max_candidates) = self.max_candidates {
+            policy = policy.with_max_candidates(max_candidates);
+        }
+        if let Some(max_memory_mib) = self.max_memory_mib {
+            policy = policy.with_max_memory_mib(Some(max_memory_mib));
+        }
+        if let Some(workers) = self.workers {
+            policy = policy.with_workers(workers);
+        } else if let Some(workers) = self.automatic_worker_limit {
+            policy = policy.with_automatic_worker_limit(workers);
+        }
+        policy
+    }
+
+    /// Resolve the owning CLI policy before lowering a browser score
+    /// session. Each isolated producer or verifier executes on one thread.
+    /// The parent retains the user's effective parallelism.
+    pub fn into_score_worker_session(self) -> (Self, Option<usize>) {
+        if !matches!(
+            self.product_capability_contract,
+            Some(
+                ProductCapabilityContract::PcScore
+                    | ProductCapabilityContract::PcScoreFinder
+                    | ProductCapabilityContract::PcScoreMinimals
+            )
+        ) {
+            return (self, None);
+        }
+        let workers = self.pc_execution_policy().workers();
+        (
+            self.with_workers(1).with_use_all_logical_processors(false),
+            Some(workers),
+        )
+    }
+
     pub fn to_app_request(&self) -> Result<AppRequest, WebCommandError> {
         self.to_app_request_without_structural_profiles()?
             .with_request_structural_profiles(self.request_structural_profiles)
@@ -1638,41 +1698,7 @@ impl WebCommandRequest {
                 format!("unsupported CLI command '{}'", self.command_kind),
             ));
         }
-        let mut policy = PcExecutionPolicy::mvp_default()
-            .with_worker_hardware_limit(self.worker_hardware_limit)
-            .with_runtime_webgpu_available(self.runtime_webgpu_available)
-            .with_requested_backend(self.backend)
-            .with_gpu_device(self.gpu_device.clone())
-            .with_allow_backend_fallback(self.allow_backend_fallback)
-            .with_use_all_logical_processors(self.use_all_logical_processors)
-            .with_cpu_warmup(self.cpu_warmup)
-            .with_gpu_warmup(self.gpu_warmup)
-            .with_precompute_build_dependencies(self.precompute_build_dependencies)
-            .with_exact_legal_board_enabled(self.exact_legal_board_enabled)
-            .with_conditioned_reachability_enabled(self.conditioned_reachability_enabled);
-        if !self.candidate_digest_requested {
-            policy = policy.without_candidate_digest();
-        }
-        if let Some(max_patterns) = self.max_patterns {
-            policy = policy.with_max_patterns(max_patterns);
-        }
-        if let Some(max_nodes) = self.max_nodes {
-            policy = policy.with_max_nodes(max_nodes);
-        }
-        if let Some(max_frontier_states) = self.max_frontier_states {
-            policy = policy.with_max_frontier_states(max_frontier_states);
-        }
-        if let Some(max_candidates) = self.max_candidates {
-            policy = policy.with_max_candidates(max_candidates);
-        }
-        if let Some(max_memory_mib) = self.max_memory_mib {
-            policy = policy.with_max_memory_mib(Some(max_memory_mib));
-        }
-        if let Some(workers) = self.workers {
-            policy = policy.with_workers(workers);
-        } else if let Some(workers) = self.automatic_worker_limit {
-            policy = policy.with_automatic_worker_limit(workers);
-        }
+        let policy = self.pc_execution_policy();
 
         if self.command_kind == "setup-score" {
             let input = self.setup_score.as_ref().ok_or_else(|| {

@@ -4033,10 +4033,17 @@ fn typed_pc_score_products_preserve_parent_workers_and_match_serial_payload_byte
         );
         let fixed = format!("{base} --workers 2");
 
-        let (child_request, _) = runtime
-            .prepare_distributed_score_child_command_text(&fixed)
-            .unwrap_or_else(|error| panic!("typed pc {product} child request: {error:?}"))
-            .into_parts();
+        let (child, owner_workers) = runtime
+            .prepare_distributed_command_text(&fixed)
+            .unwrap_or_else(|error| panic!("typed pc {product} child request: {error:?}"));
+        let (child_request, _) = child.into_parts();
+        let (parent_request, _) = runtime.prepare_command_text(&fixed).unwrap().into_parts();
+        let parent_workers = match parent_request.command() {
+            AppCommand::Pc(command) => command.query().execution_policy().workers(),
+            AppCommand::Scenario(command) => command.query().execution_policy().workers(),
+            _ => unreachable!(),
+        };
+        assert_eq!(owner_workers, Some(parent_workers));
         let child_policy = match child_request.command() {
             AppCommand::Pc(command) => command.query().execution_policy(),
             AppCommand::Scenario(command) => command.query().execution_policy(),

@@ -3,12 +3,6 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 
-import {
-  activeDiscordGenericCompatibilityRoutes,
-  activeDiscordSearchCapabilities,
-  discordLegacyRouteProjection,
-  hiddenTextSearchCapabilities
-} from '../../../apps/clearra-discord-bot/src/discord/capability-registry.mjs';
 import { serializeCliCommandArguments } from '../src/lib/workspace/cliCommandModel.ts';
 import * as pc from '../src/lib/workspace/solverWorkspaceModel.ts';
 import * as build from '../src/lib/workspace/buildV2Model.ts';
@@ -197,6 +191,12 @@ function optionCases(check, field, target, finder) {
       has(tokens, '--queue-knowledge', mode === 'off' ? 'visible-7' : mode === 'failed-queue' ? 'oracle' : false);
     }
   }
+  // Player forwards a bounded set of completions for the visible queue.
+  const player = { ...field, queue: '[IT]', holdEnabled: true, holdPiece: 'I', maxPatterns: 2 };
+  assert.deepEqual(pc.workspaceValidationCodes(player, 'web'), []);
+  const playerTokens = check('pc', player, pc.buildWorkspaceCommand, pc.workspaceRequestForDesktop);
+  has(playerTokens, '--patterns', player.queue);
+  has(playerTokens, '--max-patterns', player.maxPatterns);
   for (const mode of ['minimum-cover', 'score-minimals']) {
     const invalid = { ...field, scoreMode: mode, queueKnowledge: 'visible-7' };
     assert.deepEqual(pc.workspaceValidationCodes(invalid, 'web'), ['visible-seven-minimum-cover-unsupported']);
@@ -304,6 +304,13 @@ function optionCases(check, field, target, finder) {
   }
 
   for (const tool of ['damage', 'ren', 'spin-finder']) {
+    for (const representativePerQueue of [false, true]) {
+      const req = { ...forward.createDefaultForwardSearchRequest(tool), queue: '[IT]!', representativePerQueue };
+      assert.deepEqual(forward.forwardSearchValidationCodes(req), []);
+      const tokens = check(tool, req, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
+      has(tokens, '--patterns', req.queue);
+      has(tokens, '--representative-per-queue', representativePerQueue);
+    }
     for (const [i, spinLines] of lineFilters.entries()) {
       const req = { ...forward.createDefaultForwardSearchRequest(tool), rule: rules[i % rules.length],
         holdEnabled: false, queue: tool === 'spin-finder' ? '[TI]' : 'T',
@@ -324,7 +331,7 @@ function optionCases(check, field, target, finder) {
   for (const [i, spinProfile] of spins.entries()) {
     const request = { ...forward.createDefaultForwardSearchRequest('build-100'),
       queue: i % 2 ? 'TI' : '[IJ]!', spinProfile, rule: rules[i % rules.length],
-      holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2 };
+      holdEnabled: i % 2 === 0, preserveB2B: i % 4 >= 2, useAllLogicalProcessors: i % 2 === 0 };
     assert.deepEqual(forward.forwardSearchValidationCodes(request), []);
     const tokens = check('build-100', request, forward.buildForwardSearchCommand, forward.forwardSearchRequestForDesktop, 1);
     has(tokens, i % 2 ? '--queue' : '--patterns', request.queue);
@@ -335,6 +342,7 @@ function optionCases(check, field, target, finder) {
     has(tokens, '--initial-combo', false);
     has(tokens, '--representative-per-queue', false);
     has(tokens, '--preserve-b2b', request.preserveB2B);
+    has(tokens, '--use-all-cpu-threads', request.useAllLogicalProcessors);
     has(tokens, '--height', false);
   }
   // Three O locks can clear three pairs in a two-column well. With B2B
@@ -417,19 +425,39 @@ if (process.argv.includes('--emit-argv') || process.argv.includes('--emit-option
         '--no-build-dependency-dag', '--guarantee', '--guarantee-depth', 'sfinder'].includes(arg)), argv.join(' '));
     }
   });
-  test('Discord search routes are a subset of the GUI with no compatibility commands', () => {
-    const gui = new Set(workspaceCommands().map(argv => {
-      const path = commandPath(argv.slice(1));
-      return path.startsWith('utility fumen ') ? 'utility fumen' : path;
-    }));
-    const discord = new Set(activeDiscordSearchCapabilities().map(row => commandPath(row.engine.argvPrefix)));
-    assert.ok(discord.has('build-100'));
-    assert.deepEqual(gui.difference(discord), new Set([
-      'pc pinned-minimals', 'build pinned-minimals', 'recovery build', 'setup-finder'
+  test('the command inventory covers all canonical GUI routes', () => {
+    const paths = new Set(workspaceCommands().map(argv => commandPath(argv.slice(1))));
+    assert.deepEqual(paths, new Set([
+      'pc', 'pc tiling', 'pc path', 'pc minimals', 'pc pinned-minimals', 'pc score',
+      'pc score-finder', 'pc score-minimals', 'pc failed-queue',
+      'build-probability', 'build cover', 'build pinned-minimals', 'build evaluate cover',
+      'build evaluate minimals', 'build evaluate score', 'build evaluate b2b-cover', 'build evaluate cover-percent',
+      'setup joint', 'setup pc', 'setup build', 'setup-finder', 'setup score', 'recovery build',
+      'damage', 'ren', 'spin-finder', 'build-100', 'spin-structure search', 'spin-structure cover',
+      'spin-structure guaranteed', 'utility sequence', 'utility sequence-dependencies', 'utility parity',
+      'utility render', 'utility to-gray', 'utility mirror', 'utility fumen roundtrip', 'utility fumen combine',
+      'utility fumen split', 'utility fumen get-page', 'utility fumen page-shift', 'utility fumen clean-comments',
+      'utility fumen preserve-comments', 'utility fumen to-gray', 'utility fumen mirror', 'utility fumen text-to-fumen'
     ]));
-    assert.deepEqual(discord.difference(gui), new Set());
-    assert.deepEqual(discordLegacyRouteProjection(), []);
-    assert.deepEqual(activeDiscordGenericCompatibilityRoutes(), []);
-    assert.deepEqual(hiddenTextSearchCapabilities(), []);
+  });
+  test('selected minimum solutions carry the same source identity and keys on both hosts', () => {
+    // These fixture identifiers check transport only. A live solver must use the identities of its own output.
+    const pinned = { ...pc.createDefaultWorkspaceRequest(), lines: 1, boardMask: 0x3f0n,
+      queue: 'I', scoreMode: 'minimum-cover', pinnedSolutionKeys: ['I'],
+      pinnedSolutionDocument: 'ctk3_w0kCEDDwAPTr', pinnedSourceSetHash: 'cts1:ea2c4fa12ddc1b01' };
+    assert.deepEqual(pc.workspaceValidationCodes(pinned, 'web'), []);
+    const pcArgs = pc.workspaceRequestForDesktop(pinned, 'ko').arguments;
+    assert.equal(pc.buildWorkspaceCommand(pinned), serializeCliCommandArguments(pcArgs));
+    assert.equal(pcArgs[pcArgs.indexOf('--expected-source-set-hash') + 1], pinned.pinnedSourceSetHash);
+
+    const req = { ...recovery.createRecoveryBuildRequest(), middleMask: 15n,
+      resultMask: 240n, firstSupply: 'I', secondSupply: 'I' };
+    const selection = { sourceIdentity: '1'.repeat(64),
+      keys: ['recovery-tiling.v1:0|m0:a', 'recovery-tiling.v1:1|r0:b'] };
+    const argv = recovery.recoveryBuildDesktopRequest(req, 'ko', 1, selection).arguments;
+    assert.equal(recovery.recoveryBuildCommand(req, 1, selection), serializeCliCommandArguments(argv));
+    assert.ok(argv.includes('--minimum-solutions'));
+    assert.equal(argv[argv.indexOf('--minimum-source') + 1], selection.sourceIdentity);
+    assert.deepEqual(argv.flatMap((flag, i) => flag === '--required-solution' ? [argv[i + 1]] : []), selection.keys);
   });
 }

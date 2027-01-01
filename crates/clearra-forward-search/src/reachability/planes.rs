@@ -48,9 +48,17 @@ impl ForwardPlanes {
         retain: bool,
         immobile: bool,
         output: &mut Vec<ReachableLock>,
+        fold_aliases: bool,
     ) -> bool {
-        self.run::<false>(board, retain, immobile, output, &ForwardBoard::EMPTY)
-            .unwrap_or(false)
+        self.run::<false>(
+            board,
+            retain,
+            immobile,
+            output,
+            &ForwardBoard::EMPTY,
+            fold_aliases,
+        )
+        .unwrap_or(false)
     }
 
     pub(super) fn can_lock(
@@ -60,7 +68,14 @@ impl ForwardPlanes {
         require_rotation: bool,
     ) -> Option<bool> {
         // The membership specialization never emits locks or allocates.
-        self.run::<true>(board, require_rotation, false, &mut Vec::new(), &mask)
+        self.run::<true>(
+            board,
+            require_rotation,
+            false,
+            &mut Vec::new(),
+            &mask,
+            false,
+        )
     }
 
     #[inline]
@@ -71,6 +86,7 @@ impl ForwardPlanes {
         immobile: bool,
         output: &mut Vec<ReachableLock>,
         mask: &ForwardBoard,
+        fold_aliases: bool,
     ) -> Option<bool> {
         let kernel = match self {
             Self::Short(kernel) => kernel,
@@ -80,13 +96,20 @@ impl ForwardPlanes {
                 max_roof,
             } => {
                 if i16::from(board.occupied_height_10()) > *max_roof {
-                    return Some(full.solve::<SINGLE>(board, retain, immobile, output, mask));
+                    return Some(full.solve::<SINGLE>(
+                        board,
+                        retain,
+                        immobile,
+                        output,
+                        mask,
+                        fold_aliases,
+                    ));
                 }
                 low
             }
             Self::Scalar => return None,
         };
-        Some(kernel.solve::<SINGLE>(board, retain, immobile, output, mask))
+        Some(kernel.solve::<SINGLE>(board, retain, immobile, output, mask, fold_aliases))
     }
 }
 
@@ -409,6 +432,7 @@ impl<const N: usize> Kernel<N> {
         measure_immobility: bool,
         output: &mut Vec<ReachableLock>,
         mask: &ForwardBoard,
+        fold_aliases: bool,
     ) -> bool {
         let require_rotation = SINGLE && retain;
         let words = board.words();
@@ -545,11 +569,27 @@ impl<const N: usize> Kernel<N> {
             // rotation-only lock needs one of two classes, BFS also breaks
             // the tie for consumers asking for a single representative.
             if (retain && last.and(late_half[i]).any())
-                || (!retain && normal.and(last).without(plain[i]).any())
+                || (!fold_aliases && !retain && normal.and(last).without(plain[i]).any())
             {
                 return false;
             }
-            let locks = grounded[i].and(seen[i]);
+            // S, Z and I have two pairs of identical shapes. All four O
+            // shapes coincide. Compare only after the kick closure: the
+            // first reachable physical rotation owns each ordered lock.
+            // Earlier aliases have exactly the same support and mobility.
+            let mut locks = grounded[i].and(seen[i]);
+            if fold_aliases && !retain && i != 0 {
+                if self.shapes[0].bits == self.shapes[1].bits {
+                    for &prior in &seen[..i] {
+                        locks = locks.without(prior);
+                    }
+                } else if i >= 2 && self.shapes[i].bits == self.shapes[i - 2].bits {
+                    locks = locks.without(seen[i - 2]);
+                }
+                if !locks.any() {
+                    continue;
+                }
+            }
             let immobile = if measure_immobility {
                 locks.without(self.lateral(free[i]).or(free[i].down(10)))
             } else {
@@ -577,6 +617,11 @@ impl<const N: usize> Kernel<N> {
                             let index = self.witnesses[bit][i][class];
                             let evidence = self.kicks[usize::from(index)].evidence(lock.x, lock.y);
                             output.push(ReachableLock { evidence, ..lock });
+                            // A product requesting one arrival never exposes
+                            // the predecessor or the kick of a non-T lock.
+                            if !retain {
+                                break;
+                            }
                         }
                     }
                 });
@@ -835,8 +880,9 @@ mod tests {
                                 immobile,
                                 &mut expected,
                                 &ForwardBoard::EMPTY,
+                                false,
                             );
-                            assert_eq!(fast.solve(board, retain, immobile, &mut actual), ok);
+                            assert_eq!(fast.solve(board, retain, immobile, &mut actual, false), ok);
                             assert_eq!(actual, expected, "{rule:?} {piece:?} {height} {h}");
                         }
                         for (i, &mask) in template.state_masks.iter().enumerate() {
@@ -848,8 +894,14 @@ mod tests {
                             }
                             above_word |= h <= limit && mask.words()[2] != 0;
                             for spin in [false, true] {
-                                let expected =
-                                    full.solve::<true>(board, spin, false, &mut Vec::new(), &mask);
+                                let expected = full.solve::<true>(
+                                    board,
+                                    spin,
+                                    false,
+                                    &mut Vec::new(),
+                                    &mask,
+                                    false,
+                                );
                                 assert_eq!(
                                     fast.can_lock(board, mask, spin),
                                     Some(expected),
@@ -890,6 +942,38 @@ mod tests {
                             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                             if seed >> 62 == 0 {
                                 board.insert(bit);
+                            }
+                        }
+                        if piece != PieceKind::T {
+                            // Compare product-visible order, first physical
+                            // rotation, and spin evidence BEFORE field merging.
+                            let keys = |locks: &[ReachableLock]| {
+                                let mut masks = std::collections::HashSet::new();
+                                locks
+                                    .iter()
+                                    .filter(|l| masks.insert(l.mask))
+                                    .map(|l| {
+                                        (
+                                            l.mask,
+                                            l.rotation,
+                                            l.x,
+                                            l.y,
+                                            l.immobile,
+                                            l.immobile && l.evidence.last_action_was_rotation(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            let reference = keys(bfs.reachable_locks(board, piece, true, true));
+                            let compact =
+                                fast.collect_forward_locks(board, piece, false, true, true);
+                            assert_eq!(
+                                keys(compact),
+                                reference,
+                                "{piece:?} {height} {rule:?} {board:?}"
+                            );
+                            for &lock in compact {
+                                verify_witness(&bfs, board, piece, lock);
                             }
                         }
                         for (retain, immobile) in

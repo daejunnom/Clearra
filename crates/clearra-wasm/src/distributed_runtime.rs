@@ -1551,7 +1551,8 @@ impl WasmDistributedCoordinator {
         runtime: &WasmCommandRuntime,
         command_text: &str,
     ) -> Result<WasmDistributedPreparation, WasmCommandRuntimeError> {
-        let prepared = runtime.prepare_command_text(command_text)?;
+        let (prepared, score_coordinator_worker_count) =
+            runtime.prepare_distributed_command_text(command_text)?;
         let (request, webgpu_requested) = prepared.into_parts();
         if matches!(request.command(), AppCommand::SpinStructure(_)) {
             let workers = usize::from(request.resource_budget().workers()).max(1);
@@ -1735,18 +1736,11 @@ impl WasmDistributedCoordinator {
                 control: ExecutionControl::default(),
             }));
         }
-        if !request_needs_distributed_execution(&request) {
+        if !score_coordinator_worker_count
+            .map_or_else(|| request_needs_distributed_execution(&request), |n| n >= 2)
+        {
             return Ok(WasmDistributedPreparation::Serial);
         }
-        let score_coordinator_worker_count = score_product_worker_count(&request);
-        let request = if score_coordinator_worker_count.is_some() {
-            runtime
-                .prepare_distributed_score_child_command_text(command_text)?
-                .into_parts()
-                .0
-        } else {
-            request
-        };
         let prepared = match runtime.app_context().prepare_distributed_search(request) {
             DistributedSearchPreparation::Ready(response) => {
                 return Ok(WasmDistributedPreparation::Ready(
@@ -4068,17 +4062,8 @@ impl WasmDistributedVerifierRuntime {
         runtime: &WasmCommandRuntime,
         command_text: &str,
     ) -> Result<Self, WasmCommandRuntimeError> {
-        let prepared = runtime.prepare_command_text(command_text)?;
+        let (prepared, score_workers) = runtime.prepare_distributed_command_text(command_text)?;
         let (request, _) = prepared.into_parts();
-        let score_workers = score_product_worker_count(&request);
-        let request = if score_workers.is_some() {
-            runtime
-                .prepare_distributed_score_child_command_text(command_text)?
-                .into_parts()
-                .0
-        } else {
-            request
-        };
         let prepared = match runtime.app_context().prepare_distributed_search(request) {
             DistributedSearchPreparation::Search(prepared) => prepared,
             DistributedSearchPreparation::Ready(_) => {
@@ -5051,24 +5036,6 @@ fn is_compact_pc_failed_queue(problem: &clearra_problem::SearchProblem) -> bool 
             .pc_chance_evidence_policy()
             .pc_failed_queue_example_limit()
             .is_some()
-}
-
-fn score_product_worker_count(request: &AppRequest) -> Option<usize> {
-    if !matches!(
-        request.product_capability_contract(),
-        Some(
-            ProductCapabilityContract::PcScore
-                | ProductCapabilityContract::PcScoreFinder
-                | ProductCapabilityContract::PcScoreMinimals
-        )
-    ) {
-        return None;
-    }
-    match request.command() {
-        AppCommand::Pc(command) => Some(command.query().execution_policy().workers()),
-        AppCommand::Scenario(command) => Some(command.query().execution_policy().workers()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

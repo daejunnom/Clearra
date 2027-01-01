@@ -13,7 +13,10 @@ import {
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isClearraWasmBuildContract } from "../tools/clearra-wasm-build-contract.mjs";
+import {
+  clearraWasmBuildContractsEqual, createClearraWasmBuildContract,
+  isClearraWasmBuildContract, serializeClearraWasmManifest,
+} from "../tools/clearra-wasm-build-contract.mjs";
 
 export const ACCEPTED_WASM_BUILD_RECEIPT = "clearra-accepted-wasm-build.v1.json";
 export const ACCEPTED_WASM_BUILD_CONTRACT = "clearra.accepted-wasm-build.v1";
@@ -317,6 +320,31 @@ function validateProducerToolchains(value) {
   return Object.freeze(tools);
 }
 
+// Local static builds can reuse a CLI WASM producer directory. This does
+// not create a release receipt or change release authority checks. Copy only
+// verified payloads, then publish the manifest after both files are ready.
+export async function stageLocalWasmBuild(repository, source, destination) {
+  const contract = await createClearraWasmBuildContract(repository);
+  await requireDirectory(source);
+  const manifest = await validateWasmPayload(source, contract.runtime_identity.source_commit);
+  if (!clearraWasmBuildContractsEqual(contract, manifest.build)) {
+    throw new Error("prebuilt WASM differs from current engine sources");
+  }
+  // Recheck the bytes actually used, including after a producer update.
+  const [bindings, wasm] = await Promise.all([
+    validateArtifactFile(source, manifest.bindings, "bindings"),
+    validateArtifactFile(source, manifest.wasm, "WASM"),
+  ]);
+  await mkdir(destination, { recursive: true });
+  await requireDirectory(destination);
+  const put = (file, bytes) => writeFile(resolve(destination, file), bytes, { flag: "wx" });
+  await Promise.all([
+    put(manifest.bindings.path, bindings), put(manifest.wasm.path, wasm),
+    put("clearra_wasm.js", bindings), put("clearra_wasm_bg.wasm", wasm),
+  ]);
+  await put(WASM_MANIFEST, serializeClearraWasmManifest(manifest));
+}
+
 async function validateWasmPayload(root, expectedSourceCommit, archivedManifest) {
   const manifestBytes = await readRequiredFile(resolve(root, WASM_MANIFEST), "WASM manifest");
   let manifest;
@@ -376,6 +404,7 @@ async function validateArtifactFile(root, descriptor, label) {
   ) {
     throw new Error(`accepted WASM ${label} differs from its manifest`);
   }
+  return payload;
 }
 
 async function validateAliasFile(root, alias, descriptor, label) {

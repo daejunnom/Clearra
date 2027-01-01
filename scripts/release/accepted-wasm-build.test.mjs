@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -440,3 +440,27 @@ function runTryReuse(source, destination, output, currentRunId) {
     windowsHide: true,
   });
 }
+
+test("local web packaging copies verified engine bytes, rejects stale or altered inputs", async () => {
+  const { stageLocalWasmBuild } = await import("./accepted-wasm-build.mjs");
+  const { createClearraWasmBuildContract } = await import("../tools/clearra-wasm-build-contract.mjs");
+  const fixture = await createFixture();
+  const source = join(fixture.root, "source");
+  const output = join(fixture.root, "packaged");
+  try {
+    await mkdir(source);
+    for (const name of ["Cargo.toml", "Cargo.lock"]) await writeFile(join(source, name), "fixture");
+    const manifest = join(fixture.root, "clearra_wasm.manifest.json");
+    const artifact = JSON.parse(await readFile(manifest, "utf8"));
+    artifact.build = await createClearraWasmBuildContract(source);
+    await writeFile(manifest, JSON.stringify(artifact));
+    await stageLocalWasmBuild(source, fixture.root, output);
+    assert.deepEqual(await readFile(join(output, fixture.wasmPath)), await readFile(join(fixture.root, fixture.wasmPath)));
+    await writeFile(join(source, "Cargo.toml"), "changed");
+    await assert.rejects(stageLocalWasmBuild(source, fixture.root, output), /current engine sources/);
+    await writeFile(join(fixture.root, fixture.wasmPath), "changed");
+    await assert.rejects(stageLocalWasmBuild(source, fixture.root, output), /differs from its manifest/);
+  } finally {
+    await fixture.dispose();
+  }
+});

@@ -472,6 +472,23 @@ impl ReachabilityWorkspace {
         retain_rotation_evidence: bool,
         measure_immobility: bool,
     ) -> &[ReachableLock] {
+        self.collect_forward_locks(
+            board,
+            piece,
+            retain_rotation_evidence,
+            measure_immobility,
+            false,
+        )
+    }
+
+    pub(crate) fn collect_forward_locks(
+        &mut self,
+        board: ForwardBoard,
+        piece: PieceKind,
+        retain_rotation_evidence: bool,
+        measure_immobility: bool,
+        fold_aliases: bool,
+    ) -> &[ReachableLock] {
         let planes = self.forward[piece_index(piece)].get_or_insert_with(|| {
             planes::ForwardPlanes::compile(self.height, piece, self.rule_profile)
         });
@@ -480,6 +497,7 @@ impl ReachabilityWorkspace {
             retain_rotation_evidence,
             measure_immobility,
             &mut self.lock_output,
+            fold_aliases,
         ) {
             &self.lock_output
         } else {

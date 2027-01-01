@@ -1910,7 +1910,7 @@ fn expand_locks<const DISCOVER: bool>(
         // rotation. A single representative suffices in either case.
         // T corner spins still distinguish rotation and kick classes.
         let retain_rotation_evidence = !geometry_only
-            && (!DISCOVER || source.piece == PieceKind::T)
+            && source.piece == PieceKind::T
             && rotation_evidence_affects_result(config.spin_profile, source.piece);
         let measure_immobility =
             !geometry_only && immobility_affects_result(config.spin_profile, source.piece);
@@ -1933,11 +1933,12 @@ fn expand_locks<const DISCOVER: bool>(
                 depth,
             )
         } else {
-            reachability.forward_locks(
+            reachability.collect_forward_locks(
                 key.board,
                 source.piece,
                 retain_rotation_evidence,
                 measure_immobility,
+                true,
             )
         };
         generated_locks = generated_locks.saturating_add(locks.len() as u64);

@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { enterManagedBuildOrRelaunch } from './clearra-build-policy.mjs';
+import { stageLocalWasmBuild } from '../release/accepted-wasm-build.mjs';
 import { verifyGuiAssetExport } from './clearra-gui-assets.mjs';
 import { frontendPaths, stageFrontendAcceleratorAssets, stageFrontendPublicAssets, writeFrontendTypeForwarder } from './clearra-frontend-paths.mjs';
 
@@ -12,6 +13,7 @@ const sourceRoot = resolve(dirname(self), '..', '..');
 
 export function frontendOptions(args) {
   const { values } = parseArgs({ args, strict: true, options: {
+    'prebuilt-wasm': { type: 'string' },
     app: { type: 'string' }, task: { type: 'string', default: 'build' },
     environment: { type: 'string', default: 'native' },
     port: { type: 'string' }, mode: { type: 'string' },
@@ -27,6 +29,10 @@ export function frontendOptions(args) {
   }
   if (values.recovery && (values.app !== 'web' || values.task !== 'dev' || values.mode !== 'local-recovery')) {
     throw new Error('Recovery only serves existing web WASM in local-recovery mode');
+  }
+  if (values['prebuilt-wasm'] !== undefined && (!values['prebuilt-wasm'].trim() ||
+      values.app !== 'web' || values.task !== 'build' || values.environment !== 'native')) {
+    throw new Error('--prebuilt-wasm requires a native web frontend build and a directory');
   }
   return values;
 }
@@ -45,8 +51,10 @@ export function frontendPlan(options, paths) {
     // Release binaries remain outside Git source history. Stage only signed-
     // catalogued bytes into the accepted Pages artifact, never into source.
     if (options.task === 'build') commands.push({ kind: 'accelerator-assets', arguments: [] });
-    commands.push({ kind: 'wasm', arguments: ['--environment', options.environment,
-      '--destination', resolve(paths.publicDir, 'wasm')] });
+    const wasm = resolve(paths.publicDir, 'wasm');
+    commands.push(options['prebuilt-wasm']
+      ? { kind: 'prebuilt-wasm', arguments: [resolve(options['prebuilt-wasm']), wasm] }
+      : { kind: 'wasm', arguments: ['--environment', options.environment, '--destination', wasm] });
   }
   const arguments_ = options.task === 'build' ? ['build'] : ['--host', options.host];
   // The default bundle loader writes node_modules/.vite-temp before config hooks.
@@ -112,6 +120,7 @@ export async function main(args = process.argv.slice(2)) {
   await executeFrontendPlan(frontendPlan(options, paths), {
     run: command => command.kind === 'public-assets' ? stageFrontendPublicAssets(paths)
       : command.kind === 'accelerator-assets' ? stageFrontendAcceleratorAssets(paths)
+      : command.kind === 'prebuilt-wasm' ? stageLocalWasmBuild(sourceRoot, ...command.arguments)
       : command.kind === 'verify-gui-assets' ? verifyGuiAssetExport(paths)
       : runNode(scripts[command.kind], command.arguments, environment, paths.appRoot),
     afterSync: () => writeFrontendTypeForwarder(paths),

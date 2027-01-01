@@ -393,3 +393,13 @@ test('Pages acceptance owns managed sync after verified WASM and before direct V
   assert.doesNotMatch(leaf.slice(stage, vite), /Invoke-WasmProductArtifactBuild/u,
     'frontend preparation must not recompile or relabel the accepted WASM');
 });
+
+test('explicit web engine input consumes an existing WASM producer and never calls Cargo', () => {
+  const options = frontendOptions(['--app', 'web', '--task', 'build', '--prebuilt-wasm', 'producer']);
+  const plan = frontendPlan(options, { publicDir: transaction });
+  assert.equal(plan.some(command => command.kind === 'wasm'), false);
+  assert.deepEqual(plan.find(command => command.kind === 'prebuilt-wasm').arguments,
+    [resolve('producer'), resolve(transaction, 'wasm')]);
+  assert.throws(() => frontendOptions(['--app','desktop','--prebuilt-wasm','foo']), /requires/);
+  assert.throws(() => frontendOptions(['--app','web','--task','dev','--prebuilt-wasm','foo']), /requires/);
+});

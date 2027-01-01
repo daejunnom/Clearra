@@ -3826,16 +3826,7 @@ impl WasmCommandRuntime {
         &self,
         command_text: &str,
     ) -> Result<AppRequest, WasmCommandRuntimeError> {
-        let request = self
-            .parse_command(command_text)?
-            .with_runtime_webgpu_available(self.host_capabilities.webgpu_available())
-            .to_app_request()
-            .map_err(WasmCommandRuntimeError::from_cli_command)?;
-        validate_build_memory_authorities(&request)?;
-        Ok(
-            request
-                .with_product_retention_budget(self.host_capabilities.product_retention_budget()),
-        )
+        Ok(self.prepare_command_text(command_text)?.request)
     }
 
     pub fn run_command_text(
@@ -3908,50 +3899,51 @@ impl WasmCommandRuntime {
         &self,
         command_text: &str,
     ) -> Result<PreparedWasmCommand, WasmCommandRuntimeError> {
-        let parsed = self.parse_command(command_text)?;
-        let webgpu_requested = parsed.requests_webgpu();
-        let request = parsed
-            .with_runtime_webgpu_available(self.host_capabilities.webgpu_available())
-            .to_app_request()
-            .map_err(WasmCommandRuntimeError::from_cli_command)?;
-        validate_build_memory_authorities(&request)?;
-        Ok(PreparedWasmCommand {
-            request: request
-                .with_product_retention_budget(self.host_capabilities.product_retention_budget()),
-            webgpu_requested,
-        })
+        self.prepare_parsed(self.parse_command(command_text)?, None)
     }
 
-    /// Rebuilds a typed score request for one browser child session. The
-    /// browser coordinator retains the user's worker policy; every producer
-    /// and verifier session is deliberately single-threaded so one logical
-    /// worker cannot recursively request another worker pool.
-    pub(crate) fn prepare_distributed_score_child_command_text(
+    pub(crate) fn prepare_distributed_command_text(
         &self,
         command_text: &str,
+    ) -> Result<(PreparedWasmCommand, Option<usize>), WasmCommandRuntimeError> {
+        let (parsed, owner_workers) = self
+            .parse_command(command_text)?
+            .into_score_worker_session();
+        Ok((self.prepare_parsed(parsed, owner_workers)?, owner_workers))
+    }
+
+    fn prepare_parsed(
+        &self,
+        parsed: CliCommandRequest,
+        owner_workers: Option<usize>,
     ) -> Result<PreparedWasmCommand, WasmCommandRuntimeError> {
-        let parsed = self.parse_command(command_text)?;
         let webgpu_requested = parsed.requests_webgpu();
         let request = parsed
             .with_runtime_webgpu_available(self.host_capabilities.webgpu_available())
-            .with_workers(1)
-            .with_use_all_logical_processors(false)
             .to_app_request()
             .map_err(WasmCommandRuntimeError::from_cli_command)?;
-        if !matches!(
-            request.product_capability_contract(),
-            Some(
-                ProductCapabilityContract::PcScore
-                    | ProductCapabilityContract::PcScoreFinder
-                    | ProductCapabilityContract::PcScoreMinimals
-            )
-        ) {
-            return Err(WasmCommandRuntimeError::new(
-                "E_WASM_DISTRIBUTED_SCORE_CHILD",
-                "distributed score child preparation requires a typed score product",
-            ));
-        }
         validate_build_memory_authorities(&request)?;
+        let request = if owner_workers.is_some() {
+            if !matches!(
+                request.command(),
+                AppCommand::Pc(_) | AppCommand::Scenario(_)
+            ) || !matches!(
+                request.product_capability_contract(),
+                Some(
+                    ProductCapabilityContract::PcScore
+                        | ProductCapabilityContract::PcScoreFinder
+                        | ProductCapabilityContract::PcScoreMinimals
+                )
+            ) {
+                return Err(WasmCommandRuntimeError::new(
+                    "E_WASM_DISTRIBUTED_SCORE_CHILD",
+                    "distributed score child preparation requires a typed score product",
+                ));
+            }
+            request
+        } else {
+            request.with_product_retention_budget(self.host_capabilities.product_retention_budget())
+        };
         Ok(PreparedWasmCommand {
             request,
             webgpu_requested,
