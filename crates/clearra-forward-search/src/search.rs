@@ -1025,6 +1025,16 @@ impl ForwardQueueSession {
         Ok(())
     }
 
+    // A worker can finish the last lock in the same transaction as its
+    // parent. Only the spin projection factors through an exact multiplicity
+    // and one representative. Leave small queues and the existing large
+    // frontier policy alone. The serial path remains a differential oracle.
+    pub(crate) fn folds_spin_frontier(&self) -> bool {
+        matches!(self.config.mode, ForwardSearchMode::SpinFinder(_))
+            && self.layer_index.checked_add(2) == Some(self.queue.len())
+            && (32..TERMINAL_FUSION_MIN_PARENT_STATES).contains(&self.current.len())
+    }
+
     pub(crate) fn should_fuse_terminal_children(&self) -> bool {
         self.current.len() >= TERMINAL_FUSION_MIN_PARENT_STATES
             || (matches!(self.config.mode, ForwardSearchMode::MaximumDamage)
@@ -1075,6 +1085,28 @@ impl ForwardQueueSession {
     ) {
         self.visited_states = self.visited_states.saturating_add(1);
         self.generated_locks = self.generated_locks.saturating_add(generated_locks);
+        if self.folds_spin_frontier() {
+            debug_assert!(key.hold.is_none() && key.cursor as usize == self.queue.len());
+            debug_assert!(terminal_actions
+                .iter()
+                .all(|a| matches!(a, ExpandedAction::Spin { .. })));
+            if !terminal_actions.is_empty() {
+                // The serial queue reduces equal state keys before expanding.
+                // Keep precisely that prefix node. Repeated arrivals update
+                // its weight, already referenced by each terminal trace.
+                // An empty continuation cannot contribute any evidence.
+                let previous = self.next.len();
+                self.insert_child(key, damage_state, parents, step);
+                if self.next.len() != previous {
+                    let parents = self.next[previous].traces;
+                    for action in terminal_actions.drain(..) {
+                        self.absorb_action(parents, action);
+                    }
+                }
+            }
+            terminal_actions.clear();
+            return;
+        }
         let record_damage_prefix = matches!(self.config.mode, ForwardSearchMode::MaximumDamage)
             && (parents.is_empty() || step.damage() > 0)
             && self

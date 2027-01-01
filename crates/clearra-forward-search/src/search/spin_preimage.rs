@@ -208,33 +208,20 @@ pub(super) fn short(
 fn setup_poses(piece: PieceKind) -> &'static [&'static Section] {
     static POSES: [OnceLock<Vec<&'static Section>>; 7] = [const { OnceLock::new() }; 7];
     POSES[piece_index(piece)].get_or_init(|| {
-        let mut poses: Vec<&Section> = Vec::new();
-        for section in ClearIndex::get(piece).by_gap.iter().flatten() {
-            if section.offset == 0 && !poses.iter().any(|other| other.rows == section.rows) {
-                poses.push(section);
-            }
-        }
-        poses
+        ClearIndex::get(piece)
+            .by_gap
+            .iter()
+            .flatten()
+            .filter(|section| section.offset == 0)
+            .collect()
     })
 }
 
 fn prepare(board: ForwardBoard, height: u8, section: &Section, bottom: u8) -> Option<ForwardBoard> {
-    let mut support = bottom == 0;
-    let mut bits = 0_u64;
-    for i in 0..section.span {
-        let mask = section.rows[usize::from(i)];
-        let y = bottom + i;
-        if board.row_10(y) & mask != 0 {
-            return None;
-        }
-        if !support && board.row_10(y - 1) & mask != 0 {
-            support = true;
-        }
-        bits |= u64::from(mask) << (10 * i);
-    }
-    if !support {
+    if !section.fits_supported(Section::window(board, bottom)) {
         return None;
     }
+    let bits = section.mask;
     let bit = usize::from(bottom) * 10;
     let word = bit / 64;
     let shift = bit % 64;

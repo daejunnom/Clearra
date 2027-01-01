@@ -108,7 +108,7 @@ impl LockFilter {
             return true;
         }
         let gaps = demand::Gaps::from_pieces(residual(key, q)).unwrap();
-        if (gaps.clearable(b, need as u8) as usize) < need {
+        if !can_fund_rows(gaps, b, need, left) {
             return false;
         }
         if left == 1 {
@@ -132,6 +132,46 @@ impl LockFilter {
     }
 }
 
+// Each future cleared row is either a surviving original row (it never
+// changes column), or a fresh row. Charge its missing cells to the distinct
+// blocks placed there. Even the cheapest feasible set must fit in 4*left.
+// This relaxes the placement, hold and simultaneous-clear constraints.
+fn can_fund_rows(gaps: &demand::Gaps, b: ForwardBoard, need: usize, left: usize) -> bool {
+    if need <= 1 {
+        return need == 0 || gaps.clearable(b, 1) != 0;
+    }
+    let budget = 4 * left;
+    if need > budget {
+        return false;
+    }
+    if 10 * need <= budget {
+        return usize::from(gaps.clearable(b, need as u8)) == need;
+    }
+    // The caller only invokes the cover relaxation for <= COVER_LIMIT+1 pieces.
+    let mut cheapest = [11u8; 4 * (COVER_LIMIT + 1)];
+    let slots = &mut cheapest[..need];
+    if gaps.contains(FULL as u16) {
+        slots.fill(10);
+    }
+    for y in 0..b.occupied_height_10() {
+        let gap = FULL as u16 ^ b.row_10(y);
+        if !gaps.contains(gap) {
+            continue;
+        }
+        let cost = gap.count_ones() as u8;
+        if cost >= slots[need - 1] {
+            continue;
+        }
+        let mut i = need - 1;
+        while i > 0 && slots[i - 1] > cost {
+            slots[i] = slots[i - 1];
+            i -= 1;
+        }
+        slots[i] = cost;
+    }
+    slots[need - 1] <= 10 && slots.iter().copied().map(usize::from).sum::<usize>() <= budget
+}
+
 fn residual(key: StateKey, q: &[PieceKind]) -> impl Iterator<Item = PieceKind> + '_ {
     std::iter::once(key.active)
         .chain(key.hold)
@@ -146,7 +186,8 @@ fn last(
     exact: bool,
 ) -> bool {
     let index = demand::ClearIndex::get(p);
-    for y in 0..b.occupied_height_10() {
+    let height = b.occupied_height_10();
+    for y in 0..height {
         for section in &index.by_gap[usize::from(FULL as u16 ^ b.row_10(y))] {
             let Some(bottom) = y.checked_sub(section.offset) else {
                 continue;
@@ -154,7 +195,12 @@ fn last(
             if bottom + section.span > crate::FORWARD_BOARD_HEIGHT {
                 continue;
             }
-            let Some(n) = section.clears(b, bottom) else {
+            // The index owns only the lowest cleared row. Any other
+            // cleared row must intersect this last piece above that row.
+            if usize::from(section.span - section.offset) < need {
+                continue;
+            }
+            let Some(n) = section.clears(demand::Section::window(b, bottom)) else {
                 continue;
             };
             if usize::from(n) < need || (exact && usize::from(n) != need) {
@@ -163,14 +209,11 @@ fn last(
             let Some(profile) = save else {
                 return true;
             };
-            if usize::from(b.occupied_height_10().max(bottom + section.span)) > ROWS {
+            if usize::from(height.max(bottom + section.span)) > ROWS {
                 return true;
             }
             let before = tiling::packed(b);
-            let mut mask = 0u128;
-            for k in 0..section.span {
-                mask |= u128::from(section.rows[usize::from(k)]) << ((bottom + k) * 10);
-            }
+            let mask = u128::from(section.mask) << (bottom * 10);
             if tiling::preservation(profile, p, before, mask, tiling::full_rows(before | mask))
                 != BeforeSpinEvidenceDecision::Rejects
             {
@@ -392,6 +435,16 @@ mod tests {
     use super::*;
     use clearra_supply::queue::queue_pattern_expression::QueuePatternExpression;
     use ForwardSpinLineRequirement::{AtLeast, Exact};
+
+    #[test]
+    fn separate_gap_witnesses_must_fit_one_shared_cell_budget() {
+        let gaps = demand::Gaps::from_pieces([PieceKind::I; 2].into_iter()).unwrap();
+        let board = |row: u64| ForwardBoard::from_words([row | row << 10, 0, 0, 0]);
+        let short = board(0x1f);
+        assert_eq!(gaps.clearable(short, 2), 2);
+        assert!(!can_fund_rows(gaps, short, 2, 2));
+        assert!(can_fund_rows(gaps, board(0x3f), 2, 2));
+    }
 
     #[test]
     fn every_pair_keeps_the_ordered_seed_witnesses() {

@@ -312,6 +312,7 @@ pub(super) struct ClearIndex {
 }
 
 pub(super) struct Section {
+    pub(super) mask: u64,
     pub(super) rows: [u16; 4],
     pub(super) span: u8,
     pub(super) offset: u8,
@@ -328,6 +329,13 @@ impl ClearIndex {
                 .get(piece)
                 .expect("standard piece");
             for rotation in RotationState::ALL {
+                // These probes ask only about geometry, support and possible
+                // spin classes. T keeps every orientation. Aliases on the
+                // other pieces have identical tests, including immobility.
+                // The physical kick search still retains all four rotations.
+                if rotation != super::canonical_result_rotation(piece, rotation) {
+                    continue;
+                }
                 let shape = definition.shape(rotation);
                 let mut rows = [0_u16; 4];
                 let mut span = 0;
@@ -339,8 +347,13 @@ impl ClearIndex {
                 }
                 for x in 0..=10 - width {
                     let rows = rows.map(|r| r << x);
+                    let mask = rows
+                        .iter()
+                        .enumerate()
+                        .fold(0_u64, |acc, (i, &row)| acc | (u64::from(row) << (10 * i)));
                     for offset in 0..span {
                         by_gap[usize::from(rows[usize::from(offset)])].push(Section {
+                            mask,
                             rows,
                             span,
                             offset,
@@ -372,7 +385,8 @@ impl ClearIndex {
                 if bottom + section.span > config.height {
                     continue;
                 }
-                let Some(lines) = section.clears(board, bottom) else {
+                let window = Section::window(board, bottom);
+                let Some(lines) = section.clears(window) else {
                     continue;
                 };
                 if let ForwardSearchMode::SpinFinder(target) = config.mode {
@@ -385,7 +399,7 @@ impl ClearIndex {
                         continue;
                     }
                     if section
-                        .possible_spin(config, board, self.piece, bottom)
+                        .possible_spin(config, board, self.piece, bottom, window)
                         .is_some()
                     {
                         return true;
@@ -409,7 +423,8 @@ impl ClearIndex {
                 if meets(TetrioDamageAction::LineClear(lines)) {
                     return true;
                 }
-                if let Some(mini) = section.possible_spin(config, board, self.piece, bottom) {
+                if let Some(mini) = section.possible_spin(config, board, self.piece, bottom, window)
+                {
                     // A three-corner mini may be upgraded by a fifth kick.
                     // Keep the best possible award until the real edge is known.
                     let action = if self.piece == PieceKind::T {
@@ -430,25 +445,45 @@ impl ClearIndex {
 }
 
 impl Section {
-    pub(super) fn clears(&self, board: ForwardBoard, bottom: u8) -> Option<u8> {
-        let mut lines = 0;
-        let mut grounded = bottom == 0;
-        for i in 0..self.span {
-            let row = board.row_10(bottom + i);
-            let mask = self.rows[usize::from(i)];
-            if row & mask != 0 {
-                return None;
-            }
-            if row | mask == FULL {
-                // Each multi-line placement belongs to its lowest cleared row.
-                if i < self.offset {
-                    return None;
-                }
-                lines += 1;
-            }
-            grounded |= !grounded && board.row_10(bottom + i - 1) & mask != 0;
+    // One support row, up to four occupied rows and the roof fit in a
+    // single word. The synthetic floor is full. Above the board is sky.
+    #[inline]
+    pub(super) fn window(board: ForwardBoard, bottom: u8) -> u64 {
+        let words = board.words();
+        if bottom == 0 {
+            return (words[0] << 10) | u64::from(FULL);
         }
-        grounded.then_some(lines)
+        let bit = usize::from(bottom - 1) * 10;
+        let word = bit / 64;
+        let shift = bit % 64;
+        let mut cells = words[word] >> shift;
+        if shift != 0 && word < 3 {
+            cells |= words[word + 1] << (64 - shift);
+        }
+        cells
+    }
+
+    #[inline]
+    pub(super) fn fits_supported(&self, window: u64) -> bool {
+        window & (self.mask << 10) == 0 && window & self.mask != 0
+    }
+
+    #[inline]
+    pub(super) fn clears(&self, window: u64) -> Option<u8> {
+        if !self.fits_supported(window) {
+            return None;
+        }
+        let rows = crate::board::full_rows_6((window >> 10) | self.mask) & ((1 << self.span) - 1);
+        // Each multi-line placement belongs to its lowest cleared row.
+        (rows & ((1 << self.offset) - 1) == 0).then_some(rows.count_ones() as u8)
+    }
+
+    fn immobile(&self, window: u64) -> bool {
+        const LEFT: u64 = 1 | 1 << 10 | 1 << 20 | 1 << 30;
+        let cells = window >> 10;
+        self.mask & (window >> 20) != 0
+            && self.mask & ((cells << 1) | LEFT) != 0
+            && self.mask & ((cells >> 1) | (LEFT << 9)) != 0
     }
 
     fn possible_spin(
@@ -457,6 +492,7 @@ impl Section {
         board: ForwardBoard,
         piece: PieceKind,
         y: u8,
+        window: u64,
     ) -> Option<bool> {
         let profile = config.spin_profile;
         if piece == PieceKind::T
@@ -470,17 +506,7 @@ impl Section {
         if !super::immobility_affects_result(profile, piece) {
             return None;
         }
-        let mut left = false;
-        let mut right = false;
-        let mut up = false;
-        for i in 0..self.span {
-            let row = board.row_10(y + i);
-            let mask = self.rows[usize::from(i)];
-            left |= mask & ((row << 1) | 1) != 0;
-            right |= mask & ((row >> 1) | 512) != 0;
-            up |= board.row_10(y + i + 1) & mask != 0;
-        }
-        (left && right && up)
+        self.immobile(window)
             .then_some(piece == PieceKind::T || profile.non_t_spins_score_as_t_spin_mini())
     }
 }
@@ -492,6 +518,86 @@ mod tests {
         ForwardSpinTarget, ReachabilityWorkspace, RuleProfileId,
     };
     use super::*;
+
+    #[test]
+    fn packed_sections_match_all_rotations_and_scalar_rows() {
+        let mut seed = 0x5dc8_1a20_60b2_ab19_u64;
+        for piece in PieceKind::STANDARD_TETROMINOES {
+            let definition = standard_tetromino_registry().get(piece).unwrap();
+            let index = ClearIndex::get(piece);
+            for rotation in RotationState::ALL {
+                let shape = definition.shape(rotation);
+                let width = shape.cells().iter().map(|c| c.x()).max().unwrap() + 1;
+                for x in 0..=10 - width {
+                    let mut sections = [0_u16; 4];
+                    for c in shape.cells() {
+                        sections[c.y() as usize] |= 1 << (x + c.x());
+                    }
+                    for (offset, &gap) in sections.iter().enumerate().filter(|(_, gap)| **gap != 0)
+                    {
+                        let mut hits = index.by_gap[usize::from(gap)]
+                            .iter()
+                            .filter(|s| s.rows == sections && usize::from(s.offset) == offset);
+                        let section = hits
+                            .next()
+                            .expect("every physical direction is represented");
+                        assert!(hits.next().is_none());
+                        for bottom in 0..=24 - section.span {
+                            for sample in 0..6 {
+                                let mut board =
+                                    ForwardBoard::from_words(std::array::from_fn(|_| {
+                                        seed =
+                                            seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                        seed
+                                    }));
+                                if sample < 4 {
+                                    let mut words = board.words();
+                                    for (dy, row) in sections.iter().enumerate() {
+                                        for dx in 0..10 {
+                                            let bit = 10 * (usize::from(bottom) + dy) + dx;
+                                            if bit >= 240 {
+                                                continue;
+                                            }
+                                            let m = 1 << (bit % 64);
+                                            if row & (1 << dx) != 0 {
+                                                words[bit / 64] &= !m;
+                                            } else if dy == offset || sample == 0 {
+                                                words[bit / 64] |= m;
+                                            }
+                                        }
+                                    }
+                                    board = ForwardBoard::from_words(words);
+                                }
+                                let mut free = true;
+                                let mut down = bottom == 0;
+                                let (mut left, mut right, mut up) = (false, false, false);
+                                let mut full = 0_u8;
+                                for dy in 0..section.span {
+                                    let y = bottom + dy;
+                                    let row = board.row_10(y);
+                                    let mask = sections[usize::from(dy)];
+                                    free &= row & mask == 0;
+                                    down |= y > 0 && board.row_10(y - 1) & mask != 0;
+                                    left |= ((row << 1) | 1) & mask != 0;
+                                    right |= ((row >> 1) | 512) & mask != 0;
+                                    up |= board.row_10(y + 1) & mask != 0;
+                                    full |= u8::from(row | mask == FULL) << dy;
+                                }
+                                let window = Section::window(board, bottom);
+                                assert_eq!(section.fits_supported(window), free && down);
+                                assert_eq!(section.immobile(window), left && right && up);
+                                assert_eq!(
+                                    section.clears(window),
+                                    (free && down && full & ((1 << offset) - 1) == 0)
+                                        .then_some(full.count_ones() as u8)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn projected_sections_cover_all_standard_rotations() {

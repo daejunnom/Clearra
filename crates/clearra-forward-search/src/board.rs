@@ -283,7 +283,7 @@ impl ForwardBoard {
 // row marker i to positions 10*i + 45 - 9*j. Only j == i lands in 45..51,
 // and the 36 sums are distinct, so there is no carry into another marker.
 #[inline]
-fn full_rows_6(bits: u64) -> u32 {
+pub(crate) fn full_rows_6(bits: u64) -> u32 {
     const STARTS: u64 = 1 | 1 << 10 | 1 << 20 | 1 << 30 | 1 << 40 | 1 << 50;
     const GATHER: u64 = 1 | 1 << 9 | 1 << 18 | 1 << 27 | 1 << 36 | 1 << 45;
     let pairs = bits & (bits >> 1);

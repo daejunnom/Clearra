@@ -604,7 +604,8 @@ impl ForwardParallelCoordinator {
                         key,
                         damage,
                         damage_floor: fixed.session.config.damage_floor,
-                        fuse_terminal: fixed.session.should_fuse_terminal_children(),
+                        fuse_terminal: fixed.session.should_fuse_terminal_children()
+                            || fixed.session.folds_spin_frontier(),
                     });
                 }
             }
@@ -634,7 +635,8 @@ impl ForwardParallelCoordinator {
                             key,
                             damage,
                             damage_floor: session.config.damage_floor,
-                            fuse_terminal: session.should_fuse_terminal_children(),
+                            fuse_terminal: session.should_fuse_terminal_children()
+                                || session.folds_spin_frontier(),
                         });
                     }
                 } else {
@@ -788,18 +790,13 @@ impl ForwardParallelCoordinator {
                     actions,
                 },
             ) => {
-                let parents = fixed.session.current[index].traces;
-                fixed.session.visited_states = fixed
-                    .session
-                    .visited_states
-                    .saturating_add(1 + folded_terminal_states);
-                fixed.session.generated_locks = fixed
-                    .session
-                    .generated_locks
-                    .saturating_add(generated_locks);
-                for action in actions {
-                    fixed.session.absorb_action(parents, action);
-                }
+                absorb_expansion(
+                    &mut fixed.session,
+                    index,
+                    generated_locks,
+                    folded_terminal_states,
+                    actions,
+                )?;
                 self.progress.visited_states = fixed.session.visited_states;
                 self.progress.generated_locks = fixed.session.generated_locks;
             }
@@ -819,15 +816,14 @@ impl ForwardParallelCoordinator {
                         .ok_or(ForwardParallelError::InvalidState(
                             "forward_parallel_pattern_session_missing",
                         ))?;
-                let parents = session.current[index].traces;
                 let before = (session.visited_states, session.generated_locks);
-                session.visited_states = session
-                    .visited_states
-                    .saturating_add(1 + folded_terminal_states);
-                session.generated_locks = session.generated_locks.saturating_add(generated_locks);
-                for action in actions {
-                    session.absorb_action(parents, action);
-                }
+                absorb_expansion(
+                    session,
+                    index,
+                    generated_locks,
+                    folded_terminal_states,
+                    actions,
+                )?;
                 // A new pattern starts a fresh session. Include fused tails
                 // without resetting the coordinator's cumulative progress.
                 self.progress.visited_states = self
@@ -1446,6 +1442,45 @@ fn apply_session_progress(
     progress.pattern_count = pattern_count;
 }
 
+fn absorb_expansion(
+    session: &mut ForwardQueueSession,
+    index: usize,
+    generated_locks: u64,
+    folded_terminal_states: u64,
+    actions: Vec<ExpandedAction>,
+) -> Result<(), ForwardParallelError> {
+    if session.folds_spin_frontier() {
+        // This layer is retired without a second dispatch. Never accept
+        // an unfinished child or a reply from an incompatible worker.
+        for action in &actions {
+            match action {
+                ExpandedAction::Spin { .. } => {}
+                ExpandedAction::TerminalExpansion { key, actions, .. }
+                    if key.hold.is_none()
+                        && key.cursor as usize == session.queue.len()
+                        && actions
+                            .iter()
+                            .all(|a| matches!(a, ExpandedAction::Spin { .. })) => {}
+                _ => {
+                    return Err(ForwardParallelError::InvalidState(
+                        "forward_parallel_unfinished_spin_tail",
+                    ))
+                }
+            }
+        }
+    }
+    let parents = session.current[index].traces;
+    session.visited_states = session
+        .visited_states
+        .saturating_add(1)
+        .saturating_add(folded_terminal_states);
+    session.generated_locks = session.generated_locks.saturating_add(generated_locks);
+    for action in actions {
+        session.absorb_action(parents, action);
+    }
+    Ok(())
+}
+
 fn seal_fixed_layer(fixed: &mut FixedCoordinator) {
     seal_session_layer(&mut fixed.session, &fixed.pending);
 }
@@ -1457,6 +1492,13 @@ fn seal_session_layer(session: &mut ForwardQueueSession, pending: &PendingTasks)
         && session.current_cursor >= session.current.len()
         && pending.is_empty()
     {
+        if session.folds_spin_frontier() {
+            // The index contained only evidence owners for locks that
+            // workers have already completed. The last reply has drained.
+            session.peak_frontier = session.peak_frontier.max(session.next.len());
+            session.next.clear();
+            session.next_index.clear();
+        }
         if session.next.is_empty() {
             session.finish_pass();
             return;
@@ -2872,6 +2914,59 @@ mod tests {
         coordinator
             .finish_with_control(reported_workers_used, &control)
             .expect("parallel finish")
+    }
+
+    #[test]
+    fn folded_spin_tail_keeps_first_path_and_all_parent_weights() {
+        use PieceKind::*;
+        let mut nonempty = 0;
+        let mut weighted_terminal = false;
+        for hold in [false, true] {
+            for policy in [
+                ForwardLineClearPolicy::Any,
+                ForwardLineClearPolicy::PreserveBackToBack,
+            ] {
+                for (profile, target) in [
+                    (
+                        SpinProfileId::TSpinsPlus,
+                        ForwardSpinTarget::new(Some(1), ForwardSpinCategory::T),
+                    ),
+                    (
+                        SpinProfileId::AllMiniPlus,
+                        ForwardSpinTarget::at_least(1, ForwardSpinCategory::Other),
+                    ),
+                    (SpinProfileId::AllSpinPlus, ForwardSpinTarget::default()),
+                ] {
+                    let query = ForwardSearchQuery::new(
+                        Board256Mask::from_words([0x280f8ffff8f, 0, 0, 0]),
+                        8,
+                        vec![I, O, T, S],
+                        hold,
+                        RuleProfileId::SrsPlus,
+                        profile,
+                        None,
+                        None,
+                        ForwardSearchMode::SpinFinder(target),
+                    )
+                    .with_line_clear_policy(policy);
+                    let mut expected = run_serial(query.clone());
+                    canonicalize_outcomes(expected.outcomes_mut(), &ExecutionControl::default())
+                        .expect("canonicalize serial outcomes");
+                    let actual = run_parallel(query, 4);
+                    nonempty += usize::from(!expected.outcomes().is_empty());
+                    weighted_terminal |= actual
+                        .outcomes()
+                        .iter()
+                        .any(|o| o.path().len() == 4 && o.evidence_path_count() != "1");
+                    assert_eq!(
+                        actual.outcomes(),
+                        expected.outcomes(),
+                        "{hold:?} {policy:?} {profile:?}"
+                    );
+                }
+            }
+        }
+        assert!(nonempty > 0 && weighted_terminal);
     }
 
     fn field_query(source: ForwardPieceSource, hold: bool, board: u64) -> ForwardSearchQuery {
