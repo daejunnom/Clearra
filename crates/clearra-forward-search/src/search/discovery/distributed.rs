@@ -43,9 +43,21 @@ pub(super) fn field_tasks(
     // Budget packets over the entire frontier. Applying the desired wave
     // count independently to every root creates many empty intervals and
     // pays the durable worker round trip even when a lock has no children.
-    let parts = field_parts(roots.len(), queue_len, workers);
-    let mut tasks = Vec::with_capacity(roots.len() * usize::from(parts));
-    for action in roots.into_iter().rev() {
+    let steady = usize::from(field_parts(roots.len(), queue_len, workers));
+    // Like the other adaptive frontiers, shrink packets for the last
+    // two waves. A worker cannot hand off a suspended DFS. Split only
+    // at whole root boundaries so ranks and retirement stay in DFS order.
+    // Short suffixes cannot amortize another journal round trip.
+    let budget = if queue_len > 4 && workers > 1 {
+        workers.saturating_mul(2)
+    } else {
+        0
+    };
+    let tail = (budget / steady).max(1).min(roots.len());
+    let extra = steady.min(budget).min(64 - steady);
+    let mut tasks = Vec::with_capacity(roots.len() * steady + tail * extra);
+    for (index, action) in roots.into_iter().enumerate().rev() {
+        let parts = (steady + if index < tail { extra } else { 0 }) as u8;
         if let ExpandedAction::Child {
             key,
             damage_state,

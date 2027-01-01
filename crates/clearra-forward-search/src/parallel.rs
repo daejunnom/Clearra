@@ -3278,8 +3278,23 @@ mod tests {
                 let target = workers * TARGET_ADAPTIVE_BATCHES_PER_WORKER
                     * (length - 2).div_ceil(2);
                 assert!(packets >= roots && packets >= workers);
-                assert!(packets < target + roots);
-                assert_eq!(packets % roots, 0);
+                let steady = target.div_ceil(roots).min(64);
+                let base = steady * roots;
+                assert!(packets >= base && packets <= base + 2 * workers);
+                assert_eq!(packets > base, length > 4 && steady < 64);
+                let mut intervals = FieldPartitions::coordinator(&query, workers).unwrap();
+                let mut previous = steady as u8;
+                for _ in 0..roots {
+                    let first = intervals.next().unwrap();
+                    assert_eq!(first.part, 0);
+                    assert!((previous..=64).contains(&first.parts));
+                    for part in 1..first.parts {
+                        let next = intervals.next().unwrap();
+                        assert_eq!((next.part, next.parts), (part, first.parts));
+                    }
+                    previous = first.parts;
+                }
+                assert!(intervals.next().is_none());
             }
         }
     }
