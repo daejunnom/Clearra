@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { fullHeightPcReplayWitness } from '../../../tests/fixtures/contracts/extended_pc_replay_witness.v1.mjs';
 
 import { build } from 'esbuild';
-
-import { renderDocumentGif } from '../../../apps/clearra-discord-bot/src/viewer/gif.mjs';
-import { buildCanonicalPcPathReplayDocument } from '../../../apps/clearra-discord-bot/src/viewer/pc-path-replay.mjs';
 
 const packageRoot = fileURLToPath(new URL('..', import.meta.url));
 const bundle = await build({
@@ -33,23 +31,22 @@ const production = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
 
-test('GUI PC replay bytes stay aligned with the Discord grid, palette, and 500ms timing', () => {
-  const frames = production.buildPcPathReplayFrames(witness(), 4);
-  const guiGif = production.encodePcPathReplayGif(frames);
-  const discordGif = renderDocumentGif(
-    {
-      width: 10,
-      pages: frames.map(({ height, cells }) => ({ height, cells }))
-    },
-    {
-      delayMs: production.PC_PATH_REPLAY_FRAME_DELAY_MS,
-      maxBytes: 8 * 1024 * 1024,
-      maxFrames: 128
-    }
-  );
-
+// Freeze the grid, palette, timing and encoding of both GUI fixtures. Check
+// their board contents separately so a changed pixel digest is diagnosable.
+function assertReplayGif(frames, digest) {
+  const gif = production.encodePcPathReplayGif(frames);
   assert.equal(production.PC_PATH_REPLAY_FRAME_DELAY_MS, 500);
-  assert.deepEqual(guiGif, discordGif);
+  assert.equal(createHash('sha256').update(gif).digest('hex'), digest);
+}
+
+test('GUI PC replay shows the initial board, the I lock and the one-line clear', () => {
+  const frames = production.buildPcPathReplayFrames(witness(), 4);
+  assert.deepEqual(frames.map(f => f.phase), ['initial', 'lock', 'after-clear']);
+  const empty = Array(40).fill(null);
+  assert.deepEqual(frames[0].cells, empty.slice().fill('G', 0, 6));
+  assert.deepEqual(frames[1].cells, empty.slice().fill('G', 0, 6).fill('I', 6, 10));
+  assert.deepEqual(frames[2].cells, empty);
+  assertReplayGif(frames, 'e0728d95406b6a9a156ca92f7bda63964809af2cd9793fda0c3e81eb503eab43');
 });
 
 test('Build export retains original and mirrored paths in one canonical group', () => {
@@ -70,18 +67,22 @@ test('Build export retains original and mirrored paths in one canonical group', 
   assert.throws(() => production.pcPathCandidateGroupExportPages(group, 4, [left]), /authorized/u);
 });
 
-test('GUI and Discord render the same full-height PC timeline without explicit mask-width metadata', () => {
+test('GUI renders six four-line clears without explicit mask-width metadata', () => {
   const member = fullHeightPcReplayWitness();
   const frames = production.buildPcPathReplayFrames(member, 24);
-  const replay = buildCanonicalPcPathReplayDocument({
-    kind: 'pc-path-family.v2', contract: { command: { kind: 'pc-path-family.v2' } },
-    summary: { capability_id: 'pc.path', result_contract: 'pc-path-family.v2',
-      payload_kind: 'canonical-pc-path-witness', witness_contract: 'pc-path-witness.v2',
-      canonical_selection: 'smallest-canonical-candidate-id', complete: true, canonical_witness: member }
-  });
   assert.equal(frames.length, 13);
-  assert.deepEqual(frames.map(({ height, cells }) => ({ height, cells })), replay.document.pages);
-  assert.deepEqual(production.encodePcPathReplayGif(frames), renderDocumentGif(replay.document, { delayMs: 500 }));
+  for (const [i, frame] of frames.entries()) {
+    const rows = 24 - Math.floor(i / 2) * 4;
+    assert.equal(frame.height, 24);
+    assert.equal(frame.phase, i === 0 ? 'initial' : i % 2 ? 'lock' : 'after-clear');
+    const expected = Array.from({ length: 240 }, (_, cell) => {
+      if (cell >= rows * 10) return null;
+      if (cell % 10 !== 9) return 'G';
+      return i % 2 && cell < 40 ? 'I' : null;
+    });
+    assert.deepEqual(frame.cells, expected, `frame ${i}`);
+  }
+  assertReplayGif(frames, 'bc2079dbeb4d9d7476f1c1ea7f8f1e076d949c3e5f7d675b3cf23ce3693a574c');
   const [group] = production.groupPcPathWitnesses([member]);
   const [page] = production.pcPathCandidateGroupExportPages(group, 24);
   assert.equal(page.height, 24);

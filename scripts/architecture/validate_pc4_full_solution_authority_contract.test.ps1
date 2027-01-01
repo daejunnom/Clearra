@@ -53,7 +53,7 @@ export const authority = "v_star";
         '.github/workflows/pc4-release.yml' = @'
 pc4-authority: policy-action
 '@
-        'apps/clearra-discord-bot/Dockerfile.pc4' = @'
+        'apps/clearra-desktop/Dockerfile.pc4' = @'
 RUN verify-pc4-best-transition
 '@
     }

@@ -59,22 +59,19 @@ test('host Ubuntu or the wrong architecture cannot stand in for the deployment b
   }
 });
 
-test('parallel release CLI uses the Cloud compiler baseline and then the slim runtime, without a second compiler', async () => {
+test('parallel release CLI uses the pinned compiler baseline and then the slim runtime, without a second compiler', async () => {
   const workflow = await readFile(new URL('../../.github/workflows/release-cli.yml', import.meta.url), 'utf8');
-  const dockerfile = await readFile(new URL('../../apps/clearra-discord-bot/Dockerfile.current-job-service', import.meta.url), 'utf8');
-  const job = workflow.split('  linux-cli:')[1].split('  discord-bot:')[0];
-  const builder = dockerfile.match(/^FROM (\S+) AS clearra-build$/mu)?.[1];
-  const runtime = dockerfile.match(/^FROM (\S+) AS runtime$/mu)?.[1];
+  const job = workflow.split('  linux-cli:')[1].split('  release-acceptance-foundation-no-product-debt:')[0];
+  const builder = job.match(/container: (\S+)/u)?.[1];
+  const runtime = job.match(/uses: docker:\/\/(\S+)/u)?.[1];
   assert.equal(builder, 'rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e');
   assert.equal(runtime, 'node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9');
   assert.ok(job.includes(`container: ${builder}`));
   assert.ok(job.includes(`uses: docker://${runtime}`));
   assert.match(job, /needs: \[metadata, ctk3\]/u);
   assert.equal((job.match(/bash scripts\/tools\/package-release-cli.sh/gu) ?? []).length, 1);
-  assert.match(job, /export CLEARRA_PARITY_EXECUTABLE="\$CLEARRA_REAL_PC24_CLI"/u);
-  assert.match(job, /export CLEARRA_PARITY_EXECUTABLE_SHA256="\$\(sha256sum "\$CLEARRA_PARITY_EXECUTABLE"/u);
-  assert.match(job, /export CLEARRA_PARITY_SOURCE_COMMIT="\$CLEARRA_REAL_PC24_SOURCE_COMMIT"/u);
-  assert.match(job, /node --test apps\/clearra-discord-bot\/test\/pc-solutions\.test\.mjs apps\/clearra-discord-bot\/test\/pc-chance-option-matrix\.test\.mjs/u);
+  assert.doesNotMatch(job, /discord-bot|CLEARRA_REAL_PC24/u);
+  assert.match(job, /scripts\/tools\/verify-linux-cli-runtime\.mjs --version/u);
   const script = await readFile(new URL('./verify-linux-cli-runtime.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(script, /spawn.*cargo|execFile.*cargo|cargo build/u);
 });

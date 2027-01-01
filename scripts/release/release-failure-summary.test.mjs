@@ -23,7 +23,7 @@ test('all-success summary never creates acceptance authority', () => {
   const report = collectReleaseFailureSummary(allSuccess());
   assert.equal(report.status, 'all-jobs-succeeded');
   assert.equal(report.release_authority, false);
-  assert.equal(report.jobs.length, 17);
+  assert.equal(report.jobs.length, 16);
   assert.match(renderReleaseFailureSummary(report), /cannot authorize acceptance or publication/);
 });
 
@@ -32,7 +32,7 @@ test('independent failures and downstream blocks are all visible', () => {
   for (const name of ['release-acceptance-rust', 'release-acceptance-wasm-build', 'windows-cli']) {
     needs[name].result = 'failure';
   }
-  for (const name of ['release-acceptance-rust-product', 'release-acceptance-pages', 'release-acceptance', 'canonical-evidence']) {
+  for (const name of ['release-acceptance-rust-product', 'release-acceptance-pages', 'release-acceptance', 'windows-gui', 'canonical-evidence']) {
     needs[name].result = 'skipped';
   }
   const report = collectReleaseFailureSummary(needs);
@@ -43,7 +43,7 @@ test('independent failures and downstream blocks are all visible', () => {
   assert.deepEqual(report.jobs.find((job) => job.name === 'release-acceptance-rust-product').blocked_by,
     ['windows-cli']);
   assert.equal(report.jobs.find((job) => job.name === 'release-acceptance-pages').diagnostic_status, 'blocked');
-  assert.equal(report.jobs.find((job) => job.name === 'windows-gui').result, 'success');
+  assert.deepEqual(report.jobs.find((job) => job.name === 'windows-gui').blocked_by, ['windows-cli']);
 });
 
 test('cancelled or unexplained skipped jobs cannot pass', () => {

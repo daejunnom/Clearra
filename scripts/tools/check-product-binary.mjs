@@ -1,11 +1,10 @@
-// Exercise the actual executable on both operating systems. For Discord,
-// also run the installed CTK3 renderer on the Linux CLI's JSON.
+// Exercise the shipped executable on both operating systems.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const [executable, commit, target, ...extra] = process.argv.slice(2);
-assert.ok(executable && ["cli", "discord"].includes(target) && extra.length === 0);
+assert.ok(executable && target === "cli" && extra.length === 0);
 assert.match(commit, /^[0-9a-f]{40}$/u);
 const validator = fileURLToPath(new URL("./validate-release-cli-smokes.mjs", import.meta.url));
 const identity = {
@@ -205,16 +204,6 @@ for (const [name, command, expected] of cases) {
     assert.equal(guarantee.depth, "all");
     assert.equal(guarantee.total_patterns, 1);
     assert.ok(guarantee.covered_fields > 0);
-    if (target === "discord") {
-      const { buildCtk3Result } = await import("../../apps/clearra-discord-bot/src/clearra/ctk3-result.mjs");
-      assert.equal(buildCtk3Result(response)?.pageCount, guarantee.covered_fields);
-    }
-  }
-  if (target === "discord") {
-    if (name === "pc-score-minimals") validate(result.stdout, "--validate-discord-score-minimals-json");
-    if (["pc-path", "pc-minimals", "pc-score", "pc-score-finder", "forward-ren"].includes(name)) {
-      validate(result.stdout, "--validate-discord-canonical-result-json", name);
-    }
   }
   console.log("passed", name);
 }

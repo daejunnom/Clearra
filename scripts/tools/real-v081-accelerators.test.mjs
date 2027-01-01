@@ -7,7 +7,7 @@ import { realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { prepareComputeAccelerators } from '../scripts/provision-v081-accelerators.mjs';
+import { prepareComputeAccelerators } from './provision-v081-accelerators.mjs';
 
 const executable = process.env.CLEARRA_REAL_COMPUTE_CLI;
 const assetRoot = process.env.CLEARRA_REAL_COMPUTE_ASSET_ROOT;
@@ -111,7 +111,7 @@ test('real CLI provisions the ten signed compute slots and preserves results acr
   assert.ok(['provision', 'verify'].includes(mode));
   assert.match(sourceCommit, /^[0-9a-f]{40}$/u);
   assert.ok(isAbsolute(executable) && isAbsolute(assetRoot));
-  const repository = await realpath(fileURLToPath(new URL('../../..', import.meta.url)));
+  const repository = await realpath(fileURLToPath(new URL('../..', import.meta.url)));
   const expectedRoot = join(repository, '_local', 'artifacts', 'v081-compute-data-smoke');
   assert.equal(resolve(assetRoot), expectedRoot);
   // Only the explicitly supplied ordinary product CLI is eligible. The

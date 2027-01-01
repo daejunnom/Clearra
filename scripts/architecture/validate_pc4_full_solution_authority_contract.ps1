@@ -61,7 +61,6 @@ function Get-Pc4ProductAuthoritySourceFiles() {
         'crates/clearra-cli',
         'apps/clearra-web',
         'apps/clearra-desktop',
-        'apps/clearra-discord-bot',
         'packages/clearra-ui',
         'scripts/release',
         'scripts/pc4-discovery',

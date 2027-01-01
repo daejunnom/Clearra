@@ -305,7 +305,7 @@ test("Pages owns completion after the queue validates its dispatch receipt", asy
   assert.equal(f.posts().length, 2);
 });
 
-test("the queue fans out from acceptance alongside Discord with bounded unprivileged orchestration", () => {
+test("the queue fans out from acceptance alongside product publication with bounded unprivileged orchestration", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/queue-pages-publication.yml", import.meta.url), "utf8");
   assert.match(workflow, /on:\s+workflow_run:\s+workflows: \["Publish Product Release"\]/u);
   assert.match(workflow, /^ {2}workflow_dispatch:/mu);
@@ -351,8 +351,8 @@ test("a completion event cannot silently switch acceptance attempts", async () =
   assert.equal(f.posts().length, 0);
 });
 
-test("automatic fan-out preserves Discord's exact-SHA Pages prerequisite without redeploying on publication-only repairs", () => {
-  assert.equal(pagesPublicationRequired(classifyDeploymentImpact(["apps/clearra-discord-bot/src/discord/path-command.mjs"])), true);
+test("automatic fan-out does not republish Pages for retired service or publication-only changes", () => {
+  assert.equal(pagesPublicationRequired(classifyDeploymentImpact(["apps/clearra-discord-bot/src/discord/path-command.mjs"])), false);
   assert.equal(pagesPublicationRequired(classifyDeploymentImpact(["apps/clearra-web/src/routes/+page.svelte"])), true);
   assert.equal(pagesPublicationRequired(classifyDeploymentImpact(["scripts/release/release-publication-evidence.mjs"])), false);
 });

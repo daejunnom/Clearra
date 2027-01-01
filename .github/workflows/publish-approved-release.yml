@@ -1,21 +1,21 @@
 name: Publish Approved Release
-run-name: Approved Release · Discord ${{ github.event.workflow_run.id || inputs.discord_run_id }}
+run-name: Approved Release · Acceptance ${{ github.event.workflow_run.id || inputs.accepted_run_id }}
 
-# A publication retry consumes prior accepted artifacts and completed production
-# evidence. It never dispatches ReleaseAcceptance, Pages, Discord or Recover.
+# Publish only the artifacts from an exact, successful main acceptance.
+# A retry never dispatches another build or deployment.
 on:
   workflow_run:
-    workflows: ["Deploy Discord Production"]
+    workflows: ["Publish Product Release"]
     types: [completed]
     branches: [main]
   workflow_dispatch:
     inputs:
-      discord_run_id:
-        description: Successful Discord deployment run owning the approved application
+      accepted_run_id:
+        description: Successful Publish Product Release run on main
         required: true
         type: string
-      discord_run_attempt:
-        description: Exact successful Discord deployment attempt
+      accepted_run_attempt:
+        description: Exact successful acceptance attempt
         required: true
         type: string
 
@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           filter: blob:none
       - uses: actions/setup-node@v4
@@ -76,10 +76,6 @@ jobs:
           RELEASE_VERSION: ${{ steps.source.outputs.version }}
           ACCEPTED_RUN_ID: ${{ steps.source.outputs.accepted_run_id }}
           ACCEPTED_RUN_ATTEMPT: ${{ steps.source.outputs.accepted_run_attempt }}
-          DISCORD_RUN_ID: ${{ steps.source.outputs.discord_run_id }}
-          DISCORD_RUN_ATTEMPT: ${{ steps.source.outputs.discord_run_attempt }}
-          CHECKPOINT_ARTIFACT_ID: ${{ steps.source.outputs.artifact_id }}
-          CHECKPOINT_ARTIFACT_DIGEST: ${{ steps.source.outputs.artifact_digest }}
           TAG_EXISTS: ${{ steps.source.outputs.tag_exists }}
           RELEASE_EXISTS: ${{ steps.source.outputs.release_exists }}
           RELEASE_IMMUTABLE: ${{ steps.source.outputs.release_immutable }}
@@ -105,20 +101,25 @@ jobs:
               exit 2
             fi
           fi
+          # Annotate the exact verified payload. Retrying with a different
+          # acceptance attempt must not silently adopt an existing tag.
+          tag_message="$RUNNER_TEMP/clearra-approved-release/accepted-tag.txt"
+          printf '%s\n' "Clearra $RELEASE_TAG" "Repository: $GITHUB_REPOSITORY" \
+            "Source: $SOURCE_COMMIT" "Acceptance: $ACCEPTED_RUN_ID/$ACCEPTED_RUN_ATTEMPT" \
+            "Evidence-SHA256: $(sha256sum "$evidence" | cut -d' ' -f1)" > "$tag_message"
+          tag_ref="refs/tags/$RELEASE_TAG"
           if [[ "$TAG_EXISTS" != 'true' ]]; then
+            test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+            test -z "$(git status --porcelain)"
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            node scripts/release/finalize-discord-production-checkpoint.mjs tag \
-              --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
-              --source-commit "$SOURCE_COMMIT" \
-              --accepted-run-id "$ACCEPTED_RUN_ID" --accepted-run-attempt "$ACCEPTED_RUN_ATTEMPT" \
-              --discord-run-id "$DISCORD_RUN_ID" --discord-run-attempt "$DISCORD_RUN_ATTEMPT" \
-              --artifact-id "$CHECKPOINT_ARTIFACT_ID" --artifact-digest "$CHECKPOINT_ARTIFACT_DIGEST"
+            git tag --annotate --cleanup=verbatim --file "$tag_message" "$RELEASE_TAG" "$SOURCE_COMMIT"
+            git push origin "$tag_ref:$tag_ref"
           fi
-          node scripts/release/finalize-discord-production-checkpoint.mjs verify-tag \
-            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \
-            --accepted-run-id "$ACCEPTED_RUN_ID" --accepted-run-attempt "$ACCEPTED_RUN_ATTEMPT" \
-            --acceptance-evidence "$evidence"
+          node scripts/release/verify-remote-annotated-tag.mjs --tag "$RELEASE_TAG" --expected-commit "$SOURCE_COMMIT"
+          git fetch --no-tags origin "$tag_ref"
+          test "$(git rev-parse 'FETCH_HEAD^{tag}')" = "$(git rev-parse "$tag_ref^{tag}")"
+          git cat-file tag "$tag_ref" | sed '1,/^$/d' | cmp - "$tag_message"
           mapfile -t assets < <(find "$products" -maxdepth 1 -type f -print | sort)
           if [[ "${#assets[@]}" -ne 3 ]]; then
             echo 'expected exactly three approved product assets' >&2
@@ -143,10 +144,7 @@ jobs:
             echo 'published release is not immutable' >&2
             exit 2
           fi
-          node scripts/release/finalize-discord-production-checkpoint.mjs verify-release \
-            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \
-            --accepted-run-id "$ACCEPTED_RUN_ID" --accepted-run-attempt "$ACCEPTED_RUN_ATTEMPT" \
-            --acceptance-evidence "$evidence"
+          # Receipt capture re-reads the immutable release and verifies each asset digest.
           mkdir "$RUNNER_TEMP/clearra-approved-release/receipt"
           node scripts/release/release-publication-evidence.mjs capture \
             --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \

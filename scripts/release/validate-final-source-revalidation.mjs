@@ -27,7 +27,7 @@ const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/u;
 const DECIMAL_ID = /^[1-9]\d*$/u;
 const SECRET_KEY = /(?:^|_)(?:secret|token|password|credential|api_key|private_key)(?:_|$)/iu;
 const FORBIDDEN_PRIOR_AUTHORITY = /(?:^|[^0-9])v?0\.7\.5(?:[^0-9]|$)/iu;
-const REQUIRED_SURFACES = Object.freeze(["desktop", "discord", "native", "wasm"]);
+const REQUIRED_SURFACES = Object.freeze(["desktop", "native", "wasm"]);
 const REQUIRED_ARTIFACT_ROLES = Object.freeze(["linux-cli", "windows-cli", "windows-gui"]);
 
 export function validateFinalSourceRevalidation(
@@ -302,7 +302,7 @@ function validateDriftAudits(audits, sourceCommit) {
 
 function validateSurfaceReports(reports, sourceCommit) {
   if (!Array.isArray(reports) || reports.length !== REQUIRED_SURFACES.length) {
-    throw new Error("surface_reports must contain native, wasm, desktop, and discord exactly once");
+    throw new Error("surface_reports must contain native, wasm, and desktop exactly once");
   }
   const surfaces = [];
   for (const report of reports) {

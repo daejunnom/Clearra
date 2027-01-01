@@ -218,14 +218,11 @@ jobs:
           scripts/release/run-windows-desktop-startup-readback.test.mjs
           scripts/release/windows-desktop-trusted-origin.test.mjs
           scripts/release/stage-windows-desktop-startup-readback.test.mjs
-      - name: Test the Web transfer owner and Discord artifact projection
+      - name: Test the Web transfer owner
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: >-
           node --experimental-strip-types --test
           apps/clearra-web/test/verifierBatchOwnership.test.mjs
-          apps/clearra-discord-bot/test/direct-executor.test.mjs
-          apps/clearra-discord-bot/test/cli-authority-result-paths.test.mjs
-          apps/clearra-discord-bot/test/job-service.test.mjs
   operation-invariants:
     if: >-
       github.ref == 'refs/heads/codex/v090-relation-rust-integration' &&
@@ -380,8 +377,6 @@ jobs:
       CLEARRA_SOURCE_COMMIT: ${{ github.sha }}
       CLEARRA_ENGINE_BUILD_ID: ${{ github.sha }}
       CLEARRA_REAL_DESKTOP_SOURCE_COMMIT: ${{ github.sha }}
-      CLEARRA_REAL_PC24_SOURCE_COMMIT: ${{ github.sha }}
-      CLEARRA_REAL_PC24_CLI: ${{ github.workspace }}/build/cargo/default/debug/clearra
     steps:
       - uses: actions/checkout@v4
         with:
@@ -402,23 +397,6 @@ jobs:
           cargo test --locked -p clearra-cli --test desktop_full_height_products --no-default-features `
             --features 'wasm-cpu-runtime,clearra-gui-host/wasm-cpu-runtime' -- --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/setup-node@v4
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        id: node
-        with:
-          node-version: 22.23.2
-      - name: Prepare the locked Discord render dependencies
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.node.outcome == 'success' }}
-        id: ctk3
-        run: |
-          corepack enable
-          pnpm install --frozen-lockfile --ignore-scripts
-          node packages/clearra-ui/scripts/prepare-test-dependencies.mjs
-      - name: Read back the Desktop test build's same CLI through the Discord adapter
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ctk3.outcome == 'success' }}
-        run: |
-          test -x "$CLEARRA_REAL_PC24_CLI"
-          node --test apps/clearra-discord-bot/test/realCliFullHeightProducts.test.mjs
   web-cpu-readback:
     # An owner-created exact-source ref is the pre-main opt-in. Unlike the
     # usual source CI, it builds WASM, without downloading accelerator data.

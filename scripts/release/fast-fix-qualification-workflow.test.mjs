@@ -29,13 +29,13 @@ function matchedTopology() {
 test('qualification reports every selected failure and unselected surprise before refusing evidence', () => {
   const report = collectQualificationJobTopology({
     ...matchedTopology(), CARRY_RESULT: 'failure', PAGES_RESULT: 'failure', GUI_RESULT: 'success',
-    CLOUD_SELECTED: 'true', CLOUD_RESULT: 'cancelled',
+    CLI_SELECTED: 'true', CLI_RESULT: 'cancelled',
   });
   assert.equal(report.status, 'failed');
   assert.equal(report.release_authority, false);
-  assert.equal(report.jobs.length, 7);
+  assert.equal(report.jobs.length, 5);
   assert.equal(report.failures.length, 4);
-  assert.match(report.failures.join('; '), /carry-forward.*pages.*desktop_gui.*heavy_cloud_runtime/u);
+  assert.match(report.failures.join('; '), /carry-forward.*pages.*desktop_gui.*cli/u);
 });
 
 test('qualification accepts only matched terminal jobs and rejects malformed flags without fallback', () => {

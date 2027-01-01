@@ -19,8 +19,6 @@ export const DEPLOYMENT_COMPONENTS = Object.freeze([
   "pages",
   "desktop_gui",
   "cli",
-  "discord_gateway",
-  "heavy_cloud_runtime",
   "pc4_lookup_service",
   "pc4_activation_manifest",
   "release_infrastructure",
@@ -30,28 +28,22 @@ export function classifyDeploymentImpact(paths) {
   if (!Array.isArray(paths)) throw new Error("changed paths are required");
   const changed = [...new Set(paths.map(normalizePath))].sort((a, b) => a.localeCompare(b, "en"));
   const productRelevantPaths = changed.filter((path) =>
+    !path.startsWith("apps/clearra-discord-bot/") &&
+    !isRetiredServiceTool(path) &&
+    !path.startsWith("history/") &&
     !isTestPath(path) &&
     !isDocumentationPath(path) &&
     !isLocalOnlyOperationalPath(path) &&
     !isTestSnapshotPath(path));
   const performanceSensitive = productRelevantPaths.some(isPerformanceSensitivePath);
   let pages = false;
-  let discord = false;
   let gui = false;
   let cli = false;
-  let discordGateway = false;
-  let heavyCloudRuntime = false;
   let pc4LookupService = false;
   let pc4ActivationManifest = false;
   let releaseInfrastructure = false;
   let broad = false;
-  for (const path of changed) {
-    if (
-      isTestPath(path) ||
-      isDocumentationPath(path) ||
-      isLocalOnlyOperationalPath(path) ||
-      isTestSnapshotPath(path)
-    ) continue;
+  for (const path of productRelevantPaths) {
     if ([
       ".github/workflows/publish-approved-release.yml",
       ".github/workflows/finalize-release-publication.yml",
@@ -61,7 +53,7 @@ export function classifyDeploymentImpact(paths) {
       "scripts/release/ctk3-npm-package.mjs",
     ].includes(path)) {
       // Public artifact/evidence plumbing does not change a running surface.
-      // In particular a publication repair must not redeploy Discord or Pages.
+      // A publication repair never redeploys Pages.
       releaseInfrastructure = true;
       continue;
     }
@@ -69,9 +61,6 @@ export function classifyDeploymentImpact(paths) {
       ".github/workflows/discord-deploy.yml",
       ".github/workflows/discord-deploy-recovery.yml",
     ].includes(path)) {
-      discord = true;
-      discordGateway = true;
-      heavyCloudRuntime = true;
       releaseInfrastructure = true;
       continue;
     }
@@ -89,29 +78,11 @@ export function classifyDeploymentImpact(paths) {
       pages = true;
       continue;
     }
-    if (path.startsWith("apps/clearra-discord-bot/")) {
-      discord = true;
-      if (isDiscordGatewayOnlyPath(path)) {
-        discordGateway = true;
-      } else if (isHeavyCloudOnlyPath(path)) {
-        heavyCloudRuntime = true;
-      } else {
-        // Shared command/protocol/config inputs are consumed by both Oracle's
-        // gateway and the managed current-job service.
-        discordGateway = true;
-        heavyCloudRuntime = true;
-      }
-      continue;
-    }
     if (path.startsWith("packages/ctk3/")) {
       // packages/clearra-ui re-exports CTK3 codec and operation geometry into
-      // the Pages and desktop GUI bundles. The Discord job-service consumes
-      // the same package directly. The standalone Rust CLI is independent.
+      // the Pages and desktop GUI bundles.
       pages = true;
-      discord = true;
       gui = true;
-      discordGateway = true;
-      heavyCloudRuntime = true;
       continue;
     }
     if (path.startsWith("apps/clearra-desktop/") ||
@@ -130,7 +101,7 @@ export function classifyDeploymentImpact(paths) {
       continue;
     }
     // Browser WASM and its ABI export boundary are not linked into the native
-    // CLI/Discord current-job image. The desktop host enables clearra-wasm
+    // CLI. The desktop host enables clearra-wasm
     // through its wasm-cpu-runtime feature.
     if (path.startsWith("crates/clearra-wasm-abi/")) {
       pages = true;
@@ -142,45 +113,30 @@ export function classifyDeploymentImpact(paths) {
       continue;
     }
     // The shared CLI-command crate is used by browser WASM, the desktop host, and
-    // the native CLI. Discord's current-job image builds that native CLI.
+    // the native CLI.
     if (path.startsWith("crates/clearra-cli-command/")) {
       pages = true;
-      discord = true;
       gui = true;
       cli = true;
-      discordGateway = true;
-      heavyCloudRuntime = true;
       continue;
     }
     // The Rust CTK/output/bitmap renderer chain is consumed through
     // clearra-app by the browser WASM build, the desktop GUI host, and the
-    // standalone CLI. The Discord current job-service also builds that CLI
-    // into its Cloud Run image and exposes its exact `utility render` result,
-    // so a renderer change must promote the Discord runtime as well.
+    // standalone CLI.
     if (
       path.startsWith("crates/clearra-ctk3/") ||
       path.startsWith("crates/clearra-output/") ||
       path.startsWith("crates/clearra-render/")
     ) {
       pages = true;
-      discord = true;
       gui = true;
       cli = true;
-      discordGateway = true;
-      heavyCloudRuntime = true;
       continue;
     }
     if (path.startsWith("crates/clearra-cli/")) {
+      // Tauri consumes the native CLI link artifact from this crate.
+      gui = true;
       cli = true;
-      discord = true;
-      heavyCloudRuntime = true;
-      continue;
-    }
-    if (isDiscordReleaseAuthority(path)) {
-      discord = true;
-      discordGateway = true;
-      heavyCloudRuntime = true;
-      releaseInfrastructure = true;
       continue;
     }
     if (isPagesReleaseAuthority(path)) {
@@ -200,24 +156,22 @@ export function classifyDeploymentImpact(paths) {
     broad = true;
   }
   if (broad) {
-    pages = discord = gui = cli = true;
-    discordGateway = heavyCloudRuntime = pc4LookupService = pc4ActivationManifest = true;
+    pages = gui = cli = true;
+    pc4LookupService = pc4ActivationManifest = true;
   }
   const scope = broad
     ? "shared"
-    : [pages && "pages", discord && "discord", gui && "gui", cli && "cli"].filter(Boolean).join("+") || "none";
+    : [pages && "pages", gui && "gui", cli && "cli"].filter(Boolean).join("+") || "none";
   const changedComponents = [
     pages && "pages",
     gui && "desktop_gui",
     cli && "cli",
-    discordGateway && "discord_gateway",
-    heavyCloudRuntime && "heavy_cloud_runtime",
     pc4LookupService && "pc4_lookup_service",
     pc4ActivationManifest && "pc4_activation_manifest",
     releaseInfrastructure && "release_infrastructure",
   ].filter(Boolean);
   // v0.8 has a closed non-mutating qualification contract only for Pages.
-  // Desktop/CLI have no rolling production surface, and Discord/PC4 still
+  // Desktop/CLI have no rolling production surface, and PC4 components
   // require their canonical deployment authorities. Keep every non-Pages
   // product change on the full gate until those component adapters exist.
   const fastEligible = changedComponents.length === 0 ||
@@ -235,13 +189,14 @@ export function classifyDeploymentImpact(paths) {
   return Object.freeze({
     scope,
     deployPages: pages,
-    deployDiscord: discord,
+    // Preserve the old read-only impact JSON fields for consumers.
+    deployDiscord: false,
     deployGui: gui,
     deployCli: cli,
     componentScope: changedComponents.join("+") || "none",
     deployDesktopGui: gui,
-    deployDiscordGateway: discordGateway,
-    deployHeavyCloudRuntime: heavyCloudRuntime,
+    deployDiscordGateway: false,
+    deployHeavyCloudRuntime: false,
     deployPc4LookupService: pc4LookupService,
     deployPc4ActivationManifest: pc4ActivationManifest,
     releaseInfrastructureChanged: releaseInfrastructure,
@@ -400,37 +355,11 @@ function isPerformanceSensitivePath(path) {
     path.startsWith("core-c/") ||
     path.startsWith("scripts/benchmark/") ||
     path.startsWith("apps/clearra-web/src/workers/") ||
-    /^apps\/clearra-discord-bot\/src\/job-service\/(?:runner|server)\.mjs$/u.test(path) ||
     /(?:^|\/)(?:benchmark|benchmarks|performance|profiling)(?:\/|[._-])/u.test(path)
   );
 }
 
-function isDiscordGatewayOnlyPath(path) {
-  return (
-    path.startsWith("apps/clearra-discord-bot/src/discord/") ||
-    path.startsWith("apps/clearra-discord-bot/src/ingress/") ||
-    path.startsWith("apps/clearra-discord-bot/src/viewer/") ||
-    path.startsWith("apps/clearra-discord-bot/src/admin/") ||
-    [
-      "apps/clearra-discord-bot/src/bot.mjs",
-      "apps/clearra-discord-bot/src/main.mjs",
-      "apps/clearra-discord-bot/src/register-commands.mjs",
-      "apps/clearra-discord-bot/cloudbuild-command-sync.yaml",
-    ].includes(path) ||
-    /^apps\/clearra-discord-bot\/scripts\/(?:capture-oracle|classify-oracle|discord-command|observe-oracle|oracle-|produce-oracle|register-commands|restore-oracle|verify-oracle)/u.test(path)
-  );
-}
-
-function isHeavyCloudOnlyPath(path) {
-  return (
-    path.startsWith("apps/clearra-discord-bot/src/job-service/") ||
-    path.startsWith("apps/clearra-discord-bot/src/cloud-run/") ||
-    /^apps\/clearra-discord-bot\/(?:Dockerfile\.|cloudbuild-(?:current-|accepted-)?job-service\.yaml$)/u.test(path) ||
-    /^apps\/clearra-discord-bot\/scripts\/(?:prepare-cloud|run-cloud|verify-cloud)/u.test(path)
-  );
-}
-
-function isDiscordReleaseAuthority(path) {
+function isRetiredServiceTool(path) {
   return (
     path.startsWith("scripts/release/cloud/") ||
     path.startsWith("scripts/release/oracle/") ||
@@ -536,13 +465,10 @@ function main() {
     baseline_ledger_report_sha256: analysis.baselineLedgerReportSha256,
     impact_scope: impact.scope,
     deploy_pages: impact.deployPages,
-    deploy_discord: impact.deployDiscord,
     deploy_gui: impact.deployGui,
     deploy_cli: impact.deployCli,
     component_scope: impact.componentScope,
     deploy_desktop_gui: impact.deployDesktopGui,
-    deploy_discord_gateway: impact.deployDiscordGateway,
-    deploy_heavy_cloud_runtime: impact.deployHeavyCloudRuntime,
     deploy_pc4_lookup_service: impact.deployPc4LookupService,
     deploy_pc4_activation_manifest: impact.deployPc4ActivationManifest,
     release_infrastructure_changed: impact.releaseInfrastructureChanged,

@@ -109,7 +109,7 @@ function Invoke-ProductE2EBuiltTask([string]$Root) {
 
     $nodeCommand = Get-Command "node" -ErrorAction SilentlyContinue
     if ($null -eq $nodeCommand) {
-        throw "Discord terminal-supply product acceptance requires node on PATH."
+        throw "UI terminal-supply product acceptance requires node on PATH."
     }
     $acceptedCtk3Dist = $env:CLEARRA_ACCEPTED_CTK3_DIST
     $releaseModeVariable = Get-Variable `
@@ -119,7 +119,7 @@ function Invoke-ProductE2EBuiltTask([string]$Root) {
     $releaseMode = $null -ne $releaseModeVariable -and [bool]$releaseModeVariable.Value
     $terminalSupplyScope = New-ClearraProgressScope `
         -Name "terminal-supply-product" `
-        -Total 3 `
+        -Total 2 `
         -Workers 1 `
         -VerboseLog:$VerboseLog.IsPresent
     try {
@@ -179,7 +179,7 @@ function Invoke-ProductE2EBuiltTask([string]$Root) {
             $npmName = if ($env:OS -eq "Windows_NT") { "npm.cmd" } else { "npm" }
             $npmCommand = Get-Command $npmName -ErrorAction SilentlyContinue
             if ($null -eq $npmCommand) {
-                throw "Discord terminal-supply product acceptance requires npm on PATH."
+                throw "UI terminal-supply product acceptance requires npm on PATH."
             }
             Invoke-ClearraProgressCase `
                 -Scope $terminalSupplyScope `
@@ -191,29 +191,10 @@ function Invoke-ProductE2EBuiltTask([string]$Root) {
                         -FileName $npmCommand.Source `
                         -Arguments @("run", "build", "--workspace", "ctk3")
                     if ($ctk3BuildResult.ExitCode -ne 0) {
-                        throw "Discord terminal-supply product acceptance could not build ctk3 with exit $($ctk3BuildResult.ExitCode)`n$($ctk3BuildResult.Output)"
+                        throw "UI terminal-supply product acceptance could not build ctk3 with exit $($ctk3BuildResult.ExitCode)`n$($ctk3BuildResult.Output)"
                     }
                 }
         }
-        $probePath = Join-Path $Root "apps/clearra-discord-bot/scripts/verify-terminal-supply-product.mjs"
-        # Release identity pins the exact artifact probe argv: $probePath "--clearra" $builtExePath
-        $probeState = [pscustomobject]@{ Output = "" }
-        Invoke-ClearraProgressCase `
-            -Scope $terminalSupplyScope `
-            -Name "Discord terminal-supply product probe" `
-            -Body {
-                $probeResult = Invoke-NativeWithProgress `
-                    -Scope $terminalSupplyScope `
-                    -Label "Discord terminal-supply product probe" `
-                    -FileName $nodeCommand.Source `
-                    -Arguments @($probePath, "--clearra", $builtExePath)
-                if ($probeResult.ExitCode -ne 0) {
-                    throw "Discord terminal-supply product acceptance failed with exit $($probeResult.ExitCode)`n$($probeResult.Output)"
-                }
-                $probeState.Output = $probeResult.Output
-            }
-        Write-Output $probeState.Output
-
         $uiProbePath = Join-Path $Root "packages/clearra-ui/scripts/verify-terminal-supply-product.mjs"
         # Release identity pins the exact artifact probe argv: $uiProbePath "--clearra" $builtExePath
         $uiProbeState = [pscustomobject]@{ Output = "" }

@@ -114,39 +114,6 @@ jobs:
           "$DIAGNOSTIC_MANAGER" --root "$GITHUB_WORKSPACE" runtime run \
             --producer canonical-cli-input-diagnostic --profile control --timeout 300 -- \
             "$DIAGNOSTIC_HELPER" prepare 2>&1 | tee "$CLEARRA_DIAGNOSTIC_ROOT-prepare.log"
-      - name: Plan the exact Discord adapter invocation
-        id: discord-plan
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        shell: bash
-        env:
-          DIAGNOSTIC_HELPER: ${{ steps.tools.outputs.helper }}
-        run: |
-          set -euo pipefail
-          export CLEARRA_DIAGNOSTIC_ROOT="$GITHUB_WORKSPACE/$OUTPUT_ROOT"
-          "$DIAGNOSTIC_HELPER" discord-prepare
-      - name: Execute the actual Discord P7P4 adapter at observed CPU capacity
-        if: ${{ !cancelled() && steps.discord-plan.outcome == 'success' }}
-        shell: bash
-        env:
-          DIAGNOSTIC_MANAGER: ${{ steps.tools.outputs.manager }}
-          DIAGNOSTIC_HELPER: ${{ steps.tools.outputs.helper }}
-          DIAGNOSTIC_CLI: ${{ steps.discord-plan.outputs.binary }}
-          DIAGNOSTIC_WORKERS: ${{ steps.discord-plan.outputs.workers }}
-        run: |
-          set -euo pipefail
-          export CLEARRA_DIAGNOSTIC_ROOT="$GITHUB_WORKSPACE/$OUTPUT_ROOT"
-          export CLEARRA_P7P4_ADAPTER_SOURCE="$CANDIDATE_SOURCE"
-          export CLEARRA_P7P4_TEMP_ROOT="$CLEARRA_DIAGNOSTIC_ROOT/discord-p7p4/native-artifacts"
-          status=0
-          # Keep Node as the manager's direct child, preserving its owned-PID
-          # GC responder and the unchanged product adapter's process lifecycle.
-          "$DIAGNOSTIC_MANAGER" --root "$GITHUB_WORKSPACE" runtime run \
-            --producer discord-p7p4-diagnostic --profile benchmark-search --timeout 900 -- \
-            node scripts/benchmark/discord-p7p4-runner.mjs "$DIAGNOSTIC_CLI" "$DIAGNOSTIC_WORKERS" \
-            > "$CLEARRA_DIAGNOSTIC_ROOT/discord-p7p4/runner.json" \
-            2> "$CLEARRA_DIAGNOSTIC_ROOT/discord-p7p4/runner.stderr.log" || status=$?
-          export CLEARRA_DIAGNOSTIC_ADAPTER_EXIT="$status"
-          "$DIAGNOSTIC_HELPER" discord-validate
       - name: Measure complete P7P7 baseline candidate candidate baseline at 1 2 N
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         shell: bash

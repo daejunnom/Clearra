@@ -18,8 +18,9 @@ field discovery. See the [engine map and verification notes](docs/research/inver
 MVP1 targets standard 10-wide boards, tetromino pieces, standard 7-bag supply,
 opening and scenario PC presets, setup/build coverage, validation, and
 text/JSON/fumen-like output. Product requests compile to `SearchProblem`, then
-execute through the Rust solver. Native CLI, Discord compute, and Desktop
-use the native Rust runtime; Web calls the Rust solver compiled to WebAssembly.
+execute through the Rust solver. The Windows desktop release links the native
+libraries from the same run as the Windows CLI. The browser runs the Rust
+solver compiled to WebAssembly.
 The preserved C core is an independent reference, not a product fallback.
 Checkpoint labels remain metadata rather than core success conditions.
 
@@ -58,8 +59,7 @@ traces the requests through candidate verification. The Player uses the
 same PC and Setup input models. The old positional compatibility namespace
 has been retired from the product.
 
-The default CLI, both native releases, Desktop and the Discord service
-use the same `gui-only` command set. Developer tools require an explicit
+Both native CLI releases and Desktop use the same `gui-only` command set. Developer tools require an explicit
 `--no-default-features --features native-tools,wasm-cpu-runtime` build. In document utility arguments,
 `--format ctk3` and `--format fumen` describe the input document. Put
 `--format json` before the command to request a JSON response.
@@ -175,37 +175,12 @@ It uses the source-built `wasm-bindgen` CLI rather than a downloaded helper
 executable. Generated JS/WASM lives in `apps/clearra-web/static/wasm` and is not
 review or release source.
 
-## Clearrabot
+## Service retirement
 
-The [Discord registry](apps/clearra-discord-bot/src/discord/capability-registry.mjs)
-exposes 33 GUI-backed operations under `/pc`, `/build`, `/setup`,
-`/forward`, `/spin-structure` and `/utility`. Text input, slash commands,
-modal submissions and compute jobs use this same list. Old compatibility
-commands and alternate spellings are rejected. Help, channel and server
-settings, file rendering and GIF retrieval remain Discord interface actions.
-`/forward build-100` returns common fields as CTK3. Boundary recovery,
-required-solution selection and detailed setup paths stay in CLI and GUI.
-
-Discord search results use CTK3. Generated pieces keep their colors and
-pre-existing cells use `G`. The Gateway acknowledges interactions, renders
-bounded previews and delivers responses. Heavy searches run in the Tokyo
-(`asia-northeast1`) compute service without Discord credentials or delivery
-tokens. The service image uses the GUI-scoped Linux CLI. Its startup
-scripts can provision the signed accelerator stores outside the bot command
-registry.
-
-The approved Cloud Run shape scales from zero to four instances. Each instance
-has 8 vCPUs and 16 GiB, accepts request concurrency 1, runs one native
-runtime-selected full-capacity search at a time, and keeps CPU throttling
-disabled. The native hard limit remains authoritative if the container's
-effective Linux parallelism is lower than its configured vCPU count. The
-service can therefore run four searches across four instances; it is not
-globally serial. Cloud Run's eight-vCPU per-instance maximum rules out a single
-16-vCPU instance. Slash command registration is a separate trusted operation;
-the compute service does not need `DISCORD_TOKEN`. See
-[apps/clearra-discord-bot/README.md](apps/clearra-discord-bot/README.md) for
-the command catalog, Discord timing boundary, Cloud Run settings, and the
-active Gateway/job-service boundaries.
+Clearra no longer operates its Discord integration. The
+[archived service workflows](history/discord-retired-20270101) document the
+previous deployment route. Product releases have no dependency on a running
+Discord, Oracle or Cloud compute service.
 
 ## Published Products
 
@@ -213,9 +188,14 @@ The browser GUI is published from the exact `main` source through GitHub Pages:
 
 - https://daejunnom.github.io/Clearra/
 
-The Pages workflow builds the WASM module and static SvelteKit application in
-one job. Project-site assets use `/Clearra` as their deployment base, while
-local development keeps the empty-root base.
+The Pages workflow consumes the accepted WASM module and static SvelteKit
+application. Project-site assets use `/Clearra` as their deployment base.
+Local development uses the empty-root base.
+
+Dispatching `Publish Product Release` on the exact current `main` revision
+authorizes acceptance and subsequent publication. On success,
+`Publish Approved Release` verifies the run, source and sealed artifacts
+before creating the annotated version tag and immutable release.
 
 Version tags publish three standalone GitHub Release executables:
 

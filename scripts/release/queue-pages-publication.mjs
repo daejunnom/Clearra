@@ -45,9 +45,7 @@ export function pagesSnapshotSource(identity) {
 }
 
 export function pagesPublicationRequired(impact) {
-  // Discord's existing production checkpoint consumes the successful exact-SHA
-  // Pages authority. Do not skip that prerequisite on a Discord-only change.
-  return impact.deployPages === true || impact.deployDiscord === true;
+  return impact.deployPages === true;
 }
 
 async function readActivePagesIdentity() {

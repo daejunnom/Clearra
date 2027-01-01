@@ -105,15 +105,14 @@ whose five files, hashes, aliases, manifest and current source contract verify
 may be uploaded as `unqualified-candidate-wasm-*` for seven days. Missing WASM is
 reported as not built; malformed/stale WASM fails preservation. The preserved
 bytes are not rebuilt or restamped. A local 4194 import must independently verify
-the same source contract and paired runtime identity before using them; this
-neither grants production acceptance nor publishes Pages/Discord/Cloud/Oracle.
+the same source contract and paired runtime identity before use. Production
+acceptance and publication remain separate.
 
 ### Fast Fix Qualification boundary
 
-`Fast Fix Qualification` is an explicit, manual qualification layer; it is not
-a production deployment workflow and it does not publish a GitHub Release,
-update Pages, change Cloud/Oracle traffic, or synchronize Discord commands. It
-requires attempt 1 on the exact current `main` SHA and rejects every second run
+`Fast Fix Qualification` verifies changed components and can dispatch the
+canonical release workflow in full mode. That dispatch can lead to publication.
+Qualification requires attempt 1 on the exact current `main` SHA and rejects every second run
 for that SHA, including a fresh dispatch after failure. Before classification it
 automatically resolves and verifies the latest successful attempt-1 accepted
 component ledger, then calculates only the exact
@@ -126,20 +125,20 @@ last version tag. `deployment-impact.mjs` selects one of three closed modes:
   watchdog-only changes. No product component job runs.
 - `focused` only for a Pages-only v0.8 change. The Pages qualification job runs
   and every unselected job must be `skipped` at fan-in.
-- `full` for Desktop, CLI, Discord, PC4, shared/common product contracts,
+- `full` for Desktop, CLI, PC4, shared/common product contracts,
   performance/core paths, unknown paths, or release infrastructure. The
   qualification workflow requests the existing canonical `Publish Product
   Release` dispatch and emits only a non-mutating dispatch-request receipt.
 
 Focused and no-product modes require an unexpired attempt-1
 `clearra.accepted-component-ledger.v1` artifact from an accepted ancestor. The
-ledger covers all eight component-vector entries and binds each entry's
+ledger covers all six current component-vector entries and binds each entry's
 accepted digest, accepted receipt hash, and deployment receipt hash. Changed
 entries end as `qualified-not-deployed` with only a qualification receipt and
 null accepted/deployment fields; unchanged
 entries preserve the prior receipt byte identity. The first such ledger must be
-bootstrapped from the canonical acceptance plus actual Pages/CLI/GUI/Discord/
-Cloud deployment receipts before this path may be connected to production.
+bootstrapped from the canonical acceptance plus actual deployment receipts
+for the current product components before this path may be connected to production.
 Missing bootstrap evidence fails closed; it must not be replaced with a locally
 authored or manually asserted digest. When no accepted ledger exists, a
 production-tag diff may dispatch the canonical workflow only if it classifies
@@ -147,39 +146,24 @@ as `full`; `focused` and `none` stop with a bootstrap-required error. The
 optional baseline inputs are exact pins for the automatically discovered latest
 ledger, not authority to select an older run.
 
-## Single Full Gate Per Exact Commit
+## Canonical acceptance and publication
 
 ### Nonpublishing preparation is a separate boundary
 
-Do not treat the canonical `workflow_dispatch` as a harmless dry run. Although
-that run does not execute the tag-only GitHub Release publication job, a
-successful dispatch on `main` automatically triggers `Deploy Discord
-Production`. Its candidate preparation can submit Cloud Build work, and its
-protected jobs can change Cloud/Oracle runtimes and Discord commands. Environment
-approval settings must not be assumed to make the whole chain read-only.
+Dispatching `Publish Product Release` on current `main` authorizes the full
+release path. It runs metadata checks, `ReleaseAcceptance`, product builds,
+and packaged-product smokes for that exact SHA. A successful dispatch triggers
+`Publish Approved Release`. A publication retry accepts the exact
+`accepted_run_id` and `accepted_run_attempt` and reuses the accepted outputs.
+The retired Discord service and its infrastructure have no role in this process.
 
-Before a request authorizes those external effects, use explicit local source,
-metadata, workflow-mutation and artifact-receipt contracts. These checks do not
-dispatch Actions, create canonical evidence, or qualify a dirty worktree for
-publication. `Candidate Preflight` is also distinct: it builds unqualified
-development artifacts and cannot replace exact-SHA canonical acceptance. A
-zero-traffic Cloud candidate is still an external deployment, not a local
-nonpublishing check. Run the full canonical gate once only after the final source
-is frozen and its downstream effects are within the authorized release scope.
-
-The `Publish Product Release` workflow has two deliberately different modes:
-
-1. `workflow_dispatch` is the canonical predeployment acceptance run. It runs
-   release metadata tests, `ReleaseAcceptance`, Discord contracts, release
-   product builds, and packaged-product smokes once for that exact source SHA.
-2. A `v*` tag run is publication only. It does not reinstall the workspace,
-   rerun the full test matrix, or rebuild release products. Metadata binds one
-   successful exact-SHA dispatch run ID, and publication downloads that run's
-   retained Linux and Windows product artifacts.
+Use local source, metadata, workflow and artifact contract tests for
+nonpublishing checks. `Candidate Preflight` builds unqualified development
+artifacts. Production publication requires the successful exact-SHA dispatch.
 
 The dispatch matrix also assigns one execution owner to every expensive or
 overlapping surface. The dedicated `ctk3` job builds and tests CTK3 once, seals
-the source-bound distribution, and lets Discord and Windows product acceptance
+the source-bound distribution, and lets Windows product acceptance
 consume those exact bytes through built-only tests and probes.
 The metadata root remains dependency-free. Its independent source, release,
 rollback, evidence, workflow-mutation, and focused-runner regression files are
@@ -192,10 +176,7 @@ starting multiple competing pools or oversubscribing a larger runner. The exact
 source archive operation, release metadata authority, and upstream drift audit
 remain ordered workflow steps outside that pool.
 
-The Discord job, after
-its single workspace install and accepted CTK3 verification, owns the
-runtime-backed product capability and alias parser contract exactly once. During
-`ReleaseAcceptance`, `AdversarialCorrectness` owns the C adversarial target while
+During `ReleaseAcceptance`, `AdversarialCorrectness` owns the C adversarial target while
 `RustExactTests` owns the single full Rust library suite and verifies the
 delegated adversarial and complete-required test names from that same output.
 `RenderGolden` owns the renderer suite, and `DesktopHost` owns the GUI-host
@@ -216,9 +197,9 @@ Canonical Actions builds the verified WASM product once in the dedicated
 `release-acceptance-wasm-build` producer. Its receipt closes the complete file
 set and binds the manifest and payload digests, source SHA, run ID/attempt, and
 producer toolchains. The Pages shard downloads and verifies those exact bytes;
-it does not restore the Cargo build cache or rebuild WASM. The six acceptance
-shards and their eight-stage semantic order remain unchanged, and final
-canonical evidence additionally requires the producer job and receipt.
+it does not restore the Cargo build cache or rebuild WASM. The acceptance shards
+retain their semantic order. Canonical evidence also requires the producer
+job and receipt.
 
 A fresh canonical retry of the same exact SHA may import the retained WASM
 payload from an earlier completed non-successful first attempt only when that
@@ -234,18 +215,17 @@ reinstall Rust or JavaScript dependencies, rerun UI/Web tests, or rebuild WASM
 and Vite output. Reconstructing the older active source for the durable rollback
 capture is a different source-bound recovery operation and remains explicit.
 
-Immediately before publication, the tag run revalidates current `main`, the
-annotated tag, and the bound run's event, completed/success state, head SHA, and
-workflow path. The lookup is scoped to `branch=main`, enumerates every attempt
-of every exact-SHA dispatch, and counts historical successful attempts instead
-of trusting the mutable conclusion on only the latest attempt. Missing or
-expired artifacts, a mismatched run, or source drift fails closed. A failed
-dispatch may be followed by a fresh dispatch because it created no accepted
-success; GitHub's workflow **Re-run** operation is forbidden for canonical
-acceptance. After the one successful first-attempt dispatch, the same SHA cannot
-be accepted again. If its retained evidence expires or is lost, that source is
-no longer publishable: a new source commit and its single full gate are required.
-Publication never substitutes a partial or different run.
+Before any new publication, the publisher revalidates current `main`, the
+canonical event and workflow path, the exact successful attempt and its exact
+source. It verifies the acceptance report, all three product digests and the
+repository's immutable release setting. The annotated tag binds the source,
+run, attempt and acceptance report SHA-256. A retry must match that binding.
+Immutable publication receipts are captured after the three uploaded asset
+digests agree. An existing immutable release at a different SHA is left intact.
+
+Each publication pins one successful run ID and attempt. When a source has
+several successful runs or attempts, every consumed artifact must belong to
+the pinned attempt. Missing or expired evidence blocks publication.
 
 ## Trusted
 

@@ -29,7 +29,7 @@ export const FINAL_SOURCE_STAGE_CARDINALITY = Object.freeze(new Map([
     ["toolchains", 1],
     ["drift-audit", 2],
     ["canonical-gate", 1],
-    ["surface-report", 4],
+    ["surface-report", 3],
     ["release-artifact", 3],
   ]))],
   ["deployment", Object.freeze(new Map([
@@ -55,7 +55,7 @@ const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/u;
 const DECIMAL_ID = /^[1-9][0-9]*$/u;
 const DISCORD_SNOWFLAKE = /^\d{17,20}$/u;
 const FORBIDDEN_PRIOR_AUTHORITY = /(?:^|[^0-9])v?0\.7\.5(?:[^0-9]|$)/iu;
-const REQUIRED_SURFACES = Object.freeze(["desktop", "discord", "native", "wasm"]);
+const REQUIRED_SURFACES = Object.freeze(["desktop", "native", "wasm"]);
 const REQUIRED_ARTIFACT_NAMES = Object.freeze(new Map([
   ["linux-cli", expectedProductArtifactName("linux-cli")],
   ["windows-cli", expectedProductArtifactName("windows-cli")],

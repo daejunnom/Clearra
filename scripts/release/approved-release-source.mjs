@@ -5,7 +5,6 @@ import { appendFile, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCanonicalAcceptanceRun } from "./canonical-acceptance-run.mjs";
-import { checkpointCandidateArtifactName } from "./discord-production-checkpoint.mjs";
 import { CURRENT_PRODUCT_TAG, CURRENT_PRODUCT_VERSION } from "./current-product-release.mjs";
 
 const REPOSITORY = "daejunnom/Clearra";
@@ -22,13 +21,16 @@ export async function resolveApprovedReleaseSource(context, dependencies) {
   const upstream = eventName === "workflow_run" ? event.workflow_run : null;
   if (eventName !== "workflow_dispatch" && !(eventName === "workflow_run" &&
       event.action === "completed" && upstream?.conclusion === "success" &&
-      upstream?.status === "completed" && upstream?.path === ".github/workflows/discord-deploy.yml" &&
+      upstream?.status === "completed" && upstream?.path === ".github/workflows/release-cli.yml" &&
+      upstream?.head_branch === "main" && upstream?.event === "workflow_dispatch" &&
       upstream?.head_repository?.full_name === repository)) {
-    throw new Error("Release publication requires successful Discord completion or explicit publication retry");
+    throw new Error("Release publication requires successful canonical acceptance or explicit publication retry");
   }
-  const runId = String(upstream?.id ?? event.inputs?.discord_run_id ?? "");
-  const runAttempt = String(upstream?.run_attempt ?? event.inputs?.discord_run_attempt ?? "");
-  if (!ID.test(runId) || !ID.test(runAttempt)) throw new Error("Exact Discord run and attempt are required");
+  const runId = String(upstream ? upstream.id ?? "" : event.inputs?.accepted_run_id ?? "");
+  const runAttempt = String(upstream ? upstream.run_attempt ?? "" : event.inputs?.accepted_run_attempt ?? "");
+  if (!ID.test(runId) || !ID.test(runAttempt)) {
+    throw new Error("Exact canonical acceptance run and attempt are required");
+  }
   const { apiGet, verifyCanonical } = dependencies;
   const [run, main, release, tagRef] = await Promise.all([
     apiGet(`/actions/runs/${runId}/attempts/${runAttempt}`),
@@ -41,12 +43,12 @@ export async function resolveApprovedReleaseSource(context, dependencies) {
   }
   const source = run?.head_sha;
   if (String(run?.id) !== runId || String(run?.run_attempt) !== runAttempt ||
-      run?.path !== ".github/workflows/discord-deploy.yml" || run.head_branch !== "main" ||
-      !["workflow_dispatch", "workflow_run"].includes(run.event) ||
+      run?.path !== ".github/workflows/release-cli.yml" || run.head_branch !== "main" ||
+      run.event !== "workflow_dispatch" ||
       run.status !== "completed" || run.conclusion !== "success" || !SHA.test(source ?? "") ||
       run.repository?.full_name !== repository || run.head_repository?.full_name !== repository ||
       (upstream && upstream.head_sha !== source)) {
-    throw new Error("Release publication rejected the exact completed Discord run identity");
+    throw new Error("Release publication rejected the exact completed acceptance run identity");
   }
   let tagCommit = null;
   if (tagRef !== null) {
@@ -75,25 +77,27 @@ export async function resolveApprovedReleaseSource(context, dependencies) {
   if (source !== controllerSource && !(release?.immutable === true && tagCommit === source)) {
     throw new Error("Historical source is permitted only for read-only immutable Release evidence repair");
   }
-  const accepted = await verifyCanonical({ repository, sourceCommit: source, expectedCount: 1 });
+  const accepted = await verifyCanonical({ repository, sourceCommit: source, expectedCount: 1,
+    expectedRunId: runId, expectedRunAttempt: runAttempt });
+  if (String(accepted?.id) !== runId || String(accepted?.attempt) !== runAttempt) {
+    throw new Error("Canonical acceptance does not match the selected run and attempt");
+  }
   const catalog = await apiGet(`/actions/runs/${runId}/artifacts?per_page=100`);
   if (!Number.isSafeInteger(catalog?.total_count) || !Array.isArray(catalog.artifacts) ||
       catalog.total_count !== catalog.artifacts.length || catalog.total_count > 100) {
-    throw new Error("Discord checkpoint artifact catalog is incomplete");
+    throw new Error("Acceptance artifact catalog is incomplete");
   }
-  const name = checkpointCandidateArtifactName(source, runId, runAttempt);
+  const name = `canonical-acceptance-evidence-${source}-run-${runId}-attempt-${runAttempt}`;
   const matches = catalog.artifacts.filter(artifact => artifact?.name === name);
   if (matches.length !== 1 || matches[0].expired !== false ||
       !ID.test(String(matches[0].id)) || !DIGEST.test(matches[0].digest ?? "")) {
-    throw new Error("One durable exact Discord checkpoint artifact is required");
+    throw new Error("One durable exact acceptance evidence artifact is required");
   }
   return {
     publish: "true", status: release?.immutable === true ? "immutable-evidence-repair" : "publish-approved-artifacts",
     source_commit: source, controller_source_commit: controllerSource,
     version: CURRENT_PRODUCT_VERSION, tag: CURRENT_PRODUCT_TAG,
-    accepted_run_id: String(accepted.id), accepted_run_attempt: String(accepted.attempt),
-    discord_run_id: runId, discord_run_attempt: runAttempt,
-    artifact_id: String(matches[0].id), artifact_digest: matches[0].digest,
+    accepted_run_id: runId, accepted_run_attempt: runAttempt,
     tag_exists: String(tagCommit !== null), release_exists: String(release !== null),
     release_immutable: String(release?.immutable === true),
   };

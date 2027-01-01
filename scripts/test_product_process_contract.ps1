@@ -284,23 +284,22 @@ try {
     $terminalSupplyCalls = @($builtProductCalls | Where-Object {
         $_.Label -in @(
             'npm build ctk3',
-            'Discord terminal-supply product probe',
             'UI terminal-supply product probe'
         )
     })
     Assert-ProductProcessCondition `
-        ($terminalSupplyCalls.Count -eq 3) `
+        ($terminalSupplyCalls.Count -eq 2) `
         'built_product_routes_all_terminal_supply_commands_through_native_capture'
     Assert-ProductProcessCondition `
         ($builtProductOutput -contains 'native-stderr-success') `
         'built_product_accepts_captured_stderr_when_exit_status_is_zero'
     Assert-ProductProcessCondition `
         ($null -ne $script:TerminalSupplyScope -and
-            $script:TerminalSupplyScope.Done -eq 3 -and
+            $script:TerminalSupplyScope.Done -eq 2 -and
             $script:TerminalSupplyScope.Running -eq 0 -and
             $script:TerminalSupplyScope.Pending -eq 0 -and
             $script:TerminalSupplyScope.Failed -eq 0) `
-        'built_product_terminal_supply_progress_closes_three_of_three_cases'
+        'built_product_terminal_supply_progress_closes_two_of_two_cases'
 
     $script:NativeProgressFailureLabel = 'npm build ctk3'
     $capturedBuildFailure = ''
@@ -332,12 +331,11 @@ try {
     $acceptedTerminalSupplyCalls = @($acceptedProductCalls | Where-Object {
         $_.Label -in @(
             'Verify accepted CTK3 distribution',
-            'Discord terminal-supply product probe',
             'UI terminal-supply product probe'
         )
     })
     Assert-ProductProcessCondition `
-        ($acceptedTerminalSupplyCalls.Count -eq 3 -and
+        ($acceptedTerminalSupplyCalls.Count -eq 2 -and
             @($acceptedProductCalls | Where-Object { $_.Label -eq 'npm build ctk3' }).Count -eq 0) `
         'release_built_product_verifies_downloaded_ctk3_without_rebuilding'
     $acceptedVerifierCall = @($acceptedProductCalls | Where-Object {
@@ -359,7 +357,7 @@ try {
         'release_built_product_pins_accepted_ctk3_verifier_arguments'
     Assert-ProductProcessCondition `
         ($acceptedProductOutput -contains 'native-stderr-success') `
-        'release_built_product_runs_both_terminal_supply_probes_after_verification'
+        'release_built_product_runs_ui_terminal_supply_probe_after_verification'
 
     $script:NativeProgressFailureLabel = 'Verify accepted CTK3 distribution'
     $capturedVerifyFailure = ''

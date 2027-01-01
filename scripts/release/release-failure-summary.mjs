@@ -6,7 +6,6 @@ export const DIAGNOSTIC_JOB_DEPENDENCIES = Object.freeze({
   metadata: [],
   ctk3: ['metadata'],
   'linux-cli': ['metadata', 'ctk3'],
-  'discord-bot': ['metadata', 'ctk3'],
   'release-acceptance-foundation-no-product-debt': ['metadata'],
   'release-acceptance-foundation-adversarial-correctness': ['metadata'],
   'release-acceptance-foundation-desktop-host': ['metadata'],
@@ -27,9 +26,9 @@ export const DIAGNOSTIC_JOB_DEPENDENCIES = Object.freeze({
     'release-acceptance-pages',
   ],
   'windows-cli': ['metadata'],
-  'windows-gui': ['metadata'],
+  'windows-gui': ['metadata', 'windows-cli'],
   'canonical-evidence': [
-    'metadata', 'ctk3', 'linux-cli', 'discord-bot', 'release-acceptance',
+    'metadata', 'ctk3', 'linux-cli', 'release-acceptance',
     'windows-cli', 'windows-gui',
   ],
 });

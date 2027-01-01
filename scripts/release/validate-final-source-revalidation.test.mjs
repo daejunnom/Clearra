@@ -114,7 +114,6 @@ function validBundle() {
     }),
     surface_reports: [
       evidence("desktop-report", { surface: "desktop", status: "passed" }),
-      evidence("discord-report", { surface: "discord", status: "passed" }),
       evidence("native-report", { surface: "native", status: "passed" }),
       evidence("wasm-report", { surface: "wasm", status: "passed" }),
     ],

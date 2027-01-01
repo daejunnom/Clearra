@@ -48,11 +48,6 @@ for override in CLEARRA_WSL_NATIVE_BUILD_ROOT CLEARRA_CORE_C_BUILD_DIR; do
 done
 export CARGO_TARGET_DIR="$MANAGED_CARGO_TARGET"
 # OUTPUT_DIR is a requested publication export, not a compiler/cache root.
-# Resolve the real REN renderer before the expensive native compilation. CI
-# supplies the already accepted CTK3 artifact; this preflight never rebuilds it.
-node --input-type=module -e 'await import(process.argv[1]);' \
-    "file://$ROOT/apps/clearra-discord-bot/src/clearra/ctk3-result.mjs"
-
 mkdir -p "$CARGO_TARGET_DIR" "$OUTPUT_DIR"
 cargo build \
     --manifest-path "$ROOT/Cargo.toml" \
@@ -69,6 +64,6 @@ fi
 RELEASE_BINARY="$OUTPUT_DIR/Clearra-CLI-v${VERSION}-linux-x86_64"
 install -m 0755 "$BINARY" "$RELEASE_BINARY"
 
-node "$ROOT/scripts/tools/check-product-binary.mjs" "$RELEASE_BINARY" "$CLEARRA_SOURCE_COMMIT" discord
+node "$ROOT/scripts/tools/check-product-binary.mjs" "$RELEASE_BINARY" "$CLEARRA_SOURCE_COMMIT" cli
 
 printf 'cli_release_binary=%s\n' "$RELEASE_BINARY"

@@ -142,7 +142,6 @@ const DELEGATED_RELEASE_EVIDENCE = Object.freeze([
 ]);
 const SURFACE_OWNERS = Object.freeze(new Map([
   ["desktop", Object.freeze(["NoProductDebt", "ProductE2E", "DesktopHost"])],
-  ["discord", Object.freeze(["NoProductDebt", "ProductE2E"])],
   ["native", Object.freeze([
     "NoProductDebt",
     "AdversarialCorrectness",
@@ -170,10 +169,6 @@ const REQUIRED_JOBS = Object.freeze(new Map([
   ["linux-cli", Object.freeze([
     "Build standalone WASM CPU CLI",
     "Upload Linux CLI artifact",
-  ])],
-  ["discord-bot", Object.freeze([
-    "Verify accepted CTK3 distribution",
-    "Verify Clearrabot contracts",
   ])],
   ["release-acceptance-foundation-no-product-debt", Object.freeze([
     "Archive the exact accepted source on Windows",
@@ -235,8 +230,11 @@ const REQUIRED_JOBS = Object.freeze(new Map([
     "Build and exercise standalone WASM CPU CLI",
     "Upload Windows CLI artifact",
     "Upload shipping Windows CLI receipt for ProductE2E",
+    "Transfer the native CLI libraries to Tauri",
   ])],
   ["windows-gui", Object.freeze([
+    "Download the exact CLI product",
+    "Download the native CLI libraries",
     "Build standalone SvelteKit and Tauri GUI",
     "Upload Windows GUI artifact",
   ])],
@@ -883,7 +881,6 @@ async function readAndValidateGateReports(directory, authority) {
     "canonical-gate.v1.json",
     "shards",
     "surface-desktop.v1.json",
-    "surface-discord.v1.json",
     "surface-native.v1.json",
     "surface-wasm.v1.json",
     "toolchains.v1.json",

@@ -4321,9 +4321,20 @@ mod run_request {
             &mut self,
             request_json: &str,
         ) -> Result<String, DesktopTauriCommandError> {
+            self.run_request_with_activation(request_json, |_| Ok(()))
+        }
+
+        /// Prepare native assets only after admission. Parse the closed CLI
+        /// envelope once and execute that same, immutable request.
+        pub fn run_request_with_activation(
+            &mut self,
+            request_json: &str,
+            activate: impl FnOnce(&clearra_app::AppRequest) -> Result<(), &'static str>,
+        ) -> Result<String, DesktopTauriCommandError> {
             self.ensure_no_running_job()?;
-            self.product_page_store = None;
             let request = desktop_request_builds_app_request(request_json)?;
+            activate(&request).map_err(DesktopTauriCommandError::job)?;
+            self.product_page_store = None;
             let response = self.app_context.run(request);
             let product_page_source_owner = response.public_page_source_owner();
             // This legacy synchronous GUI boundary must not turn every solution into a
@@ -4369,10 +4380,21 @@ mod start_job {
         }
 
         pub fn start_job(&mut self, request_json: &str) -> Result<u64, DesktopTauriCommandError> {
+            self.start_job_with_activation(request_json, |_| Ok(()))
+        }
+
+        /// Prepare native assets only after admission. Parse the closed CLI
+        /// envelope once and execute that same, immutable request.
+        pub fn start_job_with_activation(
+            &mut self,
+            request_json: &str,
+            activate: impl FnOnce(&clearra_app::AppRequest) -> Result<(), &'static str>,
+        ) -> Result<u64, DesktopTauriCommandError> {
             self.ensure_no_running_job()?;
+            let request = desktop_request_builds_app_request(request_json)?;
+            activate(&request).map_err(DesktopTauriCommandError::job)?;
             self.reap_finished_job_before_start()?;
             self.product_page_store = None;
-            let request = desktop_request_builds_app_request(request_json)?;
             let queued = self
                 .queue
                 .enqueue(request)

@@ -15,9 +15,9 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { frontendAcceleratorAssets } from './clearra-frontend-paths.mjs';
 import { createClearraWasmBuildContract, clearraWasmBuildContractsEqual }
   from './clearra-wasm-build-contract.mjs';
-import { discordPcProfiles, realCliProjectionProfiles as profiles, realDiscordProductProjectionRequests,
+import { guiPcProfiles, realCliProjectionProfiles as profiles, realGuiProductProjectionRequests,
   realPcScoreTargetCases, realSetupScoreDocument }
-  from '../../apps/clearra-discord-bot/test/support/realCliProductProjectionRequests.mjs';
+  from '../ci/fixtures/realCliProductProjectionRequests.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const buildResultSurfaces = {
@@ -28,8 +28,8 @@ const buildResultSurfaces = {
   'fixed-queue-maximum-score': 'section.product-pager.score-family',
   'highest-score-minimum-set': 'section.product-pager'
 };
-const pcProductInputs = Object.fromEntries(discordPcProfiles.map(profile => {
-  const requests = realDiscordProductProjectionRequests(profile);
+const pcProductInputs = Object.fromEntries(guiPcProfiles.map(profile => {
+  const requests = realGuiProductProjectionRequests(profile);
   const names = ['minimum', 'score-minimum', 'replay', ...realPcScoreTargetCases.map(input => input.name)];
   const products = Object.fromEntries(names.map(name => {
     const request = requests.find(candidate => candidate.name === name);
@@ -713,7 +713,7 @@ async function browserAcceptance() {
       assert.equal(fields.get('legal_board_verified_negative_prunes'), '0');
       return true;
     };
-    for (const profile of discordPcProfiles) {
+    for (const profile of guiPcProfiles) {
       for (const scope of ['eligible', 'existing']) {
         const pair = execution.results[profile][scope];
         const name = `${profile}/${scope}`;
@@ -780,7 +780,7 @@ async function browserAcceptance() {
     }
     assert.deepEqual(compact(build.activated), buildBaseline,
       'installed accelerators must preserve complete Web Build probability results');
-    for (const profile of discordPcProfiles) {
+    for (const profile of guiPcProfiles) {
       const pair = execution.results[profile].buildAllSolutions;
       const baseline = compact(pair.baseline);
       assert.ok(baseline.keys.length > 0,
@@ -818,7 +818,7 @@ async function browserAcceptance() {
       'fixed-queue-maximum-score': ['build.fixed-queue-maximum-score', 'build-fixed-score-witness.v1'],
       'highest-score-minimum-set': ['build.highest-score-minimum-set', 'build-probability-score-minimum.v1']
     };
-    for (const profile of discordPcProfiles) {
+    for (const profile of guiPcProfiles) {
       assert.deepEqual(Object.keys(execution.results[profile].build), Object.keys(buildResultSurfaces),
         `${profile}: every Build result mode must execute, not inherit another profile's result`);
       for (const [mode, [contract, resultKind]] of Object.entries(buildProducts)) {
@@ -849,7 +849,7 @@ async function browserAcceptance() {
           `${context}: signed assets must preserve the complete Build product result`);
       }
     }
-    for (const profile of discordPcProfiles) {
+    for (const profile of guiPcProfiles) {
       for (const [name, input] of Object.entries(pcProductInputs[profile])) {
         const pair = execution.results[profile].products[name];
         for (const sample of Object.values(pair)) {

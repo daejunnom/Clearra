@@ -50,15 +50,6 @@ importers:
         specifier: ^6.0.0
         version: 6.4.3
 
-  apps/clearra-discord-bot:
-    dependencies:
-      ctk3:
-        specifier: workspace:0.1.2
-        version: link:../../packages/ctk3
-      tetris-fumen:
-        specifier: ^1.1.3
-        version: 1.1.3
-
   apps/clearra-web:
     dependencies:
       '@clearra/ui':

@@ -107,10 +107,6 @@ const REQUIRED_JOB_STEPS = Object.freeze(new Map([
     "Build standalone WASM CPU CLI",
     "Upload Linux CLI artifact",
   ]],
-  ["discord-bot", [
-    "Verify accepted CTK3 distribution",
-    "Verify Clearrabot contracts",
-  ]],
   ["release-acceptance-foundation-no-product-debt", [
     "Archive the exact accepted source on Windows",
     "Verify canonical ReleaseAcceptance shard mapping",
@@ -171,8 +167,11 @@ const REQUIRED_JOB_STEPS = Object.freeze(new Map([
     "Build and exercise standalone WASM CPU CLI",
     "Upload Windows CLI artifact",
     "Upload shipping Windows CLI receipt for ProductE2E",
+    "Transfer the native CLI libraries to Tauri",
   ]],
   ["windows-gui", [
+    "Download the exact CLI product",
+    "Download the native CLI libraries",
     "Build standalone SvelteKit and Tauri GUI",
     "Upload Windows GUI artifact",
   ]],
@@ -213,7 +212,7 @@ test("release gate reports deterministically bind toolchains and four surfaces",
   assert.equal(reports.gate.readiness_open_count, 0);
   assert.deepEqual(
     reports.surfaces.map((report) => report.surface),
-    ["desktop", "discord", "native", "wasm"],
+    ["desktop", "native", "wasm"],
   );
   for (const report of [
     reports.gate,
@@ -502,7 +501,7 @@ test("canonical acceptance evidence validates accepted inputs and hashes three r
   assert.equal(report.final_source_fragments.release_artifacts.length, 3);
   assert.deepEqual(
     report.final_source_fragments.surface_reports.map((entry) => entry.surface),
-    ["desktop", "discord", "native", "wasm"],
+    ["desktop", "native", "wasm"],
   );
   assert.equal(verifyCanonicalReportHash(report), report.report_sha256);
   assert.equal(validateCanonicalAcceptanceEvidence(report, authority()), true);

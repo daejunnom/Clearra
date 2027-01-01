@@ -1,8 +1,4 @@
 const TERMINAL_SUPPLY_MODE = "--validate-terminal-supply-json";
-const DISCORD_SCORE_MINIMALS_MODE =
-  "--validate-discord-score-minimals-json";
-const DISCORD_CANONICAL_RESULT_MODE =
-  "--validate-discord-canonical-result-json";
 const TERMINAL_SUPPLY_EXPECTED_COUNT = 18;
 const TERMINAL_SUPPLY_EXPECTED_HASH = "cts1:8a7fc484d9b49994";
 const TERMINAL_SUPPLY_INITIAL_MASK = 0x1c0701c07n;
@@ -22,59 +18,7 @@ const U64_MASK = (1n << 64n) - 1n;
 
 const commandArguments = process.argv.slice(2);
 if (commandArguments.length > 0) {
-  if (commandArguments.length === 2 &&
-      commandArguments[0] === DISCORD_CANONICAL_RESULT_MODE) {
-    const raw = await readStandardInput();
-    const structured = JSON.parse(raw);
-    const publicKind = commandArguments[1];
-    if (["pc-path", "pc-minimals", "pc-score", "pc-score-finder"].includes(publicKind)) {
-      const { projectDiscordTypedProductResult } = await import(new URL(
-        "../../apps/clearra-discord-bot/src/discord/typed-product-result.mjs",
-        import.meta.url,
-      ));
-      const projection = projectDiscordTypedProductResult(structured);
-      if (projection === null) {
-        throw new Error(`Discord ${publicKind} canonical projection is unavailable`);
-      }
-    } else if (publicKind === "forward-ren") {
-      const { buildCtk3Result } = await import(new URL(
-        "../../apps/clearra-discord-bot/src/clearra/ctk3-result.mjs",
-        import.meta.url,
-      ));
-      const rendered = buildCtk3Result(structured);
-      if (rendered === null || rendered.pageCount !== 1) {
-        throw new Error("Discord REN core-owned canonical outcome did not render exactly once");
-      }
-    } else {
-      throw new Error(`unsupported Discord canonical result kind: ${publicKind}`);
-    }
-    console.log(`Discord ${publicKind} release asset JSON passed`);
-    process.exit(0);
-  } else if (commandArguments.length === 1 &&
-      commandArguments[0] === DISCORD_SCORE_MINIMALS_MODE) {
-    const raw = await readStandardInput();
-    const structured = JSON.parse(raw);
-    const {
-      discordPcScoreMinimalsResultProjection,
-      validDiscordPcScoreMinimalsResult,
-    } = await import(new URL(
-      "../../apps/clearra-discord-bot/src/discord/pc-score-minimals-result.mjs",
-      import.meta.url,
-    ));
-    if (!validDiscordPcScoreMinimalsResult(structured)) {
-      throw new Error(
-        "release CLI score-minimals JSON is not a valid Discord canonical result",
-      );
-    }
-    const projection = discordPcScoreMinimalsResultProjection(structured);
-    if (projection === null) {
-      throw new Error("Discord score-minimals projection is unavailable");
-    }
-    console.log(
-      `Discord score-minimals release asset JSON passed: candidate=${projection.canonicalCandidateId}`,
-    );
-    process.exit(0);
-  } else if (
+  if (
     commandArguments.length === 3 &&
     commandArguments[0] === TERMINAL_SUPPLY_MODE &&
     commandArguments[1] === "--expected-source-commit" &&

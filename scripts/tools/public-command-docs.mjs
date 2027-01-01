@@ -22,8 +22,7 @@ export function findPublicCommandDocViolations(documents) {
 
 export function readPublicCommandDocs(repositoryRoot) {
   const root = resolve(repositoryRoot);
-  const paths = [join(root, 'README.md'),
-    join(root, 'apps/clearra-discord-bot/README.md'), ...markdownPaths(join(root, 'docs'))];
+  const paths = [join(root, 'README.md'), ...markdownPaths(join(root, 'docs'))];
   return paths.map((path) => ({
     path: relative(root, path).split('\\').join('/'), text: readFileSync(path, 'utf8'),
   }));

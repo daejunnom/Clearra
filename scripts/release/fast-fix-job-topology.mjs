@@ -2,7 +2,6 @@ import { pathToFileURL } from 'node:url';
 
 export const QUALIFICATION_JOB_FLAGS = Object.freeze([
   ['pages', 'PAGES'], ['desktop_gui', 'GUI'], ['cli', 'CLI'],
-  ['discord_gateway', 'DISCORD'], ['heavy_cloud_runtime', 'CLOUD'],
   ['pc4_lookup_service', 'PC4_LOOKUP'], ['pc4_activation_manifest', 'PC4_MANIFEST'],
 ].map(Object.freeze));
 

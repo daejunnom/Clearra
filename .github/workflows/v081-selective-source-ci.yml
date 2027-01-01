@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 # Source feedback only: no acceptance receipts, asset generation, release
-# tags, main promotion, or Pages/Discord/Cloud traffic changes. The smokes
+# tags, main promotion, or Pages traffic changes. The smokes
 # explicitly download only unchanged qualified packs: five relations in Core,
 # five legal-board/relation pairs in real WASM and the native compute adapter,
 # and the selected SRS+ pair in the App job. No image or Cloud Run is published.
@@ -197,30 +197,7 @@ jobs:
           test "$CLEARRA_REAL_COMPUTE_CLI" = "$GITHUB_WORKSPACE/build/cargo/default/debug/clearra"
           test "$CLEARRA_REAL_COMPUTE_ASSET_ROOT" = "$GITHUB_WORKSPACE/_local/artifacts/v081-compute-data-smoke"
           test -x "$CLEARRA_REAL_COMPUTE_CLI"
-          node --test apps/clearra-discord-bot/test/realComputeAccelerators.test.mjs
-      - name: Verify real CLI products through the production Discord runner without publishing
-        if: ${{ !cancelled() && steps.compute-cli.outcome == 'success' && steps.compute-assets.outcome == 'success' }}
-        env:
-          CLEARRA_REAL_COMPUTE_CLI: ${{ github.workspace }}/build/cargo/default/debug/clearra
-          CLEARRA_REAL_COMPUTE_ASSET_ROOT: ${{ github.workspace }}/_local/artifacts/v081-compute-data-smoke
-          CLEARRA_REAL_COMPUTE_SOURCE_COMMIT: ${{ github.sha }}
-          CLEARRA_LEGAL_BOARD_DIRECTORY: ${{ github.workspace }}/_local/artifacts/v081-compute-data-smoke/legal-board
-          CLEARRA_CONDITIONED_REACHABILITY_DIRECTORY: ${{ github.workspace }}/_local/artifacts/v081-compute-data-smoke/conditioned-reachability
-        run: node --test apps/clearra-discord-bot/test/realCliProductProjection.test.mjs
-      - name: Prepare only locked CTK3 dependencies for full-height native surface readback
-        id: ctk3-deps
-        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.5.0 --activate
-          pnpm install --frozen-lockfile --ignore-scripts
-          node packages/clearra-ui/scripts/prepare-test-dependencies.mjs
-      - name: Read back the same CLI through all full-height Discord product hops without publishing
-        if: ${{ !cancelled() && steps.compute-cli.outcome == 'success' && steps.ctk3-deps.outcome == 'success' }}
-        env:
-          CLEARRA_REAL_PC24_CLI: ${{ github.workspace }}/build/cargo/default/debug/clearra
-          CLEARRA_REAL_PC24_SOURCE_COMMIT: ${{ github.sha }}
-        run: node --test apps/clearra-discord-bot/test/realCliFullHeightProducts.test.mjs
+          node --test scripts/tools/real-v081-accelerators.test.mjs
       - name: Verify real Desktop native jobs with the same installed signed assets
         if: ${{ !cancelled() && steps.compute-cli.outcome == 'success' && steps.compute-assets.outcome == 'success' }}
         env:
@@ -254,10 +231,10 @@ jobs:
           test ! -e "$readonly_root"
           mkdir -p "$readonly_root"
           cp "$CLEARRA_REAL_COMPUTE_CLI" "$readonly_root/clearra"
-          cp "$GITHUB_WORKSPACE/apps/clearra-discord-bot/scripts/provision-v081-accelerators.mjs" "$readonly_root/provision-v081-accelerators.mjs"
+          cp "$GITHUB_WORKSPACE/scripts/tools/provision-v081-accelerators.mjs" "$readonly_root/provision-v081-accelerators.mjs"
           cp -a "$CLEARRA_REAL_COMPUTE_ASSET_ROOT" "$readonly_root/data"
           cmp -s "$CLEARRA_REAL_COMPUTE_CLI" "$readonly_root/clearra"
-          cmp -s "$GITHUB_WORKSPACE/apps/clearra-discord-bot/scripts/provision-v081-accelerators.mjs" "$readonly_root/provision-v081-accelerators.mjs"
+          cmp -s "$GITHUB_WORKSPACE/scripts/tools/provision-v081-accelerators.mjs" "$readonly_root/provision-v081-accelerators.mjs"
           # Carry the exact already-used Node runtime and its host libraries.
           # Ubuntu 24.04 matches this job's CLI ABI; no image is built/accepted.
           node_binary="$(command -v node)"
@@ -431,7 +408,6 @@ jobs:
           node scripts/ci/run-independent-checks.mjs -- \
             node --test scripts/benchmark/v081-accelerator-abba-core.test.mjs scripts/benchmark/v081-worker-memory-accounting.test.mjs scripts/benchmark/v081-product-memo-abba-core.test.mjs ::: \
             node --test apps/clearra-web/test/acceleratorDownloadStream.test.mjs apps/clearra-desktop/test/acceleratorLifecycleClient.test.mjs ::: \
-            node --test apps/clearra-discord-bot/test/accelerator-image.test.mjs apps/clearra-discord-bot/test/exact-accelerator-command.test.mjs ::: \
             node --test scripts/tools/build-clearra-frontend.test.mjs scripts/release/accepted-pages-build.test.mjs ::: \
             node scripts/tools/managed-transient-directory.contract.mjs ::: \
             pnpm --filter @clearra/ui test

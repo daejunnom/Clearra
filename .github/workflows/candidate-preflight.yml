@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: true
 
 # Development artifacts only. This workflow produces no canonical acceptance
-# evidence and cannot publish a release or change Pages/Discord/Cloud traffic.
+# evidence and cannot publish a release or change Pages traffic.
 jobs:
   candidate-source:
     # Manual, read-only preflight can verify any exact branch source. The only
@@ -358,7 +358,7 @@ jobs:
       - name: Check independent publication fixture contracts
         id: fixtures
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        run: node --test scripts/release/release-publication-evidence.test.mjs scripts/release/final-source-stage-evidence.test.mjs
+        run: node --test scripts/release/release-publication-evidence.test.mjs scripts/release/approved-release-source.test.mjs scripts/release/canonical-acceptance-evidence.test.mjs
       - name: Compile candidate CLI
         id: compile
         if: ${{ !cancelled() && steps.metadata.outcome == 'success' && steps.fixtures.outcome == 'success' }}

@@ -137,7 +137,7 @@ test('CLI qualification executes and records exactly the managed product command
   assert.doesNotMatch(source, /run: cargo test/u);
 });
 
-test('the CLI and Discord link the same two libraries, with GUI assets only on frontend builds', async () => {
+test('both CLI packages link the same two libraries, with GUI assets only on frontend builds', async () => {
   const source = path => readFile(new URL('../../' + path, import.meta.url), 'utf8');
   const app = await source('crates/clearra-app/Cargo.toml');
   const cli = await source('crates/clearra-cli/Cargo.toml');
@@ -153,13 +153,12 @@ test('the CLI and Discord link the same two libraries, with GUI assets only on f
     }
   }
   const linux = await source('scripts/tools/package-release-cli.sh');
-  const docker = await source('apps/clearra-discord-bot/Dockerfile.current-job-service');
-  for (const build of [linux, docker, workflows.get('release-cli.yml')]) {
+  for (const build of [linux, workflows.get('release-cli.yml')]) {
     for (const name of ['clearra-cli', ...engines]) assert.ok(build.includes('--package ' + name));
     assert.ok(build.includes('--no-default-features --features clearra-cli/gui-only'));
   }
-  assert.match(linux, /check-product-binary\.mjs".+ discord/u);
-  assert.doesNotMatch(linux + docker, /clearra-gui-assets\.bin|clearra-desktop\/build/u);
+  assert.match(linux, /check-product-binary\.mjs".+ cli/u);
+  assert.doesNotMatch(linux, /clearra-gui-assets\.bin|clearra-desktop\/build/u);
   const desktop = await source('apps/clearra-desktop/src-tauri/Cargo.toml');
   assert.match(desktop, /^clearra-cli = .*default-features = false, features = \["gui-only"\]/mu);
   for (const target of ['desktop', 'web']) {

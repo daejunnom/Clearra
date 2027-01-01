@@ -1,5 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Under prebuilt-cli, rustc resolves only these two direct product crates
+// from the verified CLI link directory emitted by build.rs.
+#[cfg(feature = "prebuilt-cli")]
+extern crate clearra_cli;
+#[cfg(feature = "prebuilt-cli")]
+extern crate clearra_gui_host;
+
 mod accelerator_commands;
 mod commands;
 

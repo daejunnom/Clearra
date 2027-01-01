@@ -35,7 +35,7 @@ test('reports every file and exact line without retaining unrelated document con
   ]), []);
 });
 
-test('document inventory preserves both READMEs and nested research with one metadata owner', () => {
+test('public inventory excludes the retired bot and includes nested research', () => {
   const root = mkdtempSync(join(tmpdir(), 'clearra-public-doc-policy-'));
   try {
     for (const path of ['apps/clearra-discord-bot', 'docs/research/nested']) mkdirSync(join(root, path), { recursive: true });
@@ -44,7 +44,7 @@ test('document inventory preserves both READMEs and nested research with one met
     }
     writeFileSync(join(root, 'docs/ignored.txt'), '$verify');
     assert.deepEqual(readPublicCommandDocs(root).map(({ path }) => path),
-      ['README.md', 'apps/clearra-discord-bot/README.md', 'docs/research/nested/ci.md']);
+      ['README.md', 'docs/research/nested/ci.md']);
 
   } finally {
     rmSync(root, { recursive: true, force: true });

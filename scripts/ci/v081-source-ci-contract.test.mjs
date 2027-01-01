@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepareClearraArguments } from '../../apps/clearra-discord-bot/src/clearra/command.mjs';
-import { discordPcProfiles, realDiscordProductProjectionRequests, realCliProductProjectionRequests, realCliProjectionProfiles, realPcScoreTargetCases, realSetupScoreDocument }
-  from '../../apps/clearra-discord-bot/test/support/realCliProductProjectionRequests.mjs';
+import { guiPcProfiles, realGuiProductProjectionRequests, realCliProductProjectionRequests, realCliProjectionProfiles, realPcScoreTargetCases, realSetupScoreDocument }
+  from './fixtures/realCliProductProjectionRequests.mjs';
 import { realCliFullHeightInputs, realCliFullHeightProductRequests }
-  from '../../apps/clearra-discord-bot/test/support/realCliFullHeightProductRequests.mjs';
+  from './fixtures/realCliFullHeightProductRequests.mjs';
 import { assertFixtureCoverage }
-  from '../../apps/clearra-discord-bot/test/support/fixtureCoverage.mjs';
+  from './fixtures/fixtureCoverage.mjs';
 
 
 function assertNoRetiredLookupFlags(args) {
@@ -15,7 +14,7 @@ function assertNoRetiredLookupFlags(args) {
 
 const scoreExecutionOverrides = ['--backend', '--no-backend-fallback', '--count', '--objective', '--max-patterns'];
 
-test('native accelerator policies remain covered and Discord admits only GUI controls', () => {
+test('native accelerator policies and GUI defaults remain covered', () => {
   assert.deepEqual(realCliProjectionProfiles, ['srs', 'srs-plus', 'srs-x', 'jstris-180', 'no-kick']);
   const policies = ['false:false', 'true:false', 'false:true', 'true:true'];
   const products = [
@@ -29,8 +28,6 @@ test('native accelerator policies remain covered and Discord admits only GUI con
       [...products.flatMap(([name, kind]) => policies.map(policy => [name, kind, policy])),
         ['build-cover', 'build-coverage-portfolio.v2', 'default']], `${profile}/compact fixture`);
     for (const request of requests) {
-      if (request.policy === 'default' && discordPcProfiles.includes(profile)) continue;
-      assert.throws(() => prepareClearraArguments(request.arguments), /registered/u);
       assertNoRetiredLookupFlags(request.arguments);
       assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
       if (request.policy !== 'default') {
@@ -43,19 +40,16 @@ test('native accelerator policies remain covered and Discord admits only GUI con
         }
       }
     }
-    const discordRequests = realDiscordProductProjectionRequests(profile);
-    const expected = discordPcProfiles.includes(profile)
+    const guiRequests = realGuiProductProjectionRequests(profile);
+    const expected = guiPcProfiles.includes(profile)
       ? [...products, ['build-cover', 'build-coverage-portfolio.v2']]
       : [['setup-score', 'setup-score-ranking.v1']];
-    assertFixtureCoverage(discordRequests.map(({ name, kind }) => [name, kind]),
-      expected, `${profile}/Discord product fixture`);
-    for (const request of discordRequests) {
-      const prepared = prepareClearraArguments(request.arguments, { workers: 1,
-        logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
-      assertNoRetiredLookupFlags(prepared);
-      assert.equal(prepared[prepared.indexOf('--rule') + 1], profile);
-      assert.deepEqual(prepared.slice(-3), ['--format', 'json', '--include-solution-data']);
-      assert.ok(!prepared.some(arg => /^(?:--|--no-)(?:legal-board|conditioned-reachability)$/u.test(arg)));
+    assertFixtureCoverage(guiRequests.map(({ name, kind }) => [name, kind]),
+      expected, `${profile}/GUI product fixture`);
+    for (const request of guiRequests) {
+      assertNoRetiredLookupFlags(request.arguments);
+      assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
+      assert.ok(!request.arguments.some(arg => /^--(?:no-)?(?:legal-board|conditioned-reachability)$/u.test(arg)));
     }
     const scoreRequests = requests.filter(request => request.kind === 'pc-score-portfolio.v2');
     for (const request of scoreRequests) {
@@ -73,7 +67,6 @@ test('native accelerator policies remain covered and Discord admits only GUI con
     for (const flag of ['--legal-board', '--no-legal-board', '--conditioned-reachability',
       '--no-conditioned-reachability', '--no-tablebase']) {
       assert.ok(!build.arguments.includes(flag));
-      assert.throws(() => prepareClearraArguments([...build.arguments, flag]), /does not expose/u);
     }
   }
   assert.throws(() => realCliProductProjectionRequests('unknown-profile'), /unknown/u);
@@ -110,7 +103,7 @@ test('the 1--6L score fixtures bind initial area and exact queue instead of empt
   }
 });
 
-test('full-height native and Discord score inputs obey product-owned execution before adapter stripping', () => {
+test('full-height native score inputs obey product-owned execution', () => {
   assert.deepEqual([...new Set(realCliFullHeightInputs.map(input => input.height))].sort((a, b) => a - b),
     [7, 8, 12, 24]);
   const products = [
@@ -119,7 +112,7 @@ test('full-height native and Discord score inputs obey product-owned execution b
     ['score', 'pc-score-summary.v2'], ['score-minimals', 'pc-score-portfolio.v2'],
     ['score-finder', 'pc-fixed-score-witness.v2'], ['path', 'pc-path-family.v2'],
   ];
-  for (const profile of discordPcProfiles) {
+  for (const profile of guiPcProfiles) {
     const requests = realCliFullHeightProductRequests(profile);
     assertFixtureCoverage(requests.map(request =>
       [request.name, request.product, request.kind, request.preserveB2b]),
@@ -129,21 +122,16 @@ test('full-height native and Discord score inputs obey product-owned execution b
       [input.name, 'failed-queue', 'pc-failed-queue.v2', true],
     ]), `${profile}/full-height fixture`);
     for (const request of requests) {
-      const prepared = prepareClearraArguments(request.arguments, { workers: 1,
-        logicalProcessors: 1, outputFormat: 'json', includeSolutionData: true });
       assertNoRetiredLookupFlags(request.arguments);
-      assertNoRetiredLookupFlags(prepared);
       assert.equal(request.arguments[request.arguments.indexOf('--rule') + 1], profile);
       if (['score', 'score-minimals', 'score-finder'].includes(request.product)) {
         for (const forbidden of scoreExecutionOverrides) {
           assert.ok(!request.arguments.includes(forbidden), `${request.product} owns ${forbidden}`);
-          assert.ok(!prepared.includes(forbidden));
         }
       }
       if (request.product === 'score-finder') {
         for (const forbidden of ['--score-profile', '--spin-profile']) {
           assert.ok(!request.arguments.includes(forbidden), 'Finder owns the scoring profiles');
-          assert.ok(!prepared.includes(forbidden));
         }
       }
     }

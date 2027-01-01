@@ -901,7 +901,7 @@ function validateStageEvents(stage, events, sourceCommit) {
     requireIdentitySet(
       events.filter(({ kind }) => kind === "surface-report")
         .map(({ payload }) => payload.surface),
-      ["desktop", "discord", "native", "wasm"],
+      ["desktop", "native", "wasm"],
       "acceptance surfaces",
     );
     requireIdentitySet(

@@ -35,10 +35,7 @@ jobs:
       deploy_pages: ${{ steps.impact.outputs.deploy_pages }}
       deploy_gui: ${{ steps.impact.outputs.deploy_gui }}
       deploy_cli: ${{ steps.impact.outputs.deploy_cli }}
-      deploy_discord: ${{ steps.impact.outputs.deploy_discord }}
       deploy_desktop_gui: ${{ steps.impact.outputs.deploy_desktop_gui }}
-      deploy_discord_gateway: ${{ steps.impact.outputs.deploy_discord_gateway }}
-      deploy_heavy_cloud_runtime: ${{ steps.impact.outputs.deploy_heavy_cloud_runtime }}
       deploy_pc4_lookup_service: ${{ steps.impact.outputs.deploy_pc4_lookup_service }}
       deploy_pc4_activation_manifest: ${{ steps.impact.outputs.deploy_pc4_activation_manifest }}
       release_infrastructure_changed: ${{ steps.impact.outputs.release_infrastructure_changed }}
@@ -466,92 +463,6 @@ jobs:
           path: ${{ runner.temp }}/cli.json
           if-no-files-found: error
 
-  qualify-discord-gateway:
-    name: Qualify changed Discord gateway component
-    if: needs.authority.outputs.gate_mode == 'focused' && needs.authority.outputs.deploy_discord == 'true' && needs.authority.outputs.deploy_discord_gateway == 'true'
-    needs: authority
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.authority.outputs.source_commit }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.23.2
-      - name: Bind exact Corepack pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.5.0 --activate
-          test "$(pnpm --version)" = "11.5.0"
-      - name: Resolve the exact pnpm store
-        id: pnpm-store
-        shell: pwsh
-        run: |
-          "path=$(pnpm store path --silent)" >> $env:GITHUB_OUTPUT
-      - name: Cache only the exact pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: clearra-pnpm-${{ runner.os }}-${{ runner.arch }}-node-22.23.2-pnpm-11.5.0-${{ hashFiles('pnpm-lock.yaml') }}
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Run closed Discord gateway component tests
-        run: node scripts/tools/run-focused-js-tests.mjs apps/clearra-discord-bot/test/capability-registry.test.mjs apps/clearra-discord-bot/test/cli-authority-result-paths.test.mjs
-      - name: Seal Discord gateway qualification evidence
-        run: >-
-          node scripts/release/fast-fix-qualification-evidence.mjs component
-          --repository "$GITHUB_REPOSITORY" --source-commit "${{ needs.authority.outputs.source_commit }}"
-          --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --component discord_gateway
-          --command "node scripts/tools/run-focused-js-tests.mjs apps/clearra-discord-bot/test/capability-registry.test.mjs apps/clearra-discord-bot/test/cli-authority-result-paths.test.mjs"
-          --output "$RUNNER_TEMP/discord_gateway.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fast-fix-component-discord-gateway-${{ needs.authority.outputs.source_commit }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/discord_gateway.json
-          if-no-files-found: error
-
-  qualify-heavy-cloud-runtime:
-    name: Qualify changed heavy Cloud runtime component
-    if: needs.authority.outputs.gate_mode == 'focused' && needs.authority.outputs.deploy_discord == 'true' && needs.authority.outputs.deploy_heavy_cloud_runtime == 'true'
-    needs: authority
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.authority.outputs.source_commit }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.23.2
-      - name: Bind exact Corepack pnpm
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.5.0 --activate
-          test "$(pnpm --version)" = "11.5.0"
-      - name: Resolve the exact pnpm store
-        id: pnpm-store
-        shell: pwsh
-        run: |
-          "path=$(pnpm store path --silent)" >> $env:GITHUB_OUTPUT
-      - name: Cache only the exact pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: clearra-pnpm-${{ runner.os }}-${{ runner.arch }}-node-22.23.2-pnpm-11.5.0-${{ hashFiles('pnpm-lock.yaml') }}
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Run closed heavy Cloud runtime component tests
-        run: node scripts/tools/run-focused-js-tests.mjs apps/clearra-discord-bot/test/cloud-candidate-smoke-job.test.mjs apps/clearra-discord-bot/test/current-job-container-closure.test.mjs
-      - name: Seal heavy Cloud runtime qualification evidence
-        run: >-
-          node scripts/release/fast-fix-qualification-evidence.mjs component
-          --repository "$GITHUB_REPOSITORY" --source-commit "${{ needs.authority.outputs.source_commit }}"
-          --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --component heavy_cloud_runtime
-          --command "node scripts/tools/run-focused-js-tests.mjs apps/clearra-discord-bot/test/cloud-candidate-smoke-job.test.mjs apps/clearra-discord-bot/test/current-job-container-closure.test.mjs"
-          --output "$RUNNER_TEMP/heavy_cloud_runtime.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fast-fix-component-heavy-cloud-runtime-${{ needs.authority.outputs.source_commit }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/heavy_cloud_runtime.json
-          if-no-files-found: error
-
   qualify-pc4-lookup-service:
     name: Reject unsupported pre-v0.9 PC4 lookup fast qualification
     if: needs.authority.outputs.gate_mode == 'focused' && needs.authority.outputs.deploy_pc4_lookup_service == 'true'
@@ -581,8 +492,6 @@ jobs:
       - qualify-pages
       - qualify-desktop-gui
       - qualify-cli
-      - qualify-discord-gateway
-      - qualify-heavy-cloud-runtime
       - qualify-pc4-lookup-service
       - qualify-pc4-activation-manifest
     runs-on: ubuntu-latest
@@ -603,10 +512,6 @@ jobs:
           GUI_RESULT: ${{ needs['qualify-desktop-gui'].result }}
           CLI_SELECTED: ${{ needs.authority.outputs.deploy_cli }}
           CLI_RESULT: ${{ needs['qualify-cli'].result }}
-          DISCORD_SELECTED: ${{ needs.authority.outputs.deploy_discord_gateway }}
-          DISCORD_RESULT: ${{ needs['qualify-discord-gateway'].result }}
-          CLOUD_SELECTED: ${{ needs.authority.outputs.deploy_heavy_cloud_runtime }}
-          CLOUD_RESULT: ${{ needs['qualify-heavy-cloud-runtime'].result }}
           PC4_LOOKUP_SELECTED: ${{ needs.authority.outputs.deploy_pc4_lookup_service }}
           PC4_LOOKUP_RESULT: ${{ needs['qualify-pc4-lookup-service'].result }}
           PC4_MANIFEST_SELECTED: ${{ needs.authority.outputs.deploy_pc4_activation_manifest }}

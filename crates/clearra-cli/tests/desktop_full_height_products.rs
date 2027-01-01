@@ -149,10 +149,9 @@ fn cli(args: &[String], source: &str, kind: &str) -> Value {
 
 fn job(bridge: &mut DesktopTauriCommandBridge, args: &[String], source: &str, kind: &str) -> Value {
     let wire = envelope(args);
-    let request = bridge.parse_app_request(&wire).unwrap();
-    bridge.ensure_no_running_job().unwrap();
-    activate_native_accelerators_for_request(&request).unwrap();
-    let id = bridge.start_job(&wire).unwrap();
+    let id = bridge
+        .start_job_with_activation(&wire, activate_native_accelerators_for_request)
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let events: Vec<Value> = serde_json::from_str(&bridge.get_job_events(id).unwrap()).unwrap();

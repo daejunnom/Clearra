@@ -99,10 +99,6 @@ jobs:
       - name: Verify PC and Build result surfaces
         run: >-
           node scripts/tools/run-focused-js-tests.mjs
-          apps/clearra-discord-bot/test/typed-product-result.test.mjs
-          apps/clearra-discord-bot/test/build-v2-surface.test.mjs
-          apps/clearra-discord-bot/test/capability-registry.test.mjs
-          apps/clearra-discord-bot/test/slash-command-input.test.mjs
           packages/clearra-ui/test/coveragePortfolioExportSource.test.mjs
           packages/clearra-ui/test/buildProbabilityAggregation.test.mjs
           packages/clearra-ui/test/buildV2Model.contract.ts

@@ -323,7 +323,7 @@ function createStageReports(sync, observation) {
     event("drift-audit", evidence("implementation-start", { phase: "implementation-start", status: "no-drift" })),
     event("drift-audit", evidence("release-freeze", { phase: "release-freeze", status: "no-drift" })),
     event("canonical-gate", evidence("release-acceptance", { status: "passed", readiness_open_count: 0 })),
-    ...["desktop", "discord", "native", "wasm"].map((surface) =>
+    ...["desktop", "native", "wasm"].map((surface) =>
       event("surface-report", evidence(`${surface}-surface`, { surface, status: "passed" }))),
     event("release-artifact", artifact("linux-cli", `Clearra-CLI-${CURRENT_PRODUCT_TAG}-linux-x86_64`, 1)),
     event("release-artifact", artifact("windows-cli", `Clearra-CLI-${CURRENT_PRODUCT_TAG}-windows-x86_64.exe`, 2)),

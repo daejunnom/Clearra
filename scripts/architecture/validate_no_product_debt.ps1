@@ -101,7 +101,7 @@ function Invoke-NoProductDebtStaticValidation {
     )
     # Product source and tracked dependency manifests cannot import the ignored
     # diagnostics boundary. Docs and benchmark tooling are not product owners.
-    $manifestPaths = @(& git -C $Root.Path ls-files -- 'Cargo.toml' 'package.json' ':(glob)crates/**/Cargo.toml' ':(glob)apps/**/Cargo.toml' ':(glob)apps/**/package.json' ':(glob)packages/**/package.json' ':(glob)apps/clearra-discord-bot/src/**/*.ts' ':(glob)apps/clearra-discord-bot/src/**/*.mjs')
+    $manifestPaths = @(& git -C $Root.Path ls-files -- 'Cargo.toml' 'package.json' ':(glob)crates/**/Cargo.toml' ':(glob)apps/**/Cargo.toml' ':(glob)apps/**/package.json' ':(glob)packages/**/package.json' ':(exclude,glob)apps/clearra-discord-bot/**')
     if ($LASTEXITCODE -ne 0) { Add-ArchitectureError 'NoProductDebt could not resolve product manifests' }
     $productManifests = foreach ($path in $manifestPaths) {
         $fullPath = Join-Path $Root $path

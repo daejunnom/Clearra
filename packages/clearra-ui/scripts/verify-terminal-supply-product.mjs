@@ -10,7 +10,7 @@ import {
   runTerminalSupplyCli,
   TERMINAL_SUPPLY_P0_EXPECTED_NORMALIZED_SET_HASH,
   TERMINAL_SUPPLY_P0_EXPECTED_UNIQUE_COUNT,
-} from "../../../apps/clearra-discord-bot/scripts/verify-terminal-supply-product.mjs";
+} from "../../../scripts/tools/terminal-supply-cli.mjs";
 
 const { values } = parseArgs({
   options: {

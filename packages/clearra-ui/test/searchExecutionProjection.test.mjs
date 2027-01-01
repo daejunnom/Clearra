@@ -73,10 +73,8 @@ const contractRows = readFileSync(
       kind: columns[2],
       valid: columns[3].split('|'),
       invalid: columns[4].split('|'),
-      discordDefault: columns[5],
       nativeDefault: columns[6],
       disposition: columns[7],
-      discordPath: columns[8],
       exposure: columns[9],
       lowering: columns[10],
       reason: columns[11],
@@ -372,12 +370,11 @@ function applyRisk(request, risk, representative) {
 }
 
 test('shared fixture defaults remain explicit beside the actual Web/Desktop projections', () => {
-  assert.equal(contractRow('pc', 'lines').discordDefault, 'auto');
   assert.equal(contractRow('pc', 'lines').nativeDefault, '4');
-  assert.equal(contractRow('pc', 'backend').discordDefault, 'cpu');
-  assert.equal(contractRow('pc', 'fallback').discordDefault, 'default');
-  assert.equal(contractRow('build', 'backend').discordDefault, 'cpu');
-  assert.equal(contractRow('build', 'fallback').discordDefault, 'deny');
+  for (const family of ['pc', 'build']) {
+    assert.equal(contractRow(family, 'backend').nativeDefault, 'cpu');
+    assert.equal(contractRow(family, 'fallback').nativeDefault, 'default');
+  }
   assert.equal(contractRow('build', 'aggregation').disposition, 'named');
   assert.equal(
     contractRow('build', 'aggregation').lowering,

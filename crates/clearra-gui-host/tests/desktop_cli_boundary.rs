@@ -96,3 +96,40 @@ fn production_entrypoint_rejects_nul_in_exact_argv() {
     .expect_err("NUL must not cross the production Desktop exact-argv boundary");
     assert_eq!(error.code(), "desktop-invalid-request");
 }
+
+#[test]
+fn activation_requires_a_complete_request_and_precedes_submission() {
+    let wire = json!({
+        "app_request_model": "clearra-cli/CommandRequest",
+        "command": "cli",
+        "language": "en",
+        "arguments": ["clearra", "pc", "tiling", "--lines", "2", "--patterns", "P7"],
+    })
+    .to_string();
+    let mut bridge = DesktopTauriCommandBridge::default();
+    let mut seen = 0;
+    for asynchronous in [false, true] {
+        for request in ["{}", wire.as_str()] {
+            let activate = |_: &clearra_app::AppRequest| {
+                seen += 1;
+                Err("rejected activation")
+            };
+            let error = if asynchronous {
+                bridge
+                    .start_job_with_activation(request, activate)
+                    .unwrap_err()
+            } else {
+                bridge
+                    .run_request_with_activation(request, activate)
+                    .unwrap_err()
+            };
+            if request == "{}" {
+                assert_eq!(error.code(), "desktop-invalid-request");
+            } else {
+                assert_eq!(error.message(), "rejected activation");
+            }
+            bridge.ensure_no_running_job().unwrap();
+        }
+    }
+    assert_eq!(seen, 2);
+}

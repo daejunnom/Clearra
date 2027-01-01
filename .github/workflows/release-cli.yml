@@ -145,8 +145,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: [metadata, ctk3]
     runs-on: ubuntu-latest
-    # Build once against the same glibc baseline as Cloud Run, in parallel with
-    # the Windows/native/WASM leaves. Do not add a second Cloud-specific CLI.
+    # Keep the standalone Linux binary compatible with the pinned glibc baseline.
     container: rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
     env:
       CARGO_HOME: /github/home/.cargo
@@ -179,59 +178,17 @@ jobs:
             product-linux-bookworm-rust-1.98.1-v4-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
       - name: Build standalone WASM CPU CLI
         run: bash scripts/tools/package-release-cli.sh dist "${{ needs.metadata.outputs.version }}"
-      - name: Verify CLI in the Cloud Run base image without rebuilding
+      - name: Verify CLI in a slim runtime without rebuilding
         uses: docker://node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9
         with:
           entrypoint: node
           args: scripts/tools/verify-linux-cli-runtime.mjs --version ${{ needs.metadata.outputs.version }} --source-commit ${{ github.sha }}
-      - name: Verify the same packaged CLI through the production Discord adapter
-        shell: bash
-        env:
-          CLEARRA_REAL_PC24_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-          CLEARRA_REAL_PC24_SOURCE_COMMIT: ${{ github.sha }}
-        run: |
-          export CLEARRA_REAL_PC24_CLI="$GITHUB_WORKSPACE/dist/Clearra-CLI-v${CLEARRA_REAL_PC24_RELEASE_VERSION}-linux-x86_64"
-          test -x "$CLEARRA_REAL_PC24_CLI"
-          export CLEARRA_PARITY_EXECUTABLE="$CLEARRA_REAL_PC24_CLI"
-          export CLEARRA_PARITY_EXECUTABLE_SHA256="$(sha256sum "$CLEARRA_PARITY_EXECUTABLE" | cut -d ' ' -f 1)"
-          export CLEARRA_PARITY_SOURCE_COMMIT="$CLEARRA_REAL_PC24_SOURCE_COMMIT"
-          node --test apps/clearra-discord-bot/test/pc-solutions.test.mjs apps/clearra-discord-bot/test/pc-chance-option-matrix.test.mjs
-          node --test apps/clearra-discord-bot/test/realCliFullHeightProducts.test.mjs
       - name: Upload Linux CLI artifact
         uses: actions/upload-artifact@v4
         with:
           name: clearra-linux-cli-v${{ needs.metadata.outputs.version }}-run-${{ needs.metadata.outputs.accepted_run_id }}-attempt-${{ needs.metadata.outputs.accepted_run_attempt }}
           path: dist/*
           if-no-files-found: error
-
-  discord-bot:
-    if: github.event_name == 'workflow_dispatch'
-    needs: [metadata, ctk3]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.23.2
-      - name: Install the pinned pnpm without Corepack transport
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.5.0
-          run_install: false
-      - name: Download accepted CTK3 distribution
-        uses: actions/download-artifact@v4
-        with:
-          name: ctk3-accepted-${{ github.sha }}-run-${{ needs.metadata.outputs.accepted_run_id }}-attempt-${{ needs.metadata.outputs.accepted_run_attempt }}
-          path: packages/ctk3/dist
-      - name: Install JavaScript workspace
-        run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Verify accepted CTK3 distribution
-        run: node scripts/tools/accepted-ctk3-dist.mjs --verify packages/ctk3/dist --expected-source-commit "$CLEARRA_SOURCE_COMMIT" --expected-run-id "$GITHUB_RUN_ID" --expected-run-attempt "$GITHUB_RUN_ATTEMPT"
-      - name: Verify Clearrabot contracts
-        run: pnpm --filter @clearra/discord-bot run test:built
-      - name: Require the product capability and alias parser authority
-        if: github.event_name == 'workflow_dispatch'
-        run: node --test tests/contracts/product_capability_registry.test.mjs
 
   release-acceptance-foundation-no-product-debt:
     if: github.event_name == 'workflow_dispatch'
@@ -823,6 +780,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: metadata
     runs-on: windows-latest
+    outputs:
+      desktop_link_sha256: ${{ steps.windows_cli_build.outputs.desktop_link_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -847,7 +806,8 @@ jobs:
           . ./scripts/lib/clearra-path-helpers.ps1
           Ensure-ClearraBuildArtifactCache -RepositoryRoot $env:GITHUB_WORKSPACE -Purpose product
           try {
-            cargo build --locked --release --package clearra-cli --package clearra-inverse-search --package clearra-forward-search --no-default-features --features clearra-cli/gui-only
+            $messages = Join-Path $env:CLEARRA_BUILD_TRANSACTION_ROOT 'cli-compiler.jsonl'
+            cargo build --locked --release --package clearra-cli --package clearra-inverse-search --package clearra-forward-search --no-default-features --features clearra-cli/gui-only --package clearra-gui-host --features clearra-gui-host/wasm-cpu-runtime --message-format=json-render-diagnostics > $messages
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $builtCli = Join-Path $env:CARGO_TARGET_DIR 'release\clearra.exe'
             if (-not (Test-Path -LiteralPath $builtCli -PathType Leaf)) {
@@ -872,6 +832,11 @@ jobs:
               --output $cliReceipt
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             "receipt_path=$cliReceipt" >> $env:GITHUB_OUTPUT
+            $libraries = Join-Path $artifactDir 'desktop-cli-link'
+            $digest = node scripts/tools/desktop-cli-product.mjs seal $libraries $cli $messages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "desktop_link_path=$libraries" >> $env:GITHUB_OUTPUT
+            "desktop_link_sha256=$digest" >> $env:GITHUB_OUTPUT
             Complete-ClearraBuildTransaction
           } finally {
             Exit-ClearraBuildArtifactCacheUsage
@@ -889,13 +854,23 @@ jobs:
           path: ${{ steps.windows_cli_build.outputs.receipt_path }}
           if-no-files-found: error
           retention-days: 7
+      - name: Transfer the native CLI libraries to Tauri
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-cli-link-${{ github.sha }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ steps.windows_cli_build.outputs.desktop_link_path }}
+          if-no-files-found: error
+          retention-days: 1
 
   windows-gui:
     if: github.event_name == 'workflow_dispatch'
-    needs: metadata
+    needs: [metadata, windows-cli]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.2
@@ -915,16 +890,32 @@ jobs:
             product-v3-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'apps/clearra-desktop/src-tauri/Cargo.lock', 'pnpm-lock.yaml') }}
       - name: Install frontend toolchain
         run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Download the exact CLI product
+        uses: actions/download-artifact@v4
+        with:
+          name: clearra-windows-cli-v${{ needs.metadata.outputs.version }}-run-${{ needs.metadata.outputs.accepted_run_id }}-attempt-${{ needs.metadata.outputs.accepted_run_attempt }}
+          path: acceptance-inputs/desktop-cli
+      - name: Download the native CLI libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-cli-link-${{ github.sha }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: acceptance-inputs/desktop-cli-link
       - name: Build standalone SvelteKit and Tauri GUI
         id: windows_gui_build
+        env:
+          CLEARRA_DESKTOP_LINK_SHA256: ${{ needs.windows-cli.outputs.desktop_link_sha256 }}
         shell: pwsh
         run: |
           . ./scripts/lib/clearra-path-helpers.ps1
           Ensure-ClearraBuildArtifactCache -RepositoryRoot $env:GITHUB_WORKSPACE -Purpose product
           try {
-            pnpm --filter @clearra/desktop run tauri build --no-bundle
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $version = '${{ needs.metadata.outputs.version }}'
+            $cli = "acceptance-inputs/desktop-cli/Clearra-CLI-v$version-windows-x86_64.exe"
+            $env:CLEARRA_DESKTOP_CLI_LINK = Join-Path $env:GITHUB_WORKSPACE 'acceptance-inputs/desktop-cli-link'
+            node scripts/tools/desktop-cli-product.mjs verify $env:CLEARRA_DESKTOP_CLI_LINK $cli $env:CLEARRA_DESKTOP_LINK_SHA256
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pnpm --filter @clearra/desktop run tauri build --no-bundle --features prebuilt-cli -- --locked --no-default-features
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $gui = Join-Path $env:CARGO_TARGET_DIR 'release\clearra-desktop.exe'
             if (-not (Test-Path -LiteralPath $gui -PathType Leaf)) {
               throw "Clearra GUI executable was not produced: $gui"
@@ -948,7 +939,7 @@ jobs:
   canonical-evidence:
     if: github.event_name == 'workflow_dispatch'
     needs:
-      [metadata, ctk3, linux-cli, discord-bot, release-acceptance, windows-cli, windows-gui]
+      [metadata, ctk3, linux-cli, release-acceptance, windows-cli, windows-gui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1020,7 +1011,7 @@ jobs:
   release-failure-summary:
     if: always() && github.event_name == 'workflow_dispatch'
     needs:
-      [metadata, ctk3, linux-cli, discord-bot, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-wasm-contracts, release-acceptance-wasm-build, release-acceptance-pages, release-acceptance, windows-cli, windows-gui, canonical-evidence]
+      [metadata, ctk3, linux-cli, release-acceptance-foundation-no-product-debt, release-acceptance-foundation-adversarial-correctness, release-acceptance-foundation-desktop-host, release-acceptance-sanitizer, release-acceptance-rust, release-acceptance-rust-product, release-acceptance-wasm-contracts, release-acceptance-wasm-build, release-acceptance-pages, release-acceptance, windows-cli, windows-gui, canonical-evidence]
     runs-on: ubuntu-latest
     permissions:
       contents: read

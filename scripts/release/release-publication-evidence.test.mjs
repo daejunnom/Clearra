@@ -426,7 +426,11 @@ test("publication retries are separate from acceptance and finalization is exact
   assert.doesNotMatch(acceptance, /^ {2}(?:publish|push):/mu);
   assert.doesNotMatch(acceptance, /gh release |contents: write|finalize-discord-production-checkpoint\.mjs/u);
   assert.doesNotMatch(releaseWorkflow, /cargo |pnpm |npm ci|gh workflow run/u);
-  assert.match(releaseWorkflow, /workflows: \["Deploy Discord Production"\]/u);
+  assert.match(releaseWorkflow, /workflows: \["Publish Product Release"\]/u);
+  assert.doesNotMatch(acceptance + releaseWorkflow, /discord|oracle|checkpoint/i);
+  assert.match(releaseWorkflow, /verify-remote-annotated-tag\.mjs --tag/u);
+  assert.match(releaseWorkflow, /git tag --annotate --cleanup=verbatim/u);
+  assert.match(releaseWorkflow, /git cat-file tag .*cmp - "\$tag_message"/u);
   assert.match(finalizerWorkflow, /workflows: \["Publish Approved Release"\]/u);
   assert.throws(
     () => assertPublicationWorkflowContract(
@@ -672,7 +676,7 @@ function acceptanceEvidence() {
         status: "passed",
         readiness_open_count: 0,
       },
-      surface_reports: ["desktop", "discord", "native", "wasm"].map((surface) => ({
+      surface_reports: ["desktop", "native", "wasm"].map((surface) => ({
         id: `${surface}-run-456-attempt-1`,
         sha256: HASH,
         source_commit: COMMIT,
