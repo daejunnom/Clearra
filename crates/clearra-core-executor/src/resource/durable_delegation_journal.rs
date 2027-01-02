@@ -441,15 +441,19 @@ fn release_native_file(file: File) {
 #[cfg(target_arch = "wasm32")]
 fn release_native_file(_file: File) {}
 
+#[derive(Clone, Copy)]
+enum JournalOpen<'a> {
+    Raw,
+    Job(&'a str),
+    Recover,
+}
+
 impl NativeJsonlDelegationJournal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DelegationJournalError> {
-        Self::open_bound(path.as_ref().to_path_buf(), None)
+        Self::open_bound(path.as_ref().to_path_buf(), JournalOpen::Raw)
     }
 
-    fn open_bound(
-        path: PathBuf,
-        expected_job_id: Option<&str>,
-    ) -> Result<Self, DelegationJournalError> {
+    fn open_bound(path: PathBuf, mode: JournalOpen<'_>) -> Result<Self, DelegationJournalError> {
         let marker = quarantine_marker_path(&path);
         if marker.exists() {
             return Err(DelegationJournalError::Quarantined {
@@ -465,11 +469,14 @@ impl NativeJsonlDelegationJournal {
                 });
             }
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let create = !matches!(mode, JournalOpen::Recover);
+        if create {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let mut file = OpenOptions::new()
-            .create(true)
+            .create(create)
             .truncate(false)
             .read(true)
             .write(true)
@@ -483,17 +490,20 @@ impl NativeJsonlDelegationJournal {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let header_len = if let Some(job_id) = expected_job_id {
-            if bytes.is_empty() {
-                let header = canonical_native_header(job_id);
+        let (job_id, header_len) = match mode {
+            JournalOpen::Raw => (None, 0),
+            JournalOpen::Job(id) if bytes.is_empty() => {
+                let header = canonical_native_header(id);
                 file.write_all(header.as_bytes())?;
                 file.flush()?;
                 file.sync_all()?;
                 bytes.extend_from_slice(header.as_bytes());
-                header.len()
-            } else {
-                match parse_native_header(&bytes, job_id) {
-                    Ok(value) => value,
+                (Some(id.to_owned()), header.len())
+            }
+            JournalOpen::Job(_) | JournalOpen::Recover => {
+                let header = parse_native_header(&bytes, mode);
+                match header {
+                    Ok((id, len)) => (Some(id), len),
                     Err(DelegationJournalError::Corrupt { line, reason }) => {
                         release_native_file(file);
                         let combined = format!("line {line}: {reason}");
@@ -506,8 +516,6 @@ impl NativeJsonlDelegationJournal {
                     Err(error) => return Err(error),
                 }
             }
-        } else {
-            0
         };
         let event_bytes = &bytes[header_len..];
         let (records, valid_event_len) = match recover_jsonl(event_bytes) {
@@ -523,7 +531,7 @@ impl NativeJsonlDelegationJournal {
             }
             Err(error) => return Err(error),
         };
-        if let Some(job_id) = expected_job_id {
+        if let Some(job_id) = job_id.as_deref() {
             if records.iter().any(|event| event.identity.job_id != job_id) {
                 release_native_file(file);
                 let combined = "journal event job_id does not match its durable header".to_owned();
@@ -550,7 +558,7 @@ impl NativeJsonlDelegationJournal {
             file: Some(file),
             records,
             quarantine_reason: None,
-            job_id: expected_job_id.map(str::to_owned),
+            job_id,
             header_len: u64::try_from(header_len).map_err(|_| DelegationJournalError::Corrupt {
                 line: 0,
                 reason: "journal header length exceeds u64".to_owned(),
@@ -569,46 +577,16 @@ impl NativeJsonlDelegationJournal {
             });
         }
         let filename = format!("{}.jsonl", sha256_hex(job_id.as_bytes()));
-        Self::open_bound(root.as_ref().join(filename), Some(job_id))
+        Self::open_bound(root.as_ref().join(filename), JournalOpen::Job(job_id))
     }
 
-    /// Reopens an existing header-bound job journal during process-start
-    /// recovery. The durable header, not the hashed filename, supplies the job
-    /// identity. `open_bound` parses the header again after taking the writer
-    /// lock, so a raced replacement cannot change the recovered identity.
+    /// Acquire the writer lock before reading any bytes. An active writer
+    /// may still be publishing its header. Recovery never creates a missing
+    /// journal or initializes an empty one.
     pub fn open_existing_job_for_recovery(
         path: impl AsRef<Path>,
     ) -> Result<Self, DelegationJournalError> {
-        let path = path.as_ref().to_path_buf();
-        let marker = quarantine_marker_path(&path);
-        if marker.exists() {
-            return Err(DelegationJournalError::Quarantined {
-                path: marker,
-                reason: "a prior recovery quarantined this journal".to_owned(),
-            });
-        }
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if metadata.file_type().is_symlink() {
-                return Err(DelegationJournalError::Corrupt {
-                    line: 0,
-                    reason: "journal path is a symbolic link".to_owned(),
-                });
-            }
-        }
-        let bytes = fs::read(&path)?;
-        let job_id = match parse_native_header_job_id(&bytes) {
-            Ok(job_id) => job_id,
-            Err(DelegationJournalError::Corrupt { line, reason }) => {
-                let combined = format!("line {line}: {reason}");
-                let quarantine = quarantine_native_path(&path, &bytes, &combined)?;
-                return Err(DelegationJournalError::Quarantined {
-                    path: quarantine,
-                    reason: combined,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        Self::open_bound(path, Some(&job_id))
+        Self::open_bound(path.as_ref().to_path_buf(), JournalOpen::Recover)
     }
 
     pub fn path(&self) -> &Path {
@@ -735,23 +713,8 @@ fn canonical_native_header(job_id: &str) -> String {
 
 fn parse_native_header(
     bytes: &[u8],
-    expected_job_id: &str,
-) -> Result<usize, DelegationJournalError> {
-    let (job_id, header_len) = parse_native_header_parts(bytes)?;
-    if job_id != expected_job_id {
-        return Err(DelegationJournalError::Corrupt {
-            line: 1,
-            reason: "durable journal header belongs to another job".to_owned(),
-        });
-    }
-    Ok(header_len)
-}
-
-fn parse_native_header_job_id(bytes: &[u8]) -> Result<String, DelegationJournalError> {
-    parse_native_header_parts(bytes).map(|(job_id, _)| job_id)
-}
-
-fn parse_native_header_parts(bytes: &[u8]) -> Result<(String, usize), DelegationJournalError> {
+    mode: JournalOpen<'_>,
+) -> Result<(String, usize), DelegationJournalError> {
     let newline = bytes
         .iter()
         .position(|byte| *byte == b'\n')
@@ -794,6 +757,12 @@ fn parse_native_header_parts(bytes: &[u8]) -> Result<(String, usize), Delegation
         return Err(DelegationJournalError::Corrupt {
             line: 1,
             reason: "durable journal header is non-canonical".to_owned(),
+        });
+    }
+    if matches!(mode, JournalOpen::Job(expected) if expected != job_id) {
+        return Err(DelegationJournalError::Corrupt {
+            line: 1,
+            reason: "durable journal header belongs to another job".to_owned(),
         });
     }
     Ok((job_id, header_len))
@@ -2580,6 +2549,32 @@ mod tests {
             Err(DelegationJournalError::Corrupt { line: 0, .. })
         ));
         fs::remove_dir_all(root).expect("remove temp journal");
+    }
+
+    #[test]
+    fn startup_never_reads_or_quarantines_a_live_partial_header() {
+        let root = unique_temp_dir("locked-job-header");
+        let path = root.join("partial.jsonl");
+        assert!(matches!(
+            NativeJsonlDelegationJournal::open_existing_job_for_recovery(&path),
+            Err(DelegationJournalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!path.exists());
+        let mut writer = File::create_new(&path).expect("create job");
+        writer.try_lock().expect("lock writer");
+        writer.write_all(b"{").expect("write partial header");
+        assert!(matches!(
+            NativeJsonlDelegationJournal::open_existing_job_for_recovery(&path),
+            Err(DelegationJournalError::WriterAlreadyActive { .. })
+        ));
+        assert!(path.exists());
+        assert!(!quarantine_marker_path(&path).exists());
+        drop(writer);
+        assert!(matches!(
+            NativeJsonlDelegationJournal::open_existing_job_for_recovery(&path),
+            Err(DelegationJournalError::Quarantined { .. })
+        ));
+        fs::remove_dir_all(root).expect("remove test journal");
     }
 
     #[test]

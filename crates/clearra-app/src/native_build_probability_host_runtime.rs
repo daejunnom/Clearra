@@ -235,11 +235,31 @@ fn ensure_journal_root(root: &Path) -> Result<(), NativeBuildProbabilityHostRegi
         .map_err(|_| NativeBuildProbabilityHostRegistrationError::JournalUnavailable)
 }
 
+// File creation makes a new path visible just before try_lock can protect it.
+// Serialize publication and startup recovery, never an admitted search. A
+// crash releases the OS lock and the next host still checks the torn journal.
+fn lock_journal_namespace(root: &Path) -> std::io::Result<File> {
+    let path = root.join("journal-namespace.lock");
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+        return Err(std::io::Error::other("invalid journal namespace lock"));
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn recover_existing_journals(
     root: &Path,
     source_commit: &str,
     now_unix_ms: u64,
 ) -> Result<(), NativeBuildProbabilityHostRegistrationError> {
+    let _namespace = lock_journal_namespace(root)
+        .map_err(|_| NativeBuildProbabilityHostRegistrationError::JournalUnavailable)?;
     let entries = fs::read_dir(root)
         .map_err(|_| NativeBuildProbabilityHostRegistrationError::JournalUnavailable)?;
     for entry in entries {
@@ -251,7 +271,10 @@ fn recover_existing_journals(
         }
         let journal = match NativeJsonlDelegationJournal::open_existing_job_for_recovery(&path) {
             Ok(journal) => journal,
-            Err(DelegationJournalError::Quarantined { .. }) => continue,
+            // Another process owns this job. It keeps the exclusive writer
+            // lock for its lifetime. Only unlocked journals belong to replay.
+            Err(DelegationJournalError::WriterAlreadyActive { .. })
+            | Err(DelegationJournalError::Quarantined { .. }) => continue,
             Err(_) => return Err(NativeBuildProbabilityHostRegistrationError::JournalUnavailable),
         };
         if journal
@@ -398,8 +421,12 @@ fn run_with_registered_host(
         &runtime.boot_uuid,
         &request_sha256,
     )?;
-    let journal = NativeJsonlDelegationJournal::open_for_job(&runtime.journal_root, &job_id)
-        .map_err(map_journal_error)?;
+    let journal = {
+        let _namespace = lock_journal_namespace(&runtime.journal_root)
+            .map_err(|error| map_journal_error(DelegationJournalError::Io(error)))?;
+        NativeJsonlDelegationJournal::open_for_job(&runtime.journal_root, &job_id)
+            .map_err(map_journal_error)?
+    };
     let mut authority = DurableDelegationAuthority::recover(journal).map_err(|_| {
         CoreExecutionError::RuntimeUnavailable {
             component: "native_build_probability_durable_journal_recovery_failed",
@@ -876,6 +903,14 @@ mod tests {
                     100,
                 )
                 .expect("prepared event before crash");
+            // A second process must see a live writer, not an interrupted job.
+            recover_existing_journals(root.path(), SOURCE_COMMIT, 101)
+                .expect("another host can register while a job is running");
+            assert!(original_path.exists());
+            assert!(matches!(
+                NativeJsonlDelegationJournal::open_existing_job_for_recovery(&original_path),
+                Err(DelegationJournalError::WriterAlreadyActive { .. })
+            ));
         }
 
         let calls = Arc::new(AtomicUsize::new(0));

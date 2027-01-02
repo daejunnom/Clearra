@@ -302,7 +302,9 @@
         {#if !guarantee}<div><dt>{label(tool === 'damage' ? (damageAggregation === 'maximum' ? 'bestRoutes' : 'matchingDamageRoutes') : tool === 'spin-finder' ? 'spinResults' : 'renResults')}</dt><dd>{outcomes.length.toLocaleString(language)}</dd></div>{/if}
       </dl>
       </header>
-      {#if !guarantee && representativePerQueue}
+      {#if guarantee && outcomes.length}
+        <p class="guarantee-summary">{label('forwardBuildExample')}</p>
+      {:else if !guarantee && representativePerQueue}
         <p class="guarantee-summary">{label('forwardRepresentative')}</p>
       {/if}
       <div class="copy-format-row">

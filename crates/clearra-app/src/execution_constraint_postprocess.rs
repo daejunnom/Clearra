@@ -904,6 +904,7 @@ fn apply_execution_constraints_inner(
         retain_accepted_scoring_batches(filtered_scoring_batches, &accepted)?;
     filtered_spin_batches = retain_accepted_spin_batches(filtered_spin_batches, &accepted)?;
     let union = coverage_union(accepted.iter().map(|(_, coverage)| coverage), pattern_count)?;
+    let union_count = union.count_ones();
 
     let coverage_aggregation = if result.field("coverage_aggregation_contract")
         == Some(PatternCoverageAggregation::CONTRACT_ID)
@@ -1174,7 +1175,7 @@ fn apply_execution_constraints_inner(
     } else {
         replacements.extend([
             field("coverage_row_count", solution_count),
-            field("covered_pattern_count", union.count_ones()),
+            field("covered_pattern_count", union_count),
             field("coverage_probability", canonical_probability(probability)),
         ]);
     }
@@ -1217,7 +1218,7 @@ fn apply_execution_constraints_inner(
             "original-materialized-queue",
         ),
         field("b2b_preservation_pattern_universe_count", pattern_count),
-        field("b2b_preserving_pattern_count", union.count_ones()),
+        field("b2b_preserving_pattern_count", union_count),
         field(
             "b2b_preservation_probability",
             canonical_probability(probability),
@@ -1307,13 +1308,13 @@ fn apply_execution_constraints_inner(
                 minimum_cover_source_solution_count,
             ),
             field("minimum_cover_selected_solution_count", solution_count),
-            field("minimum_cover_required_pattern_count", union.count_ones()),
+            field("minimum_cover_required_pattern_count", union_count),
             field("minimum_cover_complete", minimum_cover_complete),
             field("minimum_cover_proven_minimum", minimum_cover_proven),
             field("minimum_cover_incomplete_reason", &minimum_cover_reason),
         ]);
     }
-    append_build_symmetry_fields(&mut replacements, &pass_results, &weights);
+    append_build_symmetry_fields(&mut replacements, &pass_results, &weights, union_count);
     let mut coverage_pattern_words = Vec::new();
     coverage_pattern_words
         .try_reserve_exact(union.word_count())
@@ -2784,14 +2785,13 @@ fn append_build_symmetry_fields(
     replacements: &mut Vec<(String, String)>,
     passes: &[PassConstraintResult],
     weights: &WeightedPatternSet,
+    union_count: u32,
 ) {
     let Some(original) = passes.first() else {
         return;
     };
-    replacements.push(field(
-        "original_covered_pattern_count",
-        original.coverage.count_ones(),
-    ));
+    let original_count = original.coverage.count_ones();
+    replacements.push(field("original_covered_pattern_count", original_count));
     replacements.push(field(
         "original_coverage_probability",
         coverage_probability(weights, &original.coverage),
@@ -2801,6 +2801,12 @@ fn append_build_symmetry_fields(
         original.solution_count,
     ));
     if let Some(mirror) = passes.get(1) {
+        // Use the same filtered union as the published success count.
+        // Overlapping queues contribute only once, even with multiple witnesses.
+        replacements.push(field(
+            "mirror_union_added_pattern_count",
+            union_count.saturating_sub(original_count),
+        ));
         replacements.push(field(
             "mirror_covered_pattern_count",
             mirror.coverage.count_ones(),
@@ -2880,6 +2886,27 @@ mod tests {
         authoritative_solution_coverages, checked_merge_candidate_coverages_projection,
         merge_candidate_coverages, try_owned_string_with_memory_guard, PatternCoverageAggregation,
     };
+
+    #[test]
+    fn filtered_mirror_increment_counts_only_new_queues() {
+        let weights = WeightedPatternSet::uniform(4).expect("weights");
+        let pass = |word| super::PassConstraintResult {
+            coverage: PatternBitSet::from_words(4, vec![word]).expect("coverage"),
+            solution_count: 1,
+            witnessed_pattern_count: 2,
+        };
+        for (mirror, total, added) in [(0b0110, 3, "1"), (0b0011, 2, "0"), (0b1100, 4, "2")] {
+            let mut fields = Vec::new();
+            super::append_build_symmetry_fields(
+                &mut fields,
+                &[pass(0b0011), pass(mirror)],
+                &weights,
+                total,
+            );
+            let result = CoreExecutionResult::new(fields, Vec::new());
+            assert_eq!(result.field("mirror_union_added_pattern_count"), Some(added));
+        }
+    }
 
     #[test]
     fn disabled_constraint_is_a_zero_future_noop() {

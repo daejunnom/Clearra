@@ -843,6 +843,7 @@ try {
             await completeRun(page, () => workspace.locator('.run-actions button.run').click(), 'full-height common fields');
             const cards = workspace.locator('.outcome-grid article');
             const count = await cards.count();
+            assert.match(await workspace.locator('.guarantee-summary').innerText(), /one example per final field/u);
             assert.equal(await cards.locator('.select-field').count(), count);
             const tallest = cards.filter({ has: page.locator('.solution-board > .cell:nth-child(130)') });
             assert.equal(await tallest.count(), 1);
