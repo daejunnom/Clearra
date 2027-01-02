@@ -2,6 +2,9 @@
 //! Coordinates are relative to the bottom left; an SRS matrix is positioned
 //! by its top-left corner, which may protrude even when all cells are legal.
 
+#[cfg(test)]
+mod single_then_double;
+
 use std::sync::LazyLock;
 
 use clearra_core_domain::piece::{piece_kind::PieceKind, rotation::RotationState};
