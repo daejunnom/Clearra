@@ -50,6 +50,7 @@ impl Search {
         m.opening_cuts += s.opening_cuts;
         m.row_cuts += s.row_cuts;
         m.packing_cuts += s.packing_cuts;
+        m.wait_cuts += s.wait_cuts;
         m.incidence_cuts += s.incidence_cuts;
         m.order_cuts += s.order_cuts;
         m.list_builds += s.list_builds;
@@ -91,10 +92,11 @@ impl Search {
             .filter(|p| p.hit.is_none()).count();
         let i = f.spans.iter().take_while(|p| listing || p.hit.is_none())
             .position(|p| p.work.is_some() && p.hit.is_none())?;
+        let field = f.spans[i].work.as_ref().unwrap().fields.is_some();
         let mut pos = i;
         // Keep one reserve wave to absorb short leases and slow replies.
         let nearby = f.ticks < (workers as u64).saturating_mul(2048);
-        let desired = if workers > 1 && !nearby { workers.saturating_mul(2) } else { workers };
+        let desired = if !field && workers > 1 && !nearby { workers.saturating_mul(2) } else { workers };
         while runnable < desired && f.spans.len() < workers.saturating_mul(9) {
             let Some(other) = f.spans[pos].work.as_mut()?.split(nearby) else { break };
             self.serial += 1;
@@ -108,7 +110,11 @@ impl Search {
         let growing = runnable < workers;
         // Finer quanta at startup and on the tail. Never reserve more than
         // the caller's remaining budget. Unused credits return on receipt.
-        let size = if workers > 1 && growing {
+        let size = if field && growing && !nearby {
+            192
+        } else if field && !growing && !nearby {
+            if listing { 2048 } else { 512 }
+        } else if workers > 1 && growing {
             16
         } else if nearby {
             if i == 0 { 512 } else { 128 }
@@ -240,7 +246,7 @@ mod tests {
         let mut parked = s.span(g);
         let barrier = parked.id;
         parked.hit = Some(Box::new(Candidate {
-            plan: Plan::default(), exits: vec![], end_board: None,
+            variants: Vec::new(), plan: Plan::default(), exits: vec![], end_board: None,
             coverage: [[[0; WORDS]; 2]; 2], stops: None,
         }));
         s.frames[0].spans.push(parked);

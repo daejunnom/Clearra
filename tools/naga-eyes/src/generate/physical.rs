@@ -155,7 +155,7 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    fn allows(&self, cache: &mut Cache, p: usize, slot: Cells, plan: &Plan, pinned: bool) -> bool {
+    pub(super) fn allows(&self, cache: &mut Cache, p: usize, slot: Cells, plan: &Plan, pinned: bool) -> bool {
         let done = self.pos.done();
         if plan.terminal() && done == plan.lines { return true; }
         // A pinned kind has just one possible destination for this first
@@ -204,6 +204,7 @@ impl Openings {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Prefix {
     pub known: usize,
+    pub skipped: u32,
     first: u8,
     second: [u8; KINDS],
 }
@@ -220,6 +221,8 @@ impl Prefix {
         let bit = 1 << p;
         if root.by_kind[p].contains_key(&slot(p)) {
             self.first |= bit as u8;
+        } else if !plan.terminal() {
+            self.skipped |= bounds::skipped(slot(p));
         }
         let old = self.known;
         self.known |= bit;

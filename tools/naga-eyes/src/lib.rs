@@ -2,6 +2,7 @@
 use clearra_core_domain::piece::piece_kind::PieceKind;
 
 pub mod proof;
+pub mod field_proof;
 pub mod physics;
 pub use physics::{Board, Cells, Lock, can_spawn, replay, validate_board, witness};
 pub mod direct;
@@ -10,7 +11,7 @@ mod bag;
 mod bounds;
 mod generate;
 pub use bag::{compile, permutations, verify};
-pub use generate::{Advance, Candidate, Generator, Stats, chain};
+pub use generate::{field_coverage, audit_field, Advance, Candidate, Generator, Stats, chain};
 
 pub const PIECES: &[u8; 7] = b"IOTSZJL";
 pub const KINDS: usize = 7;

@@ -16,6 +16,7 @@ pub fn default_workers() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Solution {
     pub plans: Vec<Plan>,
+    pub variants: Vec<Vec<Plan>>,
     pub entries: Vec<Modes>,
 }
 
@@ -47,6 +48,7 @@ pub struct Metrics {
     pub opening_cuts: u64,
     pub row_cuts: u64,
     pub packing_cuts: u64,
+    pub wait_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
     pub list_builds: u64,
@@ -101,7 +103,14 @@ impl Generator {
     fn split(&mut self, nearby: bool) -> Option<Box<Self>> {
         // Start close to the DFS head. On long goals split larger,
         // shallower ranges so the workers keep their local suffix work.
-        let at = if nearby {
+        let at = if self.fields.is_some() {
+            // Keep the small suffixes on the originating worker. Splitting
+            // a last lock would cost another dispatch for one proof.
+            let worth_splitting = |t: &Task| matches!(t, Task::Next(s, v, _)
+                if s.used.count_ones() <= 4 && v.len() >= 2);
+            if nearby { self.stack.iter().rposition(worth_splitting)? }
+            else { self.stack.iter().position(worth_splitting)? }
+        } else if nearby {
             self.stack.iter().rposition(|t| {
                 matches!(t, Task::Next(s, v, _) if s.used.count_ones() <= 4 && v.len() > 1)
             }).unwrap_or(0)
@@ -120,6 +129,7 @@ impl Generator {
         }
         debug_assert!(self.goals.is_empty());
         Some(Box::new(Self {
+            fields: self.fields.clone(),
             template: self.template.clone(), entries: self.entries, goals: vec![],
             root: self.root.clone(), stack: tail, cache: Cache::default(),
             free: vec![], seen: HashSet::new(), probed: HashSet::new(),
@@ -142,6 +152,7 @@ impl Generator {
 /// After the prefix the search has no pins or assumed child boards.
 pub struct Search {
     guides: Vec<Plan>,
+    fields: bool,
     frames: Vec<Frame>,
     dead: HashSet<(usize, Boundary)>,
     serial: u64,
@@ -152,6 +163,13 @@ pub struct Search {
 }
 
 impl Search {
+    /// Union of independently verified layouts per physical endpoint.
+    pub fn fields(progress: usize, entries: Modes, guides: Vec<Plan>) -> Result<Self, String> {
+        let mut search = Self::new(progress, entries, guides)?;
+        search.fields = true;
+        Ok(search)
+    }
+
     pub fn new(progress: usize, entries: Modes, mut guides: Vec<Plan>) -> Result<Self, String> {
         if guides.is_empty() || progress >= GOAL || guides.len() > GOAL - progress {
             return Err("expected a nonempty prefix within the remaining singles".into());
@@ -169,7 +187,7 @@ impl Search {
         let at = Boundary { board: guides[0].start, progress, entry: entries };
         let frames = vec![Frame::new(at, guides[0].lines)];
         Ok(Self {
-            frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
+            fields: false, frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
             metrics: Metrics { frames: 1, deepest: progress, ..Metrics::default() },
         })
     }
@@ -178,9 +196,14 @@ impl Search {
 
     /// Only resolved ancestors, never speculative answers or a 40-line proof.
     pub fn current_prefix(&self) -> impl Iterator<Item = (&Plan, Modes, Modes)> {
+        self.current_candidates().map(|(c, entry, exit)| (&c.plan, entry, exit))
+    }
+
+    /// Includes every contributing assignment, not just a display diagram.
+    pub fn current_candidates(&self) -> impl Iterator<Item = (&Candidate, Modes, Modes)> {
         self.frames.windows(2).map(|w| {
-            let head = w[0].spans[0].hit.as_ref().expect("resolved parent");
-            (&head.plan, w[0].at.entry, w[1].at.entry)
+            let head = w[0].spans[0].hit.as_deref().expect("resolved parent");
+            (head, w[0].at.entry, w[1].at.entry)
         })
     }
 
@@ -243,7 +266,8 @@ impl Search {
                 let pins = self.guides.get(depth).map_or([None; KINDS], |g| g.slots);
                 let mut work = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(d))?;
                 work.root = f.root.clone();
-                if self.parallel { work.shared = Some(Arc::default()); }
+                if self.fields { work.fields = Some(Arc::default()); }
+                else if self.parallel { work.shared = Some(Arc::default()); }
                 let part = self.span(Box::new(work));
                 self.frames[depth].spans.push(part);
                 self.metrics.targets[d - 1] += 1;
@@ -260,7 +284,10 @@ impl Search {
             } else if hit.plan.terminal() && depth + 1 >= self.guides.len() {
                 let plans = self.frames.iter().map(|f| f.spans[0].hit.as_ref().unwrap().plan.clone()).collect();
                 let entries = self.frames.iter().map(|f| f.at.entry).collect();
-                return Ok(Some(Outcome::Solved(Solution { plans, entries })));
+                let variants = if self.fields {
+                    self.frames.iter().map(|f| f.spans[0].hit.as_ref().unwrap().variants.clone()).collect()
+                } else { Vec::new() };
+                return Ok(Some(Outcome::Solved(Solution { plans, entries, variants })));
             } else if let Some(&entry) = hit.exits.get(first.next_exit) {
                 first.next_exit += 1;
                 let next = Boundary {
@@ -282,6 +309,9 @@ impl Search {
                 if let Some(cache) = f.spans[0].work.as_ref().and_then(|g| g.shared.as_ref()) {
                     *cache.lock().unwrap() = Prior::default();
                 }
+                if let Some(memo) = f.spans[0].work.as_ref().and_then(|g| g.fields.as_ref()) {
+                    memo.cool();
+                }
                 for span in &mut f.spans {
                     if let Some(w) = &mut span.work { w.cool() }
                 }
@@ -299,6 +329,15 @@ impl Search {
 }
 
 type Visitor<'a> = Option<&'a mut dyn FnMut(&Candidate) -> Result<bool, String>>;
+
+pub fn enumerate_fields(
+    guide: Plan, entries: Modes, workers: usize, steps: Option<u64>,
+    visitor: &mut dyn FnMut(&Candidate) -> Result<bool, String>,
+) -> Result<(Outcome, Metrics), String> {
+    let mut s = Search::fields(guide.progress, entries, vec![guide])?;
+    let result = s.execute(workers, steps, CancellationToken::new(), None, Some(visitor))?;
+    Ok((result, s.metrics))
+}
 
 pub fn enumerate(
     guide: Plan, entries: Modes, workers: usize, steps: Option<u64>,
@@ -321,7 +360,7 @@ mod tests {
         let plan = g.template.clone();
         let mut span = s.span(Box::new(g));
         span.hit = Some(Box::new(Candidate {
-            plan, exits, end_board: end, coverage: [[[0; WORDS]; 2]; 2], stops: None,
+            variants: Vec::new(), plan, exits, end_board: end, coverage: [[[0; WORDS]; 2]; 2], stops: None,
         }));
         span
     }

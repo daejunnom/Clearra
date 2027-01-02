@@ -5,6 +5,8 @@ use std::{fs, io::Write, path::Path};
 
 const HEADER: &[u8] = concat!("NAGA/DFS3/", env!("CARGO_PKG_VERSION"),
     "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();
+const FIELD_HEADER: &[u8] = concat!("NAGA/FIELD-DFS1/", env!("CARGO_PKG_VERSION"),
+    "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();
 type R<T> = Result<T, String>;
 
 /// Keep the previous complete file if writing or renaming the sibling fails.
@@ -141,12 +143,15 @@ impl Input<'_> {
         }
         d.taken[..HEIGHT].copy_from_slice(&p.start);
         for i in 0..KINDS {
-            if g.template.slots[i].is_some() && p.slots[i] != g.template.slots[i] {
+            if g.template.slots[i].is_some() && p.slots[i] != g.template.slots[i]
+                && (g.fields.is_none() || p.slots[i].is_some()) {
                 return Err("checkpoint changed pinned cells".into());
             }
             if let Some(cells) = p.slots[i] {
                 d.put(i, cells);
-                if !d.prefix.add(&p, i, g.root.as_ref().ok_or("missing openings")?, &mut g.cache) {
+                if g.fields.is_some() {
+                    d.prefix.known |= 1 << i;
+                } else if !d.prefix.add(&p, i, g.root.as_ref().ok_or("missing openings")?, &mut g.cache) {
                     return Err("invalid checkpoint opening".into());
                 }
             }
@@ -176,10 +181,11 @@ impl Input<'_> {
         Ok(State { draft, pos, used, queue, supply })
     }
 
-    fn span(&mut self, f: &Frame, pins: Slots, id: u64, root: &mut Option<Arc<Openings>>) -> R<Span> {
+    fn span(&mut self, f: &Frame, pins: Slots, id: u64, root: &mut Option<Arc<Openings>>, fields: bool) -> R<Span> {
         let fresh = self.n(1)? == 1;
         let next_exit = self.n(2)?;
         let mut g = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(f.line))?;
+        if fields { g.fields = Some(Arc::default()); }
         if !fresh {
             g.goals.clear();
             g.root = Some(Arc::clone(root.get_or_insert_with(|| {
@@ -225,7 +231,7 @@ impl Input<'_> {
 
 impl Search {
     pub fn snapshot(&self) -> R<Vec<u8>> {
-        let mut o = Output(HEADER.to_vec());
+        let mut o = Output(if self.fields { FIELD_HEADER } else { HEADER }.to_vec());
         let root = self.frames.first().ok_or("exhausted search has no pending frontier")?;
         o.n(root.at.progress);
         o.n(root.at.entry as usize);
@@ -258,7 +264,8 @@ impl Search {
     pub fn restore(data: &[u8]) -> R<Self> {
         let (payload, check) = data.split_at_checked(data.len().saturating_sub(8)).ok_or("short header")?;
         if check != checksum(payload).to_le_bytes() { return Err("checkpoint checksum mismatch".into()) }
-        let mut r = Input(payload.strip_prefix(HEADER).ok_or("incompatible checkpoint version")?);
+        let fields = payload.starts_with(FIELD_HEADER);
+        let mut r = Input(payload.strip_prefix(if fields { FIELD_HEADER } else { HEADER }).ok_or("incompatible checkpoint version")?);
         let progress = r.n(GOAL - 1)?;
         let entry = r.mode()?;
         let steps = u64::from_le_bytes(r.bytes()?);
@@ -267,6 +274,7 @@ impl Search {
             guides.push(Plan { start: r.board()?, slots: r.slots()?, progress: 0, lines: r.n(3)? });
         }
         let mut s = Self::new(progress, entry, guides)?;
+        s.fields = fields;
         s.metrics.steps = steps;
         let mut at = s.frames.remove(0).at;
         let depth = r.n(GOAL)?;
@@ -286,10 +294,13 @@ impl Search {
             let pins = s.guides.get(level).map_or([None; KINDS], |p| p.slots);
             let mut root = None;
             let prior = Arc::new(Mutex::new(Prior::default()));
+            let memo = Arc::new(field::Memo::default());
             for _ in 0..r.n(r.0.len())? {
                 s.serial += 1;
-                let mut part = r.span(&f, pins, s.serial, &mut root)?;
-                part.work.as_mut().unwrap().shared = Some(Arc::clone(&prior));
+                let mut part = r.span(&f, pins, s.serial, &mut root, fields)?;
+                let work = part.work.as_mut().unwrap();
+                if fields { work.fields = Some(Arc::clone(&memo)); }
+                else { work.shared = Some(Arc::clone(&prior)); }
                 f.spans.push(part);
             }
             f.root = root;

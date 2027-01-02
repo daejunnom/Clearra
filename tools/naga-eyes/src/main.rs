@@ -6,12 +6,16 @@ use std::{env, io::{self, Read}, process::ExitCode};
 
 const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--audit]
-clearra-naga-eyes generate PROGRESS [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
-clearra-naga-eyes search PROGRESS [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--audit]
+clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
+clearra-naga-eyes search PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
 clearra-naga-eyes resume PATH [--workers N] [--steps N] [--save-every N] [--proof PATH]
 clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
-and IOTSZJL for logical targets. Generation keeps supplied targets fixed.
+and IOTSZJL for optional pins. For verify-field separate the start and final
+boards by a line containing ---. The final board accepts only # and dots.
+Generate and search require a common final board. Use --fixed to require
+one placement diagram per bag. Verify always checks one fixed diagram.
 Defaults are entry E, 3 then 2 then 1 singles up to 40, unlimited steps, one result.
 See tools/naga-eyes/README.md.";
 
@@ -38,10 +42,25 @@ fn show(q: &Queue) -> String {
     q.iter().map(|&p| PIECES[p] as char).collect()
 }
 
-fn read_plan(with_slots: bool) -> Result<Plan, String> {
+fn read_input() -> Result<String, String> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
-    parse_plan(&input, with_slots)
+    Ok(input)
+}
+
+fn read_plan(with_slots: bool) -> Result<Plan, String> {
+    parse_plan(&read_input()?, with_slots)
+}
+
+fn read_field() -> Result<(Plan, Board), String> {
+    let input = read_input()?.replace("\r\n", "\n");
+    let (start, end) = input.split_once("\n---\n").ok_or("expected start, ---, final board")?;
+    if end.is_empty() {
+        return Err("expected an explicit final board".into());
+    }
+    let target = parse_plan(end, false)?.start;
+    validate_board(&target)?;
+    Ok((parse_plan(start, true)?, target))
 }
 
 fn parse_plan(input: &str, with_slots: bool) -> Result<Plan, String> {
@@ -73,7 +92,7 @@ fn parse_plan(input: &str, with_slots: bool) -> Result<Plan, String> {
                     cells[sizes[p]] = (x as i8, y as i8);
                     sizes[p] += 1;
                 }
-                _ => return Err("replay board accepts only . and #".into()),
+                _ => return Err("board accepts only . and #".into()),
             }
         }
     }
@@ -139,7 +158,7 @@ fn print_audit(plan: &Plan, graph: &Graph, coverage: &Coverage) -> Result<(), St
     Ok(())
 }
 
-fn verify_command(progress: &str, lines: &str, flags: &[String]) -> Result<ExitCode, String> {
+fn verify_command(field: bool, progress: &str, lines: &str, flags: &[String]) -> Result<ExitCode, String> {
     let mut entries = Modes::Empty;
     let mut exits = Modes::Both;
     let mut sample = None;
@@ -154,35 +173,53 @@ fn verify_command(progress: &str, lines: &str, flags: &[String]) -> Result<ExitC
         match arg.as_str() {
             "--entry" => entries = modes(val)?,
             "--exit" => exits = modes(val)?,
-            "--queue" => sample = Some(queue(val)?),
+            "--queue" if !field => sample = Some(queue(val)?),
             _ => return Err(HELP.into()),
         }
     }
-    let mut plan = read_plan(true)?;
+    let (mut plan, target) = if field {
+        let (template, end) = read_field()?;
+        (template, Some(end))
+    } else {
+        (read_plan(true)?, None)
+    };
     plan.progress = progress.parse().map_err(|_| "invalid progress")?;
     plan.lines = lines.parse().map_err(|_| "invalid lines")?;
     if plan.terminal() && exits != Modes::Both {
         return Err("there is no next bag after the fortieth single".into());
     }
-    let graph = compile(&plan)?;
-    let c = verify(&graph);
-    if cross_check {
-        print_audit(&plan, &graph, &c)?;
-    }
-    println!("terminal={} ranks={RANKS} nodes={} edges={}", plan.terminal(),
-             graph.iter().filter(|n| n.present).count(),
-             graph.iter().flat_map(|n| &n.edges).flatten().count());
+    let c = if let Some(end) = target {
+        let (coverage, variants) = field_coverage(&plan, end)?;
+        if cross_check {
+            print_field_audit(&variants, end, &coverage)?;
+        }
+        println!("terminal={} ranks={RANKS} mode=field variants={}", plan.terminal(), variants.len());
+        println!("end_board={end:?}");
+        coverage
+    } else {
+        let graph = compile(&plan)?;
+        let coverage = verify(&graph);
+        if cross_check {
+            print_audit(&plan, &graph, &coverage)?;
+        }
+        println!("terminal={} ranks={RANKS} nodes={} edges={}", plan.terminal(),
+                 graph.iter().filter(|n| n.present).count(),
+                 graph.iter().flat_map(|n| &n.edges).flatten().count());
+        if let Some(q) = sample {
+            for &m in entries.indices() {
+                print_paths(&plan, &graph, &q, m, exits)?;
+            }
+        }
+        if !plan.terminal() && graph[ALL].accepting {
+            println!("end_board={:?}", graph[ALL].board);
+        }
+        coverage
+    };
     for &m in entries.indices() {
         print_counts(&c, m, exits);
-        if let Some(q) = sample {
-            print_paths(&plan, &graph, &q, m, exits)?;
-        }
     }
     if !plan.terminal() {
         println!("minimal_exits={:?}", minimal_exits(&c, entries));
-        if graph[ALL].accepting {
-            println!("end_board={:?}", graph[ALL].board);
-        }
     }
     let ok = universal(&c, entries, exits);
     println!("universal={ok}");
@@ -213,11 +250,36 @@ fn print_plan(plan: &Plan) {
     println!("plan_end");
 }
 
+fn print_field_audit(plans: &[Plan], end: Board, coverage: &Coverage) -> Result<(), String> {
+    let replayed = audit_field(plans, end, coverage)?;
+    println!("audit_bits={} replayed={replayed}", 4 * RANKS);
+    Ok(())
+}
+
+fn print_variants(plans: &[Plan]) {
+    println!("mode=field variants={}", plans.len());
+    for (i, plan) in plans.iter().enumerate() {
+        println!("variant={}", i + 1);
+        print_plan(plan);
+    }
+}
+
 fn print_candidate(
     index: usize, candidate: &Candidate, entries: Modes, cross_check: bool,
 ) -> Result<(), String> {
     let plan = &candidate.plan;
-    if cross_check {
+    if cross_check && !candidate.variants.is_empty() {
+        let end = candidate.end_board.ok_or("field candidate missing target")?;
+        let exits = if plan.terminal() { Vec::new() } else {
+            minimal_exits(&candidate.coverage, entries)
+        };
+        if candidate.variants.first() != Some(plan) || candidate.exits != exits
+            || !universal(&candidate.coverage, entries, Modes::Both)
+        {
+            return Err("invalid field candidate".into());
+        }
+        print_field_audit(&candidate.variants, end, &candidate.coverage)?;
+    } else if cross_check {
         let graph = compile(plan)?;
         let coverage = verify(&graph);
         let (exits, end) = if plan.terminal() {
@@ -245,7 +307,11 @@ fn print_candidate(
     }
     println!("candidate={index} progress={} lines={} terminal={}",
              plan.progress, plan.lines, plan.terminal());
-    print_plan(plan);
+    if candidate.variants.is_empty() {
+        print_plan(plan);
+    } else {
+        print_variants(&candidate.variants);
+    }
     for &m in entries.indices() {
         print_counts(&candidate.coverage, m, Modes::Both);
         if let Some(stops) = &candidate.stops {
@@ -256,7 +322,11 @@ fn print_candidate(
         }
     }
     if let Some(end) = candidate.end_board {
-        println!("minimal_exits={:?}", candidate.exits);
+        if plan.terminal() {
+            println!("minimal_exits=-");
+        } else {
+            println!("minimal_exits={:?}", candidate.exits);
+        }
         println!("end_board={end:?}");
     } else {
         println!("minimal_exits=- end_board=-");
@@ -270,10 +340,15 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
     let mut lines = None;
     let mut steps: Option<u64> = None;
     let mut limit = 1usize;
+    let mut fixed = false;
     let mut workers = chain::default_workers();
     let mut cross_check = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
+        if arg == "--fixed" {
+            fixed = true;
+            continue;
+        }
         if arg == "--audit" {
             cross_check = true;
             continue;
@@ -298,7 +373,8 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
     if lines == Some(0) { return Err("invalid lines".into()); }
     pins.lines = lines.unwrap_or(0);
     let mut found = 0;
-    let (result, metrics) = chain::enumerate(pins, entries, workers, steps, &mut |hit| {
+    let enumerate = if fixed { chain::enumerate } else { chain::enumerate_fields };
+    let (result, metrics) = enumerate(pins, entries, workers, steps, &mut |hit| {
         found += 1;
         print_candidate(found, hit, entries, cross_check)?;
         Ok(found == limit)
@@ -314,7 +390,7 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
     Ok(code)
 }
 
-fn report_chain(plans: &[Plan], entries: &[Modes]) {
+fn report_chain(plans: &[Plan], entries: &[Modes], variants: &[Vec<Plan>]) {
     let start = &plans[0];
     let scope = if start.start == [0; HEIGHT] && start.progress == 0
         && entries[0].indices().contains(&E) { "full" } else { "suffix" };
@@ -322,7 +398,11 @@ fn report_chain(plans: &[Plan], entries: &[Modes]) {
              start.progress, plans.len());
     for (i, (plan, entry)) in plans.iter().zip(entries).enumerate() {
         println!("bag={} entry={entry:?} progress={} lines={}", i + 1, plan.progress, plan.lines);
-        print_plan(plan);
+        if variants.is_empty() {
+            print_plan(plan);
+        } else {
+            print_variants(&variants[i]);
+        }
     }
 }
 
@@ -334,8 +414,13 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut path = resume.then(|| Path::new(initial));
     let mut interval = None;
     let mut output = None;
+    let mut fixed = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
+        if !resume && arg == "--fixed" {
+            fixed = true;
+            continue;
+        }
         let val = args.next().ok_or(HELP)?;
         match arg.as_str() {
             "--entry" if !resume => entries = modes(val)?,
@@ -358,12 +443,11 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut state = if resume {
         Search::restore(&fs::read(initial).map_err(|e| e.to_string())?)?
     } else {
-        let mut input = String::new();
-        io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
-        let mut guides = input.replace("\r\n", "\n").split("\n---\n")
+        let mut guides = read_input()?.replace("\r\n", "\n").split("\n---\n")
             .map(|diagram| parse_plan(diagram, true)).collect::<Result<Vec<_>, _>>()?;
         guides[0].lines = lines;
-        Search::new(initial.parse().map_err(|_| "invalid progress")?, entries, guides)?
+        let create = if fixed { Search::new } else { Search::fields };
+        create(initial.parse().map_err(|_| "invalid progress")?, entries, guides)?
     };
     let previous = state.metrics().steps;
     let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
@@ -371,22 +455,41 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
     match result {
         Outcome::Solved(solution) => {
-            let cert = proof::certify(&solution.plans, &solution.entries)?;
-            let (plans, entries) = proof::check(&cert)?;
-            if plans != solution.plans || entries != solution.entries {
-                return Err("certificate changed the solution".into());
-            }
+            let cert = if solution.variants.is_empty() {
+                let cert = proof::certify(&solution.plans, &solution.entries)?;
+                let (plans, entries) = proof::check(&cert)?;
+                if plans != solution.plans || entries != solution.entries {
+                    return Err("certificate changed the solution".into());
+                }
+                cert
+            } else {
+                let cert = field_proof::certify(&solution.variants, &solution.entries)?;
+                let (variants, entries) = field_proof::check(&cert)?;
+                if variants != solution.variants || entries != solution.entries
+                    || variants.len() != solution.plans.len()
+                    || variants.iter().zip(&solution.plans).any(|(bag, rep)| bag.first() != Some(rep))
+                {
+                    return Err("certificate changed the field solution".into());
+                }
+                cert
+            };
             if let Some(path) = output { chain::save_atomic(path, cert.as_bytes())?; }
-            report_chain(&plans, &entries);
+            report_chain(&solution.plans, &solution.entries, &solution.variants);
             Ok(ExitCode::SUCCESS)
         }
         Outcome::Pending => {
             let (reached, goal) = state.current_goal().expect("live frontier");
             println!("status=incomplete progress={reached} next_lines={goal}");
-            for (i, (plan, entry, exit)) in state.current_prefix().enumerate() {
+            for (i, (hit, entry, exit)) in state.current_candidates().enumerate() {
+                let plan = &hit.plan;
                 println!("bag={} entry={entry:?} exit={exit:?} progress={} lines={}",
                          i + 1, plan.progress, plan.lines);
-                print_plan(plan);
+                if hit.variants.is_empty() {
+                    print_plan(plan);
+                } else {
+                    println!("end_board={:?}", hit.end_board.expect("resolved nonterminal field"));
+                    print_variants(&hit.variants);
+                }
             }
             Ok(ExitCode::from(3))
         }
@@ -402,10 +505,15 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match args {
         [command] if command == "--help" => println!("{HELP}"),
         [command] if command == "check" => {
-            let mut text = String::new();
-            io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
-            let (plans, entries) = proof::check(&text)?;
-            report_chain(&plans, &entries);
+            let text = read_input()?;
+            if text.starts_with("NAGA/FIELD") {
+                let (variants, entries) = field_proof::check(&text)?;
+                let plans: Vec<_> = variants.iter().map(|bag| bag[0].clone()).collect();
+                report_chain(&plans, &entries, &variants);
+            } else {
+                let (plans, entries) = proof::check(&text)?;
+                report_chain(&plans, &entries, &[]);
+            }
         }
         [command, first, flags @ ..] if command == "search" || command == "resume" => {
             return chain_command(command == "resume", first, flags);
@@ -416,8 +524,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             print_lock(p, &lock);
             println!("after={:?}", lock.after);
         }
-        [command, progress, lines, flags @ ..] if command == "verify" => {
-            return verify_command(progress, lines, flags);
+        [command, progress, lines, flags @ ..] if command == "verify" || command == "verify-field" => {
+            return verify_command(command == "verify-field", progress, lines, flags);
         }
         [command, progress, flags @ ..] if command == "generate" => {
             return generate_command(progress, flags);

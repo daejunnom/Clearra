@@ -69,7 +69,7 @@ fn terminal_and_bad_inputs() {
 fn generate_one_slot_and_verify_the_printed_plan() {
     let pins = PLAN.replace('O', ".");
     let out = invoke(
-        "generate 0 --lines 1 --entry both --steps 50000 --audit --limit 1",
+        "generate 0 --fixed --lines 1 --entry both --steps 50000 --audit --limit 1",
         &pins,
         0,
     );
@@ -96,19 +96,19 @@ fn generate_one_slot_and_verify_the_printed_plan() {
 
 #[test]
 fn generation_distinguishes_budget_and_exhaustion() {
-    let pending = invoke("generate 0 --steps 0", PLAN, 3);
+    let pending = invoke("generate 0 --fixed --steps 0", PLAN, 3);
     assert!(pending.contains("status=incomplete found=0"));
     let pins = PLAN.replace('O', ".");
-    let pending = invoke("generate 0 --lines 1 --steps 1", &pins, 3);
+    let pending = invoke("generate 0 --fixed --lines 1 --steps 1", &pins, 3);
     assert!(pending.contains("status=incomplete found=0"), "{pending}");
-    let none = invoke("generate 0 --lines 2 --steps 50000", PLAN, 1);
+    let none = invoke("generate 0 --fixed --lines 2 --steps 50000", PLAN, 1);
     assert!(none.contains("status=exhausted found=0"));
     // Different orders of the seven pinned slots are still one candidate.
-    let one = invoke("generate 0 --steps 50000 --limit 2", PLAN, 0);
+    let one = invoke("generate 0 --fixed --steps 50000 --limit 2", PLAN, 0);
     assert!(one.contains("status=exhausted found=1"), "{one}");
-    let exact = invoke("generate 0 --lines 1 --steps 2 --limit 2", PLAN, 0);
+    let exact = invoke("generate 0 --fixed --lines 1 --steps 2 --limit 2", PLAN, 0);
     assert!(exact.contains("status=exhausted found=1"), "{exact}");
-    let terminal = invoke("generate 39 --entry both --steps 50000 --audit", PLAN, 0);
+    let terminal = invoke("generate 39 --fixed --entry both --steps 50000 --audit", PLAN, 0);
     assert!(terminal.contains("lines=1 terminal=true"));
     assert!(terminal.contains("minimal_exits=- end_board=-"));
     assert!(terminal.contains("status=limit found=1"));
@@ -117,13 +117,13 @@ fn generation_distinguishes_budget_and_exhaustion() {
 #[test]
 fn generation_rejects_invalid_options() {
     for args in [
-        "generate 0 --steps 0 --limit 0",
-        "generate 0 --steps 0 --lines 0",
-        "generate 0 --steps 0 --lines 4",
-        "generate 39 --steps 0 --lines 2",
-        "generate 0 --steps 0 --entry unknown",
-        "generate 0 --steps -1",
-        "generate 0 --steps 0 --exit E",
+        "generate 0 --fixed --steps 0 --limit 0",
+        "generate 0 --fixed --steps 0 --lines 0",
+        "generate 0 --fixed --steps 0 --lines 4",
+        "generate 39 --fixed --steps 0 --lines 2",
+        "generate 0 --fixed --steps 0 --entry unknown",
+        "generate 0 --fixed --steps -1",
+        "generate 0 --fixed --steps 0 --exit E",
     ] {
         invoke(args, PLAN, 2);
     }
@@ -131,22 +131,22 @@ fn generation_rejects_invalid_options() {
 
 #[test]
 fn unpinned_fixture_and_closed_stdin() {
-    invoke("generate 0 --lines 1 --steps 10", "", 2);
+    invoke("generate 0 --fixed --lines 1 --steps 10", "", 2);
     let start: String = PLAN.chars().map(|c| if c.is_ascii_uppercase() { '.' } else { c }).collect();
-    let result = invoke("generate 0 --entry both --lines 1 --steps 25000 --audit", &start, 0);
+    let result = invoke("generate 0 --fixed --entry both --lines 1 --steps 25000 --audit", &start, 0);
     assert!(result.contains("audit_bits=20160"));
     let layout = result.split_once("plan_begin\n").unwrap().1.split_once("plan_end").unwrap().0;
     let occupied: String = layout.chars().map(|c| if c.is_ascii_uppercase() { '.' } else { c }).collect();
     assert_eq!(occupied.trim_start_matches("..........\n"), start.trim_start_matches("..........\n"));
     let check = invoke("verify 0 1 --entry both", layout, 0);
     assert!(check.contains("universal=true"));
-    invoke("generate 0 --lines 3 --steps 1", "..........\n", 1);
+    invoke("generate 0 --fixed --lines 3 --steps 1", "..........\n", 1);
 }
 
 #[test]
 fn two_separate_singles_with_no_pins() {
     let start = include_str!("../fixtures/start.txt");
-    let out = invoke("generate 0 --entry both --lines 2 --steps 25000 --audit", start, 0);
+    let out = invoke("generate 0 --fixed --entry both --lines 2 --steps 25000 --audit", start, 0);
     assert_eq!(out.matches("selected=5040 first_missing=-").count(), 2);
     let diagram = out.split_once("plan_begin\n").unwrap().1.split_once("plan_end").unwrap().0;
     for layout in [diagram, include_str!("../fixtures/two.txt")] {
@@ -168,14 +168,14 @@ fn chain_cli_certifies_only_the_input_scope() {
     let first = include_str!("../fixtures/first.txt");
     let last = include_str!("../fixtures/last.txt");
     let input = format!("{first}---\n{last}");
-    let out = invoke("search 38 --entry both --workers 3 --steps 5000", &input, 0);
+    let out = invoke("search 38 --fixed --entry both --workers 3 --steps 5000", &input, 0);
     assert!(out.contains("status=certified scope=suffix start=38 end=40 bags=2"));
     assert!(out.contains("bag=2 entry=Held progress=39 lines=1"));
-    invoke("search 38 --steps 0", first, 3);
-    invoke("search 38 --workers 0", first, 2);
-    invoke("search 38 --save-every 1", first, 2);
-    invoke("search 38 --lines 3", first, 2);
-    invoke("search 38 --lines 1", &format!("{first}---\n{first}"), 1);
+    invoke("search 38 --fixed --steps 0", first, 3);
+    invoke("search 38 --fixed --workers 0", first, 2);
+    invoke("search 38 --fixed --save-every 1", first, 2);
+    invoke("search 38 --fixed --lines 3", first, 2);
+    invoke("search 38 --fixed --lines 1", &format!("{first}---\n{first}"), 1);
     invoke("check", last, 2);
 }
 
@@ -199,7 +199,7 @@ fn durable_resume_and_recheck_from_another_process() {
         out.stdout
     };
     let first = include_bytes!("../fixtures/first.txt");
-    call(&["search", "38", "--entry", "both", "--workers", "1", "--checkpoint",
+    call(&["search", "38", "--fixed", "--entry", "both", "--workers", "1", "--checkpoint",
            "frontier", "--steps", "3", "--save-every", "1"], first, 3);
     let initial = std::fs::read(&chk).unwrap();
     // Refuse a conflicting staging file without replacing the good snapshot.
@@ -213,5 +213,56 @@ fn durable_resume_and_recheck_from_another_process() {
     assert_eq!(accepted, out);
     std::fs::write(&chk, &initial[..initial.len() / 2]).unwrap();
     call(&["resume", "frontier", "--steps", "1"], &[], 2);
+    // Checkpoints choose the field engine even after changing worker count.
+    let two = include_bytes!("../fixtures/two.txt");
+    call(&["search", "38", "--entry", "both", "--lines", "2", "--workers", "1",
+           "--checkpoint", "field", "--steps", "0"], two, 3);
+    let resumed = call(&["resume", "field", "--workers", "3", "--steps", "5000",
+                         "--proof", "field-proof"], &[], 0);
+    let cert = std::fs::read(root.join("field-proof")).unwrap();
+    assert!(cert.starts_with(b"NAGA/FIELD"));
+    assert_eq!(call(&["check"], &cert, 0), resumed);
+    assert!(std::str::from_utf8(&resumed).unwrap().contains("mode=field variants=1"));
+    call(&["check"], &cert[..cert.len() / 2], 2);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn field_mode_is_default_and_fixed_placements_can_be_pinned() {
+    let target: String = PLAN.lines()
+        .filter(|row| row.contains('.'))
+        .map(|row| row.chars().map(|c| if c == '.' { '.' } else { '#' })
+            .chain(['\n']).collect::<String>())
+        .collect();
+    let input = format!("{PLAN}---\n{target}");
+    let out = invoke("verify-field 0 1 --entry both --audit", &input, 0);
+    assert!(out.contains("mode=field variants=1"), "{out}");
+    assert!(out.contains("audit_bits=20160 replayed=12600"));
+    assert!(out.contains("minimal_exits=[Held]"));
+    assert!(out.contains("universal=true"));
+    let failed = invoke("verify-field 0 1 --exit E", &input.replace('\n', "\r\n"), 1);
+    assert!(failed.contains("selected=2520 first_missing=IOTSZJL"));
+    let hit = invoke("generate 0 --lines 1 --entry both --workers 2 --audit", PLAN, 0);
+    assert!(hit.contains("mode=field variants=1"), "{hit}");
+    assert_eq!(out.lines().find(|l| l.starts_with("end_board=")),
+               hit.lines().find(|l| l.starts_with("end_board=")));
+    invoke("search 0 --steps 0", PLAN, 3);
+    invoke("verify-field 0 1", PLAN, 2);
+    invoke("verify-field 0 1", &format!("{PLAN}---\n"), 2);
+    invoke("verify-field 0 1", &format!("{PLAN}---\n{PLAN}"), 2);
+    invoke("verify-field 0 1 --queue IOTSZJL", &input, 2);
+    invoke("verify-field 39 1 --exit H", &input, 2);
+}
+
+#[test]
+fn field_verification_excludes_spin_doubles_and_other_terminal_boards() {
+    // This field covers all queues under an unrelated rule allowing spin doubles.
+    let out = invoke("verify-field 0 2 --audit", "..........\n---\n#.......#.\n#..##..###\n", 1);
+    assert!(out.contains("selected=1440 "), "{out}");
+    // Clearing immediately with T reaches the requested field, but queues
+    // without T in either opening slot must first add a different piece.
+    let out = invoke("verify-field 39 1 --audit", "####......\n###...#...\n####.#####\n---\n####......\n#######...\n", 1);
+    assert!(out.contains("selected=1440 "), "{out}");
+    assert!(out.contains("terminal=true"));
+    assert!(!out.contains("minimal_exits"));
 }

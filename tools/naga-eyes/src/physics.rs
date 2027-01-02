@@ -386,22 +386,55 @@ impl Frontier {
     }
 }
 
+/// Necessary geometry only. When a single must be the very next move,
+/// every matching pose aligns one horizontal section with the row's gap.
+/// Ignore the path from spawn and the final turn. The real traversal must
+/// still establish both. No ceiling or kick is treated as spin support.
+pub(crate) fn possible_single(b: &Board, kinds: usize) -> bool {
+    for (row, &occupied) in b.iter().enumerate() {
+        let gap = FULL ^ occupied;
+        let width = gap.count_ones();
+        if width == 0 || width > 4 { continue; }
+        let left = gap.trailing_zeros();
+        if gap >> left != (1 << width) - 1 { continue; }
+        let mut mask = kinds;
+        while mask != 0 {
+            let p = &RULES[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            if p.kind == PieceKind::O { continue; }
+            for r in 0..4 {
+                if p.aliases[r] != r { continue; }
+                for (depth, &n) in p.rows[r].iter().enumerate() {
+                    if u32::from(n) != width { continue; }
+                    let y = row as i8 + depth as i8;
+                    let &(dx, _) = p.offsets[r].iter().find(|&&(_, dy)| dy == -(depth as i8))
+                        .expect("nonempty section");
+                    let q = Pose { x: left as i8 - dx, y, r, turn: None };
+                    if p.fits(b, q, 0, 0) && p.spin_at(b, q) != Spin::None {
+                        let cells = p.cells(q);
+                        if cells.iter().all(|&(_, y)| y < HEIGHT) && paint(&mut b.clone(), cells).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Return one legal input sequence to these physical cells if it exists.
 pub fn witness(b: &Board, p: usize, target: Cells) -> Option<Lock> {
     find_lock::<true>(b, p, target)
 }
 
-fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
-    let piece = spawned(b, p).ok()?;
-    if target.iter().any(|&(x, y)| y >= HEIGHT || blocked(b, x, y)) {
-        return None;
-    }
-    target.sort_unstable();
-    if target.windows(2).any(|w| w[0] == w[1]) {
-        return None;
-    }
-    let mut occupied = *b;
-    let needs_spin = paint(&mut occupied, target).ok()?.is_some();
+// Shared by the optimistic backward pass and the exact movement search.
+// Callers supply collision-free, sorted physical cells.
+pub(crate) fn possible_lock(b: &Board, p: usize, target: Cells, clear: bool) -> bool {
+    grounded_origins(&RULES[p], b, target, clear).iter().any(Option::is_some)
+}
+
+fn grounded_origins(piece: &Piece, b: &Board, target: Cells, needs_spin: bool) -> [Option<(i8,i8)>;4] {
     // Multiple orientations can occupy the same four cells. Keep every
     // matching, grounded pose capable of satisfying the clear obligation.
     let mut origins = [None; 4];
@@ -420,6 +453,21 @@ fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option
             *origin = Some((q.x, q.y));
         }
     }
+    origins
+}
+
+fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
+    let piece = spawned(b, p).ok()?;
+    if target.iter().any(|&(x, y)| y >= HEIGHT || blocked(b, x, y)) {
+        return None;
+    }
+    target.sort_unstable();
+    if target.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    let mut occupied = *b;
+    let needs_spin = paint(&mut occupied, target).ok()?.is_some();
+    let origins = grounded_origins(piece, b, target, needs_spin);
     if origins.iter().all(Option::is_none) {
         return None;
     }
@@ -579,6 +627,50 @@ fn enumerate<T>(
         head += 1;
     }
     output
+}
+
+/// Necessary landings for *discovering* endpoints. Each legal lock is in
+/// fits & !fits_below. A clear must additionally be spin-shaped, but only
+/// the later independent graph can establish an actual last rotation.
+/// Never expose this overapproximation as a cache of legal moves.
+pub(crate) fn potential(b: &Board, p: usize, mut emit: impl FnMut((Cells, Option<usize>))) {
+    let piece = &RULES[p];
+    let mut space = Landings::new(b, piece);
+    for r in 0..4 {
+        if piece.aliases[r] != r { continue; }
+        let ceiling = HEIGHT - piece.offsets[r].iter().map(|c| c.1).max().unwrap();
+        for ix in 0..WIDTH + 3 {
+            let fits = space.allowed[r][ix as usize];
+            let mut ys = fits & !(fits << 1) & ((1u32 << ceiling) - 1);
+            while ys != 0 {
+                let pose = Pose { x: ix - 3, y: ys.trailing_zeros() as i8, r, turn: Some((0,true)) };
+                ys &= ys - 1;
+                if let Some(lock) = space.admit(b, piece, pose, piece.cells(pose)) {
+                    emit(lock);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_includes_every_legal_sonic_lock() {
+    let mut seed = 97u32;
+    for height in 0..=crate::HEIGHT {
+        let mut b = [0; crate::HEIGHT];
+        for row in &mut b[..height] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *row = ((seed >> 12) % 1023) as u16;
+        }
+        for p in 0..7 {
+            let mut relaxed = Vec::new();
+            potential(&b, p, |m| relaxed.push(m));
+            for placement in placements(&b,p) {
+                assert!(relaxed.contains(&placement), "{b:?} piece {p} omitted {placement:?}");
+            }
+        }
+    }
 }
 
 /// One replayable representative per legal set of four physical cells,

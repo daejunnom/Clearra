@@ -1,6 +1,6 @@
 //! Necessary conditions only. A positive result still needs actual locks
 //! and a single fixed plan covering the required supplies.
-use crate::{kind, Board, Plan, ALL, HEIGHT};
+use crate::{kind, Board, Cells, Plan, ALL, HEIGHT};
 use clearra_core_domain::piece::piece_kind::PieceKind;
 use std::sync::OnceLock;
 
@@ -144,6 +144,10 @@ pub(crate) fn feasible(board: &Board, remaining: usize, needed: usize, terminal:
         return false;
     }
 
+    if needed == remaining.count_ones() as usize {
+        if !crate::physics::possible_single(board, remaining) { return false; }
+        if needed == 1 { return true; }
+    }
     let gaps = Gaps::for_supply(remaining);
     let fresh = gaps.0[FULL] & !O;
     if fresh.count_ones() >= needed as u32 && budget >= WIDTH * needed {
@@ -170,6 +174,36 @@ pub(crate) fn feasible(board: &Board, remaining: usize, needed: usize, terminal:
         }
     }
     can_fund(&mut rows[..len], needed, budget)
+}
+
+fn row_mask(slot: Cells) -> u32 {
+    slot.into_iter().fold(0, |mask, (_, y)| mask | (1 << y))
+}
+
+// A tetromino cannot span an undeleted empty section of its own slot.
+pub(crate) fn skipped(slot: Cells) -> u32 {
+    let rows = row_mask(slot);
+    let below_top = u32::MAX >> rows.leading_zeros();
+    let above_bottom = u32::MAX << rows.trailing_zeros();
+    below_top & above_bottom & !rows
+}
+
+// Draw a piece spanning a skipped row first and any contributor to that
+// row last. The reserve stays occupied until the contributor locks. It
+// must clear the skipped row alone. O cannot spin, and one lock cannot
+// clear two rows. Use only compulsory slots, never a terminal dictionary.
+pub(crate) fn possible_wait(plan: &Plan, skipped: u32) -> bool {
+    if skipped == 0 || plan.terminal() { return true; }
+    if skipped.count_ones() as usize > plan.lines { return false; }
+    for (p, slot) in plan.slots.iter().enumerate() {
+        if let Some(cells) = slot {
+            let fill = row_mask(*cells) & skipped;
+            if fill != 0 && (1 << p == O || !fill.is_power_of_two()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // For every nonempty subset of target rows consider the last lock touching

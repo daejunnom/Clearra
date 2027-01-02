@@ -68,6 +68,13 @@ pub fn compile(plan: &Plan) -> Result<Graph, String> {
 
 pub(crate) fn compile_with(
     plan: &Plan,
+    find: impl FnMut(&Board, usize, Cells) -> Option<Lock>,
+) -> Result<Graph, String> {
+    compile_allowed(plan, &[ALL as u8; ALL + 1], find)
+}
+
+pub(crate) fn compile_allowed(
+    plan: &Plan, allowed: &[u8; ALL + 1],
     mut find: impl FnMut(&Board, usize, Cells) -> Option<Lock>,
 ) -> Result<Graph, String> {
     validate(plan, false)?;
@@ -89,7 +96,7 @@ pub(crate) fn compile_with(
         g[used].spawns = spawns;
         for p in 0..KINDS {
             let bit = 1 << p;
-            if spawns & bit == 0 || used & bit != 0 {
+            if spawns & bit == 0 || used & bit != 0 || allowed[used] & bit as u8 == 0 {
                 continue;
             }
             let Some(cells) = plan.slots[p].and_then(|slot| project(slot, deleted)) else {

@@ -1,13 +1,17 @@
 //! Single-bag adaptation of clearra-forward-search/search/discovery.rs.
 //! One representative supply suffices for generating a complete plan. When
 //! the fortieth single stops a witness early, probe the dictionary and extend
-//! it on one *missing* supply. Never combine different slot assignments.
+//! it on one *missing* supply. Field mode instead verifies all assignments
+//! for each physical endpoint, independently of the seed diagram.
 use crate::*;
 use clearra_supply::{execution_automaton::piece_tag, hold_automaton::HoldAutomatonState};
 use std::collections::HashSet;
 
 pub mod chain;
 mod physical;
+mod restore;
+mod field;
+pub use field::{field_coverage, audit_field};
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 use physical::{Cache, Openings, Placement, Position, Prefix};
@@ -28,6 +32,8 @@ fn bits(mut set: usize) -> impl Iterator<Item = usize> {
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub plan: Plan,
+    /// Nonempty only for a field proof. The first plan is a display example.
+    pub variants: Vec<Plan>,
     pub coverage: Coverage,
     /// Minimal possible sets of child entries. Empty for a terminal plan.
     pub exits: Vec<Modes>,
@@ -57,6 +63,7 @@ pub struct Stats {
     pub opening_cuts: u64,
     pub row_cuts: u64,
     pub packing_cuts: u64,
+    pub wait_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
     pub repeated: u64,
@@ -126,6 +133,10 @@ impl Draft {
     // Even an unassigned kind cannot start if all its initial placements
     // overlap already reserved logical cells. Two such kinds refute P7.
     fn extendible(&self, root: &Openings, plan: &Plan, stats: &mut Stats) -> bool {
+        if !bounds::possible_wait(plan, self.prefix.skipped) {
+            stats.wait_cuts += 1;
+            return false;
+        }
         let mut missing = self.prefix.needs_starter();
         // A different binding of an unassigned kind can supply at most
         // four cells outside the union of all feasible opening slots.
@@ -275,6 +286,7 @@ type SeedKey = (Slots, usize, Queue, bool);
 /// can eliminate another prefix. Physical caches survive goal changes.
 pub struct Generator {
     template: Plan,
+    fields: Option<Arc<field::Memo>>,
     entries: Modes,
     goals: Vec<usize>,
     root: Option<Arc<Openings>>,
@@ -308,6 +320,7 @@ impl Generator {
         };
         Ok(Self {
             template,
+            fields: None,
             entries,
             goals,
             root: None,
@@ -373,6 +386,12 @@ impl Generator {
             self.cache.stats.budget_cuts += 1;
             return;
         }
+        // Pinned diagrams can expose the contradiction before any BFS.
+        let skipped = plan.slots.iter().flatten().fold(0, |rows, &s| rows | bounds::skipped(s));
+        if self.fields.is_none() && !bounds::possible_wait(plan, skipped) {
+            self.cache.stats.wait_cuts += 1;
+            return;
+        }
         // Every kind occurs as the initially active piece, also for H.
         if physics::spawn_mask(&plan.start) != ALL {
             self.cache.stats.opening_cuts += 1;
@@ -381,6 +400,12 @@ impl Generator {
         let root = self.root.get_or_insert_with(|| Arc::new(Openings::new(plan.start, plan.slots, &mut self.cache)));
         let mut draft = Draft::default();
         draft.taken[..HEIGHT].copy_from_slice(&plan.start);
+        if self.fields.is_some() {
+            // Only the seed supply binds its own physical locks. Other
+            // permutations may need entirely different first or last pieces.
+            self.seed(draft, None);
+            return;
+        }
         for (p, &slot) in plan.slots.iter().enumerate() {
             if let Some(cells) = slot {
                 draft.put(p, cells);
@@ -405,7 +430,14 @@ impl Generator {
         let (entry, queue) = missing.unwrap_or_else(|| {
             let mut q: Queue = std::array::from_fn(|i| i);
             // A narrow real supply first. A pinned kind has at most one lock.
-            q.sort_unstable_by_key(|&p| root.seed_key(p, draft.slots[p]));
+            if self.fields.is_some() {
+                q.sort_unstable_by_key(|&p| {
+                    let pin = self.template.slots[p];
+                    (pin.is_none(), root.seed_key(p, pin))
+                });
+            } else {
+                q.sort_unstable_by_key(|&p| root.seed_key(p, draft.slots[p]));
+            }
             (self.entries.indices()[0], q)
         });
         self.cache.stats.seeds += 1;
@@ -419,6 +451,17 @@ impl Generator {
     }
 
     fn visit(&mut self, s: State) {
+        if let Some(fields) = &self.fields {
+            let labels = if self.template.slots.iter().any(Option::is_some) {
+                s.pos.deleted
+            } else { 0 };
+            if !fields.prefix(&s, labels) {
+                self.cache.stats.repeated += 1;
+                return;
+            }
+            self.expand(s);
+            return;
+        }
         let key = (s.draft.slots, s.used, s.queue, s.supply.hold_empty);
         let fresh = match &self.shared {
             Some(shared) => claim(&mut shared.lock().unwrap().prefixes, key, s.draft.order),
@@ -436,6 +479,19 @@ impl Generator {
         let board = s.pos.board;
         let spawns = physics::spawn_mask(&board);
         let root = self.root.as_ref().unwrap();
+        let field = self.fields.is_some();
+        let left = ALL ^ s.used;
+        let need = self.template.lines - s.pos.done();
+        let forced = field && need == left.count_ones() as usize;
+        let pins = field && !self.template.terminal() && self.template.slots.iter().any(Option::is_some);
+        let mut reserved = [0u16; HEIGHT + 3];
+        if pins {
+            for i in bits(left) {
+                if let Some(pin) = self.template.slots[i] {
+                    for (x, y) in pin { reserved[y as usize] |= 1 << x; }
+                }
+            }
+        }
         let turns = direct::turns(&s.queue.map(kind), s.supply, spawns)
             .expect("valid generator supply state");
         for (_, step) in turns.into_iter().flatten() {
@@ -443,19 +499,40 @@ impl Generator {
             if spawns & (1 << p) == 0 {
                 continue;
             }
-            let mut push = |placement: Placement| actions.push(Action {
-                priority: (placement.1.is_none(), !root.by_kind[p].contains_key(&s.pos.lift(placement.0))),
-                piece: p,
-                next: step.next_state,
-                placement,
-            });
-            if let Some(slot) = s.draft.slots[p] {
+            let free = self.template.slots[p].is_none();
+            let mut cuts = 0;
+            let mut push = |placement: Placement| {
+                if forced && placement.1.is_none() { return; }
+                let slot = s.pos.lift(placement.0);
+                if pins && free && slot.iter().any(|&(x,y)| reserved[y as usize] & (1 << x) != 0) {
+                    return;
+                }
+                // Most speculative landings cannot pay for the remaining
+                // required singles. Reject them before sorting/splitting.
+                if field {
+                    let Some(d) = need.checked_sub(usize::from(placement.1.is_some())) else { return; };
+                    if !bounds::feasible(&s.pos.after(placement).board, left ^ (1 << p), d,
+                                         self.template.terminal()) {
+                        cuts += 1;
+                        return;
+                    }
+                }
+                actions.push(Action {
+                    priority: (placement.1.is_none(), !root.by_kind[p].contains_key(&slot)),
+                    piece: p,
+                    next: step.next_state,
+                    placement,
+                });
+            };
+            if let Some(slot) = self.template.slots[p].or(s.draft.slots[p]) {
                 if let Some(c) = bag::project(slot, s.pos.deleted) {
                     if let Some(lock) = self.cache.lock(&board, p, c) {
                         push((c, lock.cleared));
                     }
                 }
-            } else if s.draft.prefix.needs_starter() {
+            } else if self.fields.is_some() && s.pos.done() < self.template.lines {
+                physics::potential(&board, p, &mut push);
+            } else if self.fields.is_none() && s.draft.prefix.needs_starter() {
                 // One nonstarter is already fixed. Project only compatible
                 // initial slots. Do not expand an unrestricted lock list.
                 let mut valid = root.targets[p].iter().copied()
@@ -484,6 +561,7 @@ impl Generator {
                     push(m);
                 }
             }
+            self.cache.stats.budget_cuts += cuts;
         }
         if actions.is_empty() {
             self.free.push(actions);
@@ -504,11 +582,17 @@ impl Generator {
         };
         s.used |= 1 << p;
         let terminal = self.template.terminal();
-        if !bounds::feasible(&s.pos.board, ALL ^ s.used, need, terminal) {
+        if self.fields.is_none() && !bounds::feasible(&s.pos.board, ALL ^ s.used, need, terminal) {
             self.cache.stats.budget_cuts += 1;
             return;
         }
-        if s.draft.slots[p].is_none() {
+        if self.fields.is_some() {
+            let cells = before.lift(action.placement.0);
+            // Retain the seed for checkpoint replay. No slot from this
+            // history can constrain an alternative tiling of the endpoint.
+            s.draft.put(p, cells);
+            s.draft.prefix.known = s.used;
+        } else if s.draft.slots[p].is_none() {
             let cells = before.lift(action.placement.0);
             if !s.draft.fits(cells) {
                 return;
@@ -533,6 +617,9 @@ impl Generator {
     }
 
     fn probe(&mut self, draft: Draft) -> Option<Candidate> {
+        if self.fields.is_some() {
+            return self.probe_field(draft);
+        }
         let fresh = match &self.shared {
             Some(shared) => claim(&mut shared.lock().unwrap().probes, draft.slots, draft.order),
             None => !self.emitted.contains(&draft.slots) && remember(&mut self.probed, draft.slots),
@@ -621,7 +708,7 @@ impl Generator {
             }
             depths
         }));
-        Some(Candidate { plan, coverage, exits, end_board, stops })
+        Some(Candidate { plan, variants: Vec::new(), coverage, exits, end_board, stops })
     }
 }
 
