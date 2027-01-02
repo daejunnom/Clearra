@@ -582,7 +582,7 @@ export const japaneseWorkspaceMessages = Object.freeze({
   pc_extended_options_unavailable: '6ラインを超える場合は次の7個のみ公開は全解法だけに対応し、他の結果には供給された全キューが必要です。',
   scenario_outside_target: '選択した目標ラインより上にブロックがあります。',
   scenario_not_tileable: 'フィールドの空きセル数は4の倍数である必要があります。',
-  scenario_supply_mismatch: 'このフィールドとミノ順では、4ライン以内にパーフェクトクリアを達成できません。',
+  scenario_supply_mismatch: 'パーフェクトクリアに必要なミノが不足しています。',
   scenario_full: 'このフィールドには解くための空きセルがありません。',
   worker_count_invalid: 'ワーカー数は1以上にしてください。',
   initial_b2b_invalid: '初期B2Bは0〜65,535の整数にしてください。',

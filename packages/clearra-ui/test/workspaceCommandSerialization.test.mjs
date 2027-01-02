@@ -10,6 +10,7 @@ import {
   normalizeWorkspaceRequest,
   updateWorkspaceDraft,
   scenarioPieceWindow,
+  scenarioPiecesNeeded,
   clearCompletedRows,
   trimBoardMask,
   workspaceValidationCodes,
@@ -189,7 +190,7 @@ test('extended workspace guards result and option capabilities separately from t
     const parallelArgs = buildWorkspaceCommandArguments({ ...request, workers: 11 });
     assert.equal(parallelArgs[parallelArgs.indexOf('--workers') + 1], '11', 'do not silently reduce workers');
   }
-  const visible = { ...base, queue: 'IIIIII', queueKnowledge: 'visible-7', workers: 11 };
+  const visible = { ...base, queue: 'I'.repeat(60), queueKnowledge: 'visible-7', workers: 11 };
   assert.deepEqual(workspaceValidationCodes(visible, 'web'), []);
   assert.deepEqual(workspaceValidationCodes(visible, 'desktop'), []);
   const visibleArgs = buildWorkspaceCommandArguments(visible);
@@ -447,7 +448,7 @@ test('PC mandatory solutions stay bound to minimum-cover argv in browser and Des
   const base = {
     ...createDefaultWorkspaceRequest(),
     scoreMode: 'minimum-cover',
-    queue: 'I',
+    lines: 1, boardMask: 0x3fn, queue: 'I',
     pinnedSolutionKeys: [secondKey, key, secondKey],
     pinnedSolutionDocument: 'ctk3_selected',
     pinnedSourceSetHash: 'cts1:0123456789abcdef'
@@ -644,4 +645,30 @@ test('Build Probability mandatory drawings use the same source-bound CLI command
   assert.equal(args[args.indexOf('--required-document') + 1], 'ctk3_selected');
   assert.equal(args[args.indexOf('--expected-source-set-hash') + 1], request.pinnedSourceSetHash);
   assert.deepEqual(buildProbabilityRequestForDesktop(request, 'ko').arguments, args);
+});
+
+test('PC distinguishes required locks, draws and optional hold lookahead', () => {
+  const base = createDefaultWorkspaceRequest();
+  for (const surface of ['web', 'desktop']) {
+    for (const queue of ['', 'P7P3', 'P7P4', 'I'.repeat(10)]) {
+      assert.deepEqual(workspaceValidationCodes({ ...base, queue }, surface), []);
+    }
+    for (const queue of ['P7', 'P7P2', 'I'.repeat(9)]) {
+      assert.deepEqual(workspaceValidationCodes({ ...base, queue }, surface), ['scenario_supply_mismatch']);
+    }
+    const held = { ...base, lines: 2, queue: '[IOSZ]!', holdPiece: 'T' };
+    assert.equal(scenarioPieceWindow(held), 5);
+    assert.equal(scenarioPiecesNeeded(held), 4);
+    assert.deepEqual(workspaceValidationCodes(held, surface), []);
+    const args = buildWorkspaceCommandArguments(held);
+    assert.equal(args[args.indexOf('--pieces') + 1], '5');
+    for (const disabled of [{ ...held, holdPiece: 'empty' }, { ...held, holdEnabled: false }]) {
+      assert.equal(scenarioPiecesNeeded(disabled), 5);
+      assert.deepEqual(workspaceValidationCodes(disabled, surface), ['scenario_supply_mismatch']);
+    }
+    const compacted = { ...base, lines: 2, boardMask: 0x3ffffn, queue: 'II' };
+    assert.equal(scenarioPiecesNeeded(compacted), 3);
+    assert.deepEqual(workspaceValidationCodes(compacted, surface), ['scenario_supply_mismatch']);
+    assert.equal(scenarioPiecesNeeded({ ...base, boardMask: 1n }), null);
+  }
 });

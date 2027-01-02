@@ -482,11 +482,25 @@ export function occupiedCellCount(mask: bigint): number {
   return count;
 }
 
-export function scenarioPieceWindow(request: SolverWorkspaceRequest): number | null {
+function pcEmptyCells(request: SolverWorkspaceRequest): number {
   const normalized = clearCompletedRows(request.boardMask, request.lines);
-  const emptyCells = request.lines * 10 - occupiedCellCount(normalized.boardMask);
-  if (emptyCells <= 0 || emptyCells % 4 !== 0) return null;
-  return emptyCells / 4;
+  return request.lines * 10 - occupiedCellCount(normalized.boardMask);
+}
+
+// --pieces is the number of locks. Only an already occupied, usable hold
+// can reduce the minimum number of draws. Extra lookahead is optional.
+export function scenarioPieceWindow(request: SolverWorkspaceRequest): number | null {
+  const emptyCells = pcEmptyCells(request);
+  return emptyCells > 0 && emptyCells % 4 === 0 ? emptyCells / 4 : null;
+}
+
+function requiredDraws(request: SolverWorkspaceRequest, locks: number): number {
+  return locks - Number(request.holdEnabled && (request.holdPiece ?? 'empty') !== 'empty');
+}
+
+export function scenarioPiecesNeeded(request: SolverWorkspaceRequest): number | null {
+  const locks = scenarioPieceWindow(request);
+  return locks === null ? null : requiredDraws(request, locks);
 }
 
 export function automaticPcTargetLines(
@@ -565,10 +579,12 @@ export function workspaceValidationCodes(
     if (request.boardMask !== boundedBoard) {
       errors.push('scenario_outside_target');
     } else {
-      const normalized = clearCompletedRows(request.boardMask, request.lines);
-      const emptyCells = request.lines * 10 - occupiedCellCount(normalized.boardMask);
+      const emptyCells = pcEmptyCells(request);
       if (emptyCells === 0) errors.push('scenario_full');
       else if (emptyCells % 4 !== 0) errors.push('scenario_not_tileable');
+      else if (parsedQueue && parsedQueue.sequenceLength < requiredDraws(request, emptyCells / 4)) {
+        errors.push('scenario_supply_mismatch');
+      }
     }
   }
   if (!Number.isInteger(request.workers) || request.workers < 1) {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
 
-  import { scenarioPieceWindow, type SolverWorkspaceRequest } from './solverWorkspaceModel';
+  import { scenarioPiecesNeeded, type SolverWorkspaceRequest } from './solverWorkspaceModel';
   import WorkspaceBoardEditor from './WorkspaceBoardEditor.svelte';
   import type { WorkspaceLanguage } from './workspaceI18n';
 
@@ -25,7 +25,7 @@
   height={editorHeight}
   existingMask={request.boardMask}
   targetMask={0n}
-  piecesNeeded={scenarioPieceWindow(request)}
+  piecesNeeded={scenarioPiecesNeeded(request)}
   {language}
   {showImport}
   {showStats}
