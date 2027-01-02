@@ -1,12 +1,13 @@
 //! Search the graph of bag boundaries. A 2/3-single edge goes to the
-//! front, a one-single edge to the FIFO wave. A stalled exact scanner
+//! front, a one-single edge to a later wave. A stalled exact scanner
 //! yields to the next wave *with its unvisited intervals intact*.
 use super::*;
 use std::collections::VecDeque;
 use clearra_core_domain::parallel_work::with_compute_worker;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const VERSION: &[u8] = b"NAGA/HYBRID2/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
+const PREVIOUS: &[u8] = b"NAGA/HYBRID2/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
+const VERSION: &[u8] = b"NAGA/HYBRID3/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 const SLICE: u64 = 65_536;
 
 struct Node {
@@ -39,6 +40,10 @@ pub struct Report {
     pub deferred: u64,
     pub seen: u64,
     pub goals: [u64; 3],
+    // Per invocation, indexed by singles minus one. A paused scanner
+    // contributes steps but never counts as an exhaustion.
+    pub scan_steps: [u64; 3],
+    pub exhausted: [u64; 3],
     pub hits: [u64; 3],
     pub best: usize,
     pub queue_peak: usize,
@@ -165,24 +170,28 @@ impl Hybrid {
         if at.progress == GOAL { return Some(i); }
         let mut jobs = vec![];
         let fixed = self.guides.get(depth).map_or(0, |g| g.lines);
+        let target = self.guides.get(depth+1).map(|g| blocks(&g.start));
         for d in (1..=(GOAL - at.progress).min(3)).rev() {
             if fixed != 0 && fixed != d { continue; }
             let terminal = at.progress+d == GOAL;
-            if terminal && depth+1 < self.guides.len() { continue; }
+            if let Some(end) = target {
+                // An explicitly required successor rules out a terminal
+                // bag. All seven pieces must lock, so the area fixes d.
+                if terminal || blocks(&at.board) + 28 != end + 10*d { continue; }
+            }
             if !bounds::feasible(&at.board, ALL, d, terminal) { continue; }
             jobs.push(Job { node:i, lines:d, kind:Work::Suggest });
             if depth+1 >= self.guides.len() {
                 jobs.push(Job { node:i, lines:d, kind:Work::Scan(vec![]) });
             }
         }
-        // Probe a small set of concrete common fields before a long
-        // general expansion at the same spin priority.
-        jobs.sort_by_key(|job| (job.lines == 1, matches!(job.kind, Work::Scan(_))));
+        // New multi-spin descendants start in front. Ordinary bridges
+        // are admitted only by next_wave, even after an exhausted scan.
         if front {
-            for job in jobs.into_iter().rev() { self.current.push_front(job); }
-        } else {
-            self.later.extend(jobs);
+            let count = jobs.iter().take_while(|j| self.urgent(j)).count();
+            for job in jobs.drain(..count).rev() { self.current.push_front(job); }
         }
+        self.later.extend(jobs);
         self.stats.queue_peak = self.stats.queue_peak.max(self.current.len()+self.later.len());
         Some(i)
     }
@@ -206,31 +215,87 @@ impl Hybrid {
         Ok(false)
     }
 
-    // Take a FIFO slice of the outstanding wave. A second slice focuses
-    // on a productive DFS subtree. The oldest slice gives even a difficult
-    // scanner another turn, without materializing every one-spin sibling.
-    fn next_wave(&mut self) {
-        self.stats.waves += 1;
-        let oldest = self.later.front().unwrap().node;
-        let score = |i:usize| {
-            let n = &self.nodes[i];
-            n.at.progress - n.depth
-        };
-        let priority = self.later.iter().map(|j|score(j.node)).max().unwrap();
-        let mut selected = vec![oldest];
-        for job in &self.later {
-            if score(job.node)==priority && !selected.contains(&job.node) {
-                selected.push(job.node);
-                if selected.len()==4 {break;}
-            }
-        }
-        self.later.retain_mut(|j| {
-            if !selected.contains(&j.node) {return true;}
-            let kind = std::mem::replace(&mut j.kind,Work::Suggest);
-            self.current.push_back(Job {node:j.node,lines:j.lines,kind});
+    // A suspended three-single scan is not a failed goal. Move the
+    // source's remaining probes together, including its two-single work.
+    // Batches and scans for one goal take turns across waves.
+    fn park(&mut self, node: usize, pending: Option<Job>, hit: bool) {
+        self.current.retain_mut(|j| {
+            if j.node != node || (!hit && j.lines == 1) { return true; }
+            let kind = std::mem::replace(&mut j.kind, Work::Suggest);
+            self.later.push_back(Job { node, lines: j.lines, kind });
             false
         });
-        self.current.make_contiguous().sort_by_key(|j|std::cmp::Reverse(score(j.node)));
+        if let Some(job) = pending {
+            self.later.push_back(job);
+            self.stats.deferred += 1;
+        }
+    }
+
+    fn urgent(&self, job: &Job) -> bool {
+        job.lines > 1 || self.nodes[job.node].at.progress + job.lines == GOAL
+    }
+
+    // Until each new source has tried 3 and then 2, do not spend
+    // work on an ordinary one-spin bridge.
+    // After that first pass, give one bridge a turn behind the scanners.
+    fn next_wave(&mut self) {
+        self.stats.waves += 1;
+        let mut selected = Vec::new();
+        let mut other = None;
+        let mut fresh = false;
+        let mut bridge = None;
+        for j in &self.later {
+            if self.urgent(j) {
+                let first_pass = j.lines == 3 || matches!(j.kind, Work::Suggest)
+                    || matches!(&j.kind, Work::Scan(bytes) if bytes.is_empty());
+                fresh |= first_pass;
+                // One FIFO source keeps even long proofs advancing. Give
+                // remaining slots to fields awaiting their first test.
+                if selected.is_empty() || (first_pass && selected.len() < 4 && !selected.contains(&j.node)) {
+                    selected.push(j.node);
+                } else if j.node != selected[0] && other.is_none() {
+                    other = Some(j.node);
+                }
+            } else {
+                let n = &self.nodes[j.node];
+                // Alternate FIFO bridges with continuations that have
+                // already gained the most extra singles per path.
+                let score = if self.stats.waves % 2 == 0 {
+                    (n.at.progress - n.depth, n.at.progress)
+                } else {
+                    (0, 0)
+                };
+                if bridge.is_none_or(|(best,_)| score > best) {
+                    bridge = Some((score, j.node));
+                }
+            }
+        }
+
+        // Avoid running 2 then 1 at the very same source when another
+        // field could take a turn in between.
+        if !fresh && bridge.is_some_and(|(_,i)| selected.first() == Some(&i)) {
+            selected.extend(other);
+        }
+        let mut groups: Vec<Vec<Job>> = selected.iter().map(|_| vec![]).collect();
+        let mut single = None;
+        for _ in 0..self.later.len() {
+            let j = self.later.pop_front().unwrap();
+            if self.urgent(&j) {
+                if let Some(pos) = selected.iter().position(|&i| i == j.node) {
+                    groups[pos].push(j);
+                    continue;
+                }
+            } else if !fresh && single.is_none() && bridge.is_some_and(|(_,i)| i == j.node) {
+                single = Some(j);
+                continue;
+            }
+            self.later.push_back(j);
+        }
+        for mut group in groups {
+            group.sort_by_key(|j| std::cmp::Reverse(j.lines));
+            self.current.extend(group);
+        }
+        self.current.extend(single);
     }
 
     fn trace(&self) -> Vec<usize> {
@@ -336,17 +401,16 @@ impl Hybrid {
         s.first_ready = true;
         let before = s.metrics.steps;
         let mut result = None;
-        // Give the immediate successor of a multi-spin edge a longer
-        // first one-spin bridge, without monopolizing its sibling wave.
-        let slice = if d==1 && self.nodes[node].parent.is_some_and(|parent|
-            self.nodes[node].at.progress >= self.nodes[parent].at.progress+2) {
-            SLICE*6
-        } else {SLICE};
+        // Three-single proofs are usually short. Let them finish before
+        // serializing. Keep expensive two-single scans interruptible.
+        let slice = if d == 3 { SLICE * 16 } else if d == 1 { SLICE * 6 } else { SLICE };
         let status = s.execute(workers,Some(limit.min(slice)),cancel,None,Some(&mut |c| {
             result = Some(c.clone());
             Ok(true)
         }))?;
         self.stats.steps += s.metrics.steps - before;
+        self.stats.scan_steps[d-1] += s.metrics.steps - before;
+        if status == Outcome::Exhausted { self.stats.exhausted[d-1] += 1; }
         self.stats.peak_active = self.stats.peak_active.max(s.metrics.peak_active);
         self.stats.live_scans += 1;
         if status == Outcome::Exhausted { bytes.clear(); }
@@ -412,30 +476,18 @@ impl Hybrid {
                     !bytes.is_empty(),
                 ),
             };
-            let old = self.nodes.len();
+            if more || !hits.is_empty() {
+                self.park(i, more.then_some(job), !hits.is_empty());
+            }
             let mut hits = hits;
             if d>=2 { hits.reverse(); }
             for hit in hits {
                 if self.accept(i,hit)? { return self.solved(); }
             }
-            if d>=2 && self.nodes.len() > old {
-                // Continue with the new high-spin branch. Competing work
-                // at this exact source is postponed once, never discarded.
-                let mut keep = VecDeque::new();
-                while let Some(other) = self.current.pop_front() {
-                    if other.node==i {self.later.push_back(other);}
-                    else {keep.push_back(other);}
-                }
-                self.current = keep;
-            }
-            if more {
-                self.later.push_back(job);
-                self.stats.deferred += 1;
-            }
         }
     }
 
-    pub fn matches(data: &[u8]) -> bool { data.starts_with(VERSION) }
+    pub fn matches(data: &[u8]) -> bool { data.starts_with(VERSION) || data.starts_with(PREVIOUS) }
 
     pub fn snapshot(&self) -> R<Vec<u8>> {
         let mut w = Output(VERSION.to_vec());
@@ -476,7 +528,9 @@ impl Hybrid {
     pub fn restore(data: &[u8]) -> R<Self> {
         let (payload, tail) = data.split_at_checked(data.len().saturating_sub(8)).ok_or("short hybrid checkpoint")?;
         if checksum(payload).to_le_bytes() != tail { return Err("hybrid checksum mismatch".into()); }
-        let mut r = Input(payload.strip_prefix(VERSION).ok_or("incompatible hybrid version")?);
+        let previous = payload.starts_with(PREVIOUS);
+        let header = if previous { PREVIOUS } else { VERSION };
+        let mut r = Input(payload.strip_prefix(header).ok_or("incompatible hybrid version")?);
         let steps = u64::from_le_bytes(r.bytes()?);
         let waves = u64::from_le_bytes(r.bytes()?);
         let mut guides = vec![];
@@ -527,6 +581,12 @@ impl Hybrid {
             }
         }
         if !r.0.is_empty() {return Err("trailing hybrid data".into());}
+        // HYBRID2 could split one field across both queues in any goal
+        // order. Re-admit all of its work without regenerating a scan.
+        if previous {
+            current.append(&mut later);
+            std::mem::swap(&mut current, &mut later);
+        }
         Ok(Self {guides,nodes,index,current,later,best,examples,stats,openings: HashMap::new()})
     }
 }
@@ -582,7 +642,7 @@ mod tests {
         b[..2].copy_from_slice(&[991,1022]);
         let a = s.add(Some(0),Boundary{board:b,progress:1,entry:Modes::Held},false).unwrap();
         assert_eq!(s.current.front().unwrap().node,0);
-        assert_eq!(s.later.front().unwrap().node,a);
+        assert!(s.later.iter().any(|j|j.node==a));
         let mut c = [0;HEIGHT];
         c[..4].copy_from_slice(&[991,765,700,152]);
         let child = Boundary {board:c,progress:3,entry:Modes::Held};
@@ -599,6 +659,142 @@ mod tests {
         assert!(resumed.later.len()>=before);
         saved[7] ^= 0x40;
         assert!(Hybrid::restore(&saved).is_err());
+    }
+
+
+    fn open_field() -> Hybrid {
+        let mut start = [0; HEIGHT];
+        start[..2].copy_from_slice(&[991, 1022]);
+        Hybrid::new(1, Modes::Held, vec![Plan { start, ..Plan::default() }], &[]).unwrap()
+    }
+
+    #[test]
+    fn a_real_three_scan_must_finish_before_any_two_probe_even_on_resume() {
+        let mut s = open_field();
+        assert_eq!(play(&mut s, 2, 200, None), Outcome::Pending);
+        assert_eq!(s.stats.goals, [0, 0, 1]);
+        assert_eq!(s.stats.scan_steps, [0, 0, 200]);
+        assert_eq!(s.stats.exhausted, [0; 3]);
+        let saved = s.snapshot().unwrap();
+        let mut t = Hybrid::restore(&saved).unwrap();
+        assert_eq!(play(&mut t, 1, 0, None), Outcome::Pending);
+        assert_eq!(saved, t.snapshot().unwrap());
+        assert_eq!(play(&mut t, 1, 40, None), Outcome::Pending);
+        assert_eq!(t.stats.goals, [0, 0, 1]);
+        assert_eq!(t.stats.scan_steps, [0, 0, 40]);
+        assert_eq!(t.stats.steps, 240);
+    }
+
+    #[test]
+    fn old_split_queues_keep_their_exact_ranges_and_untried_targets() {
+        let mut s = open_field();
+        s.current.clear();
+        s.later.clear();
+        let board = s.nodes[0].at.board;
+        s.current.push_back(Job { node: 0, lines: 2, kind: Work::Direct(vec![board]) });
+        s.current.push_back(Job { node: 0, lines: 1, kind: Work::Suggest });
+        s.later.push_back(Job { node: 0, lines: 3, kind: Work::Scan(vec![3, 7]) });
+        let mut old = s.snapshot().unwrap();
+        old[..PREVIOUS.len()].copy_from_slice(PREVIOUS);
+        let end = old.len() - 8;
+        let sum = checksum(&old[..end]);
+        old[end..].copy_from_slice(&sum.to_le_bytes());
+        assert!(Hybrid::matches(&old));
+        let mut t = Hybrid::restore(&old).unwrap();
+        assert!(t.current.is_empty());
+        t.next_wave();
+        assert!(matches!(&t.current[0].kind, Work::Scan(v) if v == &[3, 7]));
+        assert!(matches!(&t.current[1].kind, Work::Direct(v) if v == &[board]));
+        assert_eq!(t.later.len(), 1);
+        assert_eq!(t.later[0].lines, 1);
+    }
+
+    #[test]
+    fn another_field_gets_its_turn_before_a_one_single_bridge() {
+        let mut s = open_field();
+        // Simulate exhausted 3 and 2 at the initial field.
+        s.current.clear();
+        let mut b = [0; HEIGHT];
+        b[..4].copy_from_slice(&[991, 765, 700, 152]);
+        let i = s.add(Some(0), Boundary {board: b, progress: 3, entry: Modes::Held}, false).unwrap();
+        s.next_wave();
+        assert_eq!(s.current[0].node, i);
+        assert_eq!(s.current[0].lines, 3);
+        assert!(s.current.iter().all(|j| j.node == i && j.lines >= 2));
+        // A two-single scan has now had a turn. Its frontier survives.
+        s.current.clear();
+        s.park(i, Some(Job { node: i, lines: 2, kind: Work::Scan(vec![1]) }), false);
+        s.next_wave();
+        assert_eq!(s.current[0].lines, 2);
+        assert_eq!(s.current.back().unwrap().lines, 1);
+        assert_eq!(s.current.iter().filter(|j| j.lines == 1).count(), 1);
+        s.current.pop_front();
+        s.park(i, Some(Job { node: i, lines: 2, kind: Work::Scan(vec![2]) }), false);
+        assert_eq!(s.current[0].lines, 1);
+        assert!(s.later.iter().any(|j|matches!(&j.kind, Work::Scan(v) if v == &[2])));
+    }
+
+    #[test]
+    fn a_paused_two_probe_yields_to_another_source_before_its_bridge() {
+        let mut s = open_field();
+        let mut b = [0; HEIGHT];
+        b[..4].copy_from_slice(&[991, 765, 700, 152]);
+        let i = s.add(Some(0), Boundary {board: b, progress: 3, entry: Modes::Held}, false).unwrap();
+        s.current.clear();
+        s.later.clear();
+        for node in [0, i] {
+            s.later.push_back(Job { node, lines: 2, kind: Work::Scan(vec![1]) });
+            s.later.push_back(Job { node, lines: 1, kind: Work::Suggest });
+        }
+        s.next_wave();
+        assert_eq!(s.current.iter().map(|j| (j.node, j.lines)).collect::<Vec<_>>(),
+                   [(0,2), (i,2), (0,1)]);
+        let mut job = s.current.pop_front().unwrap();
+        job.kind = Work::Scan(vec![2]);
+        s.park(0, Some(job), false);
+        assert_eq!(s.current.pop_front().unwrap().node, i);
+        assert_eq!(s.current.pop_front().unwrap().lines, 1);
+        assert!(s.later.iter().any(|j|matches!(&j.kind, Work::Scan(v) if v == &[2])));
+    }
+
+    #[test]
+    fn the_three_single_seed_is_a_real_permutation_and_survives_resume() {
+        let mut s = open_field();
+        assert_eq!(play(&mut s, 1, 20, None), Outcome::Pending);
+        let bytes = s.later.iter().find_map(|j| match &j.kind {
+            Work::Scan(v) if j.lines == 3 && !v.is_empty() => Some(v),
+            _ => None,
+        }).unwrap();
+        let inner = Search::restore(bytes).unwrap();
+        let mut checked = 0;
+        for span in &inner.frames[0].spans {
+            for task in &span.work.as_ref().unwrap().stack {
+                if let Task::Visit(state) | Task::Next(state, _, _) = task {
+                    let mut q = state.queue;
+                    assert_eq!(&q.map(|i| PIECES[i]), b"ISZJLTO");
+                    q.sort_unstable();
+                    assert_eq!(q, std::array::from_fn(|i| i));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn a_required_successor_fixes_area_but_the_last_single_has_no_full_bag_rule() {
+        let mut child = Plan::default();
+        child.start[..2].copy_from_slice(&[991, 1022]);
+        let mut s = Hybrid::new(0, Modes::Empty, vec![Plan::default(), child], &[]).unwrap();
+        assert!(s.current.is_empty());
+        assert_eq!(s.later.len(), 1);
+        assert_eq!(s.later[0].lines, 1);
+        assert_eq!(play(&mut s, 1, 1, Some(1)), Outcome::Pending);
+        assert_eq!(s.stats.goals, [1, 0, 0]);
+        assert_eq!(s.progress(), 1);
+        let t = Hybrid::new(39, Modes::Empty, vec![Plan::default()], &[]).unwrap();
+        assert_eq!(t.current[0].lines, 1);
+        assert!(t.later.is_empty());
     }
 
     #[test]

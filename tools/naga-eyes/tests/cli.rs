@@ -296,3 +296,15 @@ fn recorded_hybrid_prefix_requires_a_valid_transition_at_every_bag() {
     // Removing one cell makes the first required successor impossible.
     invoke("search 0 --hybrid --steps 32", &input.replacen('#', ".", 1), 1);
 }
+
+#[test]
+fn seven_bag_path_replays_from_empty_with_one_required_target_per_bag() {
+    let data = include_str!("../fixtures/hybrid-seven.txt");
+    let input = format!("..........\n---\n{data}");
+    let out = invoke("search 0 --hybrid --until-bags 7 --steps 7 --workers 1", &input, 3);
+    assert!(out.contains("status=incomplete progress=8 mode=hybrid bags=7"), "{out}");
+    assert!(out.contains("bag=1 entry=Empty exit=Held progress=0 lines=1"));
+    assert!(out.contains("bag=3 entry=Held exit=Held progress=2 lines=2"));
+    assert!(out.contains("bag=7 entry=Held exit=Held progress=7 lines=1"));
+    assert_eq!(out.matches("exit=Held").count(), 7);
+}

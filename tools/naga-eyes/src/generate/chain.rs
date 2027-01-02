@@ -129,7 +129,7 @@ impl Generator {
         }
         debug_assert!(self.goals.is_empty());
         Some(Box::new(Self {
-            fields: self.fields.clone(), legacy: self.legacy,
+            fields: self.fields.clone(), legacy: self.legacy, proof_seed: self.proof_seed,
             template: self.template.clone(), entries: self.entries, goals: vec![],
             root: self.root.clone(), stack: tail, cache: Cache::default(),
             free: vec![], seen: HashSet::new(), probed: HashSet::new(),
@@ -274,6 +274,7 @@ impl Search {
                 let mut work = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(d))?;
                 work.root = f.root.clone();
                 work.legacy = self.legacy;
+                work.proof_seed = self.first_ready && self.fields && d == 3;
                 if self.fields { work.fields = Some(Arc::default()); }
                 else if self.parallel { work.shared = Some(Arc::default()); }
                 let part = self.span(Box::new(work));

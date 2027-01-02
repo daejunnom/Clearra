@@ -289,6 +289,7 @@ pub struct Generator {
     template: Plan,
     fields: Option<Arc<field::Memo>>,
     legacy: bool,
+    proof_seed: bool,
     entries: Modes,
     goals: Vec<usize>,
     root: Option<Arc<Openings>>,
@@ -324,6 +325,7 @@ impl Generator {
             template,
             fields: None,
             legacy: false,
+            proof_seed: false,
             entries,
             goals,
             root: None,
@@ -433,7 +435,13 @@ impl Generator {
         let (entry, queue) = missing.unwrap_or_else(|| {
             let mut q: Queue = std::array::from_fn(|i| i);
             // A narrow real supply first. A pinned kind has at most one lock.
-            if self.fields.is_some() {
+            if self.proof_seed {
+                // Every universal endpoint must also work for this real P7.
+                // Try the two-orientation kinds first, leave T and the
+                // non-spinning O late. Pins still take precedence.
+                q = [0, 3, 4, 5, 6, 2, 1]; // ISZJLTO
+                q.sort_by_key(|&p| self.template.slots[p].is_none());
+            } else if self.fields.is_some() {
                 q.sort_unstable_by_key(|&p| {
                     let pin = self.template.slots[p];
                     (pin.is_none(), root.seed_key(p, pin))
