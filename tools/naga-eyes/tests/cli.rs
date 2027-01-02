@@ -224,6 +224,37 @@ fn durable_resume_and_recheck_from_another_process() {
     assert_eq!(call(&["check"], &cert, 0), resumed);
     assert!(std::str::from_utf8(&resumed).unwrap().contains("mode=field variants=1"));
     call(&["check"], &cert[..cert.len() / 2], 2);
+    // A suffix checkpoint cannot establish completed opener layers.
+    let saved = std::fs::read(root.join("field")).unwrap();
+    call(&["resume", "field", "--branch", "--steps", "0"], &[], 2);
+    assert_eq!(std::fs::read(root.join("field")).unwrap(), saved);
+
+    // Use the first verified opening as an untrusted proposal. A native
+    // branch resume must keep its cursor, even at a different width.
+    let (hint, _) = include_str!("../fixtures/field-prefix.txt").split_once("---").unwrap();
+    std::fs::write(root.join("hint"), hint).unwrap();
+    let opening = call(&["search", "0", "--lines", "1", "--reuse", "hint", "--list-fields",
+        "--workers", "1", "--checkpoint", "opener", "--steps", "1000", "--until-bags", "1"],
+        b"..........\n", 3);
+    assert!(std::str::from_utf8(&opening).unwrap().contains("mode=branch bags=1"));
+    let tree = call(&["tree", "opener"], &[], 0);
+    assert!(std::str::from_utf8(&tree).unwrap().contains("candidate bag=1 "));
+    for args in [
+        &["resume", "opener", "--workers", "3", "--steps", "0"][..],
+        &["resume", "opener", "--branch", "--steps", "0"],
+    ] {
+        let restored = call(args, &[], 3);
+        assert!(std::str::from_utf8(&restored).unwrap().contains("mode=branch bags=1"));
+        assert_eq!(tree, call(&["tree", "opener"], &[], 0));
+    }
+    for args in [
+        &["resume", "opener", "--mixed", "--steps", "0"][..],
+        &["resume", "opener", "--reuse", "hint", "--steps", "0"],
+        &["resume", "opener", "--branch", "--reuse", "hint", "--steps", "0"],
+    ] {
+        call(args, &[], 2);
+    }
+    assert_eq!(tree, call(&["tree", "opener"], &[], 0));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -359,7 +390,7 @@ fn three_single_field_can_require_multiple_fixed_diagrams() {
 }
 
 #[test]
-fn default_mixed_lists_every_verified_boundary_and_rejects_mixed_strategies() {
+fn guided_search_keeps_mixed_and_rejects_conflicting_strategies() {
     let input = format!("..........\n---\n{}", include_str!("../fixtures/hybrid-seven.txt"));
     let out = invoke("search 0 --until-bags 7 --steps 7 --workers 1 --list-fields", &input, 3);
     assert_eq!(out, invoke("search 0 --mixed --until-bags 7 --steps 7 --workers 9 --list-fields", &input, 3));
@@ -368,4 +399,44 @@ fn default_mixed_lists_every_verified_boundary_and_rejects_mixed_strategies() {
     invoke("search 0 --bfs --dfs", &input, 2);
     invoke("search 0 --hybrid --list-fields", &input, 2);
     invoke("search 0 --bfs --workers 0", &input, 2);
+}
+
+#[test]
+fn branch_owns_unpinned_inputs_and_excludes_nonterminal_middle_singles() {
+    let empty = "..........\n";
+    let suffix = ".#########\n#####.####\n";
+    for (progress, entry, input) in [(0, "E", empty), (1, "H", suffix)] {
+        let command = format!("search {progress} --steps 0 --entry {entry}");
+        let default = invoke(&command, input, 3);
+        assert!(default.contains("mode=branch bags=0"));
+        assert_eq!(default, invoke(&format!("{command} --branch"), input, 3));
+        assert!(invoke(&format!("{command} --mixed"), input, 3).contains("mode=mixed"));
+        assert!(invoke(&format!("{command} --bfs"), input, 3).contains("mode=bfs"));
+    }
+    assert!(invoke("search 0 --steps 0", PLAN, 3).contains("mode=mixed"));
+    invoke("search 1 --entry H --lines 1 --steps 0", suffix, 2);
+    invoke("search 38 --branch --lines 1 --steps 0", PLAN, 2);
+    for other in ["--mixed", "--bfs", "--dfs", "--hybrid", "--fixed"] {
+        invoke(&format!("search 0 --branch {other} --steps 0"), empty, 2);
+    }
+    // The last single is allowed, but this fixed plan cannot guarantee a common end board.
+    let end = PLAN.replace('O', ".");
+    let terminal = invoke("search 39 --branch --lines 1 --entry H --workers 1 --steps 5000", &end, 1);
+    assert!(terminal.contains("status=stalled mode=branch"));
+    let two = include_str!("../fixtures/two.txt");
+    let cert = invoke("search 38 --branch --lines 2 --entry H --workers 1 --steps 5000", two, 0);
+    assert!(cert.contains("status=certified scope=suffix start=38 end=40 bags=1"));
+    let stalled = invoke("search 1 --branch --lines 3 --steps 1000", empty, 1);
+    assert!(stalled.contains("status=stalled mode=branch"));
+}
+
+#[test]
+fn explicit_branch_accepts_guided_one_then_two() {
+    let data = include_str!("../fixtures/field-prefix.txt");
+    let (two_bags, _) = data.rsplit_once("---").unwrap();
+    let input = format!("..........\n---\n{two_bags}");
+    let out = invoke("search 0 --branch --workers 2 --until-bags 2 --steps 1000", &input, 3);
+    assert!(out.contains("status=incomplete progress=3 mode=branch bags=2"), "{out}");
+    assert!(out.contains("bag=1 entry=Empty exit=Held progress=0 lines=1"));
+    assert!(out.contains("bag=2 entry=Held exit=Held progress=1 lines=2"));
 }

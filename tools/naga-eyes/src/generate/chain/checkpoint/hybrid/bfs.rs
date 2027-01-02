@@ -3,6 +3,8 @@
 //! of verified children of the active tier. Mixed mode can suspend a
 //! two-single listing to try newly verified siblings as one BFS cohort.
 use super::*;
+mod branch;
+pub use branch::Branch;
 use std::ops::Range;
 
 const HEADER: &[u8] = b"NAGA/BFS1/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
@@ -32,6 +34,28 @@ pub struct Bfs {
     donations: u64,
     peak_nodes: usize,
     list: bool,
+}
+
+impl Hybrid {
+    fn print_field(&self, id: usize, generation: usize) {
+        let n = &self.nodes[id];
+        let parent = n.parent.expect("non-root candidate");
+        let d = n.at.progress - self.nodes[parent].at.progress;
+        println!("candidate bag={} generation={generation} lines={d} parent={parent} node={id} progress={} entry={:?} rows={:?}",
+            n.depth, n.at.progress, n.at.entry, &n.at.board[..height(&n.at.board)]);
+    }
+
+    // Materialize a coherent tree from a single atomic checkpoint. Logs
+    // can be ahead of that checkpoint after an interrupted invocation.
+    pub fn print_tree(&self) -> R<()> {
+        let root = self.nodes[0].at;
+        if root.progress != 0 || root.entry != Modes::Empty || root.board != [0; HEIGHT] {
+            return Err("tree export requires the empty opener root".into());
+        }
+        for id in 1..self.nodes.len() { self.print_field(id, 0); }
+        Ok(())
+    }
+
 }
 
 impl Bfs {
@@ -90,27 +114,10 @@ impl Bfs {
         }
         let Some(id) = s.register(Some(parent), at) else { return };
         s.stats.hits[self.tier-1] += 1;
-        if self.list { self.print_field(id, self.returns); }
+        if self.list { self.arena.print_field(id, self.returns); }
     }
 
-    fn print_field(&self, id: usize, generation: usize) {
-        let n = &self.arena.nodes[id];
-        let parent = n.parent.expect("non-root candidate");
-        let d = n.at.progress - self.arena.nodes[parent].at.progress;
-        println!("candidate bag={} generation={generation} lines={d} parent={parent} node={id} progress={} entry={:?} rows={:?}",
-            n.depth, n.at.progress, n.at.entry, &n.at.board[..height(&n.at.board)]);
-    }
-
-    // Materialize a coherent tree from a single atomic checkpoint. Logs
-    // can be ahead of that checkpoint after an interrupted invocation.
-    pub fn print_tree(&self) -> R<()> {
-        let root = self.arena.nodes[0].at;
-        if root.progress != 0 || root.entry != Modes::Empty || root.board != [0; HEIGHT] {
-            return Err("tree export requires the empty opener root".into());
-        }
-        for id in 1..self.arena.nodes.len() { self.print_field(id, 0); }
-        Ok(())
-    }
+    pub fn print_tree(&self) -> R<()> { self.arena.print_tree() }
 
     fn status(&self, event: &str) {
         let s = &self.arena;
@@ -368,7 +375,8 @@ struct Owner {
     entry: Modes,
     cache: Cache,
     hits: Vec<Boundary>,
-    first_two: bool,
+    yield_on_hit: bool,
+    openings: Option<Arc<Openings>>,
     used: u64,
     complete: bool,
     exhausted: bool,
@@ -390,10 +398,10 @@ fn record(hits: &mut Vec<Boundary>, hit: &Candidate) -> R<bool> {
 }
 
 impl Owner {
-    fn new(job: Job, nodes: &[Node], guides: &[Plan], cache: Cache, first_two: bool) -> Self {
+    fn new(job: Job, nodes: &[Node], guides: &[Plan], cache: Cache, yield_on_hit: bool) -> Self {
         let n = &nodes[job.node];
         let plan = n.plan(guides, job.lines);
-        Self { job, plan, entry: n.at.entry, cache, first_two, hits: vec![], used: 0,
+        Self { job, plan, entry: n.at.entry, cache, yield_on_hit, openings: None, hits: vec![], used: 0,
             complete: false, exhausted: false, cuts: 0, busy: Duration::ZERO, peak: 0, splits: 0 }
     }
 
@@ -408,7 +416,8 @@ impl Owner {
         std::mem::swap(&mut g.cache, &mut self.cache);
         g.cache.stats = Stats::default();
         g.exits_only = true;
-        g.root = Some(Arc::new(Openings::new(p.start, p.slots, &mut g.cache)));
+        g.root = Some(self.openings.get_or_insert_with(||
+            Arc::new(Openings::new(p.start, p.slots, &mut g.cache))).clone());
         if matches!(self.job.kind, Work::Suggest) {
             let mut targets = match target {
                 Some(t) => vec![t],
@@ -423,7 +432,7 @@ impl Owner {
             self.used += 1;
             if let Some(hit) = g.certify_field(t) {
                 record(&mut self.hits, &hit)?;
-                if self.first_two { break; }
+                if self.yield_on_hit { break; }
             }
         }
         self.complete = todo.is_empty();
@@ -464,7 +473,7 @@ impl Owner {
         let Work::Resident(s) = &mut self.job.kind else { unreachable!() };
         let before = s.metrics;
         let mut visit = |c: &Candidate| -> R<bool> {
-            Ok(record(&mut self.hits, c)? || self.first_two)
+            Ok(record(&mut self.hits, c)? || self.yield_on_hit)
         };
         let status = if let Some((cancel, caches)) = tail {
             // All independent owners have returned. Only now can spare
@@ -480,7 +489,7 @@ impl Owner {
         };
         // A first positive two pauses the listing. The unvisited spans
         // (including parked results from peers) must remain resumable.
-        self.complete = status != Outcome::Pending && !(self.first_two && status == Outcome::Limit);
+        self.complete = status != Outcome::Pending && !(self.yield_on_hit && status == Outcome::Limit);
         self.exhausted = status == Outcome::Exhausted;
         self.used += s.metrics.steps - before.steps;
         self.busy += s.metrics.busy - before.busy;
@@ -494,7 +503,7 @@ impl Owner {
 impl Bfs {
     fn batch(&mut self, ctrl: &ExecutionControl, cancel: &CancellationToken, credit: u64) -> R<()> {
         let width = ctrl.parallelism();
-        let first_two = self.mixed && self.tier == 2 && !self.pinned() &&
+        let yield_on_hit = self.mixed && self.tier == 2 && !self.pinned() &&
             self.source().at.progress + 2 < GOAL;
         let s = &mut self.arena;
         s.worker_caches.truncate(width);
@@ -505,12 +514,12 @@ impl Bfs {
         let mut jobs = if tail {
             self.donations += 1;
             let cache = s.worker_caches.pop().unwrap_or_else(Cache::reusable);
-            let mut owner = Owner::new(s.current.pop_front().unwrap(), &s.nodes, &s.guides, cache, first_two);
+            let mut owner = Owner::new(s.current.pop_front().unwrap(), &s.nodes, &s.guides, cache, yield_on_hit);
             owner.scan(ctrl, credit.min(SLICE * 8), Some((cancel, &mut s.worker_caches)))?;
             s.worker_caches.push(std::mem::take(&mut owner.cache));
             vec![owner]
         } else {
-            self.dispatch(ctrl, credit, first_two)?
+            self.dispatch(ctrl, credit, yield_on_hit)?
         };
         jobs.sort_unstable_by_key(|o| o.job.node);
         let mut live = VecDeque::new();
@@ -541,7 +550,7 @@ impl Bfs {
     // The coordinator owns no compute permit. Workers pull whole nodes,
     // keep their node across quanta and return unused checkpoint credit.
     // A faster owner can take the next field without waiting for its peers.
-    fn dispatch(&mut self, ctrl: &ExecutionControl, credit: u64, first_two: bool) -> R<Vec<Owner>> {
+    fn dispatch(&mut self, ctrl: &ExecutionControl, credit: u64, yield_on_hit: bool) -> R<Vec<Owner>> {
         let s = &mut self.arena;
         let width = ctrl.parallelism();
         let direct = self.direct;
@@ -567,13 +576,13 @@ impl Bfs {
                     (job,n)
                 };
                 peak.fetch_max(active.fetch_add(1, Ordering::Relaxed)+1, Ordering::Relaxed);
-                let mut owner = Owner::new(job, nodes, guides, cache, first_two);
+                let mut owner = Owner::new(job, nodes, guides, cache, yield_on_hit);
                 if !direct { owner.prepare()?; }
                 loop {
                     let start = owner.used;
                     if direct { owner.probe(target, examples, ctrl, quota)?; }
                     else { owner.scan(ctrl, quota, None)?; }
-                    if first_two && !owner.hits.is_empty() { found.store(true, Ordering::Relaxed); }
+                    if yield_on_hit && !owner.hits.is_empty() { found.store(true, Ordering::Relaxed); }
                     let mut q = queue.lock().unwrap();
                     q.1 += quota - (owner.used - start);
                     if owner.complete || direct || ctrl.is_cancelled() || found.load(Ordering::Relaxed) || q.1 == 0 ||

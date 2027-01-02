@@ -7,7 +7,7 @@ use std::time::Duration;
 
 mod checkpoint;
 mod pool;
-pub use checkpoint::{save_atomic, Bfs, Hybrid};
+pub use checkpoint::{save_atomic, Bfs, Branch, Hybrid};
 
 pub fn default_workers() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)

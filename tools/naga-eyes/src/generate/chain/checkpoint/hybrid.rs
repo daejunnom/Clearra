@@ -2,7 +2,7 @@
 //! word across all known source fields. Only exact witnesses create edges.
 use super::*;
 mod bfs;
-pub use bfs::Bfs;
+pub use bfs::{Bfs, Branch};
 use std::collections::{BTreeMap, VecDeque};
 use clearra_core_domain::parallel_work::{try_for_each_chunk, with_compute_worker};
 use std::sync::atomic::{AtomicUsize, Ordering};

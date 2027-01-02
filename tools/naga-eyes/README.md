@@ -17,14 +17,33 @@ bin=build/cargo/default/release/clearra-naga-eyes
 
 ### 기본 탐색과 후보 목록
 
-`search`의 기본 정책은 [가방별 BFS와 2싱글 우선 진입](src/generate/chain/checkpoint/hybrid/bfs.rs)을 결합한 `--mixed`다. 진입 보드와 홀드 상태, 누적 싱글 수가 다음 가방을 결정한다. 같은 가방에서 이 세 값이 모두 같은 자식은 하나만 남긴다. 각 전환은 요구된 입구에서 P7의 5,040개 순열을 모두 만족해야 한다. 같은 종료 필드로 이어진다면 서로 다른 도면의 성공 큐를 합칠 수 있다.
+핀 없이 시작 보드 하나를 주면 [분기 탐색](src/generate/chain/checkpoint/hybrid/bfs/branch.rs)인 `--branch`를 사용한다. 각 전환은 지정된 홀드 조건에서 P7의 5,040개 순열을 모두 만족해야 한다. 서로 다른 배치도 종료 필드와 출구 조건이 같으면 성공 큐를 합친다. 같은 가방 깊이에서 종료 필드, 홀드 상태, 누적 싱글 수가 모두 같은 자식은 이후 입력 조건까지 같으므로 한 번만 확장한다. 핀이나 연속 보드를 입력하면 기존 `--mixed`가 기본이며 `--branch`를 명시해 바꿀 수 있다.
 
 ```sh
-printf '..........\n' | "$bin" search 0 --mixed --list-fields --checkpoint build/research/eyes-mixed.chk --save-every 1000000 --proof build/research/eyes-mixed.proof
-"$bin" resume build/research/eyes-mixed.chk --list-fields --proof build/research/eyes-mixed.proof
+printf '..........\n' | "$bin" search 0 --branch --reuse tools/naga-eyes/fixtures/branch-openings.txt --list-fields --checkpoint build/research/eyes-branch.chk --save-every 1000000 --proof build/research/eyes-branch.proof
+"$bin" resume build/research/eyes-branch.chk --list-fields --proof build/research/eyes-branch.proof
 ```
 
 두 번째 명령은 중단 후 재개할 때 사용한다. 장기 실행은 저장소의 Rust 관리 도구에서 `benchmark-search` 프로필과 `--no-timeout`으로 감독한다. 표준 입력은 감독하는 셸 안에서 공급한다.
+
+1. 매번 대기 중인 작업에서 가장 깊은 가방을 고른다. 같은 깊이라면 **목표 싱글 수**, 직전 가방에서 확정한 싱글 수, 누적 싱글 수가 큰 순서로 고른다. 동률이면 먼저 등록한 작업부터 시작한다. 3싱글 검사를 마친 필드의 2싱글 검사는 이 대기열에 넣는다. 자식이 확인되면 형제의 계산이 끝나기 전에도 내려간다. 자식이 없다면 이전 깊이로 제한 없이 돌아간다. 늦게 도착한 결과도 같은 기준으로 받는다.
+2. 1싱글은 진행도 0에서 출발하는 첫 가방과 39→40만 허용한다. 첫 가방의 두 행 제안과 `--reuse` 예시 및 좌우 반전은 모두 다시 검증한다. 일반 후보 생성도 이어가므로 이 목록 밖의 시작 필드도 찾는다. 중간 1싱글이 필요한 해법은 범위에서 제외된다. `status=stalled`만으로 40회가 불가능하다고 결론 내릴 수 없다.
+3. 계산 워커 수의 기본값은 사용 가능한 논리 프로세서 수다. 관리 스레드는 할당, 취합과 저장을 담당한다. 한 필드의 한 목표는 한 워커가 맡고, 직접 제안과 일반 검사를 잇는다. 진행 중인 구간은 다른 워커에 나눠 주지 않는다. 더 높은 우선순위로 내려갈 때 보류한 구간은 해당 워커가 이어받는다. 목표를 끝낸 후의 낮은 목표는 새 작업이므로 다른 워커도 맡을 수 있다. 남은 필드가 적으면 일부 워커는 쉰다.
+4. 전체 대기열은 후보 등록 시 우선순위로 정렬한다. 계산 구간마다 모든 후보를 다시 비교할 필요가 없다. 같은 워커의 연속 검사에서는 보드와 고정 배치가 같은 노드의 첫 배치 목록을 재사용한다. 깊이 전환 시 무거운 탐색 상태는 저장 형식으로 축소한다. 마지막 저장 구간의 계산량은 실행 가능한 노드 수에 맞춰 분배한다.
+
+`pending_by_bag`의 값은 각 가방에서 아직 끝나지 않은 목표별 작업 수를 [1싱글, 2싱글, 3싱글] 순서로 센다. `peak_workers`는 이번 실행 중 동시에 계산한 최대 워커 수다. `splits`는 노드 내부 구간 분할 횟수다. `descents`와 `returns`는 한 워커가 작업을 바꾸면서 깊이가 달라진 횟수이며 트리의 간선 수와 다를 수 있다. `--until-bags N`은 깊이 N에 도달하면 진행 중인 계산 구간까지 회수하고 멈춘다.
+
+`BRANCH1`은 진행 중인 계산 구간을 회수한 뒤 대기 작업과 보류 작업을 모아 원자적으로 저장한다. 재개할 때 확정된 트리와 남은 위치를 유지하고 워커 수에 맞춰 다시 배정한다. 강제 중단 시 마지막 저장 이후 작업은 다시 계산할 수 있다. `resume --branch`로 예전 정책을 옮길 수 있는 경우는 빈 필드, 빈 홀드, 핀과 추가 보드 없이 시작한 `MIXED1`의 1→2→1 경계에서 앞선 3·2싱글 후보를 소진한 경우에 한한다. 이때 원본의 복사본을 사용한다. 앞 두 가방만 이어받고 첫 가방의 1싱글 목록을 다시 연다. 누적 단계는 이전 탐색 비용도 포함한다.
+
+#### 분기 탐색 검증
+
+로컬의 736,000,000단계 혼합 저장본에서 첫 두 가방의 14개 필드를 옮겼다. 단일 워커로 1,053,000,000단계 저장본을 40,000단계 연속 실행했을 때와 17,000단계 뒤 다시 시작해 23,000단계를 더했을 때 저장 파일 전체가 일치했다. 워커 수를 바꿀 때는 결과 도착 순서와 작업 배정이 달라질 수 있다. 실제 두 싱글 도면에서 J를 자유롭게 한 대조 시험은 각 중단점마다 저장하고 복원해도 기존 열거기의 세 종료 상태가 모두 남았다.
+
+1,054,000,000단계의 동일한 저장본에서 워커 9개, 250,000단계마다 저장, 추가 1,000,000단계로 비교했다. 같은 깊이를 먼저 보던 분기 시제품과 새 정책을 각각 세 번 교차 실행했다. 시제품은 4.150, 2.828, 3.123초, 새 정책은 4.355, 2.345, 1.978초였다. 두 버전 모두 1싱글 40,960단계와 2싱글 959,040단계를 처리했고 확정 트리가 같았다. 대상 노드가 8개라 최대 동시 계산 워커도 8개였고 노드 내부 분할은 0회였다. 구간에 새 자식이 없고 편차가 크므로 이 수치만으로 우선순위 변경의 속도 효과나 완주 시간을 추정할 수 없다.
+
+### 이전 가방별 혼합 탐색과 전수 열거
+
+`--mixed`와 `--bfs`의 [기존 탐색](src/generate/chain/checkpoint/hybrid/bfs.rs)은 과거 결과와 비교하거나 해당 저장본을 이어서 계산할 때 사용한다.
 
 1. 같은 깊이의 모든 출발 필드에 대해 3싱글을 조사한다. 검증을 통과한 자식이 있으면 그 집합으로 다음 가방을 시작한다. 한 필드라도 검사가 남아 있으면 하위 단계로 전환하지 않는다.
 2. 3싱글이 없으면 2싱글을 탐색한다. 첫 성공이 나오면 진행 중인 작업을 안전한 구간 경계에서 회수한다. 이때까지 검증된 새 종료 필드들을 묶어 다음 가방의 3싱글부터 검사한다. 미완료 2싱글 제안과 일반 탐색 구간은 보류한다. `--bfs`는 비교를 위해 유지한 전수 열거 방식이다. 이 모드는 2싱글을 전부 열거한 뒤에 내려간다. `---`로 다음 보드를 지정한 구간에서는 지정한 보드만 검사한다.
@@ -55,7 +74,7 @@ cp build/research/eyes-bfs.chk build/research/eyes-mixed.chk
 ```sh
 out=build/research/opener-backup
 mkdir "$out"
-cp build/research/eyes-mixed.chk "$out/state.chk"
+cp build/research/eyes-branch.chk "$out/state.chk"
 "$bin" tree "$out/state.chk" > "$out/fields.log"
 rustc --edition=2021 --crate-name clearra_ctk3 --crate-type lib crates/clearra-ctk3/src/lib.rs -o build/research/libclearra_ctk3.rlib
 rustc --edition=2021 --extern clearra_ctk3=build/research/libclearra_ctk3.rlib tools/naga-eyes/field-tree.rs -o build/research/field-tree

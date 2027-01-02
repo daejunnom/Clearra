@@ -9,8 +9,8 @@ const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--spin-orders] [--audit]
 clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--spin-orders] [--audit]
 clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
-clearra-naga-eyes search PROGRESS [--mixed|--bfs|--fixed|--dfs|--hybrid] [--list-fields] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
-clearra-naga-eyes resume PATH [--mixed] [--list-fields] [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes search PROGRESS [--branch|--mixed|--bfs|--fixed|--dfs|--hybrid] [--list-fields] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes resume PATH [--branch [--reuse PATH]|--mixed] [--list-fields] [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
 clearra-naga-eyes tree CHECKPOINT
 clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
@@ -18,13 +18,23 @@ and IOTSZJL for optional pins. For verify-field separate the start and final
 boards by a line containing ---. The final board accepts only # and dots.
 Generate and search require a common final board. Use --fixed to require
 one placement diagram per bag. Verify always checks one fixed diagram.
-Search defaults to --mixed. After a full 3 pass, descend on verified 2s.
+A single unpinned board, including an empty board (..........), defaults
+to --branch. Each worker owns its node and tries 3 singles before 2.
+A single is allowed only at progress 0 or 39. After a completed goal,
+workers take the deepest confirmed field, preferring higher spin counts
+at equal depth. They backtrack without waiting for other workers.
+Other inputs default to --mixed, which descends on 2s after a full 3 pass.
 --bfs drains the entire 2 tier. --list-fields prints verified children.
+Resume detects the saved strategy. To switch to --branch, pass a copy
+of a verified MIXED1 opening from the empty board with no pins or guides.
+Import requires the completed 3/2 passes at the 1/2/1 boundary. It keeps
+the first two bags and reopens the first bag for more candidates.
+Only this import accepts --reuse on resume.
 resume --mixed upgrades BFS1. tree prints the active empty-root checkpoint tree.
 --hybrid preserves spin-word DFS, --dfs requests ordered traversal.
 --reuse PATH accepts prior end fields separated by --- as untrusted hints.
 --until-bags N pauses at a nonterminal bag boundary and returns code 3.
-Defaults are entry E, 3 then 2 then 1 singles up to 40, unlimited steps, one result.
+Defaults are entry E, goal 40 singles, unlimited steps, one result.
 See tools/naga-eyes/README.md.";
 
 fn piece(ch: u8) -> Result<usize, String> {
@@ -431,6 +441,34 @@ fn report_chain(plans: &[Plan], entries: &[Modes], variants: &[Vec<Plan>]) {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Strategy { Branch, Mixed, Bfs, Hybrid, Dfs, Fixed }
+
+enum ChainSearch {
+    Branch(chain::Branch),
+    Breadth(chain::Bfs),
+    Hybrid(chain::Hybrid),
+    Ordered(Search),
+}
+
+impl ChainSearch {
+    fn view(&self) -> Option<(&'static str, &chain::Hybrid)> {
+        match self {
+            Self::Branch(s) => Some(("branch", s.view())),
+            Self::Breadth(s) => Some((s.mode(), s.view())),
+            Self::Hybrid(s) => Some(("hybrid", s)),
+            Self::Ordered(_) => None,
+        }
+    }
+}
+
+fn read_examples(reuse: Option<&Path>) -> Result<Vec<Board>, String> {
+    let Some(file) = reuse else { return Ok(Vec::new()) };
+    fs::read_to_string(file).map_err(|e|e.to_string())?
+        .replace("\r\n","\n").split("\n---\n")
+        .map(|text| parse_plan(text, false).map(|p| p.start)).collect()
+}
+
 fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCode, String> {
     let mut workers = chain::default_workers();
     let mut entries = Modes::Empty;
@@ -439,23 +477,27 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut path = resume.then(|| Path::new(initial));
     let mut interval = None;
     let mut output = None;
-    let mut fixed = false;
-    let mut dfs = false;
-    let mut hybrid = false;
-    let mut bfs = false;
-    let mut mixed = false;
+    let mut strategy = None;
     let mut list = false;
     let mut until = None;
     let mut reuse = None;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        if arg == "--mixed" { mixed = true; continue; }
-        if arg == "--list-fields" { list = true; continue; }
-        if !resume && matches!(arg.as_str(),"--fixed"|"--dfs"|"--hybrid"|"--bfs") {
-            bfs |= arg == "--bfs";
-            fixed |= arg == "--fixed";
-            dfs |= arg == "--dfs";
-            hybrid |= arg == "--hybrid";
+        let choice = match arg.as_str() {
+            "--branch" => Some(Strategy::Branch),
+            "--mixed" => Some(Strategy::Mixed),
+            "--bfs" if !resume => Some(Strategy::Bfs),
+            "--hybrid" if !resume => Some(Strategy::Hybrid),
+            "--fixed" if !resume => Some(Strategy::Fixed),
+            "--dfs" if !resume => Some(Strategy::Dfs),
+            "--list-fields" => { list = true; continue; }
+            _ => None,
+        };
+        if let Some(choice) = choice {
+            if strategy.is_some_and(|old| old != choice) {
+                return Err("incompatible strategies".into());
+            }
+            strategy = Some(choice);
             continue;
         }
         let val = args.next().ok_or(HELP)?;
@@ -465,7 +507,7 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
                 if !(1..=GOAL).contains(&n) { return Err("invalid depth".into()); }
                 until = Some(n);
             }
-            "--reuse" if !resume => reuse = Some(Path::new(val)),
+            "--reuse" => reuse = Some(Path::new(val)),
             "--entry" if !resume => entries = modes(val)?,
             "--lines" if !resume => {
                 lines = val.parse().map_err(|_| "invalid lines")?;
@@ -483,64 +525,89 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         return Err("--save-every requires a checkpoint path".into());
     }
     if output.is_some() && path == output { return Err("proof and checkpoint need separate files".into()) }
-    if fixed as u8 + dfs as u8 + hybrid as u8 + bfs as u8 + mixed as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
+    if reuse.is_some() && matches!(strategy, Some(Strategy::Fixed | Strategy::Dfs)) {
         return Err("incompatible strategies".into());
     }
-    let mut breadth = None;
-    let mut mix = None;
-    let mut ordered = None;
-    if resume {
+    let mut search = if resume {
         let data = fs::read(initial).map_err(|e|e.to_string())?;
-        if chain::Bfs::matches(&data) { breadth=Some(chain::Bfs::restore(&data)?); }
-        else if chain::Hybrid::matches(&data) { mix=Some(chain::Hybrid::restore(&data)?); }
-        else { ordered=Some(Search::restore(&data)?); }
+        let breadth = chain::Bfs::matches(&data);
+        let import = strategy == Some(Strategy::Branch) && breadth;
+        if reuse.is_some() && !import {
+            return Err("resume --reuse requires a branch import".into());
+        }
+        if strategy == Some(Strategy::Mixed) && !breadth {
+            return Err("mixed resume needs a BFS or mixed checkpoint".into());
+        }
+        if import {
+            let samples = read_examples(reuse)?;
+            ChainSearch::Branch(chain::Branch::from_completed_opening(&data, &samples)?)
+        } else if chain::Branch::matches(&data) {
+            ChainSearch::Branch(chain::Branch::restore(&data)?)
+        } else if strategy == Some(Strategy::Branch) {
+            return Err("incompatible branch checkpoint".into());
+        } else if breadth {
+            let mut s = chain::Bfs::restore(&data)?;
+            if strategy == Some(Strategy::Mixed) { s.enable_mixed(); }
+            ChainSearch::Breadth(s)
+        } else if chain::Hybrid::matches(&data) {
+            ChainSearch::Hybrid(chain::Hybrid::restore(&data)?)
+        } else {
+            ChainSearch::Ordered(Search::restore(&data)?)
+        }
     } else {
         let mut guides = read_input()?.replace("\r\n", "\n").split("\n---\n")
             .map(|diagram| parse_plan(diagram, true)).collect::<Result<Vec<_>, _>>()?;
-        guides[0].lines = lines;
         let progress = initial.parse().map_err(|_| "invalid progress")?;
-        if fixed || dfs {
-            let create = if fixed { Search::new } else { Search::fields };
-            ordered=Some(create(progress,entries,guides)?);
-        } else {
-            let mut samples = vec![];
-            if let Some(file) = reuse {
-                for board in fs::read_to_string(file).map_err(|e|e.to_string())?
-                    .replace("\r\n","\n").split("\n---\n") {
-                    samples.push(parse_plan(board,false)?.start);
-                }
-            }
-            if hybrid { mix=Some(chain::Hybrid::new(progress,entries,guides,&samples)?); }
-            else { breadth=Some(chain::Bfs::new(progress,entries,guides,&samples)?); }
+        let unpinned = guides.len() == 1 && guides[0].slots.iter().all(Option::is_none);
+        let choice = strategy.unwrap_or(if unpinned { Strategy::Branch } else { Strategy::Mixed });
+        if choice == Strategy::Branch && lines == 1 && progress != 0 && progress != GOAL-1 {
+            return Err("--branch allows one single only at progress 0 or 39".into());
         }
+        guides[0].lines = lines;
+        let samples = read_examples(reuse)?;
+        match choice {
+            Strategy::Branch => ChainSearch::Branch(chain::Branch::new(progress,entries,guides,&samples)?),
+            Strategy::Fixed => ChainSearch::Ordered(Search::new(progress,entries,guides)?),
+            Strategy::Dfs => ChainSearch::Ordered(Search::fields(progress,entries,guides)?),
+            Strategy::Hybrid => ChainSearch::Hybrid(chain::Hybrid::new(progress,entries,guides,&samples)?),
+            Strategy::Mixed | Strategy::Bfs => {
+                let mut s = chain::Bfs::new(progress,entries,guides,&samples)?;
+                if choice == Strategy::Mixed { s.enable_mixed(); }
+                ChainSearch::Breadth(s)
+            }
+        }
+    };
+    match &mut search {
+        ChainSearch::Branch(s) => s.list_fields(list),
+        ChainSearch::Breadth(s) => s.list_fields(list),
+        _ if list => return Err("--list-fields requires branch, mixed or BFS".into()),
+        _ => (),
     }
     let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
-    if mixed && breadth.is_none() { return Err("mixed resume needs a BFS or mixed checkpoint".into()); }
-    if list && breadth.is_none() { return Err("--list-fields requires BFS".into()); }
-    let result = if let Some(state) = &mut breadth {
-        if mixed || (!resume && !bfs) { state.enable_mixed(); }
-        state.list_fields(list);
-        let before = state.view().stats.steps;
-        eprintln!("mode={} workers={workers} coordinator=separate",state.mode());
-        let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
-        eprintln!("workers={workers} new_steps={} bfs={:?}", state.view().stats.steps-before,state.view().stats);
-        result
-    } else if let Some(state) = &mut mix {
-        let before = state.stats.steps;
-        let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
-        eprintln!("workers={workers} new_steps={} hybrid={:?}", state.stats.steps-before,state.stats);
-        result
-    } else {
-        let state = ordered.as_mut().unwrap();
-        if let Some(n) = until { state.until_bags(n); }
-        let previous = state.metrics().steps;
-        let result = state.run(workers, budget, CancellationToken::new(), checkpoint)?;
-        if until.is_some() && result == Outcome::Pending {
-            if let Some(p) = path { state.save(p)?; }
+    let before = search.view().map(|(mode, s)| {
+        eprintln!("mode={mode} workers={workers} coordinator=separate");
+        s.stats.steps
+    });
+    let cancel = CancellationToken::new();
+    let result = match &mut search {
+        ChainSearch::Branch(s) => s.run(workers,budget,cancel,checkpoint,until)?,
+        ChainSearch::Breadth(s) => s.run(workers,budget,cancel,checkpoint,until)?,
+        ChainSearch::Hybrid(s) => s.run(workers,budget,cancel,checkpoint,until)?,
+        ChainSearch::Ordered(state) => {
+            if let Some(n) = until { state.until_bags(n); }
+            let previous = state.metrics().steps;
+            let result = state.run(workers, budget, cancel, checkpoint)?;
+            if until.is_some() && result == Outcome::Pending {
+                if let Some(p) = path { state.save(p)?; }
+            }
+            eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
+            result
         }
-        eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
-        result
     };
+    if let (Some(steps), Some((mode, s))) = (before, search.view()) {
+        let key = if mode == "mixed" { "bfs" } else { mode };
+        eprintln!("workers={workers} new_steps={} {key}={:?}", s.stats.steps-steps,s.stats);
+    }
     match result {
         Outcome::Solved(solution) => {
             let cert = if solution.variants.is_empty() {
@@ -567,13 +634,12 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         }
         Outcome::Pending => {
             let prefix;
-            let mode = breadth.as_ref().map_or("hybrid", chain::Bfs::mode);
-            let visits:Vec<_> = if let Some(state) = mix.as_ref().or_else(|| breadth.as_ref().map(chain::Bfs::view)) {
+            let visits:Vec<_> = if let Some((mode, state)) = search.view() {
                 prefix = state.prefix_with_workers(workers)?;
                 println!("status=incomplete progress={} mode={mode} bags={}",state.progress(),prefix.len());
                 prefix.iter().map(|(hit,a,b)|(hit,*a,*b)).collect()
             } else {
-                let state = ordered.as_ref().unwrap();
+                let ChainSearch::Ordered(state) = &search else { unreachable!() };
                 let (reached,goal) = state.current_goal().expect("live frontier");
                 if goal == 0 { println!("status=incomplete progress={reached} next_lines=auto"); }
                 else { println!("status=incomplete progress={reached} next_lines={goal}"); }
@@ -593,8 +659,11 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
             Ok(ExitCode::from(3))
         }
         Outcome::Exhausted => {
-            if let Some(s) = breadth { println!("status=stalled mode={}", s.mode()); }
-            else { println!("status=exhausted"); }
+            match &search {
+                ChainSearch::Branch(_) => println!("status=stalled mode=branch"),
+                ChainSearch::Breadth(s) => println!("status=stalled mode={}", s.mode()),
+                _ => println!("status=exhausted"),
+            }
             Ok(ExitCode::FAILURE)
         }
         Outcome::Limit => unreachable!(),
@@ -606,7 +675,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         [command] if command == "--help" => println!("{HELP}"),
         [command, file] if command == "tree" => {
             let data = fs::read(file).map_err(|e|e.to_string())?;
-            chain::Bfs::restore(&data)?.print_tree()?;
+            if chain::Branch::matches(&data) { chain::Branch::restore(&data)?.print_tree()?; }
+            else { chain::Bfs::restore(&data)?.print_tree()?; }
         }
         [command] if command == "check" => {
             let text = read_input()?;
