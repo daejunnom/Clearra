@@ -9,15 +9,16 @@ const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--spin-orders] [--audit]
 clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--spin-orders] [--audit]
 clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
-clearra-naga-eyes search PROGRESS [--fixed|--dfs|--hybrid] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
-clearra-naga-eyes resume PATH [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes search PROGRESS [--bfs|--fixed|--dfs|--hybrid] [--list-fields] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes resume PATH [--list-fields] [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
 clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
 and IOTSZJL for optional pins. For verify-field separate the start and final
 boards by a line containing ---. The final board accepts only # and dots.
 Generate and search require a common final board. Use --fixed to require
 one placement diagram per bag. Verify always checks one fixed diagram.
-Search uses hybrid scheduling by default. --dfs requests ordered traversal.
+Search defaults to tiered BFS. --list-fields prints verified BFS children.
+--hybrid preserves spin-word DFS, --dfs requests ordered traversal.
 --reuse PATH accepts prior end fields separated by --- as untrusted hints.
 --until-bags N pauses at a nonterminal bag boundary and returns code 3.
 Defaults are entry E, 3 then 2 then 1 singles up to 40, unlimited steps, one result.
@@ -438,11 +439,15 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut fixed = false;
     let mut dfs = false;
     let mut hybrid = false;
+    let mut bfs = false;
+    let mut list = false;
     let mut until = None;
     let mut reuse = None;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        if !resume && matches!(arg.as_str(),"--fixed"|"--dfs"|"--hybrid") {
+        if arg == "--list-fields" { list = true; continue; }
+        if !resume && matches!(arg.as_str(),"--fixed"|"--dfs"|"--hybrid"|"--bfs") {
+            bfs |= arg == "--bfs";
             fixed |= arg == "--fixed";
             dfs |= arg == "--dfs";
             hybrid |= arg == "--hybrid";
@@ -473,14 +478,16 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         return Err("--save-every requires a checkpoint path".into());
     }
     if output.is_some() && path == output { return Err("proof and checkpoint need separate files".into()) }
-    if fixed as u8 + dfs as u8 + hybrid as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
+    if fixed as u8 + dfs as u8 + hybrid as u8 + bfs as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
         return Err("incompatible strategies".into());
     }
+    let mut breadth = None;
     let mut mix = None;
     let mut ordered = None;
     if resume {
         let data = fs::read(initial).map_err(|e|e.to_string())?;
-        if chain::Hybrid::matches(&data) { mix=Some(chain::Hybrid::restore(&data)?); }
+        if chain::Bfs::matches(&data) { breadth=Some(chain::Bfs::restore(&data)?); }
+        else if chain::Hybrid::matches(&data) { mix=Some(chain::Hybrid::restore(&data)?); }
         else { ordered=Some(Search::restore(&data)?); }
     } else {
         let mut guides = read_input()?.replace("\r\n", "\n").split("\n---\n")
@@ -498,11 +505,20 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
                     samples.push(parse_plan(board,false)?.start);
                 }
             }
-            mix=Some(chain::Hybrid::new(progress,entries,guides,&samples)?);
+            if hybrid { mix=Some(chain::Hybrid::new(progress,entries,guides,&samples)?); }
+            else { breadth=Some(chain::Bfs::new(progress,entries,guides,&samples)?); }
         }
     }
     let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
-    let result = if let Some(state) = &mut mix {
+    if list && breadth.is_none() { return Err("--list-fields requires BFS".into()); }
+    let result = if let Some(state) = &mut breadth {
+        state.list_fields(list);
+        let before = state.view().stats.steps;
+        eprintln!("mode=bfs workers={workers} coordinator=separate");
+        let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
+        eprintln!("workers={workers} new_steps={} bfs={:?}", state.view().stats.steps-before,state.view().stats);
+        result
+    } else if let Some(state) = &mut mix {
         let before = state.stats.steps;
         let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
         eprintln!("workers={workers} new_steps={} hybrid={:?}", state.stats.steps-before,state.stats);
@@ -544,9 +560,10 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         }
         Outcome::Pending => {
             let prefix;
-            let visits:Vec<_> = if let Some(state) = &mix {
+            let mode = if breadth.is_some() { "bfs" } else { "hybrid" };
+            let visits:Vec<_> = if let Some(state) = mix.as_ref().or_else(|| breadth.as_ref().map(chain::Bfs::view)) {
                 prefix = state.prefix_with_workers(workers)?;
-                println!("status=incomplete progress={} mode=hybrid bags={}",state.progress(),prefix.len());
+                println!("status=incomplete progress={} mode={mode} bags={}",state.progress(),prefix.len());
                 prefix.iter().map(|(hit,a,b)|(hit,*a,*b)).collect()
             } else {
                 let state = ordered.as_ref().unwrap();
@@ -569,7 +586,8 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
             Ok(ExitCode::from(3))
         }
         Outcome::Exhausted => {
-            println!("status=exhausted");
+            if breadth.is_some() { println!("status=stalled mode=bfs"); }
+            else { println!("status=exhausted"); }
             Ok(ExitCode::FAILURE)
         }
         Outcome::Limit => unreachable!(),

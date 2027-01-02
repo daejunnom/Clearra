@@ -4,7 +4,7 @@ use super::*;
 use std::{fs, io::Write, path::Path};
 
 mod hybrid;
-pub use hybrid::Hybrid;
+pub use hybrid::{Bfs, Hybrid};
 
 const HEADER: &[u8] = concat!("NAGA/DFS3/", env!("CARGO_PKG_VERSION"),
     "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();

@@ -15,15 +15,51 @@ bin=build/cargo/default/release/clearra-naga-eyes
 
 위 바이너리 경로는 저장소의 기본 Cargo 설정을 따른다. `CARGO_TARGET_DIR`을 지정했다면 그 아래의 `release`를 사용한다. 이번 로컬 검증에서는 저장소가 지정한 1.98.1 대신 사용 가능한 Rust 1.99.1을 썼다. 이 환경의 도구 묶음에는 LLD가 없어 `RUSTFLAGS="-C linker-features=-lld"`로 시스템 링커를 사용했다.
 
-### 싱글 횟수에 따른 혼합 탐색
+### 기본 탐색과 후보 목록
+
+`search`의 기본 정책은 [가방별 BFS](src/generate/chain/checkpoint/hybrid/bfs.rs)다. 진입 보드와 홀드 상태, 누적 싱글 수가 다음 가방을 결정한다. 같은 가방에서 이 세 값이 모두 같은 자식은 하나만 남긴다. 각 전환은 요구된 입구에서 P7의 5,040개 순열을 모두 만족해야 한다. 같은 종료 필드로 이어진다면 서로 다른 도면의 성공 큐를 합칠 수 있다.
 
 ```sh
-printf '..........\n' | "$bin" search 0 --workers 9 --until-bags 3 --checkpoint build/research/mix.chk
+printf '..........\n' | "$bin" search 0 --bfs --list-fields --checkpoint build/research/eyes-bfs.chk --save-every 1000000 --proof build/research/eyes-bfs.proof
+"$bin" resume build/research/eyes-bfs.chk --list-fields --proof build/research/eyes-bfs.proof
+```
+
+두 번째 명령은 중단 후 재개할 때 사용한다. 장기 실행은 저장소의 Rust 관리 도구에서 `benchmark-search` 프로필과 `--no-timeout`으로 감독한다. 표준 입력은 감독하는 셸 안에서 공급한다.
+
+1. 같은 깊이의 모든 출발 필드에 대해 3싱글을 조사한다. 검증을 통과한 자식이 있으면 그 집합으로 다음 가방을 시작한다. 한 필드라도 검사가 남아 있으면 하위 단계로 전환하지 않는다.
+2. 3싱글이 없으면 같은 출발 필드에서 2싱글을 열거한다. 직접 제안에서 성공해도 일반 탐색의 나머지를 소진한다. 새 자식에 기여하지 않은 부모 경로는 다음 가방에 남지 않는다. `---`로 다음 보드를 지정한 구간에서는 지정한 보드만 검사한다.
+3. 3싱글로 진입한 가방에서 3·2싱글 모두 실패하면 직전의 **출발 필드 전체**로 한 번 돌아가 2싱글부터 검사한다. 3싱글이 연속되면 마지막 복귀 지점만 유지한다. 직전 입력에서 3싱글이나 후속 보드를 강제한 경우는 되돌리지 않는다.
+4. 그 밖에는 3·2싱글이 모두 실패해야 1싱글을 허용한다. 두 새 행에 한 칸씩 비우는 최대 100개 보드와 재사용 제안을 먼저 검증한다. 여기서 성공한 집합을 사용하며, 모두 실패했을 때만 일반 1싱글 탐색에서 첫 성공 묶음을 사용한다. 남은 목표가 한 번이면 바로 1싱글로 40번째를 시도한다. 마지막 가방은 40회 달성 즉시 종료한다.
+5. 1싱글을 제한하고 이전 깊이로의 복귀를 제한하므로 40회 경로를 놓칠 수 있다. `status=stalled`는 이번 정책의 정체만 뜻한다. `--until-bags`는 한 단계를 마친 뒤 멈춘다. `--steps`로 중단했을 때 이미 검증한 자식을 출력해도 그 단계의 열거가 끝났다고 볼 수 없다.
+
+**병렬화와 재개.** 관리 스레드는 큐, 할당량, 증거 취합과 저장을 담당한다. 계산 워커 수는 사용 가능한 논리 프로세서 수가 기본이다. 신규 노드는 워커 하나가 맡아 직접 제안, 물리 검사, 공급 검증을 처리한다. 먼저 끝난 워커는 대기 중인 다른 필드를 가져간다. 마지막 필드에 미완료 구간만 남으면 빈 워커가 미방문 구간을 분담한다. 출발 필드가 하나면 첫 단독 실행 이후부터 이 규칙을 적용한다. 실행 중 `peak_nodes`는 동시에 맡은 필드 수, `peak_workers`는 분할을 포함한 최대 활성 계산 워커 수다. `tail_batches`는 남은 단일 필드를 분할 가능한 풀에 넘긴 횟수다.
+
+`BFS1`은 기존 필드 탐색의 저장 형식을 감싸 현재 출발 범위, 목표, 직접 제안과 일반 검사의 구분, 한 단계 복귀 위치, 검증한 자식과 미완료 구간을 저장한다. `--list-fields`는 새로 통과한 자식만 출력한다. `rows`는 바닥부터 나열한 10비트 행이며 왼쪽 칸이 최하위 비트다. `rollback`은 해당 세대에서 `discard_from` 이상의 자식을 폐기한다. 다음 세대에서 같은 번호를 다시 쓸 수 있다.
+
+#### 빈 필드에서 확인한 두 가방
+
+진행도 0, 빈 홀드에서 첫 가방의 3·2싱글은 없었다. 두 행 제안 100개 중 8개가 1싱글에 성공했다. 이 8개 모두에서 두 번째 가방의 3싱글이 없었다. 아래는 그다음 2싱글의 **직접 제안으로 확인한 부분 목록**이다. 일반 열거가 끝나기 전에도 각 행은 독립적으로 사용할 수 있다. 코드는 각 가방이 끝난 후의 점유 필드를 나타낸다.
+
+| 첫 가방 종료 필드 | 두 번째 가방 종료 필드 | 두 번째 가방에서 검증한 도면 수 |
+|---|---|---:|
+| `ctk3_w0kCIBxAZAAJGA` | `ctk3_w0kCQBjwfb-8YgLsFA` | 2 |
+| `ctk3_w0kCIBxAZAAJGA` | `ctk3_w0kCQBjwfd88Ywgc5w` | 3 |
+| `ctk3_w0kCIBxAbACAsQ` | `ctk3_w0kCQBjwX7-8YgKgIw` | 2 |
+| `ctk3_w0kCIBxAXgHzZw` | `ctk3_w0kCQBjw_r7zhAHtSQ` | 3 |
+| `ctk3_w0kCIBxAXgHzZw` | `ctk3_w0kCQBjwfr_1kAHEOg` | 2 |
+| `ctk3_w0kCIBxAVgF6zg` | `ctk3_w0kCQBjgf7_1kAF07w` | 2 |
+
+첫 가방은 E→H, 두 번째는 H→H로 `verify-field --audit` 검사를 따로 실행했다. 첫 가방 8개와 두 번째 가방 6개 전환에서 각각 5,040개 순열이 통과했다. 도면과 입출구별 중복을 포함한 재생은 총 708,114회다. 이 중간 결과로 40회 완주 가능성을 판정할 수 없다.
+
+### 이전 싱글 횟수에 따른 혼합 탐색
+
+```sh
+printf '..........\n' | "$bin" search 0 --hybrid --workers 9 --until-bags 3 --checkpoint build/research/mix.chk
 "$bin" resume build/research/mix.chk --workers 9 --steps 25000000
 printf '..........\n' | "$bin" search 0 --dfs --workers 9 --until-bags 3
 ```
 
-`search`는 기본으로 [혼합 탐색](src/generate/chain/checkpoint/hybrid.rs)을 사용한다. `--hybrid`로도 지정할 수 있다. `--dfs`는 종료 필드를 기준으로 3→2→1을 끝까지 소진하는 기존 순서를 선택한다. `--fixed`는 도면까지 고정하는 DFS다. 한 가방을 열거하는 `generate`는 기존 순서와 완전 열거를 유지한다.
+`search --hybrid`는 [혼합 탐색](src/generate/chain/checkpoint/hybrid.rs)을 사용한다. `--dfs`는 종료 필드를 기준으로 3→2→1을 끝까지 소진하는 기존 순서를 선택한다. `--fixed`는 도면까지 고정하는 DFS다. 한 가방을 열거하는 `generate`는 기존 순서와 완전 열거를 유지한다.
 
 혼합 탐색에서 정점은 가방 깊이, 실제 종료 필드, 누적 싱글과 필요한 홀드 입구로 구분한다. 각 간선은 그 입구의 **모든 순열에서** 선택한 출구 집합으로 이어지는 한 가방이다.
 
@@ -88,8 +124,8 @@ printf '..........\n' | "$bin" search 0 --dfs --workers 9 --until-bags 3
 
 ```sh
 printf '..........\n' | "$bin" search 0 --workers 9 --steps 4000000 --checkpoint build/research/fresh.chk
-printf '..........\n' | "$bin" search 0 --workers 9 --steps 8000000 --save-every 1000000 --checkpoint build/research/empty.chk
-sed '/^---$/,$d' tools/naga-eyes/fixtures/spin-union.txt | "$bin" search 8 --entry H --lines 3 --until-bags 1 --workers 9 --checkpoint build/research/triple.chk
+printf '..........\n' | "$bin" search 0 --hybrid --workers 9 --steps 8000000 --save-every 1000000 --checkpoint build/research/empty.chk
+sed '/^---$/,$d' tools/naga-eyes/fixtures/spin-union.txt | "$bin" search 8 --hybrid --entry H --lines 3 --until-bags 1 --workers 9 --checkpoint build/research/triple.chk
 ```
 
 짧은 입력의 한계도 남았다. 아래 두 행이 991·1022인 H 입구에서 3회만 찾으면 두 버전 모두 각 40회 전부 소진했다. 열 번씩 묶은 네 회차의 시간 중앙값은 1.578초에서 1.719초로 늘었다. 반면 32칸 입력에서 175개를 열거하는 시간 중앙값은 2.483초에서 1.571초로 줄었다. 일반 열거의 비교에는 순서가 동일한 출력을 사용했다.
@@ -287,13 +323,13 @@ ctk3_w0oUEJT1_58_wH-G89daihkoNADEWpNGjTLGAJY-IFZL4w-lx7j2B1AAkmV2XgSiGBDLOA0OhA0
 | `--entry E\|H\|both` | 첫 가방의 필수 입구. 기본은 E이며 이후 입구는 직전 가방의 출구 집합이다. |
 | `--lines 1\|2\|3` | 첫 가방의 목표만 고정한다. 생략하면 남은 싱글 수 안에서 1~3회를 탐색한다. |
 | `--workers N` | `search`, `resume`, `generate`의 계산 워커 수. 연구 CLI는 기본으로 프로세스가 쓸 수 있는 논리 프로세서를 전부 사용한다. 조회 실패 시 1개를 사용한다. |
-| `--steps N` | 이번 실행에 허용할 전체 추가 단계 수. 워커가 쓰지 않은 할당분은 반납한다. 혼합 탐색은 직접 제안 한 건을 한 단계로 세며 일반 탐색은 기존 생성기의 단계 수를 사용한다. 서로 다른 종류의 단계는 연산량이 다르다. 생략하면 탐색 자체의 단계 상한은 없다. |
+| `--steps N` | 이번 실행에 허용할 전체 추가 단계 수. 워커가 쓰지 않은 할당분은 반납한다. BFS와 혼합 탐색은 직접 제안 한 건을 한 단계로 세며 일반 탐색은 기존 생성기의 단계 수를 사용한다. 서로 다른 종류의 단계는 연산량이 다르다. 생략하면 탐색 자체의 단계 상한은 없다. |
 | `--checkpoint PATH`, `--save-every N` | 진행 상태를 매 N단계와 미완료 반환 시에 저장한다. 기본 주기는 100만 단계다. |
 | `resume PATH` | 저장된 입력과 순서로 계속한다. 같은 파일로 다음 상태를 저장하며 워커 수와 추가 예산을 바꿀 수 있다. |
 | `--proof PATH` | 성공 시 재생 검증을 통과한 증명서를 저장한다. 생략해도 검증은 수행한다. |
 | `check` | 표준 입력에서 증명서를 읽는다. 모든 공급 순위의 출구, 잠금, 스핀, 누적 삭제 수, 도면, 종료 보드와 다음 입구를 대조한다. |
 
-`search`와 `resume`은 인증 완료에 0, **입력으로 제한한 범위**의 완전 소진에 1, 입력·검증·실행 오류에 2, 미완료에 3을 반환한다. 진행 중 저장한 파일은 재개 지점이다. 성공 여부는 증명서에서 확인한다. 완료 시 마지막 중간 저장 파일은 유지한다.
+`search`와 `resume`은 인증 완료에 0, BFS 정체 또는 다른 모드의 지정 범위 소진에 1, 입력·검증·실행 오류에 2, 미완료에 3을 반환한다. 진행 중 저장한 파일은 재개 지점이다. 성공 여부는 증명서에서 확인한다. BFS는 성공한 마지막 상태도 저장한다.
 
 ### 한 가방 후보 생성
 

@@ -1,6 +1,8 @@
 //! DFS over the sequence of singles per bag. BFS shares one spin-count
 //! word across all known source fields. Only exact witnesses create edges.
 use super::*;
+mod bfs;
+pub use bfs::Bfs;
 use std::collections::{BTreeMap, VecDeque};
 use clearra_core_domain::parallel_work::{try_for_each_chunk, with_compute_worker};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +25,11 @@ struct Node {
 }
 
 impl Node {
+    fn plan(&self, guides: &[Plan], lines: usize) -> Plan {
+        Plan { start: self.at.board, progress: self.at.progress, lines,
+            slots: guides.get(self.depth).map_or([None; KINDS], |g| g.slots) }
+    }
+
     // Nonzero base-4 digits in bag order. A child outranks its own
     // prefix and all descendants of a smaller sibling. At most 40 bags.
     fn extend(&self, d: usize) -> u128 {
@@ -108,6 +115,12 @@ fn blocks(b: &[u16]) -> usize {
 
 impl Hybrid {
     pub fn new(progress: usize, entry: Modes, guides: Vec<Plan>, examples: &[Board]) -> R<Self> {
+        let mut s = Self::arena(progress, entry, guides, examples)?;
+        s.schedule(0);
+        Ok(s)
+    }
+
+    fn arena(progress: usize, entry: Modes, guides: Vec<Plan>, examples: &[Board]) -> R<Self> {
         let base = Search::fields(progress, entry, guides)?;
         let mut s = Self {
             guides: base.guides, nodes: Vec::new(), index: HashMap::new(), links: vec![],
@@ -121,16 +134,13 @@ impl Hybrid {
             s.examples.push((prev, end));
             prev = end;
         }
-        s.add(None, base.frames[0].at);
+        s.register(None, base.frames[0].at);
         Ok(s)
     }
 
     fn plan(&self, i: usize, lines: usize) -> Plan {
         let n = &self.nodes[i];
-        Plan {
-            start: n.at.board, progress: n.at.progress, lines,
-            slots: self.guides.get(n.depth).map_or([None; KINDS], |g| g.slots),
-        }
+        n.plan(&self.guides, lines)
     }
 
     // A node fixes the board and pins for all its goals. Evicting this
@@ -148,13 +158,18 @@ impl Hybrid {
         let n = &self.nodes[i];
         if let Some(child) = self.guides.get(n.depth + 1) { return vec![child.start]; }
         let b = n.at.board;
+        let root = (lines == 2).then(|| self.root(i));
+        Self::targets(b, lines, &self.examples, root.as_deref())
+    }
+
+    fn targets(b: Board, lines: usize, examples: &[(Board, Board)], root: Option<&Openings>) -> Vec<Board> {
         let h = height(&b);
         let mut boards = vec![];
         let mut known = HashSet::new();
         let mut push = |t: Board| {
             if blocks(&t) + 10*lines == blocks(&b) + 28 && known.insert(t) { boards.push(t); }
         };
-        for &(a, c) in &self.examples {
+        for &(a, c) in examples {
             let same = a.iter().zip(&c).take_while(|(x,y)| x==y).count().min(height(&a));
             let depth = height(&a) - same;
             if depth > h { continue; }
@@ -170,8 +185,7 @@ impl Hybrid {
             }
         }
         if lines==2 && h>0 && b[h-1].count_ones()>=6 {
-            let root = self.root(i);
-            for target in blocks::propose(b,h,&root) { push(target); }
+            for target in blocks::propose(b,h,root.expect("two-single openings")) { push(target); }
         }
         // A full bag adds 18 cells for one single. Two *new* rows can
         // hold them iff each has one hole. These are cheap BFS siblings.
@@ -228,6 +242,12 @@ impl Hybrid {
     }
 
     fn add(&mut self, parent: Option<usize>, at: Boundary) -> Option<usize> {
+        let i = self.register(parent, at)?;
+        self.schedule(i);
+        Some(i)
+    }
+
+    fn register(&mut self, parent: Option<usize>, at: Boundary) -> Option<usize> {
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         if self.guides.get(depth).is_some_and(|g| g.start != at.board) { return None; }
         if let Some(&i) = self.index.get(&(depth, at)) {
@@ -246,22 +266,34 @@ impl Hybrid {
         if self.nodes[i].priority() > self.nodes[self.best].priority() {
             self.best = i;
         }
-        if at.progress == GOAL { return Some(i); }
+        Some(i)
+    }
+
+    fn matches_guide(&self, i: usize, d: usize) -> bool {
+        let Node { at, depth, .. } = self.nodes[i];
+        if at.progress + d > GOAL { return false; }
         let fixed = self.guides.get(depth).map_or(0, |g| g.lines);
-        let target = self.guides.get(depth+1).map(|g| blocks(&g.start));
-        for d in (1..=(GOAL - at.progress).min(3)).rev() {
-            if fixed != 0 && fixed != d { continue; }
-            let terminal = at.progress + d == GOAL;
-            if let Some(end) = target {
-                if terminal || blocks(&at.board) + 28 != end + 10*d { continue; }
-            }
-            if !bounds::feasible(&at.board, ALL, d, terminal) { continue; }
+        if fixed != 0 && fixed != d { return false; }
+        let terminal = at.progress + d == GOAL;
+        if let Some(next) = self.guides.get(depth+1) {
+            if terminal || blocks(&at.board) + 28 != blocks(&next.start) + 10*d { return false; }
+        }
+        true
+    }
+
+    fn eligible(&self, i: usize, d: usize) -> bool {
+        let at = &self.nodes[i].at;
+        self.matches_guide(i, d) && bounds::feasible(&at.board, ALL, d, at.progress+d == GOAL)
+    }
+
+    fn schedule(&mut self, i: usize) {
+        for d in (1..=3).rev() {
+            if !self.eligible(i, d) { continue; }
             self.enqueue(Job { node: i, lines: d, kind: Work::Suggest });
-            if target.is_none() {
+            if self.guides.get(self.nodes[i].depth+1).is_none() {
                 self.enqueue(Job { node: i, lines: d, kind: Work::Scan(vec![]) });
             }
         }
-        Some(i)
     }
 
     // One complete spin-count word per wave. Every known field for the
@@ -341,9 +373,7 @@ impl Hybrid {
                 exits: minimal_exits(&coverage, *entry), stops: None,
             }, *entry, b.entry))
         };
-        if workers == 1 || jobs.len() < 2 {
-            return (0..jobs.len()).map(prove).collect();
-        }
+        if jobs.is_empty() { return Ok(Vec::new()); }
         let results: Vec<_> = jobs.iter().map(|_| std::sync::OnceLock::new()).collect();
         let ctrl = ExecutionControl::new(CancellationToken::new()).with_parallelism(workers.min(jobs.len()));
         try_for_each_chunk(&ctrl, jobs.len(), 1, || Ok::<(),String>(()), |_, range| {

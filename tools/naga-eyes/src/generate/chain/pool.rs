@@ -45,6 +45,31 @@ fn underfilled(active: usize, workers: usize) -> bool {
 }
 
 impl Search {
+    // A frontier worker already owns a compute permit and the entire node.
+    // Keep even a restored multi-span frontier local to this worker. Only
+    // the coordinator can switch a remaining tail to the splitting driver.
+    pub(super) fn owned_listing(
+        &mut self, ctrl: &ExecutionControl, limit: u64, cache: &mut Cache,
+        visit: &mut dyn FnMut(&Candidate) -> Result<bool, String>,
+    ) -> Result<Outcome, String> {
+        debug_assert!(self.first_ready && self.fields);
+        self.parallel = false;
+        let mut visitor: Visitor<'_> = Some(visit);
+        let mut remaining = limit;
+        let yield_early = AtomicBool::new(false);
+        // Earlier direct probes on this worker are not scanner steps.
+        cache.stats = Stats::default();
+        loop {
+            if let Some(done) = self.resolve(&mut visitor)? { return Ok(done); }
+            if remaining == 0 || ctrl.is_cancelled() { return Ok(Outcome::Pending); }
+            let job = self.lease(remaining, 1, true).ok_or("no runnable owned interval")?;
+            self.metrics.peak_active = self.metrics.peak_active.max(1);
+            let report = compute(job, cache, ctrl, &yield_early);
+            remaining -= report.stats.steps;
+            self.receive(report);
+        }
+    }
+
     fn receive(&mut self, report: Report) {
         let Report { job, result, stats: s, busy } = report;
         let Job { id, mut work, .. } = job;
@@ -265,6 +290,55 @@ pub(super) fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_reuses_one_slot_across_pauses_and_lists_the_same_fields() {
+        let mut plan = fixture(include_str!("../../../fixtures/spin-cycle.txt"), 5);
+        plan.lines = 3;
+        for piece in [b'O', b'J'] {
+            plan.slots[PIECES.iter().position(|&p| p == piece).unwrap()] = None;
+        }
+        let node = || {
+            let mut s = Search::fields(5, Modes::Held, vec![plan.clone()]).unwrap();
+            s.first_ready = true;
+            s
+        };
+        let mut expected = Vec::new();
+        let mut reference = node();
+        assert_eq!(reference.execute(1, None, CancellationToken::new(), None, Some(&mut |c| {
+            expected.push((c.end_board, c.exits.clone()));
+            Ok(false)
+        })).unwrap(), Outcome::Exhausted);
+        assert_eq!(expected.len(), 10);
+
+        let token = CancellationToken::new();
+        let ctrl = ExecutionControl::new(token.clone()).with_parallelism(1);
+        let permit = ctrl.compute_budget().try_acquire_worker().unwrap();
+        with_compute_worker(permit, || {
+            let mut cache = Cache::reusable();
+            let mut s = node();
+            assert_eq!(s.owned_listing(&ctrl, 1, &mut cache, &mut |_| Ok(false)).unwrap(), Outcome::Pending);
+            assert_eq!(s.metrics.steps, 1);
+            let mut found = Vec::new();
+            let owner = std::thread::current().id();
+            let mut visit = |c: &Candidate| {
+                assert_eq!(owner, std::thread::current().id());
+                assert!(ctrl.compute_budget().try_acquire_worker().is_none());
+                found.push((c.end_board, c.exits.clone()));
+                Ok(found.len() == 1)
+            };
+            assert_eq!(s.owned_listing(&ctrl, u64::MAX, &mut cache, &mut visit).unwrap(), Outcome::Limit);
+            assert_eq!(s.owned_listing(&ctrl, u64::MAX, &mut cache, &mut visit).unwrap(), Outcome::Exhausted);
+            assert_eq!(s.metrics.steps, reference.metrics.steps);
+            assert_eq!(s.metrics.splits, 0);
+            assert_eq!(s.metrics.peak_active, 1);
+            token.handle().cancel();
+            let mut paused = node();
+            assert_eq!(paused.owned_listing(&ctrl, 100, &mut cache, &mut visit).unwrap(), Outcome::Pending);
+            assert_eq!(paused.metrics.dispatched, 0);
+            assert_eq!(found, expected);
+        });
+    }
 
     #[test]
     fn parked_result_does_not_hide_a_splittable_prefix() {

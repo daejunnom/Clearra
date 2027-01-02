@@ -270,7 +270,7 @@ fn field_verification_excludes_spin_doubles_and_other_terminal_boards() {
 #[test]
 fn hybrid_stops_at_a_verified_boundary_and_preserves_dfs_modes() {
     let input = ".#########\n#####.####\n";
-    let args = "search 1 --entry H --lines 2 --workers 9 --steps 18 --until-bags 1";
+    let args = "search 1 --hybrid --entry H --lines 2 --workers 9 --steps 18 --until-bags 1";
     let out = invoke(args, input, 3);
     assert!(out.contains("status=incomplete progress=3 mode=hybrid bags=1"));
     assert!(out.contains("bag=1 entry=Held exit=Held progress=1 lines=2"));
@@ -356,4 +356,16 @@ fn three_single_field_can_require_multiple_fixed_diagrams() {
     let hit = invoke("search 8 --entry H --lines 3 --workers 2 --steps 500 --until-bags 1", p, 3);
     assert!(hit.contains("mode=field variants=2"));
     assert!(hit.contains("bag=1 entry=Held exit=Held progress=8 lines=3"));
+}
+
+#[test]
+fn default_bfs_lists_every_verified_boundary_and_rejects_mixed_strategies() {
+    let input = format!("..........\n---\n{}", include_str!("../fixtures/hybrid-seven.txt"));
+    let out = invoke("search 0 --until-bags 7 --steps 7 --workers 1 --list-fields", &input, 3);
+    assert_eq!(out, invoke("search 0 --bfs --until-bags 7 --steps 7 --workers 9 --list-fields", &input, 3));
+    assert_eq!(out.lines().filter(|s|s.starts_with("candidate ")).count(), 7);
+    assert!(out.contains("status=incomplete progress=8 mode=bfs bags=7"));
+    invoke("search 0 --bfs --dfs", &input, 2);
+    invoke("search 0 --hybrid --list-fields", &input, 2);
+    invoke("search 0 --bfs --workers 0", &input, 2);
 }
