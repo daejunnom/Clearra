@@ -51,6 +51,30 @@ impl Gaps {
     }
 }
 
+// A single exceptional kind must by itself tile each outstanding gap.
+// Projection can change row distances, but not a horizontal section.
+// Independent row choices deliberately relax orientation and vertical order.
+pub(crate) fn one_left(rows: &[u16], piece: usize, goal: usize, terminal: bool) -> bool {
+    let mut counts = [0usize; 5];
+    let sections = Gaps::for_supply(piece);
+    for &row in rows {
+        let gap = FULL ^ usize::from(row);
+        if gap == 0 || sections.0[gap] != 0 {
+            counts[gap.count_ones() as usize] += 1;
+        }
+    }
+    if !terminal && counts[0] > goal { return false; }
+    let mut left = goal;
+    let mut spent = 0;
+    for (cost, n) in counts.into_iter().enumerate() {
+        let take = left.min(n);
+        spent += take * cost;
+        left -= take;
+        if left == 0 { return spent <= 4; }
+    }
+    false
+}
+
 // The possible last pieces of up to three rows have distinct representatives
 // iff Hall's inequalities hold. The previous rows already satisfy them.
 fn independent(previous: &[u8], next: u8) -> bool {
@@ -207,6 +231,34 @@ mod tests {
     use crate::{permutations, witness, KINDS};
     use clearra_core_domain::piece::rotation::RotationState;
     use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
+
+    #[test]
+    fn deferred_kind_preserves_every_set_of_real_sections() {
+        for p in 0..7 {
+            let piece = standard_tetromino_registry().get(kind(p)).unwrap();
+            for r in RotationState::ALL {
+                let mut gaps = [0u16; 4];
+                for cell in piece.shape(r).cells() {
+                    gaps[cell.y() as usize] |= 1 << cell.x();
+                }
+                for subset in 1usize..16 {
+                    let mut rows = vec![0, 1023, 0];
+                    for (i, &gap) in gaps.iter().enumerate() {
+                        if gap != 0 && subset & (1 << i) != 0 {
+                            rows.extend([1023 ^ gap, 0]);
+                        }
+                    }
+                    let goal = rows.len() / 2;
+                    assert!(one_left(&rows, 1 << p, goal, false));
+                    assert!(one_left(&rows, 1 << p, goal, true));
+                }
+            }
+        }
+        assert!(!one_left(&[1023 ^ 5], 1, 1, false)); // disconnected
+        assert!(!one_left(&[1023 ^ 15, 1022], 1, 2, true)); // five cells
+        assert!(!one_left(&[1023, 1023], 0, 1, false));
+        assert!(one_left(&[1023, 1023], 0, 1, true));
+    }
 
     #[test]
     fn all_registry_sections_survive_gap_projection() {

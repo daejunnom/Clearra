@@ -183,7 +183,7 @@ impl Input<'_> {
         if !fresh {
             g.goals.clear();
             g.root = Some(Arc::clone(root.get_or_insert_with(|| {
-                Arc::new(Openings::new(f.at.board, &mut g.cache))
+                Arc::new(Openings::new(f.at.board, pins, &mut g.cache))
             })));
         }
         let hit = if self.n(1)? == 1 {

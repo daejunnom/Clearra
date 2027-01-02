@@ -24,6 +24,54 @@ const LAST: &str = include_str!("../fixtures/last.txt");
 const ONE: &str = include_str!("../fixtures/one.txt");
 const START: &str = include_str!("../fixtures/start.txt");
 
+#[test]
+fn default_uses_the_whole_available_compute_budget() {
+    assert_eq!(default_workers(), std::thread::available_parallelism().map_or(1, usize::from));
+}
+
+#[test]
+fn checkpoint_prefix_excludes_unconfirmed_work() {
+    let mut search = suffix();
+    assert_eq!(search.current_prefix().count(), 0);
+    for _ in 0..50 {
+        assert_eq!(search.advance(1, Some(1)).unwrap(), Outcome::Pending);
+        if search.current_prefix().count() > 0 {
+            let recovered = Search::restore(&search.snapshot().unwrap()).unwrap();
+            assert_eq!(recovered.current_goal(), Some((39, 1)));
+            assert_eq!(recovered.current_prefix().collect::<Vec<_>>(),
+                       vec![(&plan(FIRST, 38, 1), Modes::Both, Modes::Held)]);
+            return;
+        }
+    }
+    panic!("no first bag");
+}
+
+// Fixed regression prefix from the unpinned empty-board search. It is a
+// sequence of ordinary bags only. Do not count this as a full certificate.
+#[test]
+fn empty_bootstrap_covers_every_draw_at_each_real_boundary() {
+    let mut board = [0; HEIGHT];
+    let mut progress = 0;
+    let mut entry = Modes::Empty;
+    for diagram in include_str!("../fixtures/bootstrap.txt").trim().split("\n---\n") {
+        let lines = diagram.lines().filter(|row| !row.contains('.')).count();
+        let p = plan(diagram, progress, lines);
+        assert_eq!(p.start, board);
+        assert!((1..=3).contains(&lines) && !p.terminal());
+        let graph = compile(&p).unwrap();
+        let coverage = verify(&graph);
+        assert!(universal(&coverage, entry, Modes::Held));
+        assert!(audit(&p, &graph, &coverage).unwrap() >= RANKS);
+        assert_eq!(graph[ALL].deleted.count_ones() as usize, lines);
+        assert!(graph[ALL].accepting);
+        board = graph[ALL].board;
+        progress += lines;
+        entry = Modes::Held;
+    }
+    assert_eq!(progress, 8);
+    assert_eq!(board.iter().map(|r| r.count_ones()).sum::<u32>(), 144);
+}
+
 fn suffix() -> Search {
     Search::new(38, Modes::Both, vec![plan(FIRST, 38, 0)]).unwrap()
 }

@@ -146,23 +146,45 @@ impl Position {
     }
 }
 
+// A second lock is determined by the exact first slot and next kind.
+// Keep its complete legal list once per bag, across workers and line goals.
+// Never cache a decision about whether a particular goal accepts a clear.
+pub(super) struct Opening {
+    pos: Position,
+    next: [std::sync::OnceLock<Arc<[Placement]>>; KINDS],
+}
+
+impl Opening {
+    fn allows(&self, cache: &mut Cache, p: usize, slot: Cells, plan: &Plan, pinned: bool) -> bool {
+        let done = self.pos.done();
+        if plan.terminal() && done == plan.lines { return true; }
+        // A pinned kind has just one possible destination for this first
+        // lock. Use targeted evidence and reuse it in the subset graph.
+        if pinned { return cache.legal(&self.pos, p, slot, plan.lines); }
+        let Some(cells) = project(slot, self.pos.deleted) else { return false; };
+        let choices = self.next[p].get_or_init(|| cache.options(self.pos.board, p));
+        choices.iter().any(|&(c, row)| c == cells && (row.is_none() || done < plan.lines))
+    }
+}
+
 pub(super) struct Openings {
+    pinned: [bool; KINDS],
     pub base: Position,
-    pub by_kind: [HashMap<Cells, Position>; KINDS],
+    pub by_kind: [HashMap<Cells, Opening>; KINDS],
     pub targets: [Vec<Cells>; KINDS],
 }
 
 impl Openings {
-    pub fn new(start: Board, cache: &mut Cache) -> Self {
+    pub fn new(start: Board, pins: Slots, cache: &mut Cache) -> Self {
         let base = Position { board: start, deleted: 0 };
         let mut targets: [Vec<Cells>; KINDS] = std::array::from_fn(|_| Vec::new());
         let by_kind = std::array::from_fn(|p| {
             cache.options(start, p).iter().map(|&m| {
                 targets[p].push(m.0);
-                (m.0, base.after(m))
+                (m.0, Opening { pos: base.after(m), next: Default::default() })
             }).collect()
         });
-        Self { base, by_kind, targets }
+        Self { pinned: pins.map(|s| s.is_some()), base, by_kind, targets }
     }
 
     // Generalize discovery::Plan's spin-leading seed to every actual
@@ -170,8 +192,8 @@ impl Openings {
     pub fn seed_key(&self, p: usize, pin: Option<Cells>) -> (bool, bool, usize, usize) {
         let choices = &self.by_kind[p];
         let spin = match pin {
-            Some(cells) => choices.get(&cells).is_some_and(|s| s.done() != 0),
-            None => choices.values().any(|s| s.done() != 0),
+            Some(cells) => choices.get(&cells).is_some_and(|s| s.pos.done() != 0),
+            None => choices.values().any(|s| s.pos.done() != 0),
         };
         (!spin, pin.is_none(), choices.len(), p)
     }
@@ -209,10 +231,7 @@ impl Prefix {
                 let Some(pos) = root.by_kind[a].get(&slot(a)) else {
                     continue;
                 };
-                // A terminal first lock satisfies every continuation.
-                if (plan.terminal() && pos.done() == plan.lines)
-                    || cache.legal(pos, b, slot(b), plan.lines)
-                {
+                if pos.allows(cache, b, slot(b), plan, root.pinned[b]) {
                     self.second[a] |= 1 << b;
                 }
             }

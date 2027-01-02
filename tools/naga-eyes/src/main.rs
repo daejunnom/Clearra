@@ -381,7 +381,13 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
             Ok(ExitCode::SUCCESS)
         }
         Outcome::Pending => {
-            println!("status=incomplete");
+            let (reached, goal) = state.current_goal().expect("live frontier");
+            println!("status=incomplete progress={reached} next_lines={goal}");
+            for (i, (plan, entry, exit)) in state.current_prefix().enumerate() {
+                println!("bag={} entry={entry:?} exit={exit:?} progress={} lines={}",
+                         i + 1, plan.progress, plan.lines);
+                print_plan(plan);
+            }
             Ok(ExitCode::from(3))
         }
         Outcome::Exhausted => {

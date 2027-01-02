@@ -168,18 +168,25 @@ impl Piece {
     }
 
     fn advance(&self, b: &Board, mut p: Pose, cmd: u8) -> Option<Pose> {
+        if matches!(cmd, b'S' | b'H') {
+            while self.fits(b, p, 0, -1) {
+                p.y -= 1;
+                p.turn = None;
+            }
+            return Some(p);
+        }
+        self.motion(p, cmd, |q| self.fits(b, q, 0, 0))
+    }
+
+    // Scalar replay and batched traversal use the same ordered kick rule.
+    // A fit above the ceiling still consumes the first successful kick.
+    #[inline]
+    fn motion(&self, mut p: Pose, cmd: u8, fits: impl Fn(Pose) -> bool) -> Option<Pose> {
         let delta = match cmd {
             b'L' | b'R' => {
                 p.x += if cmd == b'L' { -1 } else { 1 };
                 p.turn = None;
-                return self.fits(b, p, 0, 0).then_some(p);
-            }
-            b'S' | b'H' => {
-                while self.fits(b, p, 0, -1) {
-                    p.y -= 1;
-                    p.turn = None;
-                }
-                return Some(p);
+                return fits(p).then_some(p);
             }
             b'C' => 1,
             b'A' => 3,
@@ -194,7 +201,7 @@ impl Piece {
                 r: to,
                 turn: Some((index, delta != 2)),
             };
-            if self.fits(b, q, 0, 0) {
+            if fits(q) {
                 // Once a kick physically fits, leaving the ceiling kills this
                 // route even if a later offset would have stayed inside.
                 return self.offsets[to]
@@ -225,6 +232,15 @@ fn spawned(b: &Board, p: usize) -> Result<&'static Piece, String> {
 
 pub fn can_spawn(b: &Board, p: usize) -> bool {
     spawned(b, p).is_ok()
+}
+
+// Search boards are validated once at entry and every transition removes
+// its completed row. A draw to be held also has to fit at spawn.
+pub(crate) fn spawn_mask(b: &Board) -> usize {
+    debug_assert!(validate_board(b).is_ok());
+    RULES.iter().enumerate().fold(0, |mask, (p, piece)| {
+        mask | (usize::from(piece.fits(b, piece.spawn, 0, 0)) << p)
+    })
 }
 
 // The cells have already passed bounds, overlap and uniqueness checks.
@@ -324,7 +340,10 @@ impl Frontier {
         }
     }
 
-    fn expand(&mut self, b: &Board, piece: &Piece, head: usize) {
+    #[inline]
+    fn expand(
+        &mut self, piece: &Piece, head: usize, motion: impl Fn(Pose, u8) -> Option<Pose>,
+    ) {
         let pose = self.nodes[head].pose;
         // All O orientations occupy the same cells. Its rotations are
         // stationary and cannot earn a qualifying spin.
@@ -334,7 +353,7 @@ impl Frontier {
             b"LRCA2"
         };
         for &cmd in moves {
-            if let Some(next) = piece.advance(b, pose, cmd) {
+            if let Some(next) = motion(pose, cmd) {
                 self.enqueue(next, head, cmd);
             }
         }
@@ -342,8 +361,8 @@ impl Frontier {
 
     // A positive Sonic drop overwrites the spin flag. A stationary
     // drop preserves the exact arrival, which is already in the frontier.
-    fn expand_and_drop(&mut self, b: &Board, piece: &Piece, head: usize, distance: i8) {
-        self.expand(b, piece, head);
+    fn expand_and_drop(&mut self, landings: &Landings, piece: &Piece, head: usize, distance: i8) {
+        self.expand(piece, head, |p, cmd| piece.motion(p, cmd, |q| landings.fits(q)));
         if distance > 0 {
             let pose = self.nodes[head].pose;
             let drop = Pose { y: pose.y - distance, turn: None, ..pose };
@@ -425,7 +444,7 @@ fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option
         }
     }
     // Every terminal H is equivalent to S followed by a stationary H.
-    let landings = Landings::new(b);
+    let landings = Landings::new(b, piece);
     let mut frontier = Frontier::new(piece.spawn);
     let mut head = 0;
     while head < frontier.nodes.len() {
@@ -436,11 +455,11 @@ fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option
             return Some(lock);
         }
         if !FAST {
-            frontier.expand(b, piece, head);
+            frontier.expand(piece, head, |q, cmd| piece.advance(b, q, cmd));
             let drop = piece.advance(b, pose, b'S').expect("legal pose");
             frontier.enqueue(drop, head, b'S');
         } else if frontier.nodes[head].first_pose {
-            frontier.expand_and_drop(b, piece, head, landings.distance(piece.cells(pose)));
+            frontier.expand_and_drop(&landings, piece, head, landings.distance(pose));
         }
         head += 1;
     }
@@ -452,40 +471,49 @@ fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option
 // Naga requires an actual spawn and Sonic-only paths. Product sky seeds and
 // downward translations cannot be substituted for these transitions.
 struct Landings {
-    columns: [u32; WIDTH as usize],
+    allowed: [[u32; WIDTH as usize + 3]; 4],
     holes: [u8; crate::HEIGHT],
     accepted: [[u32; WIDTH as usize]; 4],
 }
 
 impl Landings {
-    fn new(b: &Board) -> Self {
-        let mut columns = [0; WIDTH as usize];
+    fn new(b: &Board, piece: &Piece) -> Self {
+        // Three zero columns on each side reject protruding cells. Empty
+        // space extends above the ceiling for first-kick selection only.
+        let mut empty = [0u32; WIDTH as usize + 6];
+        empty[3..WIDTH as usize + 3].fill(u32::MAX);
         for (y, &row) in b.iter().enumerate() {
             let mut bits = row;
             while bits != 0 {
-                columns[bits.trailing_zeros() as usize] |= 1 << y;
+                empty[3 + bits.trailing_zeros() as usize] &= !(1 << y);
                 bits &= bits - 1;
             }
         }
+        // A cell at (dx,-depth) is free at origin height y exactly when
+        // empty[x+dx] contains y-depth. Shifting supplies the solid floor.
+        let allowed = piece.offsets.map(|shape| std::array::from_fn(|x| {
+            shape.iter().fold(u32::MAX, |mask, &(dx, dy)| {
+                mask & (empty[x + dx as usize] << -dy)
+            })
+        }));
         Self {
-            columns,
+            allowed,
             holes: b.map(|row| (FULL ^ row).count_ones() as u8),
             accepted: [[0; WIDTH as usize]; 4],
         }
     }
 
-    // Nearest occupied cell strictly below each mino cell, or the floor.
-    // Masking off the upper column keeps this exact under overhangs too.
-    fn distance(&self, cells: Cells) -> i8 {
-        let mut distance = HEIGHT;
-        for (x, y) in cells {
-            let below = self.columns[x as usize] & ((1 << y) - 1);
-            distance = distance.min(y - (u32::BITS - below.leading_zeros()) as i8);
-            if distance == 0 {
-                break;
-            }
-        }
-        distance
+    #[inline]
+    fn fits(&self, p: Pose) -> bool {
+        self.allowed[p.r].get((p.x + 3) as usize)
+            .is_some_and(|mask| (0..32).contains(&p.y) && mask & (1 << p.y) != 0)
+    }
+
+    // The highest forbidden origin below this one stops a Sonic drop.
+    #[inline]
+    fn distance(&self, p: Pose) -> i8 {
+        let blocked = !self.allowed[p.r][(p.x + 3) as usize] & ((1 << p.y) - 1);
+        p.y - (u32::BITS - blocked.leading_zeros()) as i8
     }
 
     // Only called on collision-free, grounded poses. A touched row clears
@@ -529,7 +557,7 @@ fn enumerate<T>(
     let Ok(piece) = spawned(b, p) else {
         return Vec::new();
     };
-    let mut landings = Landings::new(b);
+    let mut landings = Landings::new(b, piece);
     let mut frontier = Frontier::new(piece.spawn);
     let mut output = Vec::with_capacity(40);
     let mut head = 0;
@@ -537,17 +565,16 @@ fn enumerate<T>(
         let Arrival {
             pose, first_pose, ..
         } = frontier.nodes[head];
-        let cells = piece.cells(pose);
-        let distance = landings.distance(cells);
+        let distance = landings.distance(pose);
         if distance == 0 {
-            if let Some((cells, row)) = landings.admit(b, piece, pose, cells) {
+            if let Some((cells, row)) = landings.admit(b, piece, pose, piece.cells(pose)) {
                 output.push(emit(cells, row, &frontier, head));
             }
         }
         // Every effective move overwrites or clears rotation evidence.
         // Incoming spin classes affect this lock only, never its successors.
         if first_pose {
-            frontier.expand_and_drop(b, piece, head, distance);
+            frontier.expand_and_drop(&landings, piece, head, distance);
         }
         head += 1;
     }
@@ -589,6 +616,55 @@ fn targeted_shortcuts_equal_scalar_sonic_and_full_frontier() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mask_motions_match_scalar_fits_drops_and_ordered_evidence() {
+    let mut seed = 23u32;
+    for n in 0..40 {
+        let mut b = [0; crate::HEIGHT];
+        for row in &mut b[..n % (crate::HEIGHT + 1)] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *row = ((seed >> 16) as u16 & FULL) % FULL;
+        }
+        for (p, piece) in RULES.iter().enumerate() {
+            let landings = Landings::new(&b, piece);
+            for r in 0..4 {
+                for x in -5..=12 {
+                    for y in -2..=30 {
+                        let q = Pose { x, y, r, turn: None };
+                        let fits = piece.fits(&b, q, 0, 0);
+                        assert_eq!(landings.fits(q), fits, "n={n} p={p} r={r} x={x} y={y}");
+                        if fits {
+                            let drop = piece.advance(&b, q, b'S').unwrap();
+                            assert_eq!(landings.distance(q), y - drop.y);
+                        }
+                    }
+                }
+            }
+            let mut expected = Vec::new();
+            if can_spawn(&b, p) {
+                let mut seen = std::collections::HashSet::new();
+                let mut frontier = Frontier::new(piece.spawn);
+                let mut head = 0;
+                while head < frontier.nodes.len() {
+                    let pose = frontier.nodes[head].pose;
+                    if !piece.fits(&b, pose, 0, -1) {
+                        if let Ok(lock) = replay(&b, p, &frontier.path(head)) {
+                            if seen.insert(lock.cells) {
+                                expected.push(lock);
+                            }
+                        }
+                    }
+                    frontier.expand(piece, head, |q, cmd| piece.advance(&b, q, cmd));
+                    frontier.enqueue(piece.advance(&b, pose, b'S').unwrap(), head, b'S');
+                    head += 1;
+                }
+            }
+            assert_eq!(locks(&b, p), expected, "n={n} p={p}");
         }
     }
 }

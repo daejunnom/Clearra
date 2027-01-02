@@ -85,13 +85,11 @@ pub(crate) fn compile_with(
             g[used].accepting = true;
             continue; // no spawn after the fortieth single
         }
+        let spawns = physics::spawn_mask(&board);
+        g[used].spawns = spawns;
         for p in 0..KINDS {
             let bit = 1 << p;
-            if !can_spawn(&board, p) {
-                continue;
-            }
-            g[used].spawns |= bit; // even a draw to be held has to spawn
-            if used & bit != 0 {
+            if spawns & bit == 0 || used & bit != 0 {
                 continue;
             }
             let Some(cells) = plan.slots[p].and_then(|slot| project(slot, deleted)) else {

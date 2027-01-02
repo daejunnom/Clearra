@@ -10,7 +10,7 @@ mod pool;
 pub use checkpoint::save_atomic;
 
 pub fn default_workers() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from).saturating_sub(1).max(1)
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub struct Metrics {
     pub budget_cuts: u64,
     pub opening_cuts: u64,
     pub row_cuts: u64,
+    pub packing_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
     pub list_builds: u64,
@@ -79,6 +80,7 @@ struct Frame {
     at: Boundary,
     remaining: u8,
     line: usize,
+    ticks: u64,
     spans: Vec<Span>,
     // Physical openings depend only on the start board, not the line goal.
     root: Option<Arc<Openings>>,
@@ -88,7 +90,7 @@ impl Frame {
     fn new(at: Boundary, fixed: usize) -> Self {
         let allowed = (1u8 << (GOAL - at.progress).min(3)) - 1;
         let remaining = if fixed == 0 { allowed } else { allowed & (1 << (fixed - 1)) };
-        Self { at, remaining, line: 0, spans: Vec::new(), root: None }
+        Self { at, remaining, line: 0, ticks: 0, spans: Vec::new(), root: None }
     }
 }
 
@@ -96,13 +98,14 @@ impl Generator {
     // Cut only unvisited work. In the reversed vector pop() visits the
     // highest index first. The bottom prefix therefore follows the retained
     // stack and precedes the next interval. No active proof crosses the cut.
-    fn split(&mut self, broad: bool) -> Option<Box<Self>> {
-        // Prefer close siblings with at least two locks remaining. Splitting
-        // just the root speculates on very distant subtrees, while individual
-        // final moves are usually cheaper than sending a new lease.
-        let at = self.stack.iter().rposition(|t| {
-            matches!(t, Task::Next(s, v, _) if s.used.count_ones() <= (if broad { 3 } else { 4 }) && v.len() > 1)
-        }).unwrap_or(0);
+    fn split(&mut self, nearby: bool) -> Option<Box<Self>> {
+        // Start close to the DFS head. On long goals split larger,
+        // shallower ranges so the workers keep their local suffix work.
+        let at = if nearby {
+            self.stack.iter().rposition(|t| {
+                matches!(t, Task::Next(s, v, _) if s.used.count_ones() <= 4 && v.len() > 1)
+            }).unwrap_or(0)
+        } else { 0 };
         let depth = self.stack.len();
         let mut tail: Vec<_> = self.stack.drain(..at).collect();
         match self.stack.first_mut()? {
@@ -173,6 +176,18 @@ impl Search {
 
     pub fn metrics(&self) -> &Metrics { &self.metrics }
 
+    /// Only resolved ancestors, never speculative answers or a 40-line proof.
+    pub fn current_prefix(&self) -> impl Iterator<Item = (&Plan, Modes, Modes)> {
+        self.frames.windows(2).map(|w| {
+            let head = w[0].spans[0].hit.as_ref().expect("resolved parent");
+            (&head.plan, w[0].at.entry, w[1].at.entry)
+        })
+    }
+
+    pub fn current_goal(&self) -> Option<(usize, usize)> {
+        self.frames.last().map(|f| (f.at.progress, f.line))
+    }
+
     pub fn advance(&mut self, workers: usize, steps: Option<u64>) -> Result<Outcome, String> {
         self.run(workers, steps, CancellationToken::new(), None)
     }
@@ -223,6 +238,7 @@ impl Search {
                 }
                 let d = (u8::BITS - f.remaining.leading_zeros()) as usize;
                 f.line = d;
+                f.ticks = 0;
                 f.remaining &= !(1 << (d - 1));
                 let pins = self.guides.get(depth).map_or([None; KINDS], |g| g.slots);
                 let mut work = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(d))?;

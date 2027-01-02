@@ -39,7 +39,7 @@ fn compute(mut job: Job, cache: &mut Cache, ctrl: &ExecutionControl) -> Report {
 }
 
 impl Search {
-    fn receive(&mut self, report: Report, width: usize) {
+    fn receive(&mut self, report: Report) {
         let Report { job, result, stats: s, busy } = report;
         let Job { id, mut work, .. } = job;
         let m = &mut self.metrics;
@@ -49,6 +49,7 @@ impl Search {
         m.budget_cuts += s.budget_cuts;
         m.opening_cuts += s.opening_cuts;
         m.row_cuts += s.row_cuts;
+        m.packing_cuts += s.packing_cuts;
         m.incidence_cuts += s.incidence_cuts;
         m.order_cuts += s.order_cuts;
         m.list_builds += s.list_builds;
@@ -63,6 +64,7 @@ impl Search {
         let last = self.frames.len() - 1;
         for (level, frame) in self.frames.iter_mut().enumerate().rev() {
             let Some(i) = frame.spans.iter().position(|p| p.id == id) else { continue };
+            frame.ticks += s.steps;
             if frame.root.is_none() { frame.root = work.root.clone(); }
             if i != 0 { m.returned_out_of_order += 1; }
             if matches!(result, Advance::Exhausted) {
@@ -75,26 +77,6 @@ impl Search {
                 frame.spans[i].hit = Some(c);
             }
             frame.spans[i].work = Some(work);
-            // A later result can be buffered even while the child is active.
-            // Never fork a waiting parent or a lower line goal.
-            let broad = m.visits != 0 && width > 1;
-            let waiting = frame.spans.iter().filter(|p| p.hit.is_some()).count();
-            // A waiting answer occupies memory but cannot supply a worker.
-            // Keep at most 8 parked answers per slot, plus the active wave.
-            let window = if broad { width + waiting.min(width.saturating_mul(8)) } else { width };
-            if last == level && frame.spans.len() < window {
-                let mut pos = i;
-                while frame.spans.len() < window {
-                    let Some(other) = frame.spans[pos].work.as_mut().unwrap().split(broad) else { break };
-                    self.serial += 1;
-                    m.splits += 1;
-                    frame.spans.insert(pos + 1, Span {
-                        work: Some(other), hit: None, next_exit: 0, id: self.serial,
-                    });
-                    // Alternate splitting the early and late ranges.
-                    if frame.spans.len() % 2 == 0 { pos += 1; }
-                }
-            }
             return;
         }
         unreachable!("unknown interval")
@@ -102,11 +84,39 @@ impl Search {
 
     fn lease(&mut self, remaining: u64, workers: usize, listing: bool) -> Option<Job> {
         let f = self.frames.last_mut()?;
-        let growing = f.spans.iter().filter(|s| s.hit.is_none()).count() < workers;
-        let i = f.spans.iter().take_while(|p| listing || p.hit.is_none()).position(|p| p.work.is_some() && p.hit.is_none())?;
+        // Only work before the first parked result can move a chain forward.
+        // A listing may run past that result. Keep the memory bound separate
+        // from the number of immediately useful intervals in either case.
+        let mut runnable = f.spans.iter().take_while(|p| listing || p.hit.is_none())
+            .filter(|p| p.hit.is_none()).count();
+        let i = f.spans.iter().take_while(|p| listing || p.hit.is_none())
+            .position(|p| p.work.is_some() && p.hit.is_none())?;
+        let mut pos = i;
+        // Keep one reserve wave to absorb short leases and slow replies.
+        let nearby = f.ticks < (workers as u64).saturating_mul(2048);
+        let desired = if workers > 1 && !nearby { workers.saturating_mul(2) } else { workers };
+        while runnable < desired && f.spans.len() < workers.saturating_mul(9) {
+            let Some(other) = f.spans[pos].work.as_mut()?.split(nearby) else { break };
+            self.serial += 1;
+            self.metrics.splits += 1;
+            f.spans.insert(pos + 1, Span {
+                work: Some(other), hit: None, next_exit: 0, id: self.serial,
+            });
+            runnable += 1;
+            if runnable % 2 == 0 { pos += 1; }
+        }
+        let growing = runnable < workers;
         // Finer quanta at startup and on the tail. Never reserve more than
         // the caller's remaining budget. Unused credits return on receipt.
-        let size = if workers > 1 && growing { 16 } else if i == 0 { 512 } else { 256 };
+        let size = if workers > 1 && growing {
+            16
+        } else if nearby {
+            if i == 0 { 512 } else { 128 }
+        } else if listing && self.metrics.visits != 0 {
+            256
+        } else {
+            1024
+        };
         let p = &mut f.spans[i];
         self.metrics.dispatched += 1;
         Some(Job { id: p.id, work: p.work.take().unwrap(), ticks: remaining.min(size) as usize })
@@ -118,7 +128,6 @@ pub(super) fn drive(
     checkpoint: Option<(&std::path::Path, u64)>, visitor: &mut Visitor<'_>,
 ) -> Result<Outcome, String> {
     let workers = ctrl.parallelism();
-    let width = workers;
     let (dispatch, queue) = mpsc::channel::<Job>();
     let queue = Mutex::new(queue);
     let (complete, replies) = mpsc::channel();
@@ -198,7 +207,7 @@ pub(super) fn drive(
                 let refund = report.job.ticks as u64 - report.stats.steps;
                 budget += refund;
                 until_save += refund;
-                s.receive(report, width);
+                s.receive(report);
             }
         };
         let result = { let mut run = run; run() };
@@ -211,4 +220,38 @@ pub(super) fn drive(
         s.metrics.idle += lifetime.saturating_sub(s.metrics.busy - busy_before);
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_result_does_not_hide_a_splittable_prefix() {
+        let mut s = Search::new(0, Modes::Empty, vec![Plan::default()]).unwrap();
+        assert!(s.resolve(&mut None).unwrap().is_none());
+        let head = s.frames[0].spans[0].work.as_mut().unwrap();
+        assert!(matches!(head.advance(1), Advance::Exhausted)); // 3 > 28 / 10
+        s.frames[0].spans.clear();
+        assert!(s.resolve(&mut None).unwrap().is_none());
+        let head = s.frames[0].spans[0].work.as_mut().unwrap();
+        assert!(matches!(head.advance(2), Advance::Pending));
+        let g = head.split(false).unwrap();
+        let mut parked = s.span(g);
+        let barrier = parked.id;
+        parked.hit = Some(Box::new(Candidate {
+            plan: Plan::default(), exits: vec![], end_board: None,
+            coverage: [[[0; WORDS]; 2]; 2], stops: None,
+        }));
+        s.frames[0].spans.push(parked);
+        for _ in 0..3 {
+            let g = s.frames[0].spans[1].work.as_mut().unwrap().split(false).unwrap();
+            let span = s.span(g);
+            s.frames[0].spans.push(span);
+        }
+        let leased = s.lease(10000, 4, false).unwrap();
+        assert_eq!(leased.id, s.frames[0].spans[0].id);
+        assert!(s.frames[0].spans.iter().position(|p| p.id == barrier).unwrap() >= 4);
+        assert!(s.frames[0].spans.len() <= 36);
+    }
 }

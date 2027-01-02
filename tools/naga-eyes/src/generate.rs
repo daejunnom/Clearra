@@ -56,6 +56,7 @@ pub struct Stats {
     pub budget_cuts: u64,
     pub opening_cuts: u64,
     pub row_cuts: u64,
+    pub packing_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
     pub repeated: u64,
@@ -135,13 +136,21 @@ impl Draft {
             return false;
         }
         let need = plan.lines.saturating_sub(full);
+        let remaining = ALL ^ self.prefix.known;
+        let mut options = [0u64; KINDS];
+        let mut compact = remaining.count_ones() <= 4;
         let mut possible = self.taken;
+        let mut required_floor = 0;
+        let mut largest_floor = 0;
         for p in bits(ALL ^ self.prefix.known) {
-            let mut found = false;
-            for &cells in &root.targets[p] {
+            let mut min_floor = 5;
+            compact &= root.targets[p].len() <= 64;
+            for (i, &cells) in root.targets[p].iter().enumerate() {
                 if self.fits(cells) {
-                    found = true;
-                    if need == 0 {
+                    if compact { options[p] |= 1u64 << i; }
+                    let floor = cells.iter().filter(|&&(_, y)| y == 0).count();
+                    min_floor = min_floor.min(floor);
+                    if need == 0 && min_floor == 0 {
                         break;
                     }
                     for (x, y) in cells {
@@ -149,13 +158,23 @@ impl Draft {
                     }
                 }
             }
-            if !found {
+            if min_floor != 5 {
+                required_floor += min_floor;
+                largest_floor = largest_floor.max(min_floor);
+            } else {
                 if missing {
                     stats.opening_cuts += 1;
                     return false;
                 }
                 missing = true;
             }
+        }
+        // A draw of any two kinds must have a valid first lock. At most
+        // one kind can avoid its opening cost, including omitted slots.
+        if !missing { required_floor -= largest_floor; }
+        if required_floor > 10 - self.taken[0].count_ones() as usize {
+            stats.opening_cuts += 1;
+            return false;
         }
         if need == 0 {
             return true;
@@ -166,9 +185,18 @@ impl Draft {
         // rows is an optimistic relaxation and therefore safe for rejection.
         let mut costs = [0usize; 5];
         for (base, union) in self.taken.iter().zip(possible) {
-            let cost = 10 - union.count_ones() as usize;
-            if *base != 1023 && cost <= spare {
-                costs[cost] += 1;
+            if *base == 1023 { continue; }
+            let gaps = !union & 1023;
+            if gaps == 0 {
+                costs[0] += 1;
+            } else if spare != 0 {
+                // Only one non-opening piece could span the gaps. All
+                // tetromino sections are contiguous even after row lifting.
+                let x = gaps.trailing_zeros();
+                let width = u16::BITS - gaps.leading_zeros() - x;
+                if width <= 4 && *base & (((1 << width) - 1) << x) == 0 {
+                    costs[width as usize] += 1;
+                }
             }
         }
         let mut left = need;
@@ -178,12 +206,43 @@ impl Draft {
             spent += take * cost;
             left -= take;
             if left == 0 && spent <= spare {
-                return true;
+                if !compact || packing(root, plan, &options, remaining, spare != 0,
+                                      0, self.taken, &mut 96) {
+                    return true;
+                }
+                stats.packing_cuts += 1;
+                return false;
             }
         }
         stats.row_cuts += 1;
         false
     }
+}
+
+// Necessary relaxation on small residual dictionaries. Jointly place all
+// remaining opening slots without overlap. Defer at most one kind to a
+// horizontal-section test. Running out of local work ALWAYS keeps the branch.
+fn packing(
+    root: &Openings, plan: &Plan, options: &[u64; KINDS], remaining: usize,
+    spare: bool, deferred: usize, taken: [u16; HEIGHT + 3], fuel: &mut usize,
+) -> bool {
+    if remaining == 0 || (spare && remaining.is_power_of_two()) {
+        return bounds::one_left(&taken, remaining | deferred, plan.lines, plan.terminal());
+    }
+    let p = bits(remaining).min_by_key(|&p| options[p].count_ones()).unwrap();
+    let rest = remaining ^ (1 << p);
+    let mut mask = options[p];
+    while mask != 0 {
+        if *fuel == 0 { return true; }
+        *fuel -= 1;
+        let cells = root.targets[p][mask.trailing_zeros() as usize];
+        mask &= mask - 1;
+        if cells.iter().any(|&(x, y)| taken[y as usize] & (1 << x) != 0) { continue; }
+        let mut rows = taken;
+        for (x, y) in cells { rows[y as usize] |= 1 << x; }
+        if packing(root, plan, options, rest, spare, deferred, rows, fuel) { return true; }
+    }
+    spare && packing(root, plan, options, rest, false, 1 << p, taken, fuel)
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +258,7 @@ struct Action {
     piece: usize,
     next: HoldAutomatonState,
     placement: Placement,
+    priority: (bool, bool),
 }
 
 enum Task {
@@ -314,11 +374,11 @@ impl Generator {
             return;
         }
         // Every kind occurs as the initially active piece, also for H.
-        if !(0..KINDS).all(|p| can_spawn(&plan.start, p)) {
+        if physics::spawn_mask(&plan.start) != ALL {
             self.cache.stats.opening_cuts += 1;
             return;
         }
-        let root = self.root.get_or_insert_with(|| Arc::new(Openings::new(plan.start, &mut self.cache)));
+        let root = self.root.get_or_insert_with(|| Arc::new(Openings::new(plan.start, plan.slots, &mut self.cache)));
         let mut draft = Draft::default();
         draft.taken[..HEIGHT].copy_from_slice(&plan.start);
         for (p, &slot) in plan.slots.iter().enumerate() {
@@ -374,7 +434,8 @@ impl Generator {
     fn expand(&mut self, s: State) {
         let mut actions = self.free.pop().unwrap_or_default();
         let board = s.pos.board;
-        let spawns = (0..KINDS).fold(0, |mask, p| mask | (usize::from(can_spawn(&board, p)) << p));
+        let spawns = physics::spawn_mask(&board);
+        let root = self.root.as_ref().unwrap();
         let turns = direct::turns(&s.queue.map(kind), s.supply, spawns)
             .expect("valid generator supply state");
         for (_, step) in turns.into_iter().flatten() {
@@ -382,7 +443,8 @@ impl Generator {
             if spawns & (1 << p) == 0 {
                 continue;
             }
-            let mut push = |placement| actions.push(Action {
+            let mut push = |placement: Placement| actions.push(Action {
+                priority: (placement.1.is_none(), !root.by_kind[p].contains_key(&s.pos.lift(placement.0))),
                 piece: p,
                 next: step.next_state,
                 placement,
@@ -396,7 +458,6 @@ impl Generator {
             } else if s.draft.prefix.needs_starter() {
                 // One nonstarter is already fixed. Project only compatible
                 // initial slots. Do not expand an unrestricted lock list.
-                let root = self.root.as_ref().unwrap();
                 let mut valid = root.targets[p].iter().copied()
                     .filter(|&slot| s.draft.fits(slot))
                     .filter_map(|slot| bag::project(slot, s.pos.deleted));
@@ -428,12 +489,7 @@ impl Generator {
             self.free.push(actions);
         } else {
             // Keep deterministic source and BFS order within a class.
-            let root = self.root.as_ref().unwrap();
-            actions.sort_by_key(|a| {
-                let (cells, row) = a.placement;
-                let starts = root.by_kind[a.piece].contains_key(&s.pos.lift(cells));
-                (row.is_none(), !starts)
-            });
+            actions.sort_by_key(|a| a.priority);
             actions.reverse();
             self.stack.push(Task::Next(s, actions, 0));
         }
