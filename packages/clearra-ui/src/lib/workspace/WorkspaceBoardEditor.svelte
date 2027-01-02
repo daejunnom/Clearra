@@ -21,6 +21,7 @@
   import { decodeInterchangeField } from './fumenFieldImport';
   import {
     boardCellMask,
+    boardStrokeMask,
     boardCellOccupied,
     mirrorBoardMask,
     occupiedCellCount
@@ -40,6 +41,7 @@
   export let existingMask: bigint;
   export let targetMask = 0n;
   export let piecesNeeded: number | null;
+  export let afterClear: number | null | undefined = undefined;
   export let language: WorkspaceLanguage;
   export let showImport = true;
   export let showStats = true;
@@ -71,6 +73,7 @@
   let undoStack: Snapshot[] = [];
   let redoStack: Snapshot[] = [];
   let painting = false;
+  let previousCell: [number, number] | null = null;
   let paintingPointer: number | null = null;
   let paintOccupied = true;
   let dragExisting = existingMask;
@@ -114,6 +117,7 @@
 
   function beginPaint(event: PointerEvent, x: number, y: number) {
     if (!event.isPrimary || event.button !== 0) return;
+    previousCell = null;
     event.preventDefault();
     painting = true;
     paintingPointer = event.pointerId;
@@ -134,7 +138,10 @@
     if (bounds.width <= 0 || bounds.height <= 0) return;
     const x = Math.floor(((event.clientX - bounds.left) * 10) / bounds.width);
     const rowFromTop = Math.floor(((event.clientY - bounds.top) * height) / bounds.height);
-    if (x < 0 || x >= 10 || rowFromTop < 0 || rowFromTop >= height) return;
+    if (x < 0 || x >= 10 || rowFromTop < 0 || rowFromTop >= height) {
+      previousCell = null;
+      return;
+    }
     paintCell(x, height - rowFromTop - 1);
   }
 
@@ -145,7 +152,10 @@
   }
 
   function paintCell(x: number, y: number) {
-    const next = setLayerCell(dragExisting, dragTarget, x, y, paintOccupied);
+    if (previousCell?.[0] === x && previousCell[1] === y) return;
+    const cells = previousCell ? boardStrokeMask(previousCell[0], previousCell[1], x, y) : boardCellMask(x, y);
+    previousCell = [x, y];
+    const next = setLayerCell(dragExisting, dragTarget, cells, paintOccupied);
     if (next.existingMask === dragExisting && next.targetMask === dragTarget) return;
     dragExisting = next.existingMask;
     dragTarget = next.targetMask;
@@ -153,18 +163,16 @@
   }
 
   function commitCell(x: number, y: number, occupied: boolean) {
-    const next = setLayerCell(existingMask, targetMask, x, y, occupied);
+    const next = setLayerCell(existingMask, targetMask, boardCellMask(x, y), occupied);
     commit(next);
   }
 
   function setLayerCell(
     currentExisting: bigint,
     currentTarget: bigint,
-    x: number,
-    y: number,
+    cell: bigint,
     occupied: boolean
   ): Snapshot {
-    const cell = boardCellMask(x, y);
     if (activeLayer === 'target' && mode === 'build-probability') {
       return {
         existingMask: occupied ? currentExisting & ~cell : currentExisting,
@@ -298,6 +306,8 @@
 
   function stopPainting(event: PointerEvent) {
     if (paintingPointer !== null && event.pointerId !== paintingPointer) return;
+    if (painting && event.type === 'pointerup') continuePaint(event);
+    previousCell = null;
     if (paintingPointer !== null && boardElement?.hasPointerCapture(paintingPointer)) {
       boardElement.releasePointerCapture(paintingPointer);
     }
@@ -444,6 +454,9 @@
         <div><dt>{label('targetCells')}</dt><dd>{targetCells}</dd></div>
       {/if}
       <div><dt>{label('piecesNeeded')}</dt><dd>{piecesNeeded ?? '—'}</dd></div>
+      {#if afterClear !== undefined}
+        <div class="after-clear"><dt>{label('piecesAfterClear')}</dt><dd>{afterClear ?? '—'}</dd></div>
+      {/if}
     </dl>
   {/if}
   {#if mode === 'build-probability'}
@@ -498,6 +511,7 @@
   .board-stats { display: grid; gap: 1px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 10px 0 0; }
   .board-stats.build-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .board-stats div { align-items: baseline; background: #eef2ef; display: flex; justify-content: space-between; min-width: 0; padding: 9px 11px; }
+  .board-stats .after-clear { grid-column: 1 / -1; }
   .board-stats div:first-child { border-radius: 5px 0 0 5px; }
   .board-stats div:last-child { border-radius: 0 5px 5px 0; }
   .continue-button { align-items: center; background: #fff; border: 1px solid #aebbb5; border-radius: 5px; color: #27403a; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 700; gap: 7px; margin-top: 10px; min-height: 34px; padding: 7px 10px; }

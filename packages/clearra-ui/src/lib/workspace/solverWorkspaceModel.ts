@@ -498,9 +498,31 @@ function requiredDraws(request: SolverWorkspaceRequest, locks: number): number {
   return locks - Number(request.holdEnabled && (request.holdPiece ?? 'empty') !== 'empty');
 }
 
-export function scenarioPiecesNeeded(request: SolverWorkspaceRequest): number | null {
-  const locks = scenarioPieceWindow(request);
-  return locks === null ? null : requiredDraws(request, locks);
+// The editor displays the cells still on screen. The solver removes
+// complete starting rows but keeps the requested target height.
+export function pcEditorCounts(request: SolverWorkspaceRequest) {
+  const { boardMask, clearedRows } = clearCompletedRows(request.boardMask, request.lines);
+  const after = request.lines * 10 - occupiedCellCount(boardMask);
+  const before = after - clearedRows * 10;
+  const draws = (cells: number) => cells % 4 === 0
+    ? Math.max(0, requiredDraws(request, cells / 4)) : null;
+  return {
+    piecesNeeded: draws(before),
+    afterClear: clearedRows ? draws(after) : undefined
+  };
+}
+
+// The browser may deliver just the two endpoints of a fast stroke.
+// Walk the major axis once and apply the entire stroke as one edit.
+export function boardStrokeMask(x0: number, y0: number, x1: number, y1: number): bigint {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const steps = Math.max(Math.abs(dx), Math.abs(dy));
+  let mask = boardCellMask(x0, y0);
+  for (let i = 1; i <= steps; i++) {
+    mask |= boardCellMask(Math.round(x0 + i * dx / steps), Math.round(y0 + i * dy / steps));
+  }
+  return mask;
 }
 
 export function automaticPcTargetLines(

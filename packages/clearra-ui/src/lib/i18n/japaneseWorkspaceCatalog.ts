@@ -217,6 +217,7 @@ export const japaneseWorkspaceMessages = Object.freeze({
   targetCells: '目標セル数',
   filledCells: '埋まったセル数',
   piecesNeeded: '必要なミノ数',
+  piecesAfterClear: '完成行の消去後に必要なミノ数',
   completionPieces: '完成用のミノ数',
   clearField: 'フィールドを消去',
   mirrorField: 'フィールドを左右反転',

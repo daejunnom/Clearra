@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
 
-  import { scenarioPiecesNeeded, type SolverWorkspaceRequest } from './solverWorkspaceModel';
+  import { pcEditorCounts, type SolverWorkspaceRequest } from './solverWorkspaceModel';
   import WorkspaceBoardEditor from './WorkspaceBoardEditor.svelte';
   import type { WorkspaceLanguage } from './workspaceI18n';
 
@@ -12,6 +12,7 @@
   export let showToolbar = true;
   export let displayHeight: number | null = null;
 
+  $: counts = pcEditorCounts(request);
   $: editorHeight = displayHeight ?? request.lines;
 
   const dispatch = createEventDispatcher<{
@@ -25,7 +26,8 @@
   height={editorHeight}
   existingMask={request.boardMask}
   targetMask={0n}
-  piecesNeeded={scenarioPiecesNeeded(request)}
+  piecesNeeded={counts.piecesNeeded}
+  afterClear={counts.afterClear}
   {language}
   {showImport}
   {showStats}
