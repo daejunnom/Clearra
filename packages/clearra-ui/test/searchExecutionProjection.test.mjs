@@ -577,7 +577,7 @@ test('PC mode transitions validate initial B2B only while its score policy is ac
   }
 });
 
-test('PC GUI shares the 1..6L target-frame and initial-clear corpus without dropping high cells', () => {
+test('PC GUI projects the gross drawing height to the CLI corpus remaining height without dropping high cells', () => {
   const expectedError = {
     'target-lines-invalid': 'target_lines_invalid',
     'area-impossible': 'scenario_not_tileable',
@@ -587,12 +587,21 @@ test('PC GUI shares the 1..6L target-frame and initial-clear corpus without drop
   for (const row of pcTargetFrameRows) {
     const request = {
       ...production.createDefaultWorkspaceRequest(),
-      lines: row.lines,
+      // The shared CLI fixture specifies the height *after* initial clears.
+      // The drawing also includes the completed rows.
+      lines: row.lines + row.initialClearedRows,
       boardMask: row.rawMask,
       queue: 'I'.repeat(row.requiredPieces ?? 1),
       holdEnabled: false,
       scoreMode: 'path'
     };
+    if (row.initialClearedRows) {
+      const exactDrawing = { ...request, lines: row.lines };
+      const expected = row.lines === row.initialClearedRows ? 'scenario_full' : 'scenario_not_tileable';
+      for (const runtime of ['web', 'desktop']) {
+        assert.deepEqual(production.workspaceValidationCodes(exactDrawing, runtime), [expected], row.id);
+      }
+    }
     const errors = production.workspaceValidationCodes(request, 'web');
     assert.equal(
       production.workspaceUsesOpeningPcPreset(request),
@@ -607,7 +616,7 @@ test('PC GUI shares the 1..6L target-frame and initial-clear corpus without drop
 
     assert.deepEqual(errors, [], `${row.id}: GUI validation`);
     const normalized = production.normalizeWorkspaceInitialField(request);
-    assert.equal(normalized.request.lines, row.lines, `${row.id}: target lines survive normalization`);
+    assert.equal(normalized.request.lines, row.lines, `${row.id}: remaining CLI target height`);
     assert.equal(normalized.request.boardMask, row.normalizedMask, `${row.id}: normalized field`);
     assert.equal(normalized.clearedRows, row.initialClearedRows, `${row.id}: initial clear count`);
 
@@ -617,8 +626,8 @@ test('PC GUI shares the 1..6L target-frame and initial-clear corpus without drop
     assert.equal(arguments_[arguments_.indexOf('--pieces') + 1], String(row.requiredPieces), row.id);
     assert.equal(
       arguments_[arguments_.indexOf('--board-mask') + 1],
-      `0x${row.rawMask.toString(16).padStart(16, '0')}`,
-      `${row.id}: initial-clear evidence reaches the CLI boundary`
+      `0x${row.normalizedMask.toString(16).padStart(16, '0')}`,
+      `${row.id}: the CLI receives the compacted mask`
     );
   }
 });
