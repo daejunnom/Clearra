@@ -41,7 +41,6 @@
   export let existingMask: bigint;
   export let targetMask = 0n;
   export let piecesNeeded: number | null;
-  export let afterClear: number | null | undefined = undefined;
   export let language: WorkspaceLanguage;
   export let showImport = true;
   export let showStats = true;
@@ -454,9 +453,6 @@
         <div><dt>{label('targetCells')}</dt><dd>{targetCells}</dd></div>
       {/if}
       <div><dt>{label('piecesNeeded')}</dt><dd>{piecesNeeded ?? '—'}</dd></div>
-      {#if afterClear !== undefined}
-        <div class="after-clear"><dt>{label('piecesAfterClear')}</dt><dd>{afterClear ?? '—'}</dd></div>
-      {/if}
     </dl>
   {/if}
   {#if mode === 'build-probability'}
@@ -511,7 +507,7 @@
   .board-stats { display: grid; gap: 1px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 10px 0 0; }
   .board-stats.build-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .board-stats div { align-items: baseline; background: #eef2ef; display: flex; justify-content: space-between; min-width: 0; padding: 9px 11px; }
-  .board-stats .after-clear { grid-column: 1 / -1; }
+
   .board-stats div:first-child { border-radius: 5px 0 0 5px; }
   .board-stats div:last-child { border-radius: 0 5px 5px 0; }
   .continue-button { align-items: center; background: #fff; border: 1px solid #aebbb5; border-radius: 5px; color: #27403a; cursor: pointer; display: inline-flex; font-size: 11px; font-weight: 700; gap: 7px; margin-top: 10px; min-height: 34px; padding: 7px 10px; }

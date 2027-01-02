@@ -122,7 +122,7 @@ export function updateWorkspaceDraft(
 }
 
 export function supportsExtendedFailedQueueB2B(request: SolverWorkspaceRequest): boolean {
-  return request.scoreMode === 'failed-queue' && request.lines > 6;
+  return request.scoreMode === 'failed-queue' && normalizeWorkspaceInitialField(request).request.lines > 6;
 }
 
 export function normalizeWorkspaceRequest(
@@ -445,12 +445,12 @@ export function clearCompletedRows(mask: bigint, height: number): CompletedRowCl
 export function normalizeWorkspaceInitialField(
   request: SolverWorkspaceRequest
 ): { request: SolverWorkspaceRequest; clearedRows: number } {
-  // Initial line clears compact the occupied field, not the user's target
-  // frame. Keeping `lines` stable matches the CLI scenario compiler.
+  // The GUI height includes painted full rows. The CLI height is the
+  // frame left to solve. Compact both exactly once on the execution copy.
   const normalized = clearCompletedRows(request.boardMask, request.lines);
   return {
     request: normalized.clearedRows > 0
-      ? { ...request, boardMask: normalized.boardMask }
+      ? { ...request, boardMask: normalized.boardMask, lines: request.lines - normalized.clearedRows }
       : request,
     clearedRows: normalized.clearedRows
   };
@@ -483,33 +483,24 @@ export function occupiedCellCount(mask: bigint): number {
 }
 
 function pcEmptyCells(request: SolverWorkspaceRequest): number {
-  const normalized = clearCompletedRows(request.boardMask, request.lines);
-  return request.lines * 10 - occupiedCellCount(normalized.boardMask);
+  // Removing one full row subtracts ten cells from both terms.
+  return request.lines * 10 - occupiedCellCount(trimBoardMask(request.boardMask, request.lines));
 }
 
 // --pieces is the number of locks. Only an already occupied, usable hold
 // can reduce the minimum number of draws. Extra lookahead is optional.
 export function scenarioPieceWindow(request: SolverWorkspaceRequest): number | null {
   const emptyCells = pcEmptyCells(request);
-  return emptyCells > 0 && emptyCells % 4 === 0 ? emptyCells / 4 : null;
+  return emptyCells >= 0 && emptyCells % 4 === 0 ? emptyCells / 4 : null;
 }
 
 function requiredDraws(request: SolverWorkspaceRequest, locks: number): number {
-  return locks - Number(request.holdEnabled && (request.holdPiece ?? 'empty') !== 'empty');
+  return Math.max(0, locks - Number(request.holdEnabled && (request.holdPiece ?? 'empty') !== 'empty'));
 }
 
-// The editor displays the cells still on screen. The solver removes
-// complete starting rows but keeps the requested target height.
-export function pcEditorCounts(request: SolverWorkspaceRequest) {
-  const { boardMask, clearedRows } = clearCompletedRows(request.boardMask, request.lines);
-  const after = request.lines * 10 - occupiedCellCount(boardMask);
-  const before = after - clearedRows * 10;
-  const draws = (cells: number) => cells % 4 === 0
-    ? Math.max(0, requiredDraws(request, cells / 4)) : null;
-  return {
-    piecesNeeded: draws(before),
-    afterClear: clearedRows ? draws(after) : undefined
-  };
+export function pcRequiredDraws(request: SolverWorkspaceRequest): number | null {
+  const locks = scenarioPieceWindow(request);
+  return locks === null ? null : requiredDraws(request, locks);
 }
 
 // The browser may deliver just the two endpoints of a fast stroke.
@@ -561,7 +552,7 @@ export function workspaceValidationCodes(
   if (!targetLinesValid) {
     errors.push('target_lines_invalid');
   }
-  if (targetLinesValid && request.lines > 6) {
+  if (targetLinesValid && normalizeWorkspaceInitialField(request).request.lines > 6) {
     // These are execution capabilities, not a board-height validation rule.
     // Never silently lower workers, change the result mode, or erase options
     // to turn a not-yet-connected product into a different successful search.
@@ -625,7 +616,8 @@ export function workspaceValidationCodes(
  * this adapter only selects the user-visible command and explicit options.
  */
 export function buildWorkspaceCommandArguments(request: SolverWorkspaceRequest): string[] {
-  request = normalizeWorkspaceRequest(request);
+  request = normalizeWorkspaceRequest(normalizeWorkspaceInitialField(request).request);
+  if (request.lines === 0) throw new Error('scenario_full');
   const openingPreset = workspaceUsesOpeningPcPreset(request);
   const productSubcommand = request.scoreMode === 'minimum-cover' && request.pinnedSolutionKeys.length
     ? 'pinned-minimals'

@@ -46,7 +46,7 @@
   import {
     automaticPcTargetLines,
     buildWorkspaceCommand,
-    clearCompletedRows,
+    normalizeWorkspaceInitialField,
     createDefaultWorkspaceRequest,
     trimBoardMask,
     workspaceValidationCodes,
@@ -212,20 +212,9 @@
   }
 
   function standaloneValidationCodes(value: SolverWorkspaceRequest): WorkspaceValidationCode[] {
-    const normalized = clearCompletedRows(value.boardMask, WORKSPACE_PC_MAX_LINES);
-    const inferredLines = automaticPcTargetLines(
-      normalized.boardMask,
-      value.queue,
-      WORKSPACE_PC_MAX_LINES
-    );
-    const codes = workspaceValidationCodes(
-      {
-        ...value,
-        lines: inferredLines ?? pcSolverDisplayHeight(value),
-        boardMask: normalized.boardMask
-      },
-      'web'
-    );
+    const codes = workspaceValidationCodes(value, 'web');
+    if (normalizeWorkspaceInitialField(value).clearedRows) return codes;
+    const inferredLines = automaticPcTargetLines(value.boardMask, value.queue, WORKSPACE_PC_MAX_LINES);
     if (inferredLines === null && value.queue.trim() && !codes.includes('queue_invalid')) {
       codes.push('scenario_supply_mismatch');
     }
@@ -248,25 +237,16 @@
 
   function run() {
     if (active || validationCodes.length) return;
-    const normalized = clearCompletedRows(request.boardMask, WORKSPACE_PC_MAX_LINES);
-    const targetLines = automaticPcTargetLines(
-      normalized.boardMask,
-      request.queue,
-      WORKSPACE_PC_MAX_LINES
-    );
-    if (targetLines === null) return;
-    const executionRequest = {
-      ...request,
-      lines: targetLines,
-      boardMask: normalized.boardMask,
-      ...(normalized.boardMask !== request.boardMask ? emptyMandatorySelection() : {})
-    };
+    const normalized = normalizeWorkspaceInitialField(request);
+    if (!normalized.clearedRows && automaticPcTargetLines(
+      request.boardMask, request.queue, WORKSPACE_PC_MAX_LINES
+    ) === null) return;
+    const executionRequest = normalized.request;
     completedRowsWarning = normalized.clearedRows;
-    if (executionRequest !== request) updateRequest(executionRequest);
     resultTargetLines = executionRequest.lines;
     updateWasmCommandText(buildWorkspaceCommand(executionRequest));
     if (!workerController.run()) return;
-    executedSourceIdentity = pcMandatorySource(executionRequest);
+    executedSourceIdentity = pcMandatorySource(request);
     executedScoreMode = executionRequest.scoreMode;
     hasRun = true;
     elapsedTimer.start();

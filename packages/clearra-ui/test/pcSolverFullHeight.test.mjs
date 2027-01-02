@@ -14,7 +14,7 @@ const bundle = await build({
   stdin: {
     contents: `
       export * from './src/lib/workspace/pcSolverLinkState.ts';
-      export { clearCompletedRows, createDefaultWorkspaceRequest,
+      export { clearCompletedRows, createDefaultWorkspaceRequest, normalizeWorkspaceInitialField, pcRequiredDraws, workspaceValidationCodes,
         buildWorkspaceCommandArguments } from './src/lib/workspace/solverWorkspaceModel.ts';
       export { decodeInterchangeField } from './src/lib/workspace/fumenFieldImport.ts';
     `,
@@ -64,14 +64,26 @@ test('standalone CTK import and sharing preserve high cells and initial line-cle
   const normalized = model.clearCompletedRows(imported.boardMask, 24);
   assert.equal(normalized.clearedRows, 1);
   assert.equal(normalized.boardMask, topO >> 10n);
-  const request = { ...model.createDefaultWorkspaceRequest(), ...state,
-    boardMask: normalized.boardMask, lines: model.pcSolverAutomaticTargetLines({
-      ...state, boardMask: normalized.boardMask
-    }) };
-  const args = model.buildWorkspaceCommandArguments(request);
-  assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), topO >> 10n);
-  assert.equal(args[args.indexOf('--height') + 1], '24');
-  assert.equal(args[args.indexOf('--pieces') + 1], '59');
+  const request = { ...model.createDefaultWorkspaceRequest(), ...state };
+  const execution = model.normalizeWorkspaceInitialField(request);
+  assert.equal(execution.request.lines, 23);
+  assert.equal(execution.request.boardMask, topO >> 10n);
+  assert.deepEqual(model.workspaceValidationCodes(request, 'web'), ['scenario_not_tileable']);
+  const valid = { ...request, boardMask: boardMask | 3n };
+  const args = model.buildWorkspaceCommandArguments(valid);
+  assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), (topO >> 10n) | 3n);
+  assert.equal(args[args.indexOf('--height') + 1], '23');
+  assert.equal(args[args.indexOf('--pieces') + 1], '56');
+});
+
+test('completing rows in the standalone editor cannot replace them with new empty rows', () => {
+  for (const [cells, needed] of [[20, 5], [40, 0]]) {
+    const state = { ...model.createDefaultWorkspaceRequest(), lines: 4, queue: 'P7P4',
+      boardMask: (1n << BigInt(cells)) - 1n };
+    assert.equal(model.pcSolverAutomaticTargetLines(state), 4);
+    assert.equal(model.pcRequiredDraws(state), needed);
+    assert.deepEqual(model.workspaceValidationCodes(state, 'web'), needed ? [] : ['scenario_full']);
+  }
 });
 
 test('share-link transport bounds remain independent of the supported search height', () => {

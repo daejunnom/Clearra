@@ -216,14 +216,10 @@
     const cpuRequest = normalizeWorkspaceRequest(request);
     const normalized = normalizeWorkspaceInitialField(cpuRequest);
     const executionRequest = normalized.request;
-    if (normalized.clearedRows > 0) {
-      request = {
-        ...request,
-        boardMask: executionRequest.boardMask
-      };
-    }
+    // Compaction belongs to this execution only. Keep the drawing,
+    // undo history and the source of pinned solutions together.
     clearedRowsWarning = normalized.clearedRows;
-    executedSourceIdentity = pcMandatorySource(executionRequest);
+    executedSourceIdentity = pcMandatorySource(cpuRequest);
     resultTargetLines = executionRequest.lines;
     resultScoreMode = executionRequest.scoreMode;
     if (runtime === 'web') {

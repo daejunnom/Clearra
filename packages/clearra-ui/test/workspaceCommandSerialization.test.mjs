@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { preparePlayerPcFinder } from '../src/lib/workspace/player/playerFinderModel.ts';
 
 import {
   buildWorkspaceCommand,
@@ -10,7 +11,7 @@ import {
   normalizeWorkspaceRequest,
   updateWorkspaceDraft,
   scenarioPieceWindow,
-  pcEditorCounts,
+  pcRequiredDraws,
   boardStrokeMask,
   clearCompletedRows,
   trimBoardMask,
@@ -385,12 +386,12 @@ test('ordinary PC full solutions use one canonical argv envelope in browser and 
   assert.deepEqual(desktopRequest.arguments, arguments_);
 });
 
-test('completed initial rows compact without shrinking the requested PC target frame', () => {
+test('completed initial rows count toward the requested target without overwriting the drawing', () => {
   const request = {
     ...createDefaultWorkspaceRequest(),
     lines: 2,
-    boardMask: 0x3ffffn,
-    queue: 'IOT',
+    boardMask: 0xffffn,
+    queue: 'I',
     holdEnabled: false,
     scoreMode: 'off',
     backend: 'cpu',
@@ -399,16 +400,17 @@ test('completed initial rows compact without shrinking the requested PC target f
   const normalized = normalizeWorkspaceInitialField(request);
 
   assert.equal(normalized.clearedRows, 1);
-  assert.equal(normalized.request.lines, 2);
-  assert.equal(normalized.request.boardMask, 0xffn);
-  assert.equal(scenarioPieceWindow(request), 3);
+  assert.equal(normalized.request.lines, 1);
+  assert.equal(normalized.request.boardMask, 0x3fn);
+  assert.equal(request.boardMask, 0xffffn);
+  assert.equal(scenarioPieceWindow(request), 1);
   assert.equal(workspaceValidationCodes(request, 'web').includes('scenario_not_tileable'), false);
 
-  const arguments_ = buildWorkspaceCommandArguments(normalized.request);
-  assert.equal(arguments_[arguments_.indexOf('--lines') + 1], '2');
-  assert.equal(arguments_[arguments_.indexOf('--height') + 1], '2');
-  assert.equal(arguments_[arguments_.indexOf('--pieces') + 1], '3');
-  assert.equal(arguments_[arguments_.indexOf('--board-mask') + 1], '0x00000000000000ff');
+  const arguments_ = buildWorkspaceCommandArguments(request);
+  assert.equal(arguments_[arguments_.indexOf('--lines') + 1], '1');
+  assert.equal(arguments_[arguments_.indexOf('--height') + 1], '1');
+  assert.equal(arguments_[arguments_.indexOf('--pieces') + 1], '1');
+  assert.equal(arguments_[arguments_.indexOf('--board-mask') + 1], '0x000000000000003f');
   assert.deepEqual(
     tokenizeBrowserCommandForContract(buildWorkspaceCommand(normalized.request)),
     arguments_
@@ -659,41 +661,87 @@ test('PC distinguishes required locks, draws and optional hold lookahead', () =>
     }
     const held = { ...base, lines: 2, queue: '[IOSZ]!', holdPiece: 'T' };
     assert.equal(scenarioPieceWindow(held), 5);
-    assert.equal(pcEditorCounts(held).piecesNeeded, 4);
+    assert.equal(pcRequiredDraws(held), 4);
     assert.deepEqual(workspaceValidationCodes(held, surface), []);
     const args = buildWorkspaceCommandArguments(held);
     assert.equal(args[args.indexOf('--pieces') + 1], '5');
     for (const disabled of [{ ...held, holdPiece: 'empty' }, { ...held, holdEnabled: false }]) {
-      assert.equal(pcEditorCounts(disabled).piecesNeeded, 5);
+      assert.equal(pcRequiredDraws(disabled), 5);
       assert.deepEqual(workspaceValidationCodes(disabled, surface), ['scenario_supply_mismatch']);
     }
     const compacted = { ...base, lines: 2, boardMask: 0x3ffffn, queue: 'II' };
-    assert.equal(pcEditorCounts(compacted).afterClear, 3);
-    assert.deepEqual(workspaceValidationCodes(compacted, surface), ['scenario_supply_mismatch']);
-    assert.equal(pcEditorCounts({ ...base, boardMask: 1n }).piecesNeeded, null);
+    assert.equal(pcRequiredDraws(compacted), null);
+    assert.deepEqual(workspaceValidationCodes(compacted, surface), ['scenario_not_tileable']);
+    assert.equal(pcRequiredDraws({ ...base, boardMask: 1n }), null);
   }
 });
 
-test('PC mouse strokes count visible cells separately from the normalized solver board', () => {
+test('PC mouse strokes keep the same number of empty cells across line compaction', () => {
   const base = createDefaultWorkspaceRequest();
-  const draw = boardMask => pcEditorCounts({ ...base, boardMask });
+  const draw = boardMask => pcRequiredDraws({ ...base, boardMask });
   const row = boardStrokeMask(0, 0, 9, 0);
   assert.equal(row, 1023n);
   assert.equal(boardStrokeMask(9, 0, 0, 0), row);
-  assert.deepEqual(draw(row | boardStrokeMask(0, 1, 1, 1)), { piecesNeeded: 7, afterClear: null });
-  assert.deepEqual(draw(row | (row << 10n)), { piecesNeeded: 5, afterClear: 10 });
-  assert.deepEqual(draw(row & ~boardStrokeMask(4, 0, 9, 0)), { piecesNeeded: 9, afterClear: undefined });
-  assert.deepEqual(draw((1n << 40n) - 1n), { piecesNeeded: 0, afterClear: 10 });
+  assert.deepEqual(draw(row | boardStrokeMask(0, 1, 1, 1)), 7);
+  assert.deepEqual(draw(row | (row << 10n)), 5);
+  assert.deepEqual(draw(row & ~boardStrokeMask(4, 0, 9, 0)), 9);
+  assert.deepEqual(draw((1n << 40n) - 1n), 0);
   assert.equal(boardStrokeMask(9, 23, 9, 23), 1n << 239n);
   assert.equal(boardStrokeMask(0, 0, 3, 3), 1n | 1n << 11n | 1n << 22n | 1n << 33n);
   for (let h = 1; h <= 24; h++) {
     for (let n = 0; n <= h * 10; n++) {
       const request = { ...base, lines: h, boardMask: (1n << BigInt(n)) - 1n };
-      const counts = pcEditorCounts(request);
       const remaining = h * 10 - n;
-      assert.equal(counts.piecesNeeded, remaining % 4 ? null : remaining / 4);
-      assert.equal(counts.afterClear === undefined ? counts.piecesNeeded : counts.afterClear,
-        scenarioPieceWindow(request));
+      const needed = remaining % 4 ? null : remaining / 4;
+      assert.equal(pcRequiredDraws(request), needed);
+      const projected = normalizeWorkspaceInitialField(request);
+      assert.equal(projected.request.lines, h - Math.floor(n / 10));
+      assert.equal(scenarioPieceWindow(projected.request), needed);
+      if (!remaining) {
+        for (const runtime of ['desktop', 'web']) {
+          assert.deepEqual(workspaceValidationCodes(request, runtime), ['scenario_full']);
+        }
+        assert.equal(pcRequiredDraws({ ...request, holdPiece: 'O' }), 0);
+        assert.throws(() => buildWorkspaceCommandArguments(request), /scenario_full/);
+      }
     }
   }
+});
+
+test('Player removes complete rows before fitting the target frame', () => {
+  const state = {
+    active: { piece: 'I' }, activeBagId: 1, currentDrawBagId: 1,
+    hold: null, holdBagId: null, canHold: true,
+    futureQueue: ['O', 'T', 'J'], futureQueueBagIds: [1, 1, 1],
+    settings: { kickProfile: 'srs-plus', spinProfile: 't-spins', scoreProfile: 'tetrio' }
+  };
+  for (const rows of [[1023, 0, 255], [0, 1023, 255], [1023, 0, 1023, 255]]) {
+    const rowMasks = new Uint16Array(rows);
+    const result = preparePlayerPcFinder({ ...state, rowMasks }, 9);
+    assert.equal(result.ok, true);
+    assert.equal(result.targetLines, 2);
+    assert.equal(result.request.boardMask, 255n << 10n);
+    assert.equal(scenarioPieceWindow(result.request), 3);
+    assert.deepEqual([...rowMasks], rows);
+  }
+});
+
+test('PC uses only the unsolved rows for every result mode, including disjoint clears', () => {
+  const base = createDefaultWorkspaceRequest();
+  for (const scoreMode of ['off', 'summary', 'tiling', 'path', 'minimum-cover', 'failed-queue', 'score-finder', 'score-minimals']) {
+    for (const boardMask of [0xfffffn, 1023n | (1023n << 20n)]) {
+      const request = { ...base, boardMask, scoreMode, holdEnabled: false, queue: 'OOOOO' };
+      assert.equal(pcRequiredDraws(request), 5);
+      const args = buildWorkspaceCommandArguments(request);
+      assert.equal(args[args.indexOf('--lines') + 1], '2');
+      assert.equal(args[args.indexOf('--pieces') + 1], '5');
+      assert.equal(BigInt(args[args.indexOf('--board-mask') + 1]), 0n);
+      assert.deepEqual(workspaceValidationCodes(request, 'web'), []);
+      assert.deepEqual(workspaceRequestForDesktop(request, 'ko').arguments, args);
+      assert.deepEqual(workspaceValidationCodes({ ...request, queue: 'OOOO' }, 'desktop'), ['scenario_supply_mismatch']);
+    }
+  }
+  const held = { ...base, holdPiece: 'O', boardMask: 0xfffffn, queue: 'OOOO' };
+  assert.equal(pcRequiredDraws(held), 4);
+  assert.deepEqual(workspaceValidationCodes(held, 'web'), []);
 });

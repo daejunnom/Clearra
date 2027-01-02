@@ -1,5 +1,6 @@
 import {
   automaticPcTargetLines,
+  clearCompletedRows,
   normalizeQueueInput,
   trimBoardMask,
   WORKSPACE_PC_MAX_LINES,
@@ -40,6 +41,9 @@ export function pcSolverDisplayHeight(
 export function pcSolverAutomaticTargetLines(
   state: Pick<PcSolverLinkState, 'lines' | 'boardMask' | 'queue'>
 ): number {
+  // A stroke completing a row must not grow a new empty frame.
+  const height = pcSolverDisplayHeight(state);
+  if (clearCompletedRows(state.boardMask, height).clearedRows) return height;
   return automaticPcTargetLines(state.boardMask, state.queue, WORKSPACE_PC_MAX_LINES)
     ?? pcSolverDisplayHeight(state);
 }

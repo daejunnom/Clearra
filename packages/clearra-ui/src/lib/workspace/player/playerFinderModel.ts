@@ -8,10 +8,10 @@ import {
 } from "../setupFinderModel.ts";
 import {
   automaticPcTargetLines,
+  clearCompletedRows,
   createDefaultWorkspaceRequest,
   defaultBrowserWorkerCount,
   scenarioPieceWindow,
-  trimBoardMask,
   workspaceValidationCodes,
   type ScoreProfile,
   type SolverWorkspaceRequest,
@@ -89,7 +89,12 @@ export function preparePlayerPcFinder(
     return { ok: false, issue: "board-above-pc-limit" };
   }
 
-  const boardMask = rowMasksToBoardMask(state.rowMasks, PLAYER_FINDER_PC_MAX_ROWS);
+  // Infer the target and serialize from the same compacted board.
+  // Trimming the raw input first can discard a row above a line clear.
+  const { boardMask } = clearCompletedRows(
+    rowMasksToBoardMask(state.rowMasks, PLAYER_FINDER_PC_MAX_ROWS),
+    PLAYER_FINDER_PC_MAX_ROWS,
+  );
   const options = normalizePcFinderOptions(optionsOrHardwareConcurrency);
   const maximumTargetRows = occupiedHeight(state.rowMasks) > PLAYER_FINDER_PC_DEFAULT_ROWS
     ? PLAYER_FINDER_PC_MAX_ROWS
@@ -111,7 +116,7 @@ export function preparePlayerPcFinder(
   const requestBase: SolverWorkspaceRequest = {
     ...createDefaultWorkspaceRequest(),
     lines: targetLines,
-    boardMask: trimBoardMask(boardMask, targetLines),
+    boardMask,
     queue: "I",
     holdEnabled: true,
     holdPiece: state.hold ?? "empty",
