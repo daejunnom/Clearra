@@ -2,7 +2,9 @@
 //! and a single fixed plan covering the required supplies.
 use crate::{kind, Board, Cells, Plan, ALL, HEIGHT};
 use clearra_core_domain::piece::piece_kind::PieceKind;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
+use clearra_core_domain::piece::rotation::RotationState;
+use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
 
 const WIDTH: usize = 10;
 const FULL: usize = (1 << WIDTH) - 1;
@@ -48,6 +50,99 @@ impl Gaps {
             }
             union
         })
+    }
+}
+
+// If k locks remain and k - 1 singles are required, at most two locks
+// can precede or include the FIRST clear. No rows have moved before that
+// clear. Every actual solution therefore embeds one or two whole shapes
+// anchored on that row, not just independently chosen horizontal slices.
+// A shape that misses this row may be ignored. At least one contributor
+// is a non-O because the lock completing the row must spin.
+//
+// Store only the six adjacent rows (three below, then three above) of
+// each embedding. A shape spans at most four rows. The middle row is
+// already accounted for by indexing the table with its exact gap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Section {
+    row: usize,
+    sides: u64,
+}
+
+static SECTIONS: LazyLock<[Vec<Section>; crate::KINDS]> = LazyLock::new(|| {
+    let registry = standard_tetromino_registry();
+    std::array::from_fn(|p| {
+        let piece = registry.get(kind(p)).unwrap();
+        let mut out = Vec::new();
+        for r in RotationState::ALL {
+            let shape = piece.shape(r).cells();
+            let lo = shape.iter().map(|c| c.x()).min().unwrap();
+            let hi = shape.iter().map(|c| c.x()).max().unwrap();
+            for x in 0..WIDTH - (hi - lo) as usize {
+                for pivot in shape {
+                    let mut section = Section { row: 0, sides: 0 };
+                    for c in shape {
+                        let column = x + (c.x() - lo) as usize;
+                        let dy = c.y() as i8 - pivot.y() as i8;
+                        if dy == 0 {
+                            section.row |= 1 << column;
+                        } else {
+                            let level = (dy + if dy < 0 { 3 } else { 2 }) as usize;
+                            section.sides |= 1 << (WIDTH * level + column);
+                        }
+                    }
+                    if !out.contains(&section) { out.push(section); }
+                }
+            }
+        }
+        out
+    })
+});
+
+struct FirstClear(Box<[Vec<u64>]>);
+
+impl FirstClear {
+    fn for_supply(mask: usize) -> &'static Self {
+        static TABLE: [OnceLock<FirstClear>; ALL + 1] = [const { OnceLock::new() }; ALL + 1];
+        TABLE[mask].get_or_init(|| {
+            let mut by_gap = vec![Vec::new(); FULL + 1];
+            let sections = &*SECTIONS;
+            for (p, list) in sections.iter().enumerate() {
+                if mask & (1 << p) == 0 { continue; }
+                for &a in list {
+                    if 1 << p != O { by_gap[a.row].push(a.sides); }
+                    for (q, others) in sections[..p].iter().enumerate() {
+                        if mask & (1 << q) == 0 { continue; }
+                        for &b in others {
+                            if a.row & b.row == 0 && a.sides & b.sides == 0 {
+                                by_gap[a.row | b.row].push(a.sides | b.sides);
+                            }
+                        }
+                    }
+                }
+            }
+            for list in &mut by_gap {
+                list.sort_unstable();
+                list.dedup();
+            }
+            Self(by_gap.into_boxed_slice())
+        })
+    }
+
+    #[inline]
+    fn admits(&self, board: &Board) -> bool {
+        for (y, &row) in board.iter().enumerate() {
+            if row == 0 { continue; } // two pieces supply at most eight cells
+            let list = &self.0[FULL ^ row as usize];
+            if list.is_empty() { continue; }
+            // Treat cells below the floor and above the lock ceiling as
+            // unavailable. Neither sentinel provides physical spin evidence.
+            let at = |i| u64::from(board.get(i).copied().unwrap_or(FULL as u16));
+            let occupied = at(y.wrapping_sub(3)) | at(y.wrapping_sub(2)) << 10
+                | at(y.wrapping_sub(1)) << 20 | at(y + 1) << 30 | at(y + 2) << 40 | at(y + 3) << 50;
+            if list.iter().any(|&m| m & occupied == 0) { return true; }
+        }
+        false
     }
 }
 
@@ -115,6 +210,12 @@ fn can_fund(rows: &mut [(usize, u8)], needed: usize, budget: usize) -> bool {
 /// `remaining` includes even as-yet unassigned slots. For the final bag it
 /// is an upper bound on availability, never a requirement to use all pieces.
 pub(crate) fn feasible(board: &Board, remaining: usize, needed: usize, terminal: bool) -> bool {
+    affordable(board, remaining, needed, true, terminal)
+}
+
+// The old field checkpoint format saved action ranges by index. Its ranges
+// must be reconstructed with exactly the admission rules of that version.
+pub(crate) fn affordable(board: &Board, remaining: usize, needed: usize, refine: bool, terminal: bool) -> bool {
     if needed > MAX_LINES || remaining > ALL || (remaining as u8 & !O).count_ones() < needed as u32 {
         return false;
     }
@@ -146,6 +247,9 @@ pub(crate) fn feasible(board: &Board, remaining: usize, needed: usize, terminal:
 
     if needed == remaining.count_ones() as usize {
         if !crate::physics::possible_single(board, remaining) { return false; }
+        if needed == 1 { return true; }
+    } else if refine && remaining.count_ones() as usize == needed + 1 {
+        if !FirstClear::for_supply(remaining).admits(board) { return false; }
         if needed == 1 { return true; }
     }
     let gaps = Gaps::for_supply(remaining);
@@ -263,8 +367,74 @@ pub(crate) fn incidence(plan: &Plan) -> bool {
 mod tests {
     use super::*;
     use crate::{permutations, witness, KINDS};
-    use clearra_core_domain::piece::rotation::RotationState;
-    use clearra_piece_registry::standard::tetromino_registry::standard_tetromino_registry;
+
+    #[test]
+    fn first_clear_respects_neighbours_and_an_absent_contributor() {
+        // I can fill the one-cell hole only vertically. O cannot fill
+        // that hole or spin. A roof one row above blocks the vertical I.
+        let mut board = [0; HEIGHT];
+        board[0] = 1022;
+        let pair = 1 | O as usize;
+        assert_ne!(Gaps::for_supply(pair).0[1], 0);
+        assert!(FirstClear::for_supply(pair).admits(&board));
+        board[1] = 1;
+        assert!(!feasible(&board, pair, 1, false));
+        assert!(!feasible(&board, pair, 1, true));
+
+        // The second piece can miss that row entirely, including when
+        // stopping immediately on the fortieth single.
+        let mut start = [0; HEIGHT];
+        start[..6].copy_from_slice(&[767, 1007, 64, 328, 0, 64]);
+        let first = witness(&start, 2, [(3, 2), (4, 1), (4, 2), (5, 2)]).unwrap();
+        assert!(first.spin && first.cleared.is_some());
+        for other in 0..KINDS {
+            if other != 2 { assert!(feasible(&start, T | 1 << other, 1, true)); }
+        }
+    }
+
+    #[test]
+    fn every_disjoint_registry_pair_is_in_the_first_clear_table() {
+        // Independently translate the registry shapes onto a seven-row
+        // slab. The pivot is always row 3. Test exact masks rather than
+        // merely checking that some placement fits the same gap.
+        let registry = standard_tetromino_registry();
+        let mut shapes: [Vec<u128>; KINDS] = std::array::from_fn(|_| Vec::new());
+        for (p, list) in shapes.iter_mut().enumerate() {
+            let piece = registry.get(kind(p)).unwrap();
+            for r in RotationState::ALL {
+                let shape = piece.shape(r).cells();
+                for dx in -3..10 {
+                    for dy in 0..=3 {
+                        let mut mask = 0u128;
+                        for c in shape {
+                            let x = c.x() as i32 + dx;
+                            if !(0..10).contains(&x) { continue; }
+                            mask |= 1 << (10 * (c.y() as i32 + dy) + x);
+                        }
+                        if mask.count_ones() == 4 && mask >> 30 & 1023 != 0 {
+                            list.push(mask);
+                        }
+                    }
+                }
+            }
+            list.sort_unstable();
+            list.dedup();
+        }
+        for p in 0..KINDS {
+            for q in 0..p {
+                let table = FirstClear::for_supply((1 << p) | (1 << q));
+                for &a in &shapes[p] {
+                    for &b in &shapes[q] {
+                        if a & b != 0 { continue; }
+                        let mask = a | b;
+                        let gap = (mask >> 30 & 1023) as usize;
+                        let sides = ((mask & ((1 << 30) - 1)) | ((mask >> 40) << 30)) as u64;
+                        assert!(table.0[gap].binary_search(&sides).is_ok());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn deferred_kind_preserves_every_set_of_real_sections() {

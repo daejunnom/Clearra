@@ -7,7 +7,7 @@ use std::time::Duration;
 
 mod checkpoint;
 mod pool;
-pub use checkpoint::save_atomic;
+pub use checkpoint::{save_atomic, Hybrid};
 
 pub fn default_workers() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
@@ -129,7 +129,7 @@ impl Generator {
         }
         debug_assert!(self.goals.is_empty());
         Some(Box::new(Self {
-            fields: self.fields.clone(),
+            fields: self.fields.clone(), legacy: self.legacy,
             template: self.template.clone(), entries: self.entries, goals: vec![],
             root: self.root.clone(), stack: tail, cache: Cache::default(),
             free: vec![], seen: HashSet::new(), probed: HashSet::new(),
@@ -153,6 +153,9 @@ impl Generator {
 pub struct Search {
     guides: Vec<Plan>,
     fields: bool,
+    legacy: bool,
+    first_ready: bool,
+    stop_depth: Option<usize>,
     frames: Vec<Frame>,
     dead: HashSet<(usize, Boundary)>,
     serial: u64,
@@ -187,10 +190,13 @@ impl Search {
         let at = Boundary { board: guides[0].start, progress, entry: entries };
         let frames = vec![Frame::new(at, guides[0].lines)];
         Ok(Self {
-            fields: false, frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
+            fields: false, legacy: false, first_ready: false, stop_depth: None, frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
             metrics: Metrics { frames: 1, deepest: progress, ..Metrics::default() },
         })
     }
+
+    /// Stop at a certified, nonterminal bag boundary for measurement.
+    pub fn until_bags(&mut self, count: usize) { self.stop_depth = Some(count); }
 
     pub fn metrics(&self) -> &Metrics { &self.metrics }
 
@@ -247,6 +253,7 @@ impl Search {
         loop {
             if self.frames.is_empty() { return Ok(Some(Outcome::Exhausted)) }
             let depth = self.frames.len() - 1;
+            if self.stop_depth.is_some_and(|n| depth >= n) { return Ok(Some(Outcome::Pending)); }
             let f = &mut self.frames[depth];
             if f.spans.is_empty() {
                 if f.remaining == 0 {
@@ -266,12 +273,23 @@ impl Search {
                 let pins = self.guides.get(depth).map_or([None; KINDS], |g| g.slots);
                 let mut work = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(d))?;
                 work.root = f.root.clone();
+                work.legacy = self.legacy;
                 if self.fields { work.fields = Some(Arc::default()); }
                 else if self.parallel { work.shared = Some(Arc::default()); }
                 let part = self.span(Box::new(work));
                 self.frames[depth].spans.push(part);
                 self.metrics.targets[d - 1] += 1;
                 return Ok(None);
+            }
+            // A hybrid scan can consume any completed field. The exact
+            // enumerator retains its original deterministic DFS order.
+            if self.first_ready && visitor.is_some() {
+                if let Some(i) = f.spans.iter().position(|s| s.hit.is_some()) {
+                    let hit = f.spans[i].hit.take().unwrap();
+                    if f.spans[i].work.as_ref().unwrap().stack.is_empty() { f.spans.remove(i); }
+                    if visitor.as_mut().unwrap()(&hit)? { return Ok(Some(Outcome::Limit)); }
+                    continue;
+                }
             }
             let first = &mut f.spans[0];
             let Some(hit) = &first.hit else { return Ok(None) };

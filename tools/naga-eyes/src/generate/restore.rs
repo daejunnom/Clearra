@@ -19,10 +19,59 @@ struct Tile {
     piece: usize,
 }
 
-type Bank = [[Vec<Tile>; 64]; 10];
+// The next *occupied* row of each lifted tile is at logical distance
+// 1 + trailing_ones(skipped). A row section of a tetromino is contiguous.
+// Index a necessary footprint by three cells to the right of the pivot
+// and five around it in that next row. Other cells are checked separately.
+// At a wall the extra bits read adjacent rows, but no in-bounds tile can
+// require those bits. An out-of-bounds tile never entered this group.
+#[inline]
+fn footprint(window: u64, x: usize, gaps: u32) -> usize {
+    let w = window >> x;
+    let shift = 5 + 10 * gaps.trailing_ones();
+    (((w >> 1) & 7) | ((w >> shift) & 248)) as usize
+}
+
+struct Index {
+    footprint: [u32; 256],
+    supply: [u32; ALL + 1],
+}
+
+#[derive(Default)]
+struct Group {
+    tiles: Vec<Tile>,
+    index: Option<Box<Index>>,
+}
+
+impl Group {
+    fn build(&mut self, x: usize, gaps: u32) {
+        if self.tiles.is_empty() { return; }
+        // At most the 28 rotations of the seven kinds, before alias removal.
+        assert!(self.tiles.len() <= 32);
+        let mut index = Box::new(Index { footprint: [0; 256], supply: [0; ALL + 1] });
+        for (i, t) in self.tiles.iter().enumerate() {
+            let required = footprint(t.mask as u64, x, gaps);
+            for (pattern, word) in index.footprint.iter_mut().enumerate() {
+                if pattern & required == required { *word |= 1 << i; }
+            }
+            for (mask, word) in index.supply.iter_mut().enumerate() {
+                if mask & (1 << t.piece) != 0 { *word |= 1 << i; }
+            }
+        }
+        self.index = Some(index);
+    }
+
+    #[inline]
+    fn candidates(&self, window: u128, x: usize, gaps: u32, available: usize) -> u32 {
+        let Some(index) = &self.index else { return 0; };
+        index.footprint[footprint(window as u64, x, gaps)] & index.supply[available]
+    }
+}
+
+type Bank = [[Group; 64]; 10];
 
 static BANK: LazyLock<Bank> = LazyLock::new(|| {
-    let mut bank: Bank = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
+    let mut bank: Bank = std::array::from_fn(|_| std::array::from_fn(|_| Group::default()));
     let registry = standard_tetromino_registry();
     for p in 0..KINDS {
         let piece = registry.get(kind(p)).unwrap();
@@ -49,12 +98,17 @@ static BANK: LazyLock<Bank> = LazyLock::new(|| {
                     if cells.iter().any(|&(x, _)| !(0..10).contains(&x)) { continue; }
                     cells.sort_unstable();
                     let mask = cells.iter().fold(0u128, |m, &(x, y)| m | 1 << (10 * y + x));
-                    let list = &mut group[g as usize];
+                    let list = &mut group[g as usize].tiles;
                     if !list.iter().any(|t| t.piece == p && t.mask == mask) {
                         list.push(Tile { mask, cells, height, piece: p });
                     }
                 }
             }
+        }
+    }
+    for (x, groups) in bank.iter_mut().enumerate() {
+        for (gaps, group) in groups.iter_mut().enumerate() {
+            group.build(x, gaps as u32);
         }
     }
     bank
@@ -87,11 +141,17 @@ impl<F: FnMut(&Plan) -> bool> Scan<'_, F> {
         let gaps = (cuts >> (y + 1)) & 63;
         let mut subset = gaps;
         loop {
-            for t in &self.bank[bit % 10][subset as usize] {
+            let group = &self.bank[bit % 10][subset as usize];
+            let mut candidates = group.candidates(window, bit % 10, subset, available);
+            // Visiting set bits in increasing order preserves the certificate
+            // order of the original full scan, including first-hit visitors.
+            while candidates != 0 {
+                let t = &group.tiles[candidates.trailing_zeros() as usize];
+                candidates &= candidates - 1;
                 let p = t.piece;
                 // Even erasing every lower cut before this lock cannot
                 // place a tile above the physical ceiling.
-                if available & (1 << p) == 0 || t.mask & window != t.mask
+                if t.mask & window != t.mask
                     || floor + t.height > HEIGHT { continue; }
                 let cells = t.cells.map(|(x, dy)| (x, y as i8 + dy));
                 if self.pins[p].is_some_and(|pin| pin != cells) { continue; }
@@ -172,6 +232,35 @@ mod tests {
         let mut b = [0; HEIGHT];
         b[..rows.len()].copy_from_slice(rows);
         b
+    }
+
+    #[test]
+    fn indexed_landings_match_a_linear_scan_with_every_gap_and_inventory() {
+        // Test the tightest possible window for every tile. Any superset
+        // only sets additional footprint bits, so cannot remove a match.
+        for (x, groups) in BANK.iter().enumerate() {
+            for (gaps, group) in groups.iter().enumerate() {
+                for tile in &group.tiles {
+                    for window in [tile.mask, tile.mask | 0x82b0_5ff8_203d_8092, u128::MAX] {
+                        let mut fits = 0u32;
+                        for (i, other) in group.tiles.iter().enumerate() {
+                            if other.mask & window == other.mask { fits |= 1 << i; }
+                        }
+                        for inventory in 0..=ALL {
+                            let indexed = group.candidates(window, x, gaps as u32, inventory) & fits;
+                            let mut expected = 0u32;
+                            for (i, other) in group.tiles.iter().enumerate() {
+                                if inventory & (1 << other.piece) != 0
+                                    && other.mask & window == other.mask {
+                                    expected |= 1 << i;
+                                }
+                            }
+                            assert_eq!(indexed, expected, "x={x} gaps={gaps} inventory={inventory}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

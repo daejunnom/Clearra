@@ -3,7 +3,12 @@
 use super::*;
 use std::{fs, io::Write, path::Path};
 
+mod hybrid;
+pub use hybrid::Hybrid;
+
 const HEADER: &[u8] = concat!("NAGA/DFS3/", env!("CARGO_PKG_VERSION"),
+    "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();
+const CURRENT: &[u8] = concat!("NAGA/FIELD-DFS2/", env!("CARGO_PKG_VERSION"),
     "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();
 const FIELD_HEADER: &[u8] = concat!("NAGA/FIELD-DFS1/", env!("CARGO_PKG_VERSION"),
     "/SRS+Sonic1/P7-IOTSZJL-lex1/40\n").as_bytes();
@@ -181,10 +186,11 @@ impl Input<'_> {
         Ok(State { draft, pos, used, queue, supply })
     }
 
-    fn span(&mut self, f: &Frame, pins: Slots, id: u64, root: &mut Option<Arc<Openings>>, fields: bool) -> R<Span> {
+    fn span(&mut self, f: &Frame, pins: Slots, id: u64, root: &mut Option<Arc<Openings>>, fields: bool, legacy: bool) -> R<Span> {
         let fresh = self.n(1)? == 1;
         let next_exit = self.n(2)?;
         let mut g = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(f.line))?;
+        g.legacy = legacy;
         if fields { g.fields = Some(Arc::default()); }
         if !fresh {
             g.goals.clear();
@@ -231,7 +237,7 @@ impl Input<'_> {
 
 impl Search {
     pub fn snapshot(&self) -> R<Vec<u8>> {
-        let mut o = Output(if self.fields { FIELD_HEADER } else { HEADER }.to_vec());
+        let mut o = Output(if !self.fields { HEADER } else if self.legacy { FIELD_HEADER } else { CURRENT }.to_vec());
         let root = self.frames.first().ok_or("exhausted search has no pending frontier")?;
         o.n(root.at.progress);
         o.n(root.at.entry as usize);
@@ -264,8 +270,9 @@ impl Search {
     pub fn restore(data: &[u8]) -> R<Self> {
         let (payload, check) = data.split_at_checked(data.len().saturating_sub(8)).ok_or("short header")?;
         if check != checksum(payload).to_le_bytes() { return Err("checkpoint checksum mismatch".into()) }
-        let fields = payload.starts_with(FIELD_HEADER);
-        let mut r = Input(payload.strip_prefix(if fields { FIELD_HEADER } else { HEADER }).ok_or("incompatible checkpoint version")?);
+        let legacy = payload.starts_with(FIELD_HEADER);
+        let fields = legacy || payload.starts_with(CURRENT);
+        let mut r = Input(payload.strip_prefix(if legacy { FIELD_HEADER } else if fields { CURRENT } else { HEADER }).ok_or("incompatible checkpoint version")?);
         let progress = r.n(GOAL - 1)?;
         let entry = r.mode()?;
         let steps = u64::from_le_bytes(r.bytes()?);
@@ -275,6 +282,7 @@ impl Search {
         }
         let mut s = Self::new(progress, entry, guides)?;
         s.fields = fields;
+        s.legacy = legacy;
         s.metrics.steps = steps;
         let mut at = s.frames.remove(0).at;
         let depth = r.n(GOAL)?;
@@ -297,7 +305,7 @@ impl Search {
             let memo = Arc::new(field::Memo::default());
             for _ in 0..r.n(r.0.len())? {
                 s.serial += 1;
-                let mut part = r.span(&f, pins, s.serial, &mut root, fields)?;
+                let mut part = r.span(&f, pins, s.serial, &mut root, fields, legacy)?;
                 let work = part.work.as_mut().unwrap();
                 if fields { work.fields = Some(Arc::clone(&memo)); }
                 else { work.shared = Some(Arc::clone(&prior)); }

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 pub mod chain;
 mod physical;
+mod blocks;
 mod restore;
 mod field;
 pub use field::{field_coverage, audit_field};
@@ -287,6 +288,7 @@ type SeedKey = (Slots, usize, Queue, bool);
 pub struct Generator {
     template: Plan,
     fields: Option<Arc<field::Memo>>,
+    legacy: bool,
     entries: Modes,
     goals: Vec<usize>,
     root: Option<Arc<Openings>>,
@@ -321,6 +323,7 @@ impl Generator {
         Ok(Self {
             template,
             fields: None,
+            legacy: false,
             entries,
             goals,
             root: None,
@@ -511,7 +514,7 @@ impl Generator {
                 // required singles. Reject them before sorting/splitting.
                 if field {
                     let Some(d) = need.checked_sub(usize::from(placement.1.is_some())) else { return; };
-                    if !bounds::feasible(&s.pos.after(placement).board, left ^ (1 << p), d,
+                    if !bounds::affordable(&s.pos.after(placement).board, left ^ (1 << p), d, !self.legacy,
                                          self.template.terminal()) {
                         cuts += 1;
                         return;

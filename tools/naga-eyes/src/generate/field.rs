@@ -111,7 +111,7 @@ fn suffix(plan: &Plan) -> [u8; ALL + 1] {
     edges
 }
 
-fn collect(
+pub(super) fn collect(
     template: &Plan, target: Board, root: Option<&Openings>, cache: &mut Cache,
 ) -> (Coverage, Vec<Plan>) {
     let mut combined = [[[0; WORDS]; 2]; 2];
@@ -244,7 +244,7 @@ impl Generator {
         result.as_deref().cloned()
     }
 
-    fn certify_field(&mut self, target: Board) -> Option<Candidate> {
+    pub(super) fn certify_field(&mut self, target: Board) -> Option<Candidate> {
         let (coverage, variants) = collect(&self.template, target, self.root.as_deref(), &mut self.cache);
         if !universal(&coverage, self.entries, Modes::Both) { return None; }
         let exits = if self.template.terminal() { Vec::new() } else { minimal_exits(&coverage,self.entries) };

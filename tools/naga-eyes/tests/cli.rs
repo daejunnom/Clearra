@@ -266,3 +266,33 @@ fn field_verification_excludes_spin_doubles_and_other_terminal_boards() {
     assert!(out.contains("terminal=true"));
     assert!(!out.contains("minimal_exits"));
 }
+
+#[test]
+fn hybrid_stops_at_a_verified_boundary_and_preserves_dfs_modes() {
+    let input = ".#########\n#####.####\n";
+    let args = "search 1 --entry H --lines 2 --workers 9 --steps 18 --until-bags 1";
+    let out = invoke(args, input, 3);
+    assert!(out.contains("status=incomplete progress=3 mode=hybrid bags=1"));
+    assert!(out.contains("bag=1 entry=Held exit=Held progress=1 lines=2"));
+    assert!(out.contains("mode=field variants="));
+    assert!(!out.contains("status=certified"));
+    invoke("search 0 --until-bags 0", input, 2);
+    invoke("search 0 --hybrid --fixed", input, 2);
+    invoke("search 0 --dfs --hybrid", input, 2);
+    invoke("search 0 --dfs --reuse ignored", input, 2);
+    let old = invoke("search 0 --dfs --lines 1 --until-bags 1 --steps 10000 --workers 1",PLAN,3);
+    assert!(old.contains("status=incomplete progress=1 next_lines=auto"));
+    assert!(old.contains("bag=1 entry=Empty exit=Held"));
+}
+
+#[test]
+fn recorded_hybrid_prefix_requires_a_valid_transition_at_every_bag() {
+    let data = include_str!("../fixtures/hybrid-prefix.txt");
+    let input = format!("..........\n---\n{data}");
+    let out = invoke("search 0 --hybrid --until-bags 5 --steps 32 --workers 2", &input, 3);
+    assert!(out.contains("status=incomplete progress=6 mode=hybrid bags=5"), "{out}");
+    assert_eq!(out.matches("exit=Held").count(), 5);
+    assert!(out.contains("bag=3 entry=Held exit=Held progress=2 lines=2"));
+    // Removing one cell makes the first required successor impossible.
+    invoke("search 0 --hybrid --steps 32", &input.replacen('#', ".", 1), 1);
+}

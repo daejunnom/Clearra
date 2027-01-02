@@ -8,14 +8,17 @@ const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--audit]
 clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--audit]
 clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
-clearra-naga-eyes search PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
-clearra-naga-eyes resume PATH [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes search PROGRESS [--fixed|--dfs|--hybrid] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes resume PATH [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
 clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
 and IOTSZJL for optional pins. For verify-field separate the start and final
 boards by a line containing ---. The final board accepts only # and dots.
 Generate and search require a common final board. Use --fixed to require
 one placement diagram per bag. Verify always checks one fixed diagram.
+Search uses hybrid scheduling by default. --dfs requests ordered traversal.
+--reuse PATH accepts prior end fields separated by --- as untrusted hints.
+--until-bags N pauses at a nonterminal bag boundary and returns code 3.
 Defaults are entry E, 3 then 2 then 1 singles up to 40, unlimited steps, one result.
 See tools/naga-eyes/README.md.";
 
@@ -415,14 +418,26 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut interval = None;
     let mut output = None;
     let mut fixed = false;
+    let mut dfs = false;
+    let mut hybrid = false;
+    let mut until = None;
+    let mut reuse = None;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
-        if !resume && arg == "--fixed" {
-            fixed = true;
+        if !resume && matches!(arg.as_str(),"--fixed"|"--dfs"|"--hybrid") {
+            fixed |= arg == "--fixed";
+            dfs |= arg == "--dfs";
+            hybrid |= arg == "--hybrid";
             continue;
         }
         let val = args.next().ok_or(HELP)?;
         match arg.as_str() {
+            "--until-bags" => {
+                let n = val.parse().map_err(|_| "invalid depth")?;
+                if !(1..=GOAL).contains(&n) { return Err("invalid depth".into()); }
+                until = Some(n);
+            }
+            "--reuse" if !resume => reuse = Some(Path::new(val)),
             "--entry" if !resume => entries = modes(val)?,
             "--lines" if !resume => {
                 lines = val.parse().map_err(|_| "invalid lines")?;
@@ -440,19 +455,51 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         return Err("--save-every requires a checkpoint path".into());
     }
     if output.is_some() && path == output { return Err("proof and checkpoint need separate files".into()) }
-    let mut state = if resume {
-        Search::restore(&fs::read(initial).map_err(|e| e.to_string())?)?
+    if fixed as u8 + dfs as u8 + hybrid as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
+        return Err("incompatible strategies".into());
+    }
+    let mut mix = None;
+    let mut ordered = None;
+    if resume {
+        let data = fs::read(initial).map_err(|e|e.to_string())?;
+        if chain::Hybrid::matches(&data) { mix=Some(chain::Hybrid::restore(&data)?); }
+        else { ordered=Some(Search::restore(&data)?); }
     } else {
         let mut guides = read_input()?.replace("\r\n", "\n").split("\n---\n")
             .map(|diagram| parse_plan(diagram, true)).collect::<Result<Vec<_>, _>>()?;
         guides[0].lines = lines;
-        let create = if fixed { Search::new } else { Search::fields };
-        create(initial.parse().map_err(|_| "invalid progress")?, entries, guides)?
-    };
-    let previous = state.metrics().steps;
+        let progress = initial.parse().map_err(|_| "invalid progress")?;
+        if fixed || dfs {
+            let create = if fixed { Search::new } else { Search::fields };
+            ordered=Some(create(progress,entries,guides)?);
+        } else {
+            let mut samples = vec![];
+            if let Some(file) = reuse {
+                for board in fs::read_to_string(file).map_err(|e|e.to_string())?
+                    .replace("\r\n","\n").split("\n---\n") {
+                    samples.push(parse_plan(board,false)?.start);
+                }
+            }
+            mix=Some(chain::Hybrid::new(progress,entries,guides,&samples)?);
+        }
+    }
     let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
-    let result = state.run(workers, budget, CancellationToken::new(), checkpoint)?;
-    eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
+    let result = if let Some(state) = &mut mix {
+        let before = state.stats.steps;
+        let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
+        eprintln!("workers={workers} new_steps={} hybrid={:?}", state.stats.steps-before,state.stats);
+        result
+    } else {
+        let state = ordered.as_mut().unwrap();
+        if let Some(n) = until { state.until_bags(n); }
+        let previous = state.metrics().steps;
+        let result = state.run(workers, budget, CancellationToken::new(), checkpoint)?;
+        if until.is_some() && result == Outcome::Pending {
+            if let Some(p) = path { state.save(p)?; }
+        }
+        eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
+        result
+    };
     match result {
         Outcome::Solved(solution) => {
             let cert = if solution.variants.is_empty() {
@@ -478,9 +525,19 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
             Ok(ExitCode::SUCCESS)
         }
         Outcome::Pending => {
-            let (reached, goal) = state.current_goal().expect("live frontier");
-            println!("status=incomplete progress={reached} next_lines={goal}");
-            for (i, (hit, entry, exit)) in state.current_candidates().enumerate() {
+            let prefix;
+            let visits:Vec<_> = if let Some(state) = &mix {
+                prefix = state.prefix()?;
+                println!("status=incomplete progress={} mode=hybrid bags={}",state.progress(),prefix.len());
+                prefix.iter().map(|(hit,a,b)|(hit,*a,*b)).collect()
+            } else {
+                let state = ordered.as_ref().unwrap();
+                let (reached,goal) = state.current_goal().expect("live frontier");
+                if goal == 0 { println!("status=incomplete progress={reached} next_lines=auto"); }
+                else { println!("status=incomplete progress={reached} next_lines={goal}"); }
+                state.current_candidates().collect()
+            };
+            for (i, (hit, entry, exit)) in visits.into_iter().enumerate() {
                 let plan = &hit.plan;
                 println!("bag={} entry={entry:?} exit={exit:?} progress={} lines={}",
                          i + 1, plan.progress, plan.lines);
