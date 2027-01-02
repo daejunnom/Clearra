@@ -11,6 +11,7 @@ pub(super) struct Cache {
     pub stats: Stats,
     lists: HashMap<(Board, usize), Arc<[Placement]>>,
     evidence: HashMap<(Board, usize, Cells), Option<Lock>>,
+    hints: HashMap<(usize, Cells), String>,
 }
 
 impl Cache {
@@ -34,8 +35,29 @@ impl Cache {
             self.stats.witness_hits += 1;
             return lock.clone();
         }
-        self.stats.witness_queries += 1;
-        let lock = witness(board, p, cells);
+        // A complete list is also a negative witness. Only a hit can
+        // require a second traversal to recover the actual input sequence.
+        if self.lists.get(&(*board, p)).is_some_and(|list| !list.iter().any(|v| v.0 == cells)) {
+            self.stats.list_hits += 1;
+            return None;
+        }
+        // A path to the same physical target on a different board is only
+        // a hint. Validate every input against this exact board. The new
+        // lock supplies the spin and actual cleared row, never the old one.
+        let hint = self.hints.get(&(p, cells))
+            .and_then(|path| replay(board, p, path).ok())
+            .filter(|l| l.cells == cells);
+        let lock = if hint.is_some() {
+            self.stats.replays += 1;
+            hint
+        } else {
+            self.stats.witness_queries += 1;
+            let result = witness(board, p, cells);
+            if let Some(l) = &result {
+                self.hints.insert((p, cells), l.inputs.clone());
+            }
+            result
+        };
         if self.evidence.len() >= 32768 {
             self.evidence.clear();
         }
@@ -98,7 +120,7 @@ impl Position {
 
     // The product suffix recurrence visits subsets out of order. Reconstruct
     // their logical occupancy without assuming that any incoming edge exists.
-    fn subset(plan: &Plan, used: usize) -> Option<Self> {
+    pub(super) fn subset(plan: &Plan, used: usize) -> Option<Self> {
         let mut rows = [0; HEIGHT + 3];
         rows[..HEIGHT].copy_from_slice(&plan.start);
         for p in bits(used) {

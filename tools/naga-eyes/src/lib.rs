@@ -1,6 +1,7 @@
-//! Fixed-plan verification and one-bag candidate generation for Naga Eyes.
+//! One-bag generation, ordered chain search and independent Naga Eyes proofs.
 use clearra_core_domain::piece::piece_kind::PieceKind;
 
+pub mod proof;
 pub mod physics;
 pub use physics::{Board, Cells, Lock, can_spawn, replay, validate_board, witness};
 pub mod direct;
@@ -9,7 +10,7 @@ mod bag;
 mod bounds;
 mod generate;
 pub use bag::{compile, permutations, verify};
-pub use generate::{Advance, Candidate, Generator, Stats};
+pub use generate::{Advance, Candidate, Generator, Stats, chain};
 
 pub const PIECES: &[u8; 7] = b"IOTSZJL";
 pub const KINDS: usize = 7;
@@ -32,7 +33,7 @@ pub fn contains(mask: &Mask, rank: usize) -> bool {
     mask[rank / 64] & (1 << (rank % 64)) != 0
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub start: Board,
     pub slots: [Option<Cells>; 7],
@@ -67,7 +68,7 @@ pub type Paths = [Option<Route>; 2];
 
 /// Allowed modes at a bag boundary. A plan must cover every requested entry,
 /// but may choose a different allowed exit for each permutation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Modes {
     Empty,
     Held,
@@ -90,6 +91,13 @@ pub fn accepted(row: &[Mask; 2], exits: Modes) -> Mask {
         Modes::Held => row[H],
         Modes::Both => std::array::from_fn(|i| row[E][i] | row[H][i]),
     }
+}
+
+/// A complete last word has 48 low bits and 16 padding bits.
+pub fn first_missing(mask: &Mask) -> Option<usize> {
+    mask.iter().enumerate().find_map(|(word, bits)| {
+        (*bits != u64::MAX).then(|| word * 64 + bits.trailing_ones() as usize)
+    }).filter(|&rank| rank < RANKS)
 }
 
 pub fn count(mask: &Mask) -> usize {

@@ -1,9 +1,15 @@
 use clearra_naga_eyes::*;
+use std::{fs, path::Path};
+use clearra_core_domain::execution_cancellation::CancellationToken;
+use chain::{Outcome, Search};
 use std::{env, io::{self, Read}, process::ExitCode};
 
 const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--audit]
-clearra-naga-eyes generate PROGRESS [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--audit]
+clearra-naga-eyes generate PROGRESS [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
+clearra-naga-eyes search PROGRESS [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes resume PATH [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
 and IOTSZJL for logical targets. Generation keeps supplied targets fixed.
 Defaults are entry E, 3 then 2 then 1 singles up to 40, unlimited steps, one result.
@@ -35,6 +41,10 @@ fn show(q: &Queue) -> String {
 fn read_plan(with_slots: bool) -> Result<Plan, String> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
+    parse_plan(&input, with_slots)
+}
+
+fn parse_plan(input: &str, with_slots: bool) -> Result<Plan, String> {
     let rows: Vec<_> = input.lines().collect();
     if with_slots && rows.is_empty() {
         return Err("use .......... as an explicit empty field on stdin".into());
@@ -117,7 +127,7 @@ fn print_paths(plan: &Plan, g: &Graph, q: &Queue, entry: usize, exits: Modes) ->
 
 fn print_counts(c: &Coverage, entry: usize, exits: Modes) {
     let hits = accepted(&c[entry], exits);
-    let first = (0..RANKS).find(|&r| !contains(&hits, r));
+    let first = first_missing(&hits);
     println!("entry={} to_E={} to_H={} selected={} first_missing={}",
              mode(entry), count(&c[entry][E]), count(&c[entry][H]), count(&hits),
              first.map_or_else(|| "-".into(), |r| show(&permutations()[r])));
@@ -260,6 +270,7 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
     let mut lines = None;
     let mut steps: Option<u64> = None;
     let mut limit = 1usize;
+    let mut workers = chain::default_workers();
     let mut cross_check = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
@@ -272,6 +283,7 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
             "--entry" => entries = modes(val)?,
             "--lines" => lines = Some(val.parse().map_err(|_| "invalid lines")?),
             "--steps" => steps = Some(val.parse().map_err(|_| "invalid step budget")?),
+            "--workers" => workers = val.parse().map_err(|_| "invalid worker count")?,
             "--limit" => {
                 limit = val.parse().map_err(|_| "invalid result limit")?;
                 if limit == 0 {
@@ -281,38 +293,117 @@ fn generate_command(progress: &str, flags: &[String]) -> Result<ExitCode, String
             _ => return Err(HELP.into()),
         }
     }
-    let pins = read_plan(true)?;
-    let mut generator = Generator::new(pins.start, pins.slots, progress, entries, lines)?;
+    let mut pins = read_plan(true)?;
+    pins.progress = progress;
+    if lines == Some(0) { return Err("invalid lines".into()); }
+    pins.lines = lines.unwrap_or(0);
     let mut found = 0;
-    let (status, code) = loop {
-        // A candidate can yield before consuming the allowance. Charge only
-        // actual steps and carry the same budget across all requested results.
-        let remaining = steps.map(|n| n.saturating_sub(generator.stats().steps));
-        // A zero-cost poll can still report exhaustion after the last hit.
-        let chunk = remaining.unwrap_or(u64::MAX).min(65_536) as usize;
-        match generator.advance(chunk) {
-            Advance::Found(candidate) => {
-                found += 1;
-                print_candidate(found, &candidate, entries, cross_check)?;
-                if found == limit {
-                    break ("limit", ExitCode::SUCCESS);
-                }
-            }
-            Advance::Pending if chunk == 0 => break ("incomplete", ExitCode::from(3)),
-            Advance::Pending => continue,
-            Advance::Exhausted => {
-                let code = if found == 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS };
-                break ("exhausted", code);
-            }
-        }
+    let (result, metrics) = chain::enumerate(pins, entries, workers, steps, &mut |hit| {
+        found += 1;
+        print_candidate(found, hit, entries, cross_check)?;
+        Ok(found == limit)
+    })?;
+    let (status, code) = match result {
+        Outcome::Limit => ("limit", ExitCode::SUCCESS),
+        Outcome::Pending => ("incomplete", ExitCode::from(3)),
+        Outcome::Exhausted if found == 0 => ("exhausted", ExitCode::FAILURE),
+        Outcome::Exhausted => ("exhausted", ExitCode::SUCCESS),
+        Outcome::Solved(_) => unreachable!(),
     };
-    println!("status={status} found={found} stats={:?}", generator.stats());
+    println!("status={status} found={found} stats={metrics:?}");
     Ok(code)
+}
+
+fn report_chain(plans: &[Plan], entries: &[Modes]) {
+    let start = &plans[0];
+    let scope = if start.start == [0; HEIGHT] && start.progress == 0
+        && entries[0].indices().contains(&E) { "full" } else { "suffix" };
+    println!("status=certified scope={scope} start={} end={GOAL} bags={} ranks={RANKS}",
+             start.progress, plans.len());
+    for (i, (plan, entry)) in plans.iter().zip(entries).enumerate() {
+        println!("bag={} entry={entry:?} progress={} lines={}", i + 1, plan.progress, plan.lines);
+        print_plan(plan);
+    }
+}
+
+fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCode, String> {
+    let mut workers = chain::default_workers();
+    let mut entries = Modes::Empty;
+    let mut lines = 0;
+    let mut budget = None;
+    let mut path = resume.then(|| Path::new(initial));
+    let mut interval = None;
+    let mut output = None;
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        let val = args.next().ok_or(HELP)?;
+        match arg.as_str() {
+            "--entry" if !resume => entries = modes(val)?,
+            "--lines" if !resume => {
+                lines = val.parse().map_err(|_| "invalid lines")?;
+                if !(1..=3).contains(&lines) { return Err("invalid lines".into()); }
+            }
+            "--steps" => budget = Some(val.parse().map_err(|_| "invalid budget")?),
+            "--workers" => workers = val.parse().map_err(|_| "invalid workers")?,
+            "--checkpoint" if !resume => path = Some(Path::new(val)),
+            "--save-every" => interval = Some(val.parse().map_err(|_| "invalid interval")?),
+            "--proof" => output = Some(Path::new(val)),
+            _ => return Err(HELP.into()),
+        }
+    }
+    if path.is_none() && interval.is_some() {
+        return Err("--save-every requires a checkpoint path".into());
+    }
+    if output.is_some() && path == output { return Err("proof and checkpoint need separate files".into()) }
+    let mut state = if resume {
+        Search::restore(&fs::read(initial).map_err(|e| e.to_string())?)?
+    } else {
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
+        let mut guides = input.replace("\r\n", "\n").split("\n---\n")
+            .map(|diagram| parse_plan(diagram, true)).collect::<Result<Vec<_>, _>>()?;
+        guides[0].lines = lines;
+        Search::new(initial.parse().map_err(|_| "invalid progress")?, entries, guides)?
+    };
+    let previous = state.metrics().steps;
+    let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
+    let result = state.run(workers, budget, CancellationToken::new(), checkpoint)?;
+    eprintln!("workers={workers} new_steps={} stats={:?}", state.metrics().steps - previous, state.metrics());
+    match result {
+        Outcome::Solved(solution) => {
+            let cert = proof::certify(&solution.plans, &solution.entries)?;
+            let (plans, entries) = proof::check(&cert)?;
+            if plans != solution.plans || entries != solution.entries {
+                return Err("certificate changed the solution".into());
+            }
+            if let Some(path) = output { chain::save_atomic(path, cert.as_bytes())?; }
+            report_chain(&plans, &entries);
+            Ok(ExitCode::SUCCESS)
+        }
+        Outcome::Pending => {
+            println!("status=incomplete");
+            Ok(ExitCode::from(3))
+        }
+        Outcome::Exhausted => {
+            println!("status=exhausted");
+            Ok(ExitCode::FAILURE)
+        }
+        Outcome::Limit => unreachable!(),
+    }
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
     match args {
         [command] if command == "--help" => println!("{HELP}"),
+        [command] if command == "check" => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+            let (plans, entries) = proof::check(&text)?;
+            report_chain(&plans, &entries);
+        }
+        [command, first, flags @ ..] if command == "search" || command == "resume" => {
+            return chain_command(command == "resume", first, flags);
+        }
         [command, name, inputs] if command == "replay" && name.len() == 1 => {
             let p = piece(name.as_bytes()[0])?;
             let lock = replay(&read_plan(false)?.start, p, inputs)?;

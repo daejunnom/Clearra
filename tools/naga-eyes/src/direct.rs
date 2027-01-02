@@ -30,6 +30,9 @@ struct Walk<'a> {
     found: [bool; 2],
     all_depths: bool,
     stops: u8,
+    // Within this concrete permutation, the consumed prefix minus the
+    // exact held piece fixes both the used set and the lock depth.
+    seen: [u8; KINDS + 1],
 }
 
 impl Walk<'_> {
@@ -77,6 +80,14 @@ impl Walk<'_> {
         if depth == KINDS || (!self.all_depths && self.found[H] && (mode == H || self.found[E])) {
             return Ok(());
         }
+        // Cursor advances strictly, so a repeated state has already been
+        // explored to completion. Keep the original first path per exit.
+        let visited = &mut self.seen[usize::from(state.cursor)];
+        let held = 1u8 << state.hold_piece.map_or(0, piece_tag);
+        if *visited & held != 0 {
+            return Ok(());
+        }
+        *visited |= held;
         for (action, step) in turns(&self.draws, state, node.spawns)?.into_iter().flatten() {
             self.play(used, depth, action, step)?;
             if !self.all_depths && self.found[H] {
@@ -153,6 +164,7 @@ fn walk(
         found: [false; 2],
         all_depths,
         stops: 0,
+        seen: [0; KINDS + 1],
     };
     walk.visit(0, 0, state)?;
     Ok((walk.found, walk.stops))
@@ -193,6 +205,7 @@ pub fn audit(plan: &Plan, g: &Graph, coverage: &Coverage) -> Result<usize, Strin
         return Err("coverage includes nonexistent ranks".into());
     }
     let mut replayed = 0;
+    let mut checked = RouteAudit::new(plan, g);
     for (rank, q) in permutations().iter().enumerate() {
         for entry in [E, H] {
             let paths = direct(g, q, entry)?;
@@ -201,7 +214,7 @@ pub fn audit(plan: &Plan, g: &Graph, coverage: &Coverage) -> Result<usize, Strin
                     return Err(format!("coverage mismatch at rank {rank}, {entry} -> {exit}"));
                 }
                 if let Some(route) = &paths[exit] {
-                    check_route(plan, g, q, entry, exit, route)
+                    checked.check(q, entry, exit, route)
                         .map_err(|e| format!("rank {rank}, {entry} -> {exit}: {e}"))?;
                     replayed += 1;
                 }
@@ -215,14 +228,18 @@ pub fn audit(plan: &Plan, g: &Graph, coverage: &Coverage) -> Result<usize, Strin
 // piece of the following bag has a distinct identity, even at equal kind.
 fn select(
     node: &Node,
+    checked: &mut u8,
     draws: &mut impl Iterator<Item = usize>,
     held: &mut Option<usize>,
     action: char,
 ) -> Result<usize, String> {
     const NEXT_BAG: usize = KINDS;
-    let spawn = |p| {
-        if !can_spawn(&node.board, p) || node.spawns & (1 << p) == 0 {
-            return Err("blocked spawn or missing graph spawn");
+    let mut spawn = |p: usize| {
+        if *checked & (1u8 << p) == 0 {
+            if node.spawns & (1usize << p) == 0 || !can_spawn(&node.board, p) {
+                return Err("blocked spawn or missing graph spawn");
+            }
+            *checked |= 1 << p;
         }
         Ok(())
     };
@@ -261,71 +278,129 @@ pub fn check_route(
     exit: usize,
     route: &[Step],
 ) -> Result<(), String> {
-    validate_queue(q, entry)?;
-    if !matches!(exit, E | H) || !(1..=KINDS).contains(&route.len()) {
-        return Err("invalid exit or route length".into());
-    }
-    if plan.progress >= GOAL || !(1..=3).contains(&plan.lines) || plan.progress + plan.lines > GOAL {
-        return Err("invalid line target".into());
+    RouteAudit::new(plan, g).check(q, entry, exit, route)
+}
+
+/// A single immutable diagram and graph own all these proofs. An edge
+/// depends only on its board, the fixed slot and the exact input string.
+/// Draw consumption, hold selection, row labels and stopping remain specific
+/// to each route. A changed graph or plan must start with an empty audit.
+pub(crate) struct RouteAudit<'a> {
+    plan: &'a Plan,
+    graph: &'a Graph,
+    spawns: [u8; ALL + 1],
+    locks: [u8; ALL + 1],
+}
+
+impl<'a> RouteAudit<'a> {
+    pub(crate) fn new(plan: &'a Plan, graph: &'a Graph) -> Self {
+        Self { plan, graph, spawns: [0; ALL + 1], locks: [0; ALL + 1] }
     }
 
-    let mut draws = q.iter().copied();
-    let mut held = if entry == H { draws.next() } else { None };
-    let mut board = plan.start;
-    let mut physical_to_logical: [i8; HEIGHT] = std::array::from_fn(|i| i as i8);
-    let mut used = 0usize;
-    let mut deleted = 0u32;
-    let mut steps = route.iter();
-    loop {
-        let node = &g[used];
-        if !node.present || node.board != board || node.deleted != deleted {
-            return Err("route board or deleted rows disagree with graph".into());
+    pub(crate) fn check(
+        &mut self,
+        q: &Queue,
+        entry: usize,
+        exit: usize,
+        route: &[Step],
+    ) -> Result<(), String> {
+        let plan = self.plan;
+        let g = self.graph;
+        validate_queue(q, entry)?;
+        if !matches!(exit, E | H) || !(1..=KINDS).contains(&route.len()) {
+            return Err("invalid exit or route length".into());
         }
-        let singles = deleted.count_ones() as usize;
-        let stop = singles == plan.lines && (plan.terminal() || used == ALL);
-        if node.accepting != stop {
-            return Err("incorrect graph stop condition".into());
+        if plan.progress >= GOAL || !(1..=3).contains(&plan.lines) || plan.progress + plan.lines > GOAL {
+            return Err("invalid line target".into());
         }
-        if stop {
-            if steps.next().is_some() {
-                return Err("extra lock after completion".into());
+
+        let mut draws = q.iter().copied();
+        let mut held = if entry == H { draws.next() } else { None };
+        let mut board = plan.start;
+        let mut physical_to_logical: [i8; HEIGHT] = std::array::from_fn(|i| i as i8);
+        let mut used = 0usize;
+        let mut deleted = 0u32;
+        let mut steps = route.iter();
+        loop {
+            let node = &g[used];
+            if !node.present || node.board != board || node.deleted != deleted {
+                return Err("route board or deleted rows disagree with graph".into());
             }
-            break;
-        }
-
-        let step = steps.next().ok_or("route stopped early")?;
-        let p = select(node, &mut draws, &mut held, step.action)?;
-        if p != step.piece || used & (1 << p) != 0 {
-            return Err("wrong or repeated locked piece".into());
-        }
-        let mut target = plan.slots[p].ok_or("missing logical slot")?;
-        let evidence = node.edges[p].as_ref().ok_or("missing lock evidence")?;
-        let lock = replay(&board, p, &evidence.inputs)?;
-        if lock != *evidence {
-            return Err("lock evidence disagrees with replay".into());
-        }
-
-        // Map cells back before shifting labels. Deleting a physical row
-        // reveals one previously invisible logical row at the ceiling.
-        let mut logical = lock.cells.map(|(x, y)| (x, physical_to_logical[y as usize]));
-        target.sort_unstable();
-        logical.sort_unstable();
-        if logical != target {
-            return Err("lock violates the fixed logical slot".into());
-        }
-        if let Some(row) = lock.cleared {
-            if !lock.spin || singles >= plan.lines {
-                return Err("unexpected line clear".into());
+            let singles = deleted.count_ones() as usize;
+            let stop = singles == plan.lines && (plan.terminal() || used == ALL);
+            if node.accepting != stop {
+                return Err("incorrect graph stop condition".into());
             }
-            deleted |= 1 << physical_to_logical[row];
-            physical_to_logical.copy_within(row + 1.., row);
-            physical_to_logical[HEIGHT - 1] = (HEIGHT + singles) as i8;
+            if stop {
+                if steps.next().is_some() {
+                    return Err("extra lock after completion".into());
+                }
+                break;
+            }
+
+            let step = steps.next().ok_or("route stopped early")?;
+            let p = select(node, &mut self.spawns[used], &mut draws, &mut held, step.action)?;
+            if p != step.piece || used & (1 << p) != 0 {
+                return Err("wrong or repeated locked piece".into());
+            }
+            let lock = node.edges[p].as_ref().ok_or("missing lock evidence")?;
+            if self.locks[used] & (1 << p) == 0 {
+                let mut target = plan.slots[p].ok_or("missing logical slot")?;
+                if replay(&board, p, &lock.inputs)? != *lock {
+                    return Err("lock evidence disagrees with replay".into());
+                }
+                // The graph's deletion mask was checked on entry. Equal masks
+                // imply equal physical-to-logical maps regardless of order.
+                let mut logical = lock.cells.map(|(x, y)| (x, physical_to_logical[y as usize]));
+                target.sort_unstable();
+                logical.sort_unstable();
+                if logical != target {
+                    return Err("lock violates the fixed logical slot".into());
+                }
+                self.locks[used] |= 1 << p;
+            }
+
+            // A clear reveals one previously invisible row at the ceiling.
+            if let Some(row) = lock.cleared {
+                if !lock.spin || singles >= plan.lines {
+                    return Err("unexpected line clear".into());
+                }
+                deleted |= 1 << physical_to_logical[row];
+                physical_to_logical.copy_within(row + 1.., row);
+                physical_to_logical[HEIGHT - 1] = (HEIGHT + singles) as i8;
+            }
+            used |= 1 << p;
+            board = lock.after;
         }
-        used |= 1 << p;
-        board = lock.after;
+        if held.is_some() != (exit == H) {
+            return Err("incorrect exit hold mode".into());
+        }
+        Ok(())
     }
-    if held.is_some() != (exit == H) {
-        return Err("incorrect exit hold mode".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_audit_still_consumes_each_draw_and_checks_the_exit() {
+        let t = 2;
+        let mut plan = Plan { progress: 39, lines: 1, ..Plan::default() };
+        plan.start[..3].copy_from_slice(&[1007, 71, 15]);
+        plan.slots[t] = Some([(4, 0), (4, 1), (3, 1), (5, 1)]);
+        let g = compile(&plan).unwrap();
+        let mut checked = RouteAudit::new(&plan, &g);
+        let mut queue = [t, 0, 1, 3, 4, 5, 6];
+        let play = [Step { action: 'P', piece: t }];
+        let hold = [Step { action: 'S', piece: t }];
+        checked.check(&queue, E, E, &play).unwrap();
+        assert_eq!(checked.locks[0], 1 << t);
+        queue.swap(0, 1);
+        assert!(checked.check(&queue, E, E, &play).is_err());
+        assert!(checked.check(&queue, E, E, &hold).is_err());
+        checked.check(&queue, E, H, &hold).unwrap();
+        checked.check(&queue, H, H, &play).unwrap();
+        assert_eq!(checked.locks[0], 1 << t);
     }
-    Ok(())
 }

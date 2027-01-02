@@ -340,6 +340,17 @@ impl Frontier {
         }
     }
 
+    // A positive Sonic drop overwrites the spin flag. A stationary
+    // drop preserves the exact arrival, which is already in the frontier.
+    fn expand_and_drop(&mut self, b: &Board, piece: &Piece, head: usize, distance: i8) {
+        self.expand(b, piece, head);
+        if distance > 0 {
+            let pose = self.nodes[head].pose;
+            let drop = Pose { y: pose.y - distance, turn: None, ..pose };
+            self.enqueue(drop, head, b'S');
+        }
+    }
+
     fn path(&self, mut head: usize) -> String {
         let mut path = Vec::new();
         while head != 0 {
@@ -357,7 +368,11 @@ impl Frontier {
 }
 
 /// Return one legal input sequence to these physical cells if it exists.
-pub fn witness(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
+pub fn witness(b: &Board, p: usize, target: Cells) -> Option<Lock> {
+    find_lock::<true>(b, p, target)
+}
+
+fn find_lock<const FAST: bool>(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
     let piece = spawned(b, p).ok()?;
     if target.iter().any(|&(x, y)| y >= HEIGHT || blocked(b, x, y)) {
         return None;
@@ -389,7 +404,28 @@ pub fn witness(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
     if origins.iter().all(Option::is_none) {
         return None;
     }
+    if FAST && !needs_spin {
+        // A witnessed move is a sufficient certificate. Try a single turn,
+        // horizontal travel and a hard drop before exploring kick sequences.
+        // A blocked turn or any displaced landing leaves the BFS intact.
+        for (r, origin) in origins.iter().enumerate() {
+            let Some((x, _)) = origin else { continue };
+            let mut input = [b'H'; 16];
+            let mut len = 0;
+            if r != 0 {
+                input[0] = b"-C2A"[r];
+                len += 1;
+            }
+            let dx = x - piece.spawn.x;
+            let end = len + dx.unsigned_abs() as usize;
+            input[len..end].fill(if dx < 0 { b'L' } else { b'R' });
+            if let Ok(lock) = replay(b, p, std::str::from_utf8(&input[..=end]).unwrap()) {
+                if lock.cells == target { return Some(lock) }
+            }
+        }
+    }
     // Every terminal H is equivalent to S followed by a stationary H.
+    let landings = Landings::new(b);
     let mut frontier = Frontier::new(piece.spawn);
     let mut head = 0;
     while head < frontier.nodes.len() {
@@ -399,9 +435,13 @@ pub fn witness(b: &Board, p: usize, mut target: Cells) -> Option<Lock> {
             assert_eq!(lock.cells, target);
             return Some(lock);
         }
-        frontier.expand(b, piece, head);
-        let drop = piece.advance(b, pose, b'S').expect("legal pose");
-        frontier.enqueue(drop, head, b'S');
+        if !FAST {
+            frontier.expand(b, piece, head);
+            let drop = piece.advance(b, pose, b'S').expect("legal pose");
+            frontier.enqueue(drop, head, b'S');
+        } else if frontier.nodes[head].first_pose {
+            frontier.expand_and_drop(b, piece, head, landings.distance(piece.cells(pose)));
+        }
         head += 1;
     }
     None
@@ -507,15 +547,7 @@ fn enumerate<T>(
         // Every effective move overwrites or clears rotation evidence.
         // Incoming spin classes affect this lock only, never its successors.
         if first_pose {
-            frontier.expand(b, piece, head);
-            if distance > 0 {
-                let drop = Pose {
-                    y: pose.y - distance,
-                    turn: None,
-                    ..pose
-                };
-                frontier.enqueue(drop, head, b'S');
-            }
+            frontier.expand_and_drop(b, piece, head, distance);
         }
         head += 1;
     }
@@ -536,4 +568,27 @@ pub fn locks(b: &Board, p: usize) -> Vec<Lock> {
 /// all candidates before their fixed logical slots have even been checked.
 pub(crate) fn placements(b: &Board, p: usize) -> Vec<(Cells, Option<usize>)> {
     enumerate(b, p, |cells, row, _, _| (cells, row))
+}
+
+#[cfg(test)]
+#[test]
+fn targeted_shortcuts_equal_scalar_sonic_and_full_frontier() {
+    for rows in [&[0u16][..], &[1007, 64, 8, 0, 6, 8], &[1016, 712, 975, 262, 14, 59, 24, 112],
+                 &[4, 0, 20, 0, 8], &[16, 1007, 71, 15], &[7, 0, 7]] {
+        let mut b = [0; crate::HEIGHT];
+        b[..rows.len()].copy_from_slice(rows);
+        for (p, piece) in RULES.iter().enumerate() {
+            for shape in piece.offsets {
+                for x in -3..WIDTH {
+                    for y in 0..HEIGHT {
+                        let cells = shape.map(|(i, j)| (x + i, y + j));
+                        if cells.iter().any(|&(x, y)| blocked(&b, x, y)) { continue; }
+                        let result = |l: Lock| (l.cells, l.cleared, l.after);
+                        assert_eq!(witness(&b, p, cells).map(result),
+                            find_lock::<false>(&b, p, cells).map(result));
+                    }
+                }
+            }
+        }
+    }
 }

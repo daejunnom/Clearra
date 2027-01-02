@@ -11,7 +11,9 @@ fn invoke(args: &str, input: &str, code: i32) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        assert!(code == 2 && e.kind() == std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(code), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
@@ -159,4 +161,57 @@ fn two_separate_singles_with_no_pins() {
         assert_eq!(clears.len(), 4);
         assert!(clears.iter().all(|l| !l.contains("spin=none")));
     }
+}
+
+#[test]
+fn chain_cli_certifies_only_the_input_scope() {
+    let first = include_str!("../fixtures/first.txt");
+    let last = include_str!("../fixtures/last.txt");
+    let input = format!("{first}---\n{last}");
+    let out = invoke("search 38 --entry both --workers 3 --steps 5000", &input, 0);
+    assert!(out.contains("status=certified scope=suffix start=38 end=40 bags=2"));
+    assert!(out.contains("bag=2 entry=Held progress=39 lines=1"));
+    invoke("search 38 --steps 0", first, 3);
+    invoke("search 38 --workers 0", first, 2);
+    invoke("search 38 --save-every 1", first, 2);
+    invoke("search 38 --lines 3", first, 2);
+    invoke("search 38 --lines 1", &format!("{first}---\n{first}"), 1);
+    invoke("check", last, 2);
+}
+
+#[test]
+fn durable_resume_and_recheck_from_another_process() {
+    // Test artifacts stay under the same managed Cargo output slot.
+    let root = std::path::Path::new(env!("CARGO_BIN_EXE_clearra-naga-eyes"))
+        .parent().unwrap().join(format!("naga-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let chk = root.join("frontier");
+    let proof = root.join("proof");
+    let call = |args: &[&str], data: &[u8], code: i32| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_clearra-naga-eyes"))
+            .current_dir(&root)
+            .args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        out.stdout
+    };
+    let first = include_bytes!("../fixtures/first.txt");
+    call(&["search", "38", "--entry", "both", "--workers", "1", "--checkpoint",
+           "frontier", "--steps", "3", "--save-every", "1"], first, 3);
+    let initial = std::fs::read(&chk).unwrap();
+    // Refuse a conflicting staging file without replacing the good snapshot.
+    let partial = root.join(format!("frontier.{}.partial", std::process::id()));
+    std::fs::write(&partial, b"interrupted").unwrap();
+    assert!(clearra_naga_eyes::chain::save_atomic(&chk, b"incomplete").is_err());
+    assert_eq!(std::fs::read(&chk).unwrap(), initial);
+    let out = call(&["resume", "frontier", "--workers", "4", "--steps", "5000",
+                     "--save-every", "7", "--proof", "proof"], &[], 0);
+    let accepted = call(&["check"], &std::fs::read(&proof).unwrap(), 0);
+    assert_eq!(accepted, out);
+    std::fs::write(&chk, &initial[..initial.len() / 2]).unwrap();
+    call(&["resume", "frontier", "--steps", "1"], &[], 2);
+    std::fs::remove_dir_all(root).unwrap();
 }

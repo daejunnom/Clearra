@@ -262,8 +262,8 @@ fn all_locks_equal_individually_probed_fixture_targets() {
     use std::collections::BTreeSet;
 
     // Independent target universe from the reviewed matrices. Query each
-    // target by scalar Sonic replay, which uses neither the column distance
-    // nor the dense lock aliases or row-deficit filter in bulk enumeration.
+    // target separately, bypassing bulk lock aliases and row deficits.
+    // A scalar unit test also bypasses column distances and shortcut paths.
     let mut high = EMPTY;
     high[20] = 40;
     high[21] = 64;

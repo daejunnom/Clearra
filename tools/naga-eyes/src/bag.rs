@@ -170,74 +170,160 @@ pub fn verify(g: &Graph) -> Coverage {
 
 pub(crate) type StopMasks = [[Mask; KINDS]; 2];
 
-pub(crate) fn propagate(g: &Graph, mut stops: Option<&mut StopMasks>) -> Coverage {
-    let idx = index();
-    let mut out = [[[0; WORDS]; 2]; 2];
-    for entry in [E, H] {
-        let mut reached = vec![[[0u64; WORDS]; 2]; ALL + 1];
-        reached[0][entry] = idx.full;
-        for (used, node) in g.iter().enumerate() {
-            if !node.present {
-                continue;
+// In reverse subset order every successor already knows whether it can
+// reach an accepting node. Ignoring the incoming supply here gives an upper
+// bound only. The forward pass still checks the exact draw and both spawns.
+fn useful_edges(g: &Graph) -> [usize; ALL + 1] {
+    let mut edges = [0; ALL + 1];
+    for (used, node) in g.iter().enumerate().rev() {
+        if !node.present || node.accepting {
+            continue;
+        }
+        let mut choices = node.spawns & (ALL ^ used);
+        while choices != 0 {
+            let p = choices.trailing_zeros() as usize;
+            let bit = 1 << p;
+            choices &= choices - 1;
+            let child = used | bit;
+            if node.edges[p].is_some()
+                && (edges[child] != 0 || (g[child].present && g[child].accepting))
+            {
+                edges[used] |= bit;
             }
-            let k = used.count_ones() as usize;
-            for mode in [E, H] {
-                let mut active = reached[used][mode];
-                if active.iter().all(|&word| word == 0) {
-                    continue;
+        }
+    }
+    edges
+}
+
+// A held piece can be exchanged, but hold never becomes empty again.
+// The only possible (entry, current mode) pairs are EE, EH, HH.
+#[derive(Clone)]
+struct Reached {
+    ee: Mask,
+    eh: Mask,
+    hh: Mask,
+}
+
+impl Default for Reached {
+    fn default() -> Self {
+        Self { ee: [0; WORDS], eh: [0; WORDS], hh: [0; WORDS] }
+    }
+}
+
+pub(crate) fn propagate(g: &Graph, mut stops: Option<&mut StopMasks>) -> Coverage {
+    let mut out = [[[0; WORDS]; 2]; 2];
+    let moves = useful_edges(g);
+    if moves[0] == 0 && !g[0].accepting {
+        return out;
+    }
+    let idx = index();
+    // Adding one unused bit advances the numeric subset by at most HALF.
+    // The destination at distance HALF reuses the source slot only after
+    // the source has been read. Live intervals therefore fit in HALF slots.
+    const HALF: usize = 1 << (KINDS - 1);
+    let mut reached = vec![Reached::default(); HALF];
+    reached[0].ee = idx.full;
+    reached[0].hh = idx.full;
+    for (used, node) in g.iter().enumerate() {
+        let mut pending = moves[used];
+        if !node.present || (pending == 0 && !node.accepting) {
+            // No incoming bit was issued to a dead node.
+            continue;
+        }
+        let Reached { mut ee, mut eh, mut hh } = std::mem::take(&mut reached[used % HALF]);
+        let k = used.count_ones() as usize;
+        if node.accepting {
+            for w in 0..WORDS {
+                out[E][E][w] |= ee[w];
+                out[E][H][w] |= eh[w];
+                out[H][H][w] |= hh[w];
+            }
+            if let (Some(masks), Some(layer)) = (stops.as_deref_mut(), k.checked_sub(1)) {
+                for w in 0..WORDS {
+                    masks[E][layer][w] |= ee[w] | eh[w];
+                    masks[H][layer][w] |= hh[w];
                 }
-                if node.accepting {
-                    if let Some(ref mut masks) = stops {
-                        for (dst, src) in masks[entry][k - 1].iter_mut().zip(active) {
-                            *dst |= src;
-                        }
-                    }
-                    for (dst, src) in out[entry][mode].iter_mut().zip(active) {
-                        *dst |= src;
-                    }
-                    continue;
+            }
+            continue;
+        }
+        if node.spawns != ALL {
+            let mut blocked = ALL & !node.spawns;
+            while blocked != 0 {
+                let piece = blocked.trailing_zeros() as usize;
+                blocked &= blocked - 1;
+                for w in 0..WORDS {
+                    ee[w] &= !idx.at[k][piece][w];
                 }
-                if k == KINDS {
-                    continue;
-                }
-                let cursor = k + usize::from(mode == H);
-                if node.spawns != ALL {
-                    // At the boundary all seven possible next draws must spawn.
-                    if cursor == KINDS {
-                        continue;
-                    }
-                    for p in 0..KINDS {
-                        if node.spawns & (1 << p) == 0 {
-                            for (word, blocked) in active.iter_mut().zip(idx.at[cursor][p]) {
-                                *word &= !blocked;
-                            }
-                        }
+                if k + 1 < KINDS {
+                    for w in 0..WORDS {
+                        let allowed = !idx.at[k + 1][piece][w];
+                        eh[w] &= allowed;
+                        hh[w] &= allowed;
                     }
                 }
-                for p in 0..KINDS {
-                    let bit = 1 << p;
-                    if used & bit != 0 || node.spawns & bit == 0 || node.edges[p].is_none() {
-                        continue;
-                    }
-                    let dst = &mut reached[used | bit];
-                    for (w, &word) in active.iter().enumerate() {
-                        if mode == E {
-                            let matched = SupplyWord::matching(
-                                word, piece_tag(kind(p)), 0, k + 1 < KINDS, idx.at[k][p][w],
-                                || idx.at[k + 1][p][w],
-                            );
-                            dst[E][w] |= matched.current;
-                            dst[H][w] |= matched.exchange;
-                        } else if cursor == KINDS {
-                            dst[H][w] |= word; // only the held piece remains
-                        } else {
-                            // Among the first k+2 draws only held and active are unused.
-                            dst[H][w] |= word & idx.prefix[cursor][p][w];
-                        }
-                    }
+            }
+            // A boundary swap requires every possible next draw to spawn.
+            if k + 1 == KINDS {
+                eh.fill(0);
+                hh.fill(0);
+            }
+        }
+        while pending != 0 {
+            let p = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let dst = &mut reached[(used | (1 << p)) % HALF];
+            if k + 1 == KINDS {
+                // The only unused piece is the remaining draw or reserve.
+                for w in 0..WORDS {
+                    dst.ee[w] |= ee[w];
+                    dst.eh[w] |= eh[w];
+                    dst.hh[w] |= hh[w];
+                }
+            } else {
+                // Among the first k+2 draws only held and active are unused.
+                let tag = piece_tag(kind(p));
+                for w in 0..WORDS {
+                    let matched = SupplyWord::matching(
+                        ee[w], tag, 0, true, idx.at[k][p][w],
+                        || idx.at[k + 1][p][w],
+                    );
+                    let playable = idx.prefix[k + 1][p][w];
+                    dst.ee[w] |= matched.current;
+                    dst.eh[w] |= matched.exchange | (eh[w] & playable);
+                    dst.hh[w] |= hh[w] & playable;
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_frontier_preserves_every_terminal_depth() {
+        // Each accepting child reuses the numeric slot of its parent.
+        // Reaching one may end play after any of the seven locks.
+        let last = 1 << (KINDS - 1);
+        let g: Graph = std::array::from_fn(|s| Node {
+            present: true,
+            spawns: if s == 3 { ALL ^ 4 } else { ALL },
+            accepting: s & last != 0,
+            edges: std::array::from_fn(|p| (s & (1 << p) == 0).then(Lock::default)),
+            ..Node::default()
+        });
+        let mut masks = [[[0; WORDS]; KINDS]; 2];
+        assert_eq!(propagate(&g, Some(&mut masks)), reference(&g));
+        for (entry, depths) in masks.iter().enumerate() {
+            assert!(depths.iter().all(|m| count(m) != 0 && m[WORDS - 1] >> (RANKS % 64) == 0));
+            for (rank, q) in permutations().iter().enumerate() {
+                let bits = depths.iter().enumerate().fold(0u8, |bits, (d, mask)| {
+                    bits | (u8::from(contains(mask, rank)) << d)
+                });
+                assert_eq!(bits, direct_stops(&g, q, entry).unwrap(), "rank {rank} entry {entry}");
+            }
+        }
+    }
 }

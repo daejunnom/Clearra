@@ -6,7 +6,10 @@ use crate::*;
 use clearra_supply::{execution_automaton::piece_tag, hold_automaton::HoldAutomatonState};
 use std::collections::HashSet;
 
+pub mod chain;
 mod physical;
+use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
 use physical::{Cache, Openings, Placement, Position, Prefix};
 
 type Slots = [Option<Cells>; KINDS];
@@ -22,7 +25,7 @@ fn bits(mut set: usize) -> impl Iterator<Item = usize> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Candidate {
     pub plan: Plan,
     pub coverage: Coverage,
@@ -56,12 +59,52 @@ pub struct Stats {
     pub incidence_cuts: u64,
     pub order_cuts: u64,
     pub repeated: u64,
+    pub replays: u64,
+    pub proof_hits: u64,
     pub verified: u64,
     pub emitted: u64,
 }
 
+// Each new terminal counterexample binds at least one more piece, and
+// each seed takes at most seven turns. Positions are logical DFS ordinals,
+// independent of range boundaries, worker count and completion time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+struct Ordinal([u16; KINDS * KINDS]);
+
+impl Default for Ordinal {
+    fn default() -> Self { Self([0; KINDS * KINDS]) }
+}
+
+impl Ordinal {
+    fn descend(&mut self, reverse_index: usize) {
+        let i = self.0.iter().position(|&v| v == 0).expect("finite seed depth");
+        self.0[i] = u16::MAX - u16::try_from(reverse_index).expect("bounded lock list");
+    }
+}
+
+#[derive(Default)]
+struct Prior {
+    prefixes: HashMap<SeedKey, Ordinal>,
+    probes: HashMap<Slots, Ordinal>,
+    results: HashMap<Slots, Arc<std::sync::OnceLock<Option<Box<Candidate>>>>>,
+}
+
+// An earlier expansion either completed or owns all its unvisited work
+// ahead of us. Seeing a later expansion must NEVER suppress the earlier one.
+fn claim<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Ordinal>, key: K, at: Ordinal) -> bool {
+    if map.len() >= 32768 { map.clear(); }
+    if let Some(old) = map.get_mut(&key) {
+        if *old <= at { return false }
+        *old = at;
+    } else {
+        map.insert(key, at);
+    }
+    true
+}
+
 #[derive(Clone, Copy, Default)]
 struct Draft {
+    order: Ordinal,
     slots: Slots,
     taken: [u16; HEIGHT + 3],
     prefix: Prefix,
@@ -160,7 +203,7 @@ struct Action {
 
 enum Task {
     Visit(State),
-    Next(State, Vec<Action>),
+    Next(State, Vec<Action>, usize),
     Probe(Draft),
 }
 
@@ -174,13 +217,14 @@ pub struct Generator {
     template: Plan,
     entries: Modes,
     goals: Vec<usize>,
-    root: Option<Openings>,
+    root: Option<Arc<Openings>>,
     cache: Cache,
     stack: Vec<Task>,
     free: Vec<Vec<Action>>,
     seen: HashSet<SeedKey>,
     probed: HashSet<Slots>,
     emitted: HashSet<Slots>,
+    shared: Option<Arc<Mutex<Prior>>>,
 }
 
 impl Generator {
@@ -213,6 +257,7 @@ impl Generator {
             seen: HashSet::new(),
             probed: HashSet::new(),
             emitted: HashSet::new(),
+            shared: None,
         })
     }
 
@@ -231,13 +276,15 @@ impl Generator {
             match self.stack.pop() {
                 None => self.start_goal(),
                 Some(Task::Visit(state)) => self.visit(state),
-                Some(Task::Next(state, mut actions)) => {
+                Some(Task::Next(mut state, mut actions, offset)) => {
                     let action = actions.pop().expect("pending action");
+                    let reverse_index = offset + actions.len();
                     if actions.is_empty() {
                         self.free.push(actions);
                     } else {
-                        self.stack.push(Task::Next(state, actions));
+                        self.stack.push(Task::Next(state, actions, offset));
                     }
+                    state.draft.order.descend(reverse_index);
                     self.follow(state, action);
                 }
                 Some(Task::Probe(draft)) => {
@@ -271,7 +318,7 @@ impl Generator {
             self.cache.stats.opening_cuts += 1;
             return;
         }
-        let root = self.root.get_or_insert_with(|| Openings::new(plan.start, &mut self.cache));
+        let root = self.root.get_or_insert_with(|| Arc::new(Openings::new(plan.start, &mut self.cache)));
         let mut draft = Draft::default();
         draft.taken[..HEIGHT].copy_from_slice(&plan.start);
         for (p, &slot) in plan.slots.iter().enumerate() {
@@ -313,10 +360,18 @@ impl Generator {
 
     fn visit(&mut self, s: State) {
         let key = (s.draft.slots, s.used, s.queue, s.supply.hold_empty);
-        if !remember(&mut self.seen, key) {
+        let fresh = match &self.shared {
+            Some(shared) => claim(&mut shared.lock().unwrap().prefixes, key, s.draft.order),
+            None => remember(&mut self.seen, key),
+        };
+        if !fresh {
             self.cache.stats.repeated += 1;
             return;
         }
+        self.expand(s);
+    }
+
+    fn expand(&mut self, s: State) {
         let mut actions = self.free.pop().unwrap_or_default();
         let board = s.pos.board;
         let spawns = (0..KINDS).fold(0, |mask, p| mask | (usize::from(can_spawn(&board, p)) << p));
@@ -380,7 +435,7 @@ impl Generator {
                 (row.is_none(), !starts)
             });
             actions.reverse();
-            self.stack.push(Task::Next(s, actions));
+            self.stack.push(Task::Next(s, actions, 0));
         }
     }
 
@@ -422,10 +477,38 @@ impl Generator {
     }
 
     fn probe(&mut self, draft: Draft) -> Option<Candidate> {
-        if self.emitted.contains(&draft.slots) || !remember(&mut self.probed, draft.slots) {
+        let fresh = match &self.shared {
+            Some(shared) => claim(&mut shared.lock().unwrap().probes, draft.slots, draft.order),
+            None => !self.emitted.contains(&draft.slots) && remember(&mut self.probed, draft.slots),
+        };
+        if !fresh {
             self.cache.stats.repeated += 1;
             return None;
         }
+        // A later worker may have finished the same complete diagram
+        // first. Its *position* never wins, but its verified result is
+        // independent of which prefix reached it. Partial terminal probes
+        // also schedule extensions and therefore never enter this cache.
+        if let Some(shared) = &self.shared {
+            if draft.prefix.known == ALL {
+                let cell = {
+                    let mut shared = shared.lock().unwrap();
+                    if shared.results.len() >= 2048 { shared.results.clear(); }
+                    shared.results.entry(draft.slots).or_default().clone()
+                };
+                let mut reused = true;
+                let result = cell.get_or_init(|| {
+                    reused = false;
+                    self.evaluate(draft).map(Box::new)
+                });
+                self.cache.stats.proof_hits += u64::from(reused);
+                return result.as_deref().cloned();
+            }
+        }
+        self.evaluate(draft)
+    }
+
+    fn evaluate(&mut self, draft: Draft) -> Option<Candidate> {
         let plan = Plan { slots: draft.slots, ..self.template };
         if plan.terminal() && draft.prefix.known.count_ones() < 6 {
             // An opening pair of two unassigned kinds is a concrete
@@ -454,7 +537,7 @@ impl Generator {
         self.cache.stats.verified += 1;
         for &entry in self.entries.indices() {
             let hits = accepted(&coverage[entry], Modes::Both);
-            if let Some(r) = (0..RANKS).find(|&r| !contains(&hits, r)) {
+            if let Some(r) = first_missing(&hits) {
                 if plan.terminal() && draft.prefix.known != ALL {
                     self.cache.stats.extensions += 1;
                     self.seed(draft, Some((entry, permutations()[r])));
@@ -467,7 +550,7 @@ impl Generator {
         } else {
             (minimal_exits(&coverage, self.entries), Some(g[ALL].board))
         };
-        self.emitted.insert(plan.slots);
+        if self.shared.is_none() { self.emitted.insert(plan.slots); }
         self.cache.stats.emitted += 1;
         let stops = masks.map(|m| std::array::from_fn(|entry| {
             let mut depths = vec![0; RANKS];
