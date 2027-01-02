@@ -9,15 +9,18 @@ const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
 clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--spin-orders] [--audit]
 clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--spin-orders] [--audit]
 clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
-clearra-naga-eyes search PROGRESS [--bfs|--fixed|--dfs|--hybrid] [--list-fields] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
-clearra-naga-eyes resume PATH [--list-fields] [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes search PROGRESS [--mixed|--bfs|--fixed|--dfs|--hybrid] [--list-fields] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
+clearra-naga-eyes resume PATH [--mixed] [--list-fields] [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
+clearra-naga-eyes tree CHECKPOINT
 clearra-naga-eyes check < proof.txt
 Read ten-column rows from stdin, top first. Use . for empty, # for occupied,
 and IOTSZJL for optional pins. For verify-field separate the start and final
 boards by a line containing ---. The final board accepts only # and dots.
 Generate and search require a common final board. Use --fixed to require
 one placement diagram per bag. Verify always checks one fixed diagram.
-Search defaults to tiered BFS. --list-fields prints verified BFS children.
+Search defaults to --mixed. After a full 3 pass, descend on verified 2s.
+--bfs drains the entire 2 tier. --list-fields prints verified children.
+resume --mixed upgrades BFS1. tree prints the active empty-root checkpoint tree.
 --hybrid preserves spin-word DFS, --dfs requests ordered traversal.
 --reuse PATH accepts prior end fields separated by --- as untrusted hints.
 --until-bags N pauses at a nonterminal bag boundary and returns code 3.
@@ -440,11 +443,13 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
     let mut dfs = false;
     let mut hybrid = false;
     let mut bfs = false;
+    let mut mixed = false;
     let mut list = false;
     let mut until = None;
     let mut reuse = None;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
+        if arg == "--mixed" { mixed = true; continue; }
         if arg == "--list-fields" { list = true; continue; }
         if !resume && matches!(arg.as_str(),"--fixed"|"--dfs"|"--hybrid"|"--bfs") {
             bfs |= arg == "--bfs";
@@ -478,7 +483,7 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         return Err("--save-every requires a checkpoint path".into());
     }
     if output.is_some() && path == output { return Err("proof and checkpoint need separate files".into()) }
-    if fixed as u8 + dfs as u8 + hybrid as u8 + bfs as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
+    if fixed as u8 + dfs as u8 + hybrid as u8 + bfs as u8 + mixed as u8 > 1 || (reuse.is_some() && (fixed || dfs)) {
         return Err("incompatible strategies".into());
     }
     let mut breadth = None;
@@ -510,11 +515,13 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         }
     }
     let checkpoint = path.map(|p| (p, interval.unwrap_or(1_000_000)));
+    if mixed && breadth.is_none() { return Err("mixed resume needs a BFS or mixed checkpoint".into()); }
     if list && breadth.is_none() { return Err("--list-fields requires BFS".into()); }
     let result = if let Some(state) = &mut breadth {
+        if mixed || (!resume && !bfs) { state.enable_mixed(); }
         state.list_fields(list);
         let before = state.view().stats.steps;
-        eprintln!("mode=bfs workers={workers} coordinator=separate");
+        eprintln!("mode={} workers={workers} coordinator=separate",state.mode());
         let result = state.run(workers,budget,CancellationToken::new(),checkpoint,until)?;
         eprintln!("workers={workers} new_steps={} bfs={:?}", state.view().stats.steps-before,state.view().stats);
         result
@@ -560,7 +567,7 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         }
         Outcome::Pending => {
             let prefix;
-            let mode = if breadth.is_some() { "bfs" } else { "hybrid" };
+            let mode = breadth.as_ref().map_or("hybrid", chain::Bfs::mode);
             let visits:Vec<_> = if let Some(state) = mix.as_ref().or_else(|| breadth.as_ref().map(chain::Bfs::view)) {
                 prefix = state.prefix_with_workers(workers)?;
                 println!("status=incomplete progress={} mode={mode} bags={}",state.progress(),prefix.len());
@@ -586,7 +593,7 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
             Ok(ExitCode::from(3))
         }
         Outcome::Exhausted => {
-            if breadth.is_some() { println!("status=stalled mode=bfs"); }
+            if let Some(s) = breadth { println!("status=stalled mode={}", s.mode()); }
             else { println!("status=exhausted"); }
             Ok(ExitCode::FAILURE)
         }
@@ -597,6 +604,10 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
 fn run(args: &[String]) -> Result<ExitCode, String> {
     match args {
         [command] if command == "--help" => println!("{HELP}"),
+        [command, file] if command == "tree" => {
+            let data = fs::read(file).map_err(|e|e.to_string())?;
+            chain::Bfs::restore(&data)?.print_tree()?;
+        }
         [command] if command == "check" => {
             let text = read_input()?;
             if text.starts_with("NAGA/FIELD") {

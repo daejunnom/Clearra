@@ -1,12 +1,26 @@
 //! Bag-synchronous bootstrap. A level is one contiguous range of equal
 //! depth and progress. The suffix after that range consists exclusively
-//! of verified children of the active tier. No DFS queues survive a move.
+//! of verified children of the active tier. Mixed mode can suspend a
+//! two-single listing to try newly verified siblings as one BFS cohort.
 use super::*;
 use std::ops::Range;
 
 const HEADER: &[u8] = b"NAGA/BFS1/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 
+const MIXED: &[u8] = b"NAGA/MIXED1/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
+
+// The parent's remaining two-single jobs are stored using the existing
+// Hybrid.later queue format. All these jobs have the same spin word.
+struct Reserve {
+    parents: Range<usize>,
+    direct: bool,
+}
+
 pub struct Bfs {
+    mixed: bool,
+    reserve: Option<Reserve>,
+    // Child IDs below this boundary were already tried as siblings.
+    tested: usize,
     arena: Hybrid,
     sources: Range<usize>,
     // Only the immediately preceding 3 tier is reversible.
@@ -24,6 +38,7 @@ impl Bfs {
     pub fn new(progress: usize, entry: Modes, guides: Vec<Plan>, examples: &[Board]) -> R<Self> {
         let arena = Hybrid::arena(progress, entry, guides, examples)?;
         let mut state = Self {
+            mixed: false, reserve: None, tested: 0,
             arena, sources: 0..1, back: None, tier: 0, direct: false,
             returns: 0, owners: 0, donations: 0, peak_nodes: 0, list: false,
         };
@@ -31,11 +46,15 @@ impl Bfs {
         Ok(state)
     }
 
+    pub fn enable_mixed(&mut self) { self.mixed = true; }
+    pub fn mode(&self) -> &'static str { if self.mixed { "mixed" } else { "bfs" } }
+
     pub fn view(&self) -> &Hybrid { &self.arena }
     pub fn list_fields(&mut self, list: bool) { self.list = list; }
 
     fn source(&self) -> &Node { &self.arena.nodes[self.sources.start] }
-    fn children(&self) -> usize { self.arena.nodes.len() - self.sources.end }
+    fn fresh(&self) -> usize { self.sources.end + self.tested }
+    fn children(&self) -> usize { self.arena.nodes.len() - self.fresh() }
     fn pinned(&self) -> bool { self.arena.guides.len() > self.source().depth + 1 }
 
     fn begin(&mut self, d: usize) {
@@ -47,7 +66,7 @@ impl Bfs {
 
     fn queue(&mut self, direct: bool) {
         let s = &mut self.arena;
-        debug_assert!(s.current.is_empty() && s.later.is_empty());
+        debug_assert!(s.current.is_empty());
         self.direct = direct;
         s.stats.waves += 1;
         for node in self.sources.clone() {
@@ -55,7 +74,7 @@ impl Bfs {
             let kind = if direct { Work::Suggest } else { Work::Scan(vec![]) };
             s.current.push_back(Job { node, lines: self.tier, kind });
         }
-        s.queued = s.current.len();
+        s.queued = s.current.len() + s.later.values().map(VecDeque::len).sum::<usize>();
         s.stats.queue_peak = s.stats.queue_peak.max(s.queued);
     }
 
@@ -71,48 +90,114 @@ impl Bfs {
         }
         let Some(id) = s.register(Some(parent), at) else { return };
         s.stats.hits[self.tier-1] += 1;
-        if self.list {
-            println!("candidate bag={depth} generation={} lines={} parent={parent} node={id} progress={} entry={:?} rows={:?}",
-                     self.returns, self.tier, at.progress, at.entry, &at.board[..height(&at.board)]);
+        if self.list { self.print_field(id, self.returns); }
+    }
+
+    fn print_field(&self, id: usize, generation: usize) {
+        let n = &self.arena.nodes[id];
+        let parent = n.parent.expect("non-root candidate");
+        let d = n.at.progress - self.arena.nodes[parent].at.progress;
+        println!("candidate bag={} generation={generation} lines={d} parent={parent} node={id} progress={} entry={:?} rows={:?}",
+            n.depth, n.at.progress, n.at.entry, &n.at.board[..height(&n.at.board)]);
+    }
+
+    // Materialize a coherent tree from a single atomic checkpoint. Logs
+    // can be ahead of that checkpoint after an interrupted invocation.
+    pub fn print_tree(&self) -> R<()> {
+        let root = self.arena.nodes[0].at;
+        if root.progress != 0 || root.entry != Modes::Empty || root.board != [0; HEIGHT] {
+            return Err("tree export requires the empty opener root".into());
         }
+        for id in 1..self.arena.nodes.len() { self.print_field(id, 0); }
+        Ok(())
     }
 
     fn status(&self, event: &str) {
         let s = &self.arena;
         eprintln!("bfs={event} bag={} progress={} tier={} phase={} sources={} pending={} children={} \
-                   steps={} owners={} tail_batches={} peak_nodes={} peak_workers={} returns={}",
+                   steps={} owners={} tail_batches={} peak_nodes={} peak_workers={} returns={} parked={} tested={}",
             self.source().depth + 1, self.source().at.progress, self.tier,
             if self.direct { "targets" } else { "scan" }, self.sources.len(), s.current.len(),
             self.children(), s.stats.steps, self.owners, self.donations, self.peak_nodes,
-            s.stats.peak_active, self.returns);
+            s.stats.peak_active, self.returns, s.queued-s.current.len(), self.tested);
     }
 
-    // Called only at a barrier. False means that this bootstrap is stuck,
-    // never that an exhaustive DFS proved an impossibility.
-    fn finish(&mut self) -> bool {
-        debug_assert!(self.arena.current.is_empty());
+    // Only unfinished work for the immediately adjacent sibling group
+    // may be revisited. Never retain a stack of earlier depth choices.
+    fn descend(&mut self) -> R<()> {
+        let first = self.fresh();
+        let free = !self.pinned() && self.arena.guides.get(self.source().depth)
+            .is_none_or(|p| p.lines == 0);
+        let early = self.mixed && self.tier == 2;
+        let s = &mut self.arena;
+        self.reserve = None;
+        s.later.clear();
+        s.queued = 0;
+        if early && (!s.current.is_empty() || self.tested != 0) {
+            self.reserve = Some(Reserve { parents: self.sources.clone(), direct: self.direct });
+            while let Some(mut job) = s.current.pop_front() {
+                // Freeze intervals, not all physical caches of a suspended field.
+                if let Work::Resident(scanner) = &job.kind {
+                    job.kind = Work::Scan(scanner.snapshot()?);
+                }
+                s.enqueue(job);
+            }
+        }
+        debug_assert!(s.current.is_empty());
+        for n in &s.nodes[first..] {
+            if s.examples.len() >= 128 { break; }
+            let edge = (s.nodes[n.parent.unwrap()].at.board, n.at.board);
+            if !s.examples.contains(&edge) { s.examples.push(edge); }
+        }
+        self.back = (self.tier == 3 && free).then_some(self.sources.start);
+        self.sources = first..s.nodes.len();
+        self.tested = 0;
+        s.best = first;
+        self.begin(3);
+        Ok(())
+    }
+
+    fn resume_siblings(&mut self, prev: Reserve) {
+        let s = &mut self.arena;
+        self.sources = prev.parents;
+        self.tested = s.nodes.len() - self.sources.end;
+        self.tier = 2;
+        self.direct = prev.direct;
+        s.current = std::mem::take(&mut s.later).into_values().flatten().collect();
+        s.queued = s.current.len();
+        self.status("siblings");
+    }
+
+    // Called at exhaustion or at a safe pause after new two-single hits.
+    // False means this bootstrap is stuck, not a proof of impossibility.
+    fn transition(&mut self) -> R<bool> {
         let d = self.tier;
-        if self.direct && !self.pinned() && (d != 1 || self.children() == 0) {
+        let early = self.mixed && d == 2 && self.children() != 0;
+        debug_assert!(early || self.arena.current.is_empty());
+        if self.direct && self.arena.current.is_empty() && !self.pinned()
+            && (d != 1 || self.children() == 0) {
             self.queue(false);
-            return true;
+            if !early { return Ok(true); }
         }
         if self.children() != 0 {
-            // Freeze hints during a level. Worker timing must not change
-            // the one-single proposals of another source at that level.
-            let s = &mut self.arena;
-            for n in &s.nodes[self.sources.end..] {
-                if s.examples.len() >= 128 { break; }
-                let edge = (s.nodes[n.parent.unwrap()].at.board, n.at.board);
-                if !s.examples.contains(&edge) { s.examples.push(edge); }
-            }
-            let free = !self.pinned() && self.arena.guides.get(self.source().depth)
-                .is_none_or(|p| p.lines == 0);
-            self.back = (d == 3 && free).then_some(self.sources.start);
-            self.sources = self.sources.end..self.arena.nodes.len();
-            self.begin(3);
-            return true;
+            self.descend()?;
+            return Ok(true);
         }
-        if d == 3 {
+        if d == 2 && self.tested != 0 {
+            // All known two-single siblings have now failed on 3 and 2.
+            // Their combined set gets the single fallback, not their parents.
+            if self.source().at.progress + 3 == GOAL {
+                // Every sibling already tried its only remaining single.
+                return Ok(false);
+            }
+            self.sources = self.sources.end..self.arena.nodes.len();
+            self.tested = 0;
+            self.arena.best = self.sources.start;
+            self.begin(1);
+        } else if d <= 2 && self.reserve.is_some() {
+            let prev = self.reserve.take().unwrap();
+            self.resume_siblings(prev);
+        } else if d == 3 {
             self.begin(2);
         } else if self.back.is_some() && (d == 1 || !self.pinned()) {
             // The 3 successors have no continuation worth keeping.
@@ -133,10 +218,13 @@ impl Bfs {
         } else if d == 2 {
             self.begin(1);
         } else {
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
     }
+
+    #[cfg(test)]
+    fn finish(&mut self) -> bool { self.transition().unwrap() }
 
     pub fn run(
         &mut self, workers: usize, budget: Option<u64>, cancel: CancellationToken,
@@ -157,11 +245,18 @@ impl Bfs {
             // Resolve the barrier even on the last available step. This
             // makes a checkpoint at exactly the boundary unambiguous.
             let reached = until.is_some_and(|n| self.source().depth >= n);
-            if !reached && self.arena.current.is_empty() {
-                self.status("drained");
-                if !self.finish() {
+            let early = self.mixed && self.tier == 2 && self.children() != 0;
+            if !reached && (early || self.arena.current.is_empty()) {
+                self.status(if early { "descend" } else { "drained" });
+                let previous_depth = self.source().depth;
+                if !self.transition()? {
                     if let Some((p,_)) = checkpoint { save_atomic(p, &self.snapshot()?)?; }
                     return Ok(Outcome::Exhausted);
+                }
+                if self.mixed && previous_depth != self.source().depth {
+                    // Persist new candidates and the parked parent together,
+                    // even when the regular save interval is still far away.
+                    if let Some((p,_)) = checkpoint { save_atomic(p, &self.snapshot()?)?; }
                 }
                 continue;
             }
@@ -178,15 +273,24 @@ impl Bfs {
             // Do not enumerate the enormous remainder once a batch hits.
             if self.tier == 1 && !self.direct && self.children() > 0 {
                 self.arena.current.clear();
-                self.arena.queued = 0;
+                self.arena.queued = self.arena.later.values().map(VecDeque::len).sum();
             }
         }
     }
 
-    pub fn matches(data: &[u8]) -> bool { data.starts_with(HEADER) }
+    pub fn matches(data: &[u8]) -> bool { data.starts_with(HEADER) || data.starts_with(MIXED) }
 
     pub fn snapshot(&self) -> R<Vec<u8>> {
-        let mut w = Output(HEADER.to_vec());
+        let mut w = Output(if self.mixed { MIXED } else { HEADER }.to_vec());
+        if self.mixed {
+            w.n(self.tested);
+            w.n(self.reserve.is_some() as usize);
+            if let Some(prev) = &self.reserve {
+                w.n(prev.parents.start);
+                w.n(prev.parents.end);
+                w.n(prev.direct as usize);
+            }
+        }
         w.n(self.sources.start);
         w.n(self.sources.end);
         w.n(self.back.map_or(0, |i| i+1));
@@ -201,7 +305,13 @@ impl Bfs {
     pub fn restore(data: &[u8]) -> R<Self> {
         let (payload, tail) = data.split_at(data.len().saturating_sub(8));
         if checksum(payload).to_le_bytes() != tail { return Err("BFS checksum mismatch".into()); }
-        let mut r = Input(payload.strip_prefix(HEADER).ok_or("incompatible BFS version")?);
+        let mixed = payload.starts_with(MIXED);
+        let mut r = Input(payload.strip_prefix(if mixed { MIXED } else { HEADER })
+            .ok_or("incompatible BFS version")?);
+        let tested = if mixed { r.n(payload.len())? } else { 0 };
+        let reserve = if mixed && r.n(1)? != 0 {
+            Some(Reserve { parents: r.n(payload.len())?..r.n(payload.len())?, direct: r.n(1)? == 1 })
+        } else { None };
         let sources = r.n(payload.len())?..r.n(payload.len())?;
         let back = r.n(payload.len())?.checked_sub(1);
         let tier = r.n(3)?;
@@ -209,7 +319,9 @@ impl Bfs {
         let returns = r.n(GOAL)?;
         let arena = Hybrid::restore(r.0)?;
         if sources.is_empty() || sources.end > arena.nodes.len() || tier == 0 ||
-            !arena.later.is_empty() || !arena.links.is_empty() || arena.best < sources.start {
+            !arena.links.is_empty() || arena.best < sources.start ||
+            tested > arena.nodes.len()-sources.end || (tested > 0 && (tier != 2 || reserve.is_some())) ||
+            (reserve.is_none() && !arena.later.is_empty()) {
             return Err("invalid BFS frontier".into());
         }
         let src = &arena.nodes[sources.start];
@@ -228,7 +340,22 @@ impl Bfs {
                 return Err("invalid BFS node assignment".into());
             }
         }
-        Ok(Self { arena, sources, back, tier, direct, returns,
+        if let Some(prev) = &reserve {
+            if prev.parents.is_empty() || prev.parents.end > sources.start || back.is_some() ||
+                arena.nodes[prev.parents.clone()].iter().any(|n| n.depth+1 != src.depth ||
+                    n.at.progress+2 != src.at.progress) ||
+                arena.nodes[prev.parents.end..sources.end].iter().any(|n| n.rank != src.rank ||
+                    !n.parent.is_some_and(|p| prev.parents.contains(&p))) {
+                return Err("invalid suspended sibling range".into());
+            }
+            for j in arena.later.values().flatten() {
+                if !prev.parents.contains(&j.node) || j.lines != 2 || !seen.insert(j.node) ||
+                    matches!(j.kind, Work::Scan(_)) == prev.direct {
+                    return Err("invalid suspended sibling job".into());
+                }
+            }
+        }
+        Ok(Self { mixed, reserve, tested, arena, sources, back, tier, direct, returns,
             owners: 0, donations: 0, peak_nodes: 0, list: false })
     }
 }
@@ -241,6 +368,7 @@ struct Owner {
     entry: Modes,
     cache: Cache,
     hits: Vec<Boundary>,
+    first_two: bool,
     used: u64,
     complete: bool,
     exhausted: bool,
@@ -262,10 +390,10 @@ fn record(hits: &mut Vec<Boundary>, hit: &Candidate) -> R<bool> {
 }
 
 impl Owner {
-    fn new(job: Job, nodes: &[Node], guides: &[Plan], cache: Cache) -> Self {
+    fn new(job: Job, nodes: &[Node], guides: &[Plan], cache: Cache, first_two: bool) -> Self {
         let n = &nodes[job.node];
         let plan = n.plan(guides, job.lines);
-        Self { job, plan, entry: n.at.entry, cache, hits: vec![], used: 0,
+        Self { job, plan, entry: n.at.entry, cache, first_two, hits: vec![], used: 0,
             complete: false, exhausted: false, cuts: 0, busy: Duration::ZERO, peak: 0, splits: 0 }
     }
 
@@ -293,7 +421,10 @@ impl Owner {
         while self.used < credit && !ctrl.is_cancelled() {
             let Some(t) = todo.pop() else { break };
             self.used += 1;
-            if let Some(hit) = g.certify_field(t) { record(&mut self.hits, &hit)?; }
+            if let Some(hit) = g.certify_field(t) {
+                record(&mut self.hits, &hit)?;
+                if self.first_two { break; }
+            }
         }
         self.complete = todo.is_empty();
         self.cuts = std::mem::take(&mut g.cache.stats).spin_order_cuts;
@@ -332,7 +463,9 @@ impl Owner {
             tail: Option<(&CancellationToken, &mut Vec<Cache>)>) -> R<()> {
         let Work::Resident(s) = &mut self.job.kind else { unreachable!() };
         let before = s.metrics;
-        let mut visit = |c: &Candidate| record(&mut self.hits, c);
+        let mut visit = |c: &Candidate| -> R<bool> {
+            Ok(record(&mut self.hits, c)? || self.first_two)
+        };
         let status = if let Some((cancel, caches)) = tail {
             // All independent owners have returned. Only now can spare
             // permits take disjoint, unvisited intervals of the final node.
@@ -345,7 +478,9 @@ impl Owner {
         } else {
             s.owned_listing(ctrl, credit, &mut self.cache, &mut visit)?
         };
-        self.complete = status != Outcome::Pending;
+        // A first positive two pauses the listing. The unvisited spans
+        // (including parked results from peers) must remain resumable.
+        self.complete = status != Outcome::Pending && !(self.first_two && status == Outcome::Limit);
         self.exhausted = status == Outcome::Exhausted;
         self.used += s.metrics.steps - before.steps;
         self.busy += s.metrics.busy - before.busy;
@@ -359,6 +494,8 @@ impl Owner {
 impl Bfs {
     fn batch(&mut self, ctrl: &ExecutionControl, cancel: &CancellationToken, credit: u64) -> R<()> {
         let width = ctrl.parallelism();
+        let first_two = self.mixed && self.tier == 2 && !self.pinned() &&
+            self.source().at.progress + 2 < GOAL;
         let s = &mut self.arena;
         s.worker_caches.truncate(width);
         // An unsplit node always gets an owner first. Even a restored
@@ -368,12 +505,12 @@ impl Bfs {
         let mut jobs = if tail {
             self.donations += 1;
             let cache = s.worker_caches.pop().unwrap_or_else(Cache::reusable);
-            let mut owner = Owner::new(s.current.pop_front().unwrap(), &s.nodes, &s.guides, cache);
+            let mut owner = Owner::new(s.current.pop_front().unwrap(), &s.nodes, &s.guides, cache, first_two);
             owner.scan(ctrl, credit.min(SLICE * 8), Some((cancel, &mut s.worker_caches)))?;
             s.worker_caches.push(std::mem::take(&mut owner.cache));
             vec![owner]
         } else {
-            self.dispatch(ctrl, credit)?
+            self.dispatch(ctrl, credit, first_two)?
         };
         jobs.sort_unstable_by_key(|o| o.job.node);
         let mut live = VecDeque::new();
@@ -397,14 +534,14 @@ impl Bfs {
         }
         let s = &mut self.arena;
         while let Some(j) = live.pop_back() { s.current.push_front(j); }
-        s.queued = s.current.len();
+        s.queued = s.current.len() + s.later.values().map(VecDeque::len).sum::<usize>();
         Ok(())
     }
 
     // The coordinator owns no compute permit. Workers pull whole nodes,
     // keep their node across quanta and return unused checkpoint credit.
     // A faster owner can take the next field without waiting for its peers.
-    fn dispatch(&mut self, ctrl: &ExecutionControl, credit: u64) -> R<Vec<Owner>> {
+    fn dispatch(&mut self, ctrl: &ExecutionControl, credit: u64, first_two: bool) -> R<Vec<Owner>> {
         let s = &mut self.arena;
         let width = ctrl.parallelism();
         let direct = self.direct;
@@ -413,13 +550,14 @@ impl Bfs {
         let share = if solo { 2048 } else { SLICE };
         let limit = credit.min(SLICE.saturating_mul(width as u64).saturating_mul(4));
         let queue = Mutex::new((std::mem::take(&mut s.current), limit));
+        let found = std::sync::atomic::AtomicBool::new(false);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let (nodes, guides, examples) = (&s.nodes, &s.guides, &s.examples);
         let target = guides.get(nodes[self.sources.start].depth+1).map(|g| g.start);
         let work = |mut cache: Cache| -> R<_> {
             let mut jobs = Vec::new();
-            while !ctrl.is_cancelled() {
+            while !ctrl.is_cancelled() && !found.load(Ordering::Relaxed) {
                 let (job, mut quota) = {
                     let mut q = queue.lock().unwrap();
                     if q.1 == 0 { break; }
@@ -429,15 +567,16 @@ impl Bfs {
                     (job,n)
                 };
                 peak.fetch_max(active.fetch_add(1, Ordering::Relaxed)+1, Ordering::Relaxed);
-                let mut owner = Owner::new(job, nodes, guides, cache);
+                let mut owner = Owner::new(job, nodes, guides, cache, first_two);
                 if !direct { owner.prepare()?; }
                 loop {
                     let start = owner.used;
                     if direct { owner.probe(target, examples, ctrl, quota)?; }
                     else { owner.scan(ctrl, quota, None)?; }
+                    if first_two && !owner.hits.is_empty() { found.store(true, Ordering::Relaxed); }
                     let mut q = queue.lock().unwrap();
                     q.1 += quota - (owner.used - start);
-                    if owner.complete || direct || ctrl.is_cancelled() || q.1 == 0 ||
+                    if owner.complete || direct || ctrl.is_cancelled() || found.load(Ordering::Relaxed) || q.1 == 0 ||
                         (width > 1 && remaining.load(Ordering::Relaxed) == 1) { break; }
                     quota = q.1.min(share);
                     q.1 -= quota;
@@ -655,6 +794,133 @@ mod tests {
         assert_eq!(s.donations, 0);
         assert_eq!(s.arena.current.len(), 8);
         assert_eq!(s.arena.current.iter().map(|j|j.node).collect::<HashSet<_>>(), before);
+    }
+
+    fn missed(s: &mut Bfs) -> bool {
+        s.arena.queued -= s.arena.current.len();
+        s.arena.current.clear();
+        s.transition().unwrap()
+    }
+
+    #[test]
+    fn upgrade_starts_from_saved_twos_without_recomputing_parent() {
+        let mut p = Plan { lines: 2, ..Plan::default() };
+        p.start[..2].copy_from_slice(&[991, 1022]);
+        let mut s = Bfs::new(1, Modes::Held, vec![p], &[]).unwrap();
+        s.run(1, Some(100), CancellationToken::new(), None, None).unwrap();
+        assert!(s.children() > 0 && !s.direct && !s.arena.current.is_empty());
+        let legacy = s.snapshot().unwrap();
+        assert!(legacy.starts_with(HEADER));
+        let mut s = Bfs::restore(&legacy).unwrap();
+        let children = s.children();
+        s.enable_mixed();
+        s.run(9, Some(0), CancellationToken::new(), None, None).unwrap();
+        assert_eq!(s.arena.stats.steps, 100);
+        assert_eq!(s.sources.len(), children);
+        assert_eq!((s.source().depth, s.tier), (1,3));
+        assert!(s.reserve.is_some());
+        let bytes = s.snapshot().unwrap();
+        let mut s = Bfs::restore(&bytes).unwrap();
+        assert_eq!(s.mode(), "mixed");
+        assert_eq!(s.snapshot().unwrap(), bytes);
+        for _ in 0..5 {
+            if s.tested > 0 { break; }
+            assert!(missed(&mut s));
+        }
+        assert_eq!(s.tested, children);
+        let work = &s.arena.current[0].kind;
+        let Work::Scan(bytes) = work else { panic!("lost suspended scanner") };
+        let prev = Search::restore(bytes).unwrap().metrics.steps;
+        assert!(prev > 0);
+        s.run(1, Some(1), CancellationToken::new(), None, None).unwrap();
+        let Work::Resident(ref scan) = s.arena.current[0].kind else { panic!("lost cursor") };
+        assert_eq!(scan.metrics.steps, prev+1);
+    }
+
+    #[test]
+    fn siblings_exclude_old_hits_and_rejoin_only_for_the_single_fallback() {
+        let mut s = state(7);
+        s.enable_mixed();
+        assert!(missed(&mut s));
+        assert_eq!(s.tier,2);
+        edge(&mut s, 0, 1);
+        assert!(s.transition().unwrap());
+        assert_eq!(s.sources, 1..2);
+        assert!(s.reserve.as_ref().unwrap().direct);
+        for _ in 0..5 {
+            if s.tested > 0 { break; }
+            assert!(missed(&mut s));
+        }
+        assert_eq!(s.tested, 1);
+        assert_eq!(s.tier,2);
+        assert!(s.direct);
+        edge(&mut s, 0, 1);
+        assert_eq!(s.children(), 0);
+        edge(&mut s, 0, 2);
+        assert!(s.transition().unwrap());
+        assert_eq!(s.sources, 2..3);
+        assert_eq!(s.arena.best, 2);
+        let mut s = Bfs::restore(&s.snapshot().unwrap()).unwrap();
+        for _ in 0..8 {
+            if s.tier == 1 { break; }
+            assert!(missed(&mut s));
+        }
+        assert_eq!(s.tier, 1);
+        assert_eq!(s.sources, 1..3);
+        assert_eq!(s.arena.current.len(), 2);
+        assert!(s.reserve.is_none() && s.arena.later.is_empty());
+        assert_eq!(s.returns, 0);
+    }
+
+    #[test]
+    fn no_lost_scanner_suffix_when_pausing_on_first_two() {
+        let mut p = fixture(include_str!("../../../../../fixtures/two.txt"), 5);
+        p.lines = 2;
+        p.slots[PIECES.iter().position(|&v|v==b'J').unwrap()] = None;
+        let mut ordered = Search::fields(5, Modes::Held, vec![p.clone()]).unwrap();
+        let mut expected = HashSet::new();
+        ordered.execute(1, None, CancellationToken::new(), None, Some(&mut |hit| {
+            let mut ends = vec![];
+            record(&mut ends, hit)?;
+            expected.extend(ends);
+            Ok(false)
+        })).unwrap();
+        assert_eq!(expected.len(), 3);
+        let mut s = Bfs::new(5, Modes::Held, vec![p], &[]).unwrap();
+        s.enable_mixed();
+        let mut cohorts = 0;
+        for _ in 0..100 {
+            s.run(1, None, CancellationToken::new(), None, Some(1)).unwrap();
+            if s.tier == 1 { break; }
+            assert_eq!(s.tier, 3);
+            cohorts += 1;
+            let mut restored = Bfs::restore(&s.snapshot().unwrap()).unwrap();
+            for _ in 0..5 {
+                if restored.tested > 0 { break; }
+                assert!(missed(&mut restored));
+            }
+            assert!(restored.tested > 0);
+            s = Bfs::restore(&restored.snapshot().unwrap()).unwrap();
+        }
+        assert!(cohorts >= 2);
+        assert_eq!(s.tier, 1);
+        let found: HashSet<_> = s.arena.nodes[s.sources.clone()].iter().map(|n| n.at).collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn one_remaining_single_is_tried_before_resuming_pending_twos() {
+        let mut s = state(37);
+        s.enable_mixed();
+        assert!(missed(&mut s));
+        assert_eq!(s.tier, 2);
+        edge(&mut s, 0, 3);
+        assert!(s.transition().unwrap());
+        assert_eq!((s.tier, s.source().at.progress), (1,39));
+        assert!(missed(&mut s));
+        assert_eq!(s.tested, 1);
+        assert!(missed(&mut s));
+        assert!(!missed(&mut s));
     }
 
     fn compare(mut p: Plan, d: usize) -> usize {

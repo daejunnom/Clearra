@@ -359,12 +359,12 @@ fn three_single_field_can_require_multiple_fixed_diagrams() {
 }
 
 #[test]
-fn default_bfs_lists_every_verified_boundary_and_rejects_mixed_strategies() {
+fn default_mixed_lists_every_verified_boundary_and_rejects_mixed_strategies() {
     let input = format!("..........\n---\n{}", include_str!("../fixtures/hybrid-seven.txt"));
     let out = invoke("search 0 --until-bags 7 --steps 7 --workers 1 --list-fields", &input, 3);
-    assert_eq!(out, invoke("search 0 --bfs --until-bags 7 --steps 7 --workers 9 --list-fields", &input, 3));
+    assert_eq!(out, invoke("search 0 --mixed --until-bags 7 --steps 7 --workers 9 --list-fields", &input, 3));
     assert_eq!(out.lines().filter(|s|s.starts_with("candidate ")).count(), 7);
-    assert!(out.contains("status=incomplete progress=8 mode=bfs bags=7"));
+    assert!(out.contains("status=incomplete progress=8 mode=mixed bags=7"));
     invoke("search 0 --bfs --dfs", &input, 2);
     invoke("search 0 --hybrid --list-fields", &input, 2);
     invoke("search 0 --bfs --workers 0", &input, 2);
