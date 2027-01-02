@@ -291,6 +291,8 @@ pub struct Generator {
     fields: Option<Arc<field::Memo>>,
     legacy: bool,
     proof_seed: bool,
+    // Only hybrid discovery consumes exits without ordered coverage.
+    exits_only: bool,
     entries: Modes,
     goals: Vec<usize>,
     root: Option<Arc<Openings>>,
@@ -327,6 +329,7 @@ impl Generator {
             fields: None,
             legacy: false,
             proof_seed: false,
+            exits_only: false,
             entries,
             goals,
             root: None,
@@ -467,7 +470,7 @@ impl Generator {
             let labels = if self.template.slots.iter().any(Option::is_some) {
                 s.pos.deleted
             } else { 0 };
-            if !fields.prefix(&s, labels) {
+            if !fields.prefix(&s, labels, self.exits_only) {
                 self.cache.stats.repeated += 1;
                 return;
             }

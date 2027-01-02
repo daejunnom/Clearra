@@ -349,26 +349,6 @@ pub fn check(text: &str) -> Result<(Vec<Plan>, Vec<Modes>), String> {
 mod tests {
     use super::*;
 
-    fn fixture(text: &str, progress: usize) -> Plan {
-        let mut plan = Plan { progress, lines: 1, ..Plan::default() };
-        let mut sizes = [0; KINDS];
-        for (y, row) in text.lines().rev().enumerate() {
-            for (x, ch) in row.bytes().enumerate() {
-                match ch {
-                    b'#' => plan.start[y] |= 1 << x,
-                    b'.' => (),
-                    _ => {
-                        let p = PIECES.iter().position(|&piece| piece == ch).unwrap();
-                        let cells = plan.slots[p].get_or_insert([(0, 0); 4]);
-                        cells[sizes[p]] = (x as i8, y as i8);
-                        sizes[p] += 1;
-                    }
-                }
-            }
-        }
-        plan
-    }
-
     fn example() -> Plan {
         fixture(&include_str!("../fixtures/one.txt").replace('O', "."), 39)
     }

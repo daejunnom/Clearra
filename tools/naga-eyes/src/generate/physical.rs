@@ -9,12 +9,20 @@ pub(super) type Placement = (Cells, Option<usize>);
 #[derive(Default)]
 pub(super) struct Cache {
     pub stats: Stats,
+    across_waves: bool,
     lists: HashMap<(Board, usize), Arc<[Placement]>>,
     evidence: HashMap<(Board, usize, Cells), Option<Lock>>,
     hints: HashMap<(usize, Cells), String>,
 }
 
 impl Cache {
+    // One physical cache per worker can survive many unrelated boards.
+    // Stop at 7/8 of 4096 and 32768 to avoid an extra table doubling
+    // on the measured Rust build. A miss merely recomputes evidence.
+    pub(super) fn reusable() -> Self {
+        Self { across_waves: true, ..Self::default() }
+    }
+
     pub fn options(&mut self, b: Board, p: usize) -> Arc<[Placement]> {
         if let Some(list) = self.lists.get(&(b, p)) {
             self.stats.list_hits += 1;
@@ -22,7 +30,7 @@ impl Cache {
         }
         self.stats.list_builds += 1;
         let list: Arc<[Placement]> = physics::placements(&b, p).into();
-        if self.lists.len() >= 4096 {
+        if self.lists.len() >= (if self.across_waves { 3584 } else { 4096 }) {
             self.lists.clear();
         }
         self.lists.insert((b, p), list.clone());
@@ -58,7 +66,7 @@ impl Cache {
             }
             result
         };
-        if self.evidence.len() >= 32768 {
+        if self.evidence.len() >= (if self.across_waves { 28672 } else { 32768 }) {
             self.evidence.clear();
         }
         self.evidence.insert(key, lock.clone());

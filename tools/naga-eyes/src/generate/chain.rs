@@ -37,6 +37,11 @@ pub struct Metrics {
     pub peak_active: usize,
     pub busy: Duration,
     pub idle: Duration,
+    /// Coordinator time waiting with a single outstanding lease, and
+    /// the final uninterrupted part of those waits (parallel runs).
+    pub solo_wait: Duration,
+    pub solo_tail: Duration,
+    pub max_tail: Duration,
     pub deepest: usize,
     pub frames: u64,
     pub backtracks: u64,
@@ -101,16 +106,22 @@ impl Generator {
     // Cut only unvisited work. In the reversed vector pop() visits the
     // highest index first. The bottom prefix therefore follows the retained
     // stack and precedes the next interval. No active proof crosses the cut.
-    fn split(&mut self, nearby: bool) -> Option<Box<Self>> {
+    fn split(&mut self, nearby: bool, hungry: bool) -> Option<Box<Self>> {
         // Start close to the DFS head. On long goals split larger,
         // shallower ranges so the workers keep their local suffix work.
         let at = if self.fields.is_some() {
-            // Keep the small suffixes on the originating worker. Splitting
-            // a last lock would cost another dispatch for one proof.
+            // Normally keep short suffixes local. If workers would idle,
+            // allow the remaining choices of locks six and seven to be
+            // donated too. A single pending proof stays indivisible.
             let worth_splitting = |t: &Task| matches!(t, Task::Next(s, v, _)
                 if s.used.count_ones() <= 4 && v.len() >= 2);
-            if nearby { self.stack.iter().rposition(worth_splitting)? }
-            else { self.stack.iter().position(worth_splitting)? }
+            let cut = if nearby { self.stack.iter().rposition(worth_splitting) }
+                else { self.stack.iter().position(worth_splitting) };
+            cut.or_else(|| {
+                if !hungry { return None; }
+                self.stack.iter().position(|t| matches!(t, Task::Next(_, v, _) if v.len() >= 2))
+                    .or_else(|| (self.stack.len() > 1).then_some(0))
+            })?
         } else if nearby {
             self.stack.iter().rposition(|t| {
                 matches!(t, Task::Next(s, v, _) if s.used.count_ones() <= 4 && v.len() > 1)
@@ -131,6 +142,7 @@ impl Generator {
         debug_assert!(self.goals.is_empty());
         Some(Box::new(Self {
             fields: self.fields.clone(), legacy: self.legacy, proof_seed: self.proof_seed,
+            exits_only: self.exits_only,
             template: self.template.clone(), entries: self.entries, goals: vec![],
             root: self.root.clone(), stack: tail, cache: Cache::default(),
             free: vec![], seen: HashSet::new(), probed: HashSet::new(),
@@ -156,6 +168,7 @@ pub struct Search {
     fields: bool,
     legacy: bool,
     first_ready: bool,
+    worker_caches: Vec<Cache>,
     stop_depth: Option<usize>,
     frames: Vec<Frame>,
     dead: HashSet<(usize, Boundary)>,
@@ -191,7 +204,7 @@ impl Search {
         let at = Boundary { board: guides[0].start, progress, entry: entries };
         let frames = vec![Frame::new(at, guides[0].lines)];
         Ok(Self {
-            fields: false, legacy: false, first_ready: false, stop_depth: None, frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
+            fields: false, legacy: false, first_ready: false, worker_caches: vec![], stop_depth: None, frames, guides, dead: HashSet::new(), serial: 0, parallel: false, reported: HashSet::new(),
             metrics: Metrics { frames: 1, deepest: progress, ..Metrics::default() },
         })
     }
@@ -275,6 +288,7 @@ impl Search {
                 let mut work = Generator::new(f.at.board, pins, f.at.progress, f.at.entry, Some(d))?;
                 work.root = f.root.clone();
                 work.legacy = self.legacy;
+                work.exits_only = self.first_ready;
                 work.proof_seed = self.first_ready && self.fields && d == 3;
                 if self.fields { work.fields = Some(Arc::default()); }
                 else if self.parallel { work.shared = Some(Arc::default()); }

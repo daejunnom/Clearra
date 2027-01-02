@@ -545,7 +545,7 @@ fn chain_command(resume: bool, initial: &str, flags: &[String]) -> Result<ExitCo
         Outcome::Pending => {
             let prefix;
             let visits:Vec<_> = if let Some(state) = &mix {
-                prefix = state.prefix()?;
+                prefix = state.prefix_with_workers(workers)?;
                 println!("status=incomplete progress={} mode=hybrid bags={}",state.progress(),prefix.len());
                 prefix.iter().map(|(hit,a,b)|(hit,*a,*b)).collect()
             } else {

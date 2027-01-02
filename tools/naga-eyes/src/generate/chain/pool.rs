@@ -1,7 +1,7 @@
 use super::*;
 use clearra_core_domain::parallel_work::with_compute_worker;
 use std::{
-    sync::{atomic::{AtomicUsize, Ordering}, mpsc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Mutex},
     time::Instant,
 };
 
@@ -18,7 +18,7 @@ struct Report {
     busy: Duration,
 }
 
-fn compute(mut job: Job, cache: &mut Cache, ctrl: &ExecutionControl) -> Report {
+fn compute(mut job: Job, cache: &mut Cache, ctrl: &ExecutionControl, yield_early: &AtomicBool) -> Report {
     // Retain bounded physical data across leases, even on a child transition.
     // Mutable prefix proofs stay local to their disjoint interval.
     std::mem::swap(&mut job.work.cache, cache);
@@ -26,16 +26,22 @@ fn compute(mut job: Job, cache: &mut Cache, ctrl: &ExecutionControl) -> Report {
     let mut remaining = job.ticks;
     let result = loop {
         if ctrl.is_cancelled() { break Advance::Pending }
-        let ticks = remaining.min(64);
+        let ticks = remaining.min(32);
         remaining -= ticks;
         match job.work.advance(ticks) {
-            Advance::Pending if remaining != 0 => (),
+            Advance::Pending if remaining != 0 && !yield_early.load(Ordering::Relaxed) => (),
             other => break other,
         }
     };
     let stats = std::mem::take(&mut job.work.cache.stats);
     std::mem::swap(&mut job.work.cache, cache);
     Report { job, result, stats, busy: start.elapsed() }
+}
+
+// Only pay for scattering short suffixes when at least half of the
+// team would idle. A single early reply should not interrupt a wave.
+fn underfilled(active: usize, workers: usize) -> bool {
+    active <= workers / 2
 }
 
 impl Search {
@@ -99,7 +105,7 @@ impl Search {
         let nearby = f.ticks < (workers as u64).saturating_mul(2048);
         let desired = if !field && workers > 1 && !nearby { workers.saturating_mul(2) } else { workers };
         while runnable < desired && f.spans.len() < workers.saturating_mul(9) {
-            let Some(other) = f.spans[pos].work.as_mut()?.split(nearby) else { break };
+            let Some(other) = f.spans[pos].work.as_mut()?.split(nearby, underfilled(runnable, workers)) else { break };
             self.serial += 1;
             self.metrics.splits += 1;
             f.spans.insert(pos + 1, Span {
@@ -124,6 +130,11 @@ impl Search {
         } else {
             1024
         };
+        // During a checkpoint or budget drain, distribute the last wave
+        // instead of lending the entire remaining credit to one worker.
+        let size = if workers > 1 {
+            size.min((remaining / workers as u64).max(48))
+        } else { size };
         let p = &mut f.spans[i];
         self.metrics.dispatched += 1;
         Some(Job { id: p.id, work: p.work.take().unwrap(), ticks: remaining.min(size) as usize })
@@ -140,13 +151,16 @@ pub(super) fn drive(
     let (complete, replies) = mpsc::channel();
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
+    let yield_early = AtomicBool::new(false);
     let mut budget = steps.unwrap_or(u64::MAX);
     let mut until_save = checkpoint.map_or(u64::MAX, |(_, n)| n);
     let mut leases = 0;
     let busy_before = s.metrics.busy;
+    let mut last_solo = Duration::ZERO;
     std::thread::scope(|scope| {
         let mut pool = Vec::new();
         let queue = &queue;
+        let yield_early = &yield_early;
         let (active, peak) = (&active, &peak);
         // Queue the first interval before starting the first worker.
         if let Some(done) = s.resolve(visitor)? { return Ok(done) }
@@ -160,20 +174,22 @@ pub(super) fn drive(
         for _ in 0..workers {
             if leases == 0 { break; }
             let tx = complete.clone();
+            let mut cache = if s.first_ready {
+                s.worker_caches.pop().unwrap_or_else(Cache::reusable)
+            } else { Cache::default() };
             let permit = ctrl.compute_budget().try_acquire_worker().ok_or("compute slot unavailable")?;
             let handle = std::thread::Builder::new().stack_size(4 << 20)
                 .spawn_scoped(scope, move || with_compute_worker(permit, || {
                     let since = Instant::now();
-                    let mut cache = Cache::default();
                     while let Ok(job) = { let recv = queue.lock().unwrap(); recv.recv() } {
                         peak.fetch_max(active.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            compute(job, &mut cache, ctrl)
+                            compute(job, &mut cache, ctrl, yield_early)
                         })).map_err(|_| "search worker panicked");
                         active.fetch_sub(1, Ordering::Relaxed);
                         if tx.send(result).is_err() { break; }
                     }
-                    since.elapsed()
+                    (since.elapsed(), cache)
                 }));
             match handle {
                 Ok(h) => pool.push(h),
@@ -209,7 +225,20 @@ pub(super) fn drive(
                     if stop || budget == 0 { return Ok(Outcome::Pending) }
                     continue;
                 }
+                // Reclaim leases at safe task boundaries, preserving
+                // parked answers and refunding every unspent tick. This
+                // flag is local to one drive. Never cancel the caller.
+                yield_early.store(stop || underfilled(leases, workers), Ordering::Relaxed);
+                let solo = workers > 1 && leases == 1;
+                let then = solo.then(Instant::now);
                 let report = replies.recv().map_err(|_| "worker channel closed")??;
+                if let Some(then) = then {
+                    let waited = then.elapsed();
+                    s.metrics.solo_wait += waited;
+                    last_solo += waited;
+                } else {
+                    last_solo = Duration::ZERO;
+                }
                 leases -= 1;
                 let refund = report.job.ticks as u64 - report.stats.steps;
                 budget += refund;
@@ -221,9 +250,13 @@ pub(super) fn drive(
         drop(dispatch);
         let mut lifetime = Duration::ZERO;
         for h in pool {
-            lifetime += h.join().map_err(|_| "worker join failed")?;
+            let (age, cache) = h.join().map_err(|_| "worker join failed")?;
+            lifetime += age;
+            if s.first_ready { s.worker_caches.push(cache); }
         }
         s.metrics.peak_active = s.metrics.peak_active.max(peak.load(Ordering::Relaxed));
+        s.metrics.solo_tail += last_solo;
+        s.metrics.max_tail = s.metrics.max_tail.max(last_solo);
         s.metrics.idle += lifetime.saturating_sub(s.metrics.busy - busy_before);
         result
     })
@@ -243,7 +276,7 @@ mod tests {
         assert!(s.resolve(&mut None).unwrap().is_none());
         let head = s.frames[0].spans[0].work.as_mut().unwrap();
         assert!(matches!(head.advance(2), Advance::Pending));
-        let g = head.split(false).unwrap();
+        let g = head.split(false, true).unwrap();
         let mut parked = s.span(g);
         let barrier = parked.id;
         parked.hit = Some(Box::new(Candidate {
@@ -252,7 +285,7 @@ mod tests {
         }));
         s.frames[0].spans.push(parked);
         for _ in 0..3 {
-            let g = s.frames[0].spans[1].work.as_mut().unwrap().split(false).unwrap();
+            let g = s.frames[0].spans[1].work.as_mut().unwrap().split(false, true).unwrap();
             let span = s.span(g);
             s.frames[0].spans.push(span);
         }

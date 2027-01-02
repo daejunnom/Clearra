@@ -2,13 +2,16 @@
 //! word across all known source fields. Only exact witnesses create edges.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use clearra_core_domain::parallel_work::with_compute_worker;
+use clearra_core_domain::parallel_work::{try_for_each_chunk, with_compute_worker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PREVIOUS: &[u8] = b"NAGA/HYBRID2/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 const PER_FIELD: &[u8] = b"NAGA/HYBRID3/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 const VERSION: &[u8] = b"NAGA/HYBRID4/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 const SLICE: u64 = 65_536;
+// A live field keeps its own bounded memo shards. Never retain one
+// per discovered node. All colder jobs use the existing checkpoint form.
+const MAX_RESIDENT: usize = 6;
 
 struct Node {
     at: Boundary,
@@ -44,6 +47,7 @@ enum Work {
     Suggest,
     Direct(Vec<Board>),
     Scan(Vec<u8>),
+    Resident(Box<Search>),
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +57,15 @@ pub struct Report {
     pub waves: u64,
     pub probes: u64,
     pub live_scans: u64,
+    pub warm_resumes: u64,
+    pub cold_resumes: u64,
+    pub scan_busy: Duration,
+    pub scan_idle: Duration,
+    pub solo_wait: Duration,
+    pub solo_tail: Duration,
+    pub max_tail: Duration,
+    pub scan_splits: u64,
+    pub dispatches: u64,
     pub deferred: u64,
     pub seen: u64,
     pub goals: [u64; 3],
@@ -74,6 +87,9 @@ pub struct Hybrid {
     current: VecDeque<Job>,
     later: BTreeMap<u128, VecDeque<Job>>,
     queued: usize,
+    resident: usize,
+    // Shared between scheduling turns, never per parked field.
+    worker_caches: Vec<Cache>,
     best: usize,
     // Transfer a row replacement only as a proposed target. Even an
     // exact skyline match never transfers spawn, spin or hold evidence.
@@ -95,7 +111,7 @@ impl Hybrid {
         let base = Search::fields(progress, entry, guides)?;
         let mut s = Self {
             guides: base.guides, nodes: Vec::new(), index: HashMap::new(), links: vec![],
-            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, best: 0, examples: vec![],
+            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, resident: 0, worker_caches: vec![], best: 0, examples: vec![],
             openings: HashMap::new(),
             stats: Report { best: progress, ..Report::default() },
         };
@@ -299,28 +315,49 @@ impl Hybrid {
     /// Reconstruct evidence only on the selected path. No speculative
     /// board transition can be used as a solution certificate.
     pub fn prefix(&self) -> R<Vec<(Candidate, Modes, Modes)>> {
-        let mut result = vec![];
+        self.prefix_with_workers(1)
+    }
+
+    pub fn prefix_with_workers(&self, workers: usize) -> R<Vec<(Candidate, Modes, Modes)>> {
+        if workers == 0 { return Err("workers must be positive".into()); }
+        // Only the trace depends on ancestry. Once the endpoints and
+        // boundary modes are known, each bag has a separate proof.
+        let mut jobs = Vec::new();
         let mut parent = 0;
         for child in self.trace() {
             let a = self.nodes[parent].at;
             let b = self.nodes[child].at;
-            let plan = self.plan(parent, b.progress - a.progress);
-            let (coverage, variants) = field_coverage(&plan,b.board)?;
-            if !universal(&coverage,a.entry,b.entry) {
-                return Err("unproven common field in selected prefix".into());
-            }
-            result.push((Candidate {
-                plan: variants[0].clone(), variants, coverage, end_board:Some(b.board),
-                exits:minimal_exits(&coverage,a.entry), stops:None,
-            },a.entry,b.entry));
+            jobs.push((self.plan(parent, b.progress - a.progress), a.entry, b));
             parent = child;
         }
-        Ok(result)
+        let prove = |i: usize| -> R<_> {
+            let (plan, entry, b) = &jobs[i];
+            let (coverage, variants) = field_coverage(plan, b.board)?;
+            if !universal(&coverage, *entry, b.entry) {
+                return Err("unproven common field in selected prefix".into());
+            }
+            Ok((Candidate {
+                plan: variants[0].clone(), variants, coverage, end_board: Some(b.board),
+                exits: minimal_exits(&coverage, *entry), stops: None,
+            }, *entry, b.entry))
+        };
+        if workers == 1 || jobs.len() < 2 {
+            return (0..jobs.len()).map(prove).collect();
+        }
+        let results: Vec<_> = jobs.iter().map(|_| std::sync::OnceLock::new()).collect();
+        let ctrl = ExecutionControl::new(CancellationToken::new()).with_parallelism(workers.min(jobs.len()));
+        try_for_each_chunk(&ctrl, jobs.len(), 1, || Ok::<(),String>(()), |_, range| {
+            for i in range {
+                results[i].set(prove(i)?).map_err(|_| "duplicate prefix job")?;
+            }
+            Ok(())
+        }).map_err(|e| format!("prefix verification failed: {e:?}"))?;
+        results.into_iter().map(|r| r.into_inner().ok_or_else(|| "missing prefix job".into())).collect()
     }
 
-    fn solved(&self) -> R<Outcome> {
+    fn solved(&self, workers: usize) -> R<Outcome> {
         let mut s = Solution { plans:vec![], entries:vec![], variants:vec![] };
-        for (hit,entry,_) in self.prefix()? {
+        for (hit,entry,_) in self.prefix_with_workers(workers)? {
             s.plans.push(hit.plan);
             s.entries.push(entry);
             s.variants.push(hit.variants);
@@ -349,6 +386,7 @@ impl Hybrid {
                 let permit = control.compute_budget().try_acquire_worker().ok_or("no compute slot")?;
                 let mut scan = Generator::new(plan.start,plan.slots,plan.progress,modes,Some(lines))?;
                 scan.root = Some(root.clone());
+                scan.exits_only = true;
                 let (cursor,tasks,active,peak) = (&cursor,&tasks,&active,&peak);
                 threads.push(std::thread::Builder::new().stack_size(4 << 20)
                     .spawn_scoped(scope,move || with_compute_worker(permit,|| {
@@ -378,18 +416,36 @@ impl Hybrid {
         Ok(hits.into_iter().map(|(_,c)| c).collect())
     }
 
-    fn scan(&mut self, node: usize, d: usize, bytes: &mut Vec<u8>, workers: usize,
-            limit: u64, cancel: CancellationToken) -> R<Option<Candidate>> {
+    fn scan(&mut self, node: usize, d: usize, kind: &mut Work, workers: usize,
+            limit: u64, cancel: CancellationToken) -> R<(Vec<Candidate>, bool)> {
         let at = self.nodes[node].at;
-        let mut s = if bytes.is_empty() {
-            Search::fields(at.progress,at.entry,vec![self.plan(node,d)])?
-        } else {
-            Search::restore(bytes)?
+        let mut s = match std::mem::replace(kind, Work::Scan(Vec::new())) {
+            Work::Resident(scan) => {
+                self.resident -= 1;
+                self.stats.warm_resumes += 1;
+                scan
+            }
+            Work::Scan(bytes) if bytes.is_empty() => {
+                let mut s = Search::fields(at.progress, at.entry, vec![self.plan(node,d)])?;
+                s.frames[0].root = Some(self.root(node));
+                Box::new(s)
+            }
+            Work::Scan(bytes) => {
+                self.stats.cold_resumes += 1;
+                Box::new(Search::restore(&bytes)?)
+            }
+            _ => unreachable!(),
         };
-        if bytes.is_empty() { s.frames[0].root = Some(self.root(node)); }
         s.first_ready = true;
+        for span in &mut s.frames[0].spans {
+            if let Some(work) = &mut span.work { work.exits_only = true; }
+        }
+        self.worker_caches.truncate(workers);
+        std::mem::swap(&mut s.worker_caches, &mut self.worker_caches);
         let before = s.metrics.steps;
         let cuts = s.metrics.spin_order_cuts;
+        let m = &s.metrics;
+        let counters = (m.busy, m.idle, m.solo_wait, m.solo_tail, m.splits, m.dispatched);
         let mut result = None;
         // Three-single proofs are usually short. Let them finish before
         // serializing. Keep expensive two-single scans interruptible.
@@ -398,15 +454,34 @@ impl Hybrid {
             result = Some(c.clone());
             Ok(true)
         }))?;
+        std::mem::swap(&mut s.worker_caches, &mut self.worker_caches);
         self.stats.steps += s.metrics.steps - before;
         self.stats.spin_order_cuts += s.metrics.spin_order_cuts - cuts;
         self.stats.scan_steps[d-1] += s.metrics.steps - before;
         if status == Outcome::Exhausted { self.stats.exhausted[d-1] += 1; }
         self.stats.peak_active = self.stats.peak_active.max(s.metrics.peak_active);
         self.stats.live_scans += 1;
-        if status == Outcome::Exhausted { bytes.clear(); }
-        else { *bytes = s.snapshot()?; }
-        Ok(result)
+        let m = &s.metrics;
+        self.stats.scan_busy += m.busy - counters.0;
+        self.stats.scan_idle += m.idle - counters.1;
+        self.stats.solo_wait += m.solo_wait - counters.2;
+        self.stats.solo_tail += m.solo_tail - counters.3;
+        self.stats.max_tail = self.stats.max_tail.max(m.max_tail);
+        self.stats.scan_splits += m.splits - counters.4;
+        self.stats.dispatches += m.dispatched - counters.5;
+        let more = status != Outcome::Exhausted;
+        if more {
+            // A hit can descend for many bags. Park that parent cheaply.
+            // Retain only interrupted peers to avoid rebuilding their
+            // frontier, openings and field proofs every scheduling turn.
+            *kind = if result.is_none() && self.resident < MAX_RESIDENT {
+                self.resident += 1;
+                Work::Resident(s)
+            } else {
+                Work::Scan(s.snapshot()?)
+            };
+        }
+        Ok((result.into_iter().collect(), more))
     }
 
     pub fn run(
@@ -428,7 +503,7 @@ impl Hybrid {
         let interval = checkpoint.map_or(u64::MAX, |(_,n)| n);
         let mut save = self.stats.steps.saturating_add(interval);
         loop {
-            if self.stats.best == GOAL { return self.solved(); }
+            if self.stats.best == GOAL { return self.solved(workers); }
             let reached = until.and_then(|n| (checked..self.nodes.len())
                 .filter(|&i|self.nodes[i].depth>=n)
                 .max_by_key(|&i| (self.nodes[i].priority(), std::cmp::Reverse(i))));
@@ -459,17 +534,15 @@ impl Hybrid {
             let (hits, more) = match &mut job.kind {
                 Work::Suggest => unreachable!(),
                 Work::Direct(t) => (self.direct(i,d,t,workers,credit)?,!t.is_empty()),
-                Work::Scan(bytes) => (
-                    self.scan(i,d,bytes,workers,credit,cancel.clone())?.into_iter().collect(),
-                    !bytes.is_empty(),
-                ),
+                kind @ (Work::Scan(_) | Work::Resident(_)) =>
+                    self.scan(i, d, kind, workers, credit, cancel.clone())?,
             };
             if more {
                 self.enqueue(job);
                 self.stats.deferred += 1;
             }
             for hit in hits {
-                if self.accept(i,hit)? { return self.solved(); }
+                if self.accept(i,hit)? { return self.solved(workers); }
             }
         }
     }
@@ -502,6 +575,10 @@ impl Hybrid {
                 w.n(job.lines);
                 match &job.kind {
                     Work::Suggest => {w.n(0); w.n(0); w.n(1);}
+                    Work::Resident(s) => {
+                        let bytes = s.snapshot()?;
+                        w.n(0); w.n(bytes.len()); w.0.extend(bytes);
+                    }
                     Work::Scan(s) => { w.n(0); w.n(s.len()); if s.is_empty() { w.n(0); } w.0.extend(s); }
                     Work::Direct(ts) => {
                         w.n(ts.len());
@@ -578,7 +655,7 @@ impl Hybrid {
         }
         let mut state = Self {
             guides, nodes, index, best, examples, stats, links: vec![],
-            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, openings: HashMap::new(),
+            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, resident: 0, worker_caches: vec![], openings: HashMap::new(),
         };
         if !legacy {
             for _ in 0..r.n(r.0.len()/8)? {
@@ -863,7 +940,8 @@ mod tests {
     fn the_three_single_seed_is_a_real_permutation_and_survives_resume() {
         let mut s = open_field();
         assert_eq!(play(&mut s, 1, 20, None), Outcome::Pending);
-        let bytes = s.later.values().flatten().find_map(|j| match &j.kind {
+        let restored = Hybrid::restore(&s.snapshot().unwrap()).unwrap();
+        let bytes = restored.later.values().flatten().find_map(|j| match &j.kind {
             Work::Scan(v) if j.lines == 3 && !v.is_empty() => Some(v),
             _ => None,
         }).unwrap();
@@ -899,13 +977,57 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_first_ready_and_ordered_scans_exhaust_the_same_positive_fields() {
+        let mut plan = fixture(include_str!("../../../../fixtures/spin-cycle.txt"), 5);
+        plan.lines = 3;
+        for kind in [b'O', b'J'] {
+            plan.slots[PIECES.iter().position(|&p| p == kind).unwrap()] = None;
+        }
+        let mut exact = Search::fields(5, Modes::Held, vec![plan.clone()]).unwrap();
+        let mut expected = HashSet::new();
+        let status = exact.execute(1, None, CancellationToken::new(), None, Some(&mut |hit| {
+            expected.insert((hit.end_board.unwrap(), hit.exits.clone()));
+            Ok(false)
+        })).unwrap();
+        assert_eq!(status, Outcome::Exhausted);
+        assert_eq!(expected.len(), 10);
+        let mut hybrid = Hybrid::new(5, Modes::Held, vec![plan], &[]).unwrap();
+        let mut found = HashSet::new();
+        let mut kind = Work::Scan(Vec::new());
+        for i in 0..256 {
+            // Force both resident resumes and rehydration from a frontier
+            // with search intervals split at different worker widths.
+            let width = [9, 1, 4][i % 3];
+            let (hits, more) = hybrid.scan(0, 3, &mut kind, width, 197, CancellationToken::new()).unwrap();
+            for hit in hits { found.insert((hit.end_board.unwrap(), hit.exits)); }
+            if !more {
+                assert_eq!(expected, found);
+                assert_eq!(hybrid.resident, 0);
+                assert!(hybrid.stats.warm_resumes > 0 && hybrid.stats.cold_resumes > 0);
+                return;
+            }
+        }
+        panic!("interrupted search failed to drain");
+    }
+
+    #[test]
     fn resumed_scan_keeps_a_partially_split_frontier_and_the_step_budget() {
         let mut s = Hybrid::new(0,Modes::Empty,vec![Plan {lines:2,..Plan::default()}],&[]).unwrap();
         assert_eq!(play(&mut s,3,100,None),Outcome::Pending);
         assert_eq!(s.stats.steps,100);
         assert!(s.stats.deferred>0);
-        let mut restored = Hybrid::restore(&s.snapshot().unwrap()).unwrap();
+        assert_eq!(s.resident, 1);
+        let bytes = s.snapshot().unwrap();
+        let cold = Hybrid::restore(&bytes).unwrap();
+        assert_eq!(cold.resident, 0);
+        assert_eq!(cold.snapshot().unwrap(), bytes);
+        assert_eq!(play(&mut s, 2, 40, None), Outcome::Pending);
+        assert_eq!(s.stats.steps, 140);
+        assert_eq!(s.stats.warm_resumes, 1);
+        assert_eq!(s.worker_caches.len(), 2);
+        let mut restored = cold;
         assert_eq!(play(&mut restored,1,40,None),Outcome::Pending);
         assert_eq!(restored.stats.steps,140);
+        assert_eq!(restored.stats.cold_resumes, 1);
     }
 }

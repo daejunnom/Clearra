@@ -20,12 +20,18 @@ struct Shard {
 #[derive(Default)]
 pub(super) struct Memo([Mutex<Shard>; 32]);
 
-fn earlier<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Rank>, key: K, at: Ordinal) -> bool {
+// An ordered listing may have to replay an earlier occurrence. In a
+// hybrid scan only the first owner needs to expand the state. Its visit
+// or proof runs to completion before a lease can yield. A checkpoint
+// retains every unfinished continuation, never a bare claim.
+fn claim_field<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, Rank>, key: K, at: Ordinal, first_ready: bool,
+) -> bool {
     let rank: Rank = at.0[..KINDS].try_into().unwrap();
-    if map.len() >= 2048 { map.clear(); }
+    if map.len() >= (if first_ready { 1792 } else { 2048 }) { map.clear(); }
     match map.entry(key) {
         std::collections::hash_map::Entry::Occupied(mut v) => {
-            if *v.get() <= rank { return false; }
+            if first_ready || *v.get() <= rank { return false; }
             v.insert(rank);
         }
         std::collections::hash_map::Entry::Vacant(v) => { v.insert(rank); }
@@ -39,10 +45,10 @@ impl Memo {
         self.0[(mix.wrapping_mul(0x9e3779b9) >> 27) as usize].lock().unwrap()
     }
 
-    pub(super) fn prefix(&self, state: &State, labels: u32) -> bool {
+    pub(super) fn prefix(&self, state: &State, labels: u32, first_ready: bool) -> bool {
         let b = state.pos.board;
         let key = (b, labels, state.used as u8, state.supply.hold_empty);
-        earlier(&mut self.shard(&b).prefixes, key, state.draft.order)
+        claim_field(&mut self.shard(&b).prefixes, key, state.draft.order, first_ready)
     }
 
     pub(super) fn cool(&self) {
@@ -89,7 +95,7 @@ fn coverage_with_layouts<const KEEP_ALL: bool>(
     let mut pins = template.clone();
     for slot in pins.slots.iter_mut().flatten() { slot.sort_unstable(); }
     let mut cache = Cache::default();
-    Ok(collect::<KEEP_ALL>(&pins, target, None, &mut cache))
+    Ok(collect::<KEEP_ALL>(&pins, target, None, &mut cache, None))
 }
 
 // Start at the declared endpoint. Propagate only edges that could
@@ -126,8 +132,19 @@ pub(super) fn suffix(plan: &Plan, orders: Option<&mut crate::spin_order::SpinOrd
     edges
 }
 
+// Only the hybrid scheduler consumes an exit set without reporting
+// candidate masks. A required H entry makes an E-only exit impossible.
+// For E alone a second singleton exit can still appear. For the last
+// bag every successful exit terminates, so no such distinction remains.
+fn settled(c: &Coverage, entries: Modes, terminal: bool) -> bool {
+    if terminal { return universal(c, entries, Modes::Both); }
+    universal(c, entries, Modes::Held)
+        && (entries != Modes::Empty || universal(c, entries, Modes::Empty))
+}
+
 fn collect<const KEEP_ALL: bool>(
     template: &Plan, target: Board, root: Option<&Openings>, cache: &mut Cache,
+    exits_only: Option<Modes>,
 ) -> (Coverage, Vec<Plan>) {
     let mut combined = [[[0; WORDS]; 2]; 2];
     let mut variants = Vec::new();
@@ -229,6 +246,9 @@ fn collect<const KEEP_ALL: bool>(
             variants.push(plan);
             // H -> E is impossible. Do not stop merely on a complete
             // union: a second independent exit may still become universal.
+            if exits_only.is_some_and(|entries| settled(&combined, entries, template.terminal())) {
+                break;
+            }
             if !KEEP_ALL && [(E,E),(E,H),(H,H)].iter().all(|&(a,b)| count(&combined[a][b]) == RANKS) {
                 break;
             }
@@ -263,9 +283,15 @@ impl Generator {
         let memo = self.fields.as_ref().unwrap();
         let proof = {
             let mut shard = memo.shard(&target);
-            if !earlier(&mut shard.ends, target, d.order) {
+            if !claim_field(&mut shard.ends, target, d.order, self.exits_only) {
                 self.cache.stats.repeated += 1;
                 return None;
+            }
+            if self.exits_only {
+                // No ordinal can preempt this owner. A later eviction
+                // may repeat a proof, but never loses an unvisited end.
+                drop(shard);
+                return self.certify_field(target);
             }
             if shard.proofs.len() >= 256 { shard.proofs.clear(); }
             shard.proofs.entry(target).or_default().clone()
@@ -280,7 +306,10 @@ impl Generator {
     }
 
     pub(super) fn certify_field(&mut self, target: Board) -> Option<Candidate> {
-        let (coverage, variants) = collect::<false>(&self.template, target, self.root.as_deref(), &mut self.cache);
+        let (coverage, variants) = collect::<false>(
+            &self.template, target, self.root.as_deref(), &mut self.cache,
+            self.exits_only.then_some(self.entries),
+        );
         if !universal(&coverage, self.entries, Modes::Both) { return None; }
         let exits = if self.template.terminal() { Vec::new() } else { minimal_exits(&coverage,self.entries) };
         self.cache.stats.emitted += 1;
@@ -302,6 +331,61 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn hybrid_claims_do_not_wait_for_an_earlier_ordinal() {
+        let mut claims = HashMap::new();
+        let late = Ordinal([2; KINDS * KINDS]);
+        let early = Ordinal([1; KINDS * KINDS]);
+        assert!(claim_field(&mut claims, 1, late, true));
+        assert!(!claim_field(&mut claims, 1, early, true));
+        assert!(claim_field(&mut claims, 2, late, false));
+        assert!(claim_field(&mut claims, 2, early, false));
+        assert!(!claim_field(&mut claims, 2, late, false));
+    }
+
+    #[test]
+    fn only_irrevocable_exit_sets_can_stop_a_hybrid_proof() {
+        let mut c = [[[0; WORDS]; 2]; 2];
+        let full: Mask = std::array::from_fn(|i| if i+1 == WORDS {
+            (1 << (RANKS % 64)) - 1
+        } else { u64::MAX });
+        c[H][H] = full;
+        assert!(settled(&c, Modes::Held, false));
+        assert!(!settled(&c, Modes::Both, false));
+        c[E][H] = full;
+        assert!(settled(&c, Modes::Both, false));
+        assert!(!settled(&c, Modes::Empty, false));
+        assert!(settled(&c, Modes::Empty, true));
+        c[E][E] = full;
+        assert!(settled(&c, Modes::Empty, false));
+        assert_eq!(minimal_exits(&c, Modes::Empty), [Modes::Empty, Modes::Held]);
+    }
+
+    #[test]
+    fn independent_replay_of_all_seven_parallel_bag_proofs() {
+        use chain::{Hybrid, Outcome};
+        use clearra_core_domain::execution_cancellation::CancellationToken;
+        let ends: Vec<_> = include_str!("../../fixtures/hybrid-seven.txt").split("---\n").map(rows).collect();
+        let mut guides = vec![Plan::default()];
+        guides.extend(ends.iter().map(|&start| Plan { start, ..Plan::default() }));
+        let mut s = Hybrid::new(0, Modes::Empty, guides, &[]).unwrap();
+        assert_eq!(s.run(9, Some(7), CancellationToken::new(), None, Some(7)).unwrap(), Outcome::Pending);
+        let prefix = s.prefix_with_workers(9).unwrap();
+        assert_eq!(prefix.len(), 7);
+        let mut entry = Modes::Empty;
+        let mut board = [0; HEIGHT];
+        let mut progress = 0;
+        for ((hit, a, b), end) in prefix.into_iter().zip(ends) {
+            assert_eq!((a, hit.plan.start, hit.plan.progress), (entry, board, progress));
+            board = crate::field_proof::check_bag(&hit.variants, a, b).unwrap();
+            assert_eq!(board, end);
+            progress += hit.plan.lines;
+            entry = b;
+        }
+        assert_eq!((progress, entry), (8, Modes::Held));
+        assert_eq!(board.iter().map(|r| r.count_ones()).sum::<u32>(), 116);
     }
 
     #[test]

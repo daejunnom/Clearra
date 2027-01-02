@@ -303,6 +303,7 @@ fn seven_bag_path_replays_from_empty_with_one_required_target_per_bag() {
     let input = format!("..........\n---\n{data}");
     let out = invoke("search 0 --hybrid --until-bags 7 --steps 7 --workers 1", &input, 3);
     assert!(out.contains("status=incomplete progress=8 mode=hybrid bags=7"), "{out}");
+    assert_eq!(out, invoke("search 0 --hybrid --until-bags 7 --steps 7 --workers 9", &input, 3));
     assert!(out.contains("bag=1 entry=Empty exit=Held progress=0 lines=1"));
     assert!(out.contains("bag=3 entry=Held exit=Held progress=2 lines=2"));
     assert!(out.contains("bag=7 entry=Held exit=Held progress=7 lines=1"));

@@ -124,3 +124,22 @@ pub fn minimal_exits(c: &Coverage, entries: Modes) -> Vec<Modes> {
     }
     choices
 }
+
+#[cfg(test)]
+pub(crate) fn fixture(text: &str, progress: usize) -> Plan {
+    let mut plan = Plan { progress, lines: 1, ..Plan::default() };
+    let mut sizes = [0; KINDS];
+    for (y, row) in text.lines().rev().enumerate() {
+        for (x, ch) in row.bytes().enumerate() {
+            if ch == b'#' {
+                plan.start[y] |= 1 << x;
+            } else if ch != b'.' {
+                let p = PIECES.iter().position(|&piece| piece == ch).unwrap();
+                let cells = plan.slots[p].get_or_insert([(0, 0); 4]);
+                cells[sizes[p]] = (x as i8, y as i8);
+                sizes[p] += 1;
+            }
+        }
+    }
+    plan
+}
