@@ -39,13 +39,15 @@ export function pcSolverDisplayHeight(
 }
 
 export function pcSolverAutomaticTargetLines(
-  state: Pick<PcSolverLinkState, 'lines' | 'boardMask' | 'queue'>
+  state: Pick<PcSolverLinkState, 'lines' | 'boardMask' | 'queue'>,
+  drawingLines = DEFAULT_PC_SOLVER_LINK_STATE.lines
 ): number {
-  // A stroke completing a row must not grow a new empty frame.
-  const height = pcSolverDisplayHeight(state);
+  // A partial stroke can infer a different height at every cell. Never
+  // feed that transient target back into the frame for completed rows.
+  const height = pcSolverDisplayHeight({ lines: drawingLines, boardMask: state.boardMask });
   if (clearCompletedRows(state.boardMask, height).clearedRows) return height;
   return automaticPcTargetLines(state.boardMask, state.queue, WORKSPACE_PC_MAX_LINES)
-    ?? pcSolverDisplayHeight(state);
+    ?? height;
 }
 
 export function encodePcSolverPath(state: PcSolverLinkState): string {

@@ -86,6 +86,20 @@ test('completing rows in the standalone editor cannot replace them with new empt
   }
 });
 
+test('an intermediate automatic height cannot change the final mouse drawing', () => {
+  const request = { ...model.DEFAULT_PC_SOLVER_LINK_STATE, queue: 'P7P7' };
+  for (const sequence of [[20], [6, 10, 20], Array.from({ length: 20 }, (_, i) => i + 1)]) {
+    const state = { ...request };
+    for (const n of sequence) {
+      state.boardMask = (1n << BigInt(n)) - 1n;
+      state.lines = model.pcSolverAutomaticTargetLines(state);
+    }
+    assert.equal(state.lines, 4);
+    assert.equal(model.pcRequiredDraws({ ...model.createDefaultWorkspaceRequest(), ...state }), 5);
+    assert.equal(model.pcSolverAutomaticTargetLines(state, 8), 8, 'preserve an explicitly imported frame');
+  }
+});
+
 test('share-link transport bounds remain independent of the supported search height', () => {
   const state = { ...model.DEFAULT_PC_SOLVER_LINK_STATE, lines: 24 };
   const path = model.encodePcSolverPath(state);

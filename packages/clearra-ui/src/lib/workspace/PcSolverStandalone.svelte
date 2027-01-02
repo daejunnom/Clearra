@@ -86,6 +86,7 @@
     { value: 'jstris-180', label: 'Jstris 180' }
   ];
 
+  let drawingLines = decodedLinkState?.lines ?? DEFAULT_PC_SOLVER_LINK_STATE.lines;
   let request = withAutomaticTarget(requestFromLinkState(decodedLinkState ?? DEFAULT_PC_SOLVER_LINK_STATE));
   let language: WorkspaceLanguage = 'en';
   let mounted = false;
@@ -163,7 +164,7 @@
 
   function linkStateFromRequest(value: SolverWorkspaceRequest): PcSolverLinkState {
     return {
-      lines: value.lines,
+      lines: drawingLines,
       boardMask: value.boardMask,
       queue: value.queue,
       holdEnabled: value.holdEnabled,
@@ -206,7 +207,7 @@
   function withAutomaticTarget(next: SolverWorkspaceRequest): SolverWorkspaceRequest {
     return {
       ...next,
-      lines: pcSolverAutomaticTargetLines(next),
+      lines: pcSolverAutomaticTargetLines(next, drawingLines),
       boardMask: trimBoardMask(next.boardMask, WORKSPACE_PC_MAX_LINES)
     };
   }
@@ -221,7 +222,8 @@
     return [...new Set(codes)];
   }
 
-  function setBoardMask(boardMask: bigint, lines = request.lines) {
+  function setBoardMask(boardMask: bigint, lines = drawingLines) {
+    drawingLines = lines;
     completedRowsWarning = 0;
     updateRequest({
       ...request,
