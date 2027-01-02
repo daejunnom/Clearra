@@ -1,19 +1,35 @@
-//! Search the graph of bag boundaries. A 2/3-single edge goes to the
-//! front, a one-single edge to a later wave. A stalled exact scanner
-//! yields to the next wave *with its unvisited intervals intact*.
+//! DFS over the sequence of singles per bag. BFS shares one spin-count
+//! word across all known source fields. Only exact witnesses create edges.
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use clearra_core_domain::parallel_work::with_compute_worker;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PREVIOUS: &[u8] = b"NAGA/HYBRID2/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
-const VERSION: &[u8] = b"NAGA/HYBRID3/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
+const PER_FIELD: &[u8] = b"NAGA/HYBRID3/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
+const VERSION: &[u8] = b"NAGA/HYBRID4/SRS+Sonic1/P7-IOTSZJL-lex1/40\n";
 const SLICE: u64 = 65_536;
 
 struct Node {
     at: Boundary,
     parent: Option<usize>,
     depth: usize,
+    origin: Option<usize>,
+    children: Vec<usize>,
+    rank: u128,
+}
+
+impl Node {
+    // Nonzero base-4 digits in bag order. A child outranks its own
+    // prefix and all descendants of a smaller sibling. At most 40 bags.
+    fn extend(&self, d: usize) -> u128 {
+        debug_assert!((1..=3).contains(&d) && self.depth < GOAL);
+        self.rank | ((d as u128) << (2 * (GOAL - self.depth - 1)))
+    }
+
+    fn priority(&self) -> (bool, u128) {
+        (self.at.progress == GOAL, self.rank)
+    }
 }
 
 struct Job {
@@ -44,6 +60,7 @@ pub struct Report {
     // contributes steps but never counts as an exhaustion.
     pub scan_steps: [u64; 3],
     pub exhausted: [u64; 3],
+    pub spin_order_cuts: u64,
     pub hits: [u64; 3],
     pub best: usize,
     pub queue_peak: usize,
@@ -52,9 +69,11 @@ pub struct Report {
 pub struct Hybrid {
     guides: Vec<Plan>,
     nodes: Vec<Node>,
-    index: HashSet<(usize, Boundary)>,
+    index: HashMap<(usize, Boundary), usize>,
+    links: Vec<(usize, usize)>,
     current: VecDeque<Job>,
-    later: VecDeque<Job>,
+    later: BTreeMap<u128, VecDeque<Job>>,
+    queued: usize,
     best: usize,
     // Transfer a row replacement only as a proposed target. Even an
     // exact skyline match never transfers spawn, spin or hold evidence.
@@ -75,8 +94,8 @@ impl Hybrid {
     pub fn new(progress: usize, entry: Modes, guides: Vec<Plan>, examples: &[Board]) -> R<Self> {
         let base = Search::fields(progress, entry, guides)?;
         let mut s = Self {
-            guides: base.guides, nodes: Vec::new(), index: HashSet::new(),
-            current: VecDeque::new(), later: VecDeque::new(), best: 0, examples: vec![],
+            guides: base.guides, nodes: Vec::new(), index: HashMap::new(), links: vec![],
+            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, best: 0, examples: vec![],
             openings: HashMap::new(),
             stats: Report { best: progress, ..Report::default() },
         };
@@ -86,7 +105,7 @@ impl Hybrid {
             s.examples.push((prev, end));
             prev = end;
         }
-        s.add(None, base.frames[0].at, true);
+        s.add(None, base.frames[0].at);
         Ok(s)
     }
 
@@ -153,47 +172,96 @@ impl Hybrid {
         boards
     }
 
-    fn add(&mut self, parent: Option<usize>, at: Boundary, front: bool) -> Option<usize> {
-        let depth = parent.map_or(0, |p| self.nodes[p].depth+1);
+    fn enqueue(&mut self, job: Job) {
+        let key = self.nodes[job.node].extend(job.lines);
+        self.later.entry(key).or_default().push_back(job);
+        self.queued += 1;
+        self.stats.queue_peak = self.stats.queue_peak.max(self.queued);
+    }
+
+    // The primary tree is in creation order for checkpoint decoding.
+    // An additional incoming edge may give the same physical state a
+    // better spin prefix. Propagate through already verified descendants
+    // without restarting a scan or accepting any unverified transition.
+    fn connect(&mut self, p: usize, i: usize) {
+        if self.nodes[p].children.contains(&i) { return; }
+        self.nodes[p].children.push(i);
+        self.links.push((p, i));
+        let mut work = vec![(p, i)];
+        let mut changed = false;
+        while let Some((parent, child)) = work.pop() {
+            let d = self.nodes[child].at.progress - self.nodes[parent].at.progress;
+            let rank = self.nodes[parent].extend(d);
+            if rank <= self.nodes[child].rank { continue; }
+            self.nodes[child].rank = rank;
+            self.nodes[child].parent = Some(parent);
+            if self.nodes[child].priority() > self.nodes[self.best].priority() {
+                self.best = child;
+            }
+            work.extend(self.nodes[child].children.iter().map(|&k| (child, k)));
+            changed = true;
+        }
+        if changed && self.queued != 0 {
+            let jobs = std::mem::take(&mut self.current);
+            let later = std::mem::take(&mut self.later);
+            self.queued = 0;
+            for j in jobs.into_iter().chain(later.into_values().flatten()) {
+                self.enqueue(j);
+            }
+        }
+    }
+
+    fn add(&mut self, parent: Option<usize>, at: Boundary) -> Option<usize> {
+        let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         if self.guides.get(depth).is_some_and(|g| g.start != at.board) { return None; }
-        if !self.index.insert((depth, at)) {
+        if let Some(&i) = self.index.get(&(depth, at)) {
+            if let Some(p) = parent { self.connect(p, i); }
             self.stats.seen += 1;
             return None;
         }
         let i = self.nodes.len();
-        self.nodes.push(Node { at, depth, parent });
-        if (at.progress, std::cmp::Reverse(depth)) >
-           (self.stats.best, std::cmp::Reverse(self.nodes[self.best].depth)) {
+        self.index.insert((depth, at), i);
+        let rank = parent.map_or(0, |p| {
+            self.nodes[p].children.push(i);
+            self.nodes[p].extend(at.progress - self.nodes[p].at.progress)
+        });
+        self.nodes.push(Node { at, depth, parent, origin: parent, rank, children: vec![] });
+        self.stats.best = self.stats.best.max(at.progress);
+        if self.nodes[i].priority() > self.nodes[self.best].priority() {
             self.best = i;
-            self.stats.best = at.progress;
         }
         if at.progress == GOAL { return Some(i); }
-        let mut jobs = vec![];
         let fixed = self.guides.get(depth).map_or(0, |g| g.lines);
         let target = self.guides.get(depth+1).map(|g| blocks(&g.start));
         for d in (1..=(GOAL - at.progress).min(3)).rev() {
             if fixed != 0 && fixed != d { continue; }
-            let terminal = at.progress+d == GOAL;
+            let terminal = at.progress + d == GOAL;
             if let Some(end) = target {
-                // An explicitly required successor rules out a terminal
-                // bag. All seven pieces must lock, so the area fixes d.
                 if terminal || blocks(&at.board) + 28 != end + 10*d { continue; }
             }
             if !bounds::feasible(&at.board, ALL, d, terminal) { continue; }
-            jobs.push(Job { node:i, lines:d, kind:Work::Suggest });
-            if depth+1 >= self.guides.len() {
-                jobs.push(Job { node:i, lines:d, kind:Work::Scan(vec![]) });
+            self.enqueue(Job { node: i, lines: d, kind: Work::Suggest });
+            if target.is_none() {
+                self.enqueue(Job { node: i, lines: d, kind: Work::Scan(vec![]) });
             }
         }
-        // New multi-spin descendants start in front. Ordinary bridges
-        // are admitted only by next_wave, even after an exhausted scan.
-        if front {
-            let count = jobs.iter().take_while(|j| self.urgent(j)).count();
-            for job in jobs.drain(..count).rev() { self.current.push_front(job); }
-        }
-        self.later.extend(jobs);
-        self.stats.queue_peak = self.stats.queue_peak.max(self.current.len()+self.later.len());
         Some(i)
+    }
+
+    // One complete spin-count word per wave. Every known field for the
+    // same prefix receives a turn before the next DFS choice. Incomplete
+    // jobs rejoin their exact word, never a lower tier.
+    fn next_wave(&mut self) {
+        debug_assert!(self.current.is_empty());
+        let (key, mut jobs) = self.later.pop_last().unwrap();
+        self.stats.waves += 1;
+        let mut served = HashSet::new();
+        let mut waiting = VecDeque::new();
+        while let Some(job) = jobs.pop_front() {
+            if served.insert(job.node) { self.current.push_back(job); }
+            else { waiting.push_back(job); }
+        }
+        if !waiting.is_empty() { self.later.insert(key, waiting); }
     }
 
     fn accept(&mut self, i: usize, hit: Candidate) -> R<bool> {
@@ -206,96 +274,13 @@ impl Hybrid {
         }
         let progress = hit.plan.progress + d;
         if progress == GOAL {
-            self.add(Some(i), Boundary { board:end, progress, entry:Modes::Both }, true);
+            self.add(Some(i), Boundary { board:end, progress, entry:Modes::Both });
             return Ok(true);
         }
-        for entry in hit.exits.into_iter().rev() {
-            self.add(Some(i), Boundary { board:end, progress, entry }, d >= 2);
+        for entry in hit.exits {
+            self.add(Some(i), Boundary { board:end, progress, entry });
         }
         Ok(false)
-    }
-
-    // A suspended three-single scan is not a failed goal. Move the
-    // source's remaining probes together, including its two-single work.
-    // Batches and scans for one goal take turns across waves.
-    fn park(&mut self, node: usize, pending: Option<Job>, hit: bool) {
-        self.current.retain_mut(|j| {
-            if j.node != node || (!hit && j.lines == 1) { return true; }
-            let kind = std::mem::replace(&mut j.kind, Work::Suggest);
-            self.later.push_back(Job { node, lines: j.lines, kind });
-            false
-        });
-        if let Some(job) = pending {
-            self.later.push_back(job);
-            self.stats.deferred += 1;
-        }
-    }
-
-    fn urgent(&self, job: &Job) -> bool {
-        job.lines > 1 || self.nodes[job.node].at.progress + job.lines == GOAL
-    }
-
-    // Until each new source has tried 3 and then 2, do not spend
-    // work on an ordinary one-spin bridge.
-    // After that first pass, give one bridge a turn behind the scanners.
-    fn next_wave(&mut self) {
-        self.stats.waves += 1;
-        let mut selected = Vec::new();
-        let mut other = None;
-        let mut fresh = false;
-        let mut bridge = None;
-        for j in &self.later {
-            if self.urgent(j) {
-                let first_pass = j.lines == 3 || matches!(j.kind, Work::Suggest)
-                    || matches!(&j.kind, Work::Scan(bytes) if bytes.is_empty());
-                fresh |= first_pass;
-                // One FIFO source keeps even long proofs advancing. Give
-                // remaining slots to fields awaiting their first test.
-                if selected.is_empty() || (first_pass && selected.len() < 4 && !selected.contains(&j.node)) {
-                    selected.push(j.node);
-                } else if j.node != selected[0] && other.is_none() {
-                    other = Some(j.node);
-                }
-            } else {
-                let n = &self.nodes[j.node];
-                // Alternate FIFO bridges with continuations that have
-                // already gained the most extra singles per path.
-                let score = if self.stats.waves % 2 == 0 {
-                    (n.at.progress - n.depth, n.at.progress)
-                } else {
-                    (0, 0)
-                };
-                if bridge.is_none_or(|(best,_)| score > best) {
-                    bridge = Some((score, j.node));
-                }
-            }
-        }
-
-        // Avoid running 2 then 1 at the very same source when another
-        // field could take a turn in between.
-        if !fresh && bridge.is_some_and(|(_,i)| selected.first() == Some(&i)) {
-            selected.extend(other);
-        }
-        let mut groups: Vec<Vec<Job>> = selected.iter().map(|_| vec![]).collect();
-        let mut single = None;
-        for _ in 0..self.later.len() {
-            let j = self.later.pop_front().unwrap();
-            if self.urgent(&j) {
-                if let Some(pos) = selected.iter().position(|&i| i == j.node) {
-                    groups[pos].push(j);
-                    continue;
-                }
-            } else if !fresh && single.is_none() && bridge.is_some_and(|(_,i)| i == j.node) {
-                single = Some(j);
-                continue;
-            }
-            self.later.push_back(j);
-        }
-        for mut group in groups {
-            group.sort_by_key(|j| std::cmp::Reverse(j.lines));
-            self.current.extend(group);
-        }
-        self.current.extend(single);
     }
 
     fn trace(&self) -> Vec<usize> {
@@ -375,11 +360,15 @@ impl Hybrid {
                             if let Some(hit) = scan.certify_field(tasks[j]) { found.push((j,hit)); }
                             active.fetch_sub(1,Ordering::Relaxed);
                         }
-                        found
+                        (found, scan.stats().spin_order_cuts)
                     })).map_err(|e| e.to_string())?);
             }
             let mut hits = vec![];
-            for t in threads { hits.extend(t.join().map_err(|_|"direct worker panic")?); }
+            for t in threads {
+                let (batch, cuts) = t.join().map_err(|_|"direct worker panic")?;
+                hits.extend(batch);
+                self.stats.spin_order_cuts += cuts;
+            }
             Ok(hits)
         })?;
         self.stats.peak_active = self.stats.peak_active.max(peak.load(Ordering::Relaxed));
@@ -400,6 +389,7 @@ impl Hybrid {
         if bytes.is_empty() { s.frames[0].root = Some(self.root(node)); }
         s.first_ready = true;
         let before = s.metrics.steps;
+        let cuts = s.metrics.spin_order_cuts;
         let mut result = None;
         // Three-single proofs are usually short. Let them finish before
         // serializing. Keep expensive two-single scans interruptible.
@@ -409,6 +399,7 @@ impl Hybrid {
             Ok(true)
         }))?;
         self.stats.steps += s.metrics.steps - before;
+        self.stats.spin_order_cuts += s.metrics.spin_order_cuts - cuts;
         self.stats.scan_steps[d-1] += s.metrics.steps - before;
         if status == Outcome::Exhausted { self.stats.exhausted[d-1] += 1; }
         self.stats.peak_active = self.stats.peak_active.max(s.metrics.peak_active);
@@ -425,14 +416,11 @@ impl Hybrid {
         if workers == 0 || checkpoint.is_some_and(|(_,n)| n==0) {
             return Err("workers and save interval must be positive".into());
         }
-        // A shallower path may have as much progress as the first
-        // path at the requested depth. Measure the requested boundary.
-        // A previous --until-bags pause may have selected a deeper path
-        // for display without changing the global incumbent.
+        // A prior pause may have selected a depth-specific prefix.
         if budget != Some(0) && !cancel.is_cancelled() {
             self.best = (0..self.nodes.len()).max_by_key(|&i| {
                 let n = &self.nodes[i];
-                (n.at.progress,std::cmp::Reverse(n.depth),std::cmp::Reverse(i))
+                (n.priority(), std::cmp::Reverse(i))
             }).unwrap();
         }
         let mut checked = 0;
@@ -440,11 +428,10 @@ impl Hybrid {
         let interval = checkpoint.map_or(u64::MAX, |(_,n)| n);
         let mut save = self.stats.steps.saturating_add(interval);
         loop {
-            self.stats.queue_peak = self.stats.queue_peak.max(self.current.len()+self.later.len());
             if self.stats.best == GOAL { return self.solved(); }
             let reached = until.and_then(|n| (checked..self.nodes.len())
                 .filter(|&i|self.nodes[i].depth>=n)
-                .max_by_key(|&i| self.nodes[i].at.progress));
+                .max_by_key(|&i| (self.nodes[i].priority(), std::cmp::Reverse(i))));
             checked = self.nodes.len();
             if let Some(i) = reached { self.best = i; }
             let stop = self.stats.steps >= last || cancel.is_cancelled() || reached.is_some();
@@ -458,6 +445,7 @@ impl Hybrid {
                 self.next_wave();
             }
             let mut job = self.current.pop_front().unwrap();
+            self.queued -= 1;
             let i = job.node;
             let d = job.lines;
             if matches!(job.kind,Work::Suggest) {
@@ -476,18 +464,17 @@ impl Hybrid {
                     !bytes.is_empty(),
                 ),
             };
-            if more || !hits.is_empty() {
-                self.park(i, more.then_some(job), !hits.is_empty());
+            if more {
+                self.enqueue(job);
+                self.stats.deferred += 1;
             }
-            let mut hits = hits;
-            if d>=2 { hits.reverse(); }
             for hit in hits {
                 if self.accept(i,hit)? { return self.solved(); }
             }
         }
     }
 
-    pub fn matches(data: &[u8]) -> bool { data.starts_with(VERSION) || data.starts_with(PREVIOUS) }
+    pub fn matches(data: &[u8]) -> bool { [VERSION, PER_FIELD, PREVIOUS].iter().any(|h| data.starts_with(h)) }
 
     pub fn snapshot(&self) -> R<Vec<u8>> {
         let mut w = Output(VERSION.to_vec());
@@ -502,11 +489,14 @@ impl Hybrid {
             w.board(&n.at.board);
             w.n(n.at.progress);
             w.n(n.at.entry as usize);
-            w.n(n.parent.map_or(0,|p|p+1));
+            w.n(n.origin.map_or(0,|p|p+1));
         }
         w.n(self.best);
-        for queue in [&self.current,&self.later] {
-            w.n(queue.len());
+        let queues: [&mut dyn Iterator<Item = &Job>; 2] = [
+            &mut self.current.iter(), &mut self.later.values().flatten(),
+        ];
+        for (size, queue) in [self.current.len(), self.queued - self.current.len()].into_iter().zip(queues) {
+            w.n(size);
             for job in queue {
                 w.n(job.node);
                 w.n(job.lines);
@@ -520,6 +510,8 @@ impl Hybrid {
                 }
             }
         }
+        w.n(self.links.len());
+        for &(p, i) in &self.links { w.n(p); w.n(i); }
         let sum = checksum(&w.0);
         w.0.extend(sum.to_le_bytes());
         Ok(w.0)
@@ -528,9 +520,9 @@ impl Hybrid {
     pub fn restore(data: &[u8]) -> R<Self> {
         let (payload, tail) = data.split_at_checked(data.len().saturating_sub(8)).ok_or("short hybrid checkpoint")?;
         if checksum(payload).to_le_bytes() != tail { return Err("hybrid checksum mismatch".into()); }
-        let previous = payload.starts_with(PREVIOUS);
-        let header = if previous { PREVIOUS } else { VERSION };
-        let mut r = Input(payload.strip_prefix(header).ok_or("incompatible hybrid version")?);
+        let legacy = !payload.starts_with(VERSION);
+        let mut r = Input([VERSION, PER_FIELD, PREVIOUS].into_iter()
+            .find_map(|h| payload.strip_prefix(h)).ok_or("incompatible hybrid version")?);
         let steps = u64::from_le_bytes(r.bytes()?);
         let waves = u64::from_le_bytes(r.bytes()?);
         let mut guides = vec![];
@@ -540,7 +532,7 @@ impl Hybrid {
         let mut examples = vec![];
         for _ in 0..r.n(r.0.len())? { examples.push((r.board()?,r.board()?)); }
         let mut nodes: Vec<Node> = vec![];
-        let mut index = HashSet::new();
+        let mut index = HashMap::new();
         for i in 0..r.n(r.0.len())? {
             let at = Boundary { board:r.board()?, progress:r.n(GOAL)?, entry:r.mode()? };
             let parent = r.n(i)?.checked_sub(1);
@@ -550,10 +542,14 @@ impl Hybrid {
                     nodes[p].depth+1,
                 _ => return Err("invalid ancestry".into()),
             };
-            if !index.insert((depth,at)) || guides.get(depth).is_some_and(|g|g.start!=at.board) {
+            if index.insert((depth,at),i).is_some() || guides.get(depth).is_some_and(|g|g.start!=at.board) {
                 return Err("invalid field frontier".into());
             }
-            nodes.push(Node { at,parent,depth });
+            let rank = parent.map_or(0, |p| {
+                nodes[p].children.push(i);
+                nodes[p].extend(at.progress - nodes[p].at.progress)
+            });
+            nodes.push(Node { at, parent, depth, origin: parent, children: vec![], rank });
         }
         let root = nodes.first().ok_or("missing hybrid root")?;
         let guides = Search::fields(root.at.progress,root.at.entry,guides)?.guides;
@@ -580,14 +576,34 @@ impl Hybrid {
                 queue.push_back(Job {node,lines,kind});
             }
         }
-        if !r.0.is_empty() {return Err("trailing hybrid data".into());}
-        // HYBRID2 could split one field across both queues in any goal
-        // order. Re-admit all of its work without regenerating a scan.
-        if previous {
-            current.append(&mut later);
-            std::mem::swap(&mut current, &mut later);
+        let mut state = Self {
+            guides, nodes, index, best, examples, stats, links: vec![],
+            current: VecDeque::new(), later: BTreeMap::new(), queued: 0, openings: HashMap::new(),
+        };
+        if !legacy {
+            for _ in 0..r.n(r.0.len()/8)? {
+                let p = r.n(state.nodes.len()-1)?;
+                let i = r.n(state.nodes.len()-1)?;
+                let (a,b) = (&state.nodes[p], &state.nodes[i]);
+                if b.depth != a.depth + 1 ||
+                    !(1..=3).contains(&b.at.progress.saturating_sub(a.at.progress)) {
+                    return Err("invalid extra incoming edge".into());
+                }
+                state.connect(p, i);
+            }
         }
-        Ok(Self {guides,nodes,index,current,later,best,examples,stats,openings: HashMap::new()})
+        if !r.0.is_empty() { return Err("trailing hybrid data".into()); }
+        state.best = best;
+        // Older checkpoints can mix goals even within one source.
+        // Re-key every job; never regenerate an in-flight scan.
+        if legacy {
+            for job in current { state.enqueue(job); }
+        } else {
+            state.queued = current.len();
+            state.current = current;
+        }
+        for job in later { state.enqueue(job); }
+        Ok(state)
     }
 }
 
@@ -636,31 +652,31 @@ mod tests {
     }
 
     #[test]
-    fn one_spin_is_fifo_and_multi_spin_descends_without_losing_siblings() {
-        let mut s = Hybrid::new(0,Modes::Empty,vec![Plan::default()],&[]).unwrap();
-        let mut b = [0;HEIGHT];
-        b[..2].copy_from_slice(&[991,1022]);
-        let a = s.add(Some(0),Boundary{board:b,progress:1,entry:Modes::Held},false).unwrap();
-        assert_eq!(s.current.front().unwrap().node,0);
-        assert!(s.later.iter().any(|j|j.node==a));
-        let mut c = [0;HEIGHT];
-        c[..4].copy_from_slice(&[991,765,700,152]);
-        let child = Boundary {board:c,progress:3,entry:Modes::Held};
-        let k = s.add(Some(a),child,true).unwrap();
-        assert_eq!(s.current.front().unwrap().node,k);
-        assert!(s.current.iter().any(|j|j.node==0));
-        assert!(s.add(Some(a),child,true).is_none());
+    fn duplicate_fields_do_not_duplicate_work_or_corrupt_the_checkpoint() {
+        let mut s = Hybrid::new(0, Modes::Empty, vec![Plan::default()], &[]).unwrap();
+        let mut b = [0; HEIGHT];
+        b[..2].copy_from_slice(&[991, 1022]);
+        let a = s.add(Some(0), Boundary {board:b, progress:1, entry:Modes::Held}).unwrap();
+        let mut c = [0; HEIGHT];
+        c[..4].copy_from_slice(&[991, 765, 700, 152]);
+        let next = Boundary {board:c, progress:3, entry:Modes::Held};
+        let k = s.add(Some(a), next).unwrap();
+        let waiting = s.queued;
+        assert!(s.add(Some(a), next).is_none());
+        assert_eq!(s.queued, waiting);
         let mut saved = s.snapshot().unwrap();
         let mut resumed = Hybrid::restore(&saved).unwrap();
-        assert_eq!(saved,resumed.snapshot().unwrap());
-        assert_eq!(resumed.prefix().unwrap().len(),2);
-        let before = resumed.later.len();
-        assert_eq!(play(&mut resumed,1,1,None),Outcome::Pending);
-        assert!(resumed.later.len()>=before);
+        assert_eq!(saved, resumed.snapshot().unwrap());
+        assert_eq!(resumed.prefix().unwrap().len(), 2);
+        // This synthetic branch was inserted before the root's 2 and
+        // the first field's 3 had finished. Both still outrank [1,2,*].
+        for (node, lines) in [(0, 2), (0, 2), (a, 3), (a, 3), (k, 3)] {
+            let j = take(&mut resumed);
+            assert_eq!((j.node, j.lines), (node, lines));
+        }
         saved[7] ^= 0x40;
         assert!(Hybrid::restore(&saved).is_err());
     }
-
 
     fn open_field() -> Hybrid {
         let mut start = [0; HEIGHT];
@@ -688,13 +704,14 @@ mod tests {
     #[test]
     fn old_split_queues_keep_their_exact_ranges_and_untried_targets() {
         let mut s = open_field();
-        s.current.clear();
-        s.later.clear();
+        reset_jobs(&mut s);
         let board = s.nodes[0].at.board;
+        s.queued = 3;
         s.current.push_back(Job { node: 0, lines: 2, kind: Work::Direct(vec![board]) });
         s.current.push_back(Job { node: 0, lines: 1, kind: Work::Suggest });
-        s.later.push_back(Job { node: 0, lines: 3, kind: Work::Scan(vec![3, 7]) });
+        s.later.entry(0).or_default().push_back(Job { node: 0, lines: 3, kind: Work::Scan(vec![3, 7]) });
         let mut old = s.snapshot().unwrap();
+        old.truncate(old.len() - 4); // HYBRID2 had no extra link count.
         old[..PREVIOUS.len()].copy_from_slice(PREVIOUS);
         let end = old.len() - 8;
         let sum = checksum(&old[..end]);
@@ -702,66 +719,151 @@ mod tests {
         assert!(Hybrid::matches(&old));
         let mut t = Hybrid::restore(&old).unwrap();
         assert!(t.current.is_empty());
-        t.next_wave();
-        assert!(matches!(&t.current[0].kind, Work::Scan(v) if v == &[3, 7]));
-        assert!(matches!(&t.current[1].kind, Work::Direct(v) if v == &[board]));
-        assert_eq!(t.later.len(), 1);
-        assert_eq!(t.later[0].lines, 1);
+        assert!(matches!(take(&mut t).kind, Work::Scan(v) if v == [3, 7]));
+        assert!(matches!(take(&mut t).kind, Work::Direct(v) if v == [board]));
+        assert_eq!(take(&mut t).lines, 1);
     }
 
-    #[test]
-    fn another_field_gets_its_turn_before_a_one_single_bridge() {
-        let mut s = open_field();
-        // Simulate exhausted 3 and 2 at the initial field.
-        s.current.clear();
-        let mut b = [0; HEIGHT];
-        b[..4].copy_from_slice(&[991, 765, 700, 152]);
-        let i = s.add(Some(0), Boundary {board: b, progress: 3, entry: Modes::Held}, false).unwrap();
-        s.next_wave();
-        assert_eq!(s.current[0].node, i);
-        assert_eq!(s.current[0].lines, 3);
-        assert!(s.current.iter().all(|j| j.node == i && j.lines >= 2));
-        // A two-single scan has now had a turn. Its frontier survives.
-        s.current.clear();
-        s.park(i, Some(Job { node: i, lines: 2, kind: Work::Scan(vec![1]) }), false);
-        s.next_wave();
-        assert_eq!(s.current[0].lines, 2);
-        assert_eq!(s.current.back().unwrap().lines, 1);
-        assert_eq!(s.current.iter().filter(|j| j.lines == 1).count(), 1);
-        s.current.pop_front();
-        s.park(i, Some(Job { node: i, lines: 2, kind: Work::Scan(vec![2]) }), false);
-        assert_eq!(s.current[0].lines, 1);
-        assert!(s.later.iter().any(|j|matches!(&j.kind, Work::Scan(v) if v == &[2])));
+    fn child(s: &mut Hybrid, p: usize, d: usize, id: u16) -> usize {
+        let mut board = [0; HEIGHT];
+        board[..3].copy_from_slice(&[991, 1022, id]);
+        let progress = s.nodes[p].at.progress + d;
+        s.add(Some(p), Boundary {board, progress, entry: Modes::Held}).unwrap()
     }
 
-    #[test]
-    fn a_paused_two_probe_yields_to_another_source_before_its_bridge() {
-        let mut s = open_field();
-        let mut b = [0; HEIGHT];
-        b[..4].copy_from_slice(&[991, 765, 700, 152]);
-        let i = s.add(Some(0), Boundary {board: b, progress: 3, entry: Modes::Held}, false).unwrap();
-        s.current.clear();
+    fn reset_jobs(s: &mut Hybrid) {
         s.later.clear();
-        for node in [0, i] {
-            s.later.push_back(Job { node, lines: 2, kind: Work::Scan(vec![1]) });
-            s.later.push_back(Job { node, lines: 1, kind: Work::Suggest });
+        s.current.clear();
+        s.queued = 0;
+    }
+
+    fn take(s: &mut Hybrid) -> Job {
+        if s.current.is_empty() { s.next_wave(); }
+        s.queued -= 1;
+        s.current.pop_front().unwrap()
+    }
+
+    #[test]
+    fn bfs_includes_every_peer_before_lowering_the_spin_goal() {
+        let mut s = open_field();
+        let peers = [1, 2, 3, 4, 5].map(|id| child(&mut s, 0, 1, id));
+        reset_jobs(&mut s);
+        // Put A last, beyond the previous cap of four sources. B and C
+        // even have concrete two-spin targets ready to try.
+        for &node in &peers {
+            s.enqueue(Job {node, lines: 2, kind: Work::Direct(vec![[0; HEIGHT]])});
+            s.enqueue(Job {node, lines: 3, kind: Work::Scan(vec![])});
         }
-        s.next_wave();
-        assert_eq!(s.current.iter().map(|j| (j.node, j.lines)).collect::<Vec<_>>(),
-                   [(0,2), (i,2), (0,1)]);
-        let mut job = s.current.pop_front().unwrap();
-        job.kind = Work::Scan(vec![2]);
-        s.park(0, Some(job), false);
-        assert_eq!(s.current.pop_front().unwrap().node, i);
-        assert_eq!(s.current.pop_front().unwrap().lines, 1);
-        assert!(s.later.iter().any(|j|matches!(&j.kind, Work::Scan(v) if v == &[2])));
+        for &node in &peers {
+            let j = take(&mut s);
+            assert_eq!((j.node, j.lines), (node, 3));
+            if node == peers[0] { s.enqueue(j); }
+        }
+        // B's unfinished three spins keep every two-spin probe parked.
+        let j = take(&mut s);
+        assert_eq!((j.node, j.lines), (peers[0], 3));
+        // The next choice is the entire 2 tier, in FIFO order.
+        for &node in &peers {
+            let j = take(&mut s);
+            assert_eq!((j.node, j.lines), (node, 2));
+        }
+        assert_eq!(s.queued, 0);
+    }
+
+    #[test]
+    fn a_real_three_spin_target_outranks_three_verified_two_spin_targets() {
+        fn rows(input: &[u16]) -> Board {
+            let mut board = [0; HEIGHT];
+            board[..input.len()].copy_from_slice(input);
+            board
+        }
+        // Synthetic common parent. All transitions from the three
+        // sources below are checked by the ordinary physical verifier.
+        let mut s = Hybrid::new(7, Modes::Held, vec![Plan::default()], &[]).unwrap();
+        let peers = [
+            rows(&[127, 127, 991, 1022]),
+            rows(&[1016, 1016, 511, 1022]),
+            rows(&[967, 486, 963, 967, 519, 1, 1]),
+        ].map(|board| s.add(Some(0), Boundary { board, progress: 8, entry: Modes::Held }).unwrap());
+        let targets = [
+            rows(&[127, 127, 991, 765, 700, 152]),
+            rows(&[1016, 1016, 511, 765, 700, 152]),
+            rows(&[494, 967, 871, 877, 569, 55, 36]),
+        ];
+        let three = rows(&[510, 615, 963, 399, 3, 3]);
+        reset_jobs(&mut s);
+        for (node, two) in peers.into_iter().zip(targets) {
+            let hits = s.direct(node, 2, &mut vec![two], 1, 1).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(count(&hits[0].coverage[H][H]), RANKS);
+            s.enqueue(Job { node, lines: 2, kind: Work::Direct(vec![two]) });
+            s.enqueue(Job { node, lines: 3, kind: Work::Direct(vec![three]) });
+        }
+        assert_eq!(play(&mut s, 1, 3, Some(2)), Outcome::Pending);
+        assert_eq!(s.stats.goals, [0, 0, 3]);
+        assert_eq!(s.stats.hits, [0, 0, 1]);
+        assert_eq!(s.trace()[0], peers[2]);
+        assert_eq!(s.progress(), 11);
+        assert_eq!(s.nodes[s.best].at.board, three);
+    }
+
+    #[test]
+    fn spin_words_drive_both_descent_and_the_displayed_prefix() {
+        let mut s = open_field();
+        let a = child(&mut s, 0, 1, 1);
+        let b = child(&mut s, 0, 1, 2);
+        let low = child(&mut s, b, 1, 3);
+        let deep = child(&mut s, low, 3, 4);
+        let high = child(&mut s, a, 2, 5);
+        assert_eq!(s.best, high);
+        assert!(s.nodes[deep].at.progress > s.progress());
+        // Finish both sibling three-spin tiers and the root work.
+        for _ in 0..8 {
+            let j = take(&mut s);
+            assert!(j.node == 0 || ([a,b].contains(&j.node) && j.lines == 3));
+        }
+        let j = take(&mut s);
+        assert_eq!((j.node, j.lines), (high, 3));
+        let best = child(&mut s, b, 3, 6);
+        assert_eq!(s.best, best);
+        let j = take(&mut s);
+        assert_eq!((j.node, j.lines), (best, 3));
+        assert!(s.later.values().flatten().any(|j| j.node == deep));
+    }
+
+    #[test]
+    fn improved_ancestry_propagates_to_descendants_and_resumes_without_restarts() {
+        let mut s = open_field();
+        let a = child(&mut s, 0, 1, 1);
+        let c = child(&mut s, a, 2, 3);
+        let d = child(&mut s, c, 1, 4);
+        let b = child(&mut s, 0, 2, 2);
+        let before = s.queued;
+        let boundary = s.nodes[c].at;
+        assert!(s.add(Some(b), boundary).is_none());
+        assert_eq!(s.queued, before);
+        assert_eq!(s.nodes[c].origin, Some(a));
+        assert_eq!(s.trace(), [b, c, d]);
+        let data = s.snapshot().unwrap();
+        let mut t = Hybrid::restore(&data).unwrap();
+        assert_eq!(t.trace(), [b, c, d]);
+        assert_eq!(data, t.snapshot().unwrap());
+        // With [3], [2,3] and [2,2] exhausted, [2,1,3] comes
+        // before [2,1,1,3]. The node id alone cannot encode this.
+        for (node,lines) in [(0,3), (b,3), (b,2), (c,3), (c,2)] {
+            for _ in 0..2 {
+                let j = take(&mut t);
+                assert_eq!((j.node,j.lines), (node,lines));
+            }
+        }
+        assert_eq!(take(&mut t).node, d);
     }
 
     #[test]
     fn the_three_single_seed_is_a_real_permutation_and_survives_resume() {
         let mut s = open_field();
         assert_eq!(play(&mut s, 1, 20, None), Outcome::Pending);
-        let bytes = s.later.iter().find_map(|j| match &j.kind {
+        let bytes = s.later.values().flatten().find_map(|j| match &j.kind {
             Work::Scan(v) if j.lines == 3 && !v.is_empty() => Some(v),
             _ => None,
         }).unwrap();
@@ -788,13 +890,12 @@ mod tests {
         let mut s = Hybrid::new(0, Modes::Empty, vec![Plan::default(), child], &[]).unwrap();
         assert!(s.current.is_empty());
         assert_eq!(s.later.len(), 1);
-        assert_eq!(s.later[0].lines, 1);
+        assert_eq!(s.later.values().next().unwrap()[0].lines, 1);
         assert_eq!(play(&mut s, 1, 1, Some(1)), Outcome::Pending);
         assert_eq!(s.stats.goals, [1, 0, 0]);
         assert_eq!(s.progress(), 1);
-        let t = Hybrid::new(39, Modes::Empty, vec![Plan::default()], &[]).unwrap();
-        assert_eq!(t.current[0].lines, 1);
-        assert!(t.later.is_empty());
+        let mut t = Hybrid::new(39, Modes::Empty, vec![Plan::default()], &[]).unwrap();
+        assert_eq!(take(&mut t).lines, 1);
     }
 
     #[test]

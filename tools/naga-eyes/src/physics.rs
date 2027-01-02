@@ -4,6 +4,8 @@
 
 #[cfg(test)]
 mod single_then_double;
+#[cfg(test)]
+mod teal;
 
 use std::sync::LazyLock;
 

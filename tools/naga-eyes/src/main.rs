@@ -1,12 +1,13 @@
 use clearra_naga_eyes::*;
+mod order_report;
 use std::{fs, path::Path};
 use clearra_core_domain::execution_cancellation::CancellationToken;
 use chain::{Outcome, Search};
 use std::{env, io::{self, Read}, process::ExitCode};
 
 const HELP: &str = "clearra-naga-eyes replay PIECE INPUTS
-clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--audit]
-clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--audit]
+clearra-naga-eyes verify PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--queue IOTSZJL] [--spin-orders] [--audit]
+clearra-naga-eyes verify-field PROGRESS LINES [--entry E|H|both] [--exit E|H|both] [--spin-orders] [--audit]
 clearra-naga-eyes generate PROGRESS [--fixed] [--entry E|H|both] [--lines 1|2|3] [--steps N] [--limit N] [--workers N] [--audit]
 clearra-naga-eyes search PROGRESS [--fixed|--dfs|--hybrid] [--reuse PATH] [--until-bags N] [--entry E|H|both] [--lines 1|2|3] [--workers N] [--steps N] [--checkpoint PATH] [--save-every N] [--proof PATH]
 clearra-naga-eyes resume PATH [--until-bags N] [--workers N] [--steps N] [--save-every N] [--proof PATH]
@@ -165,9 +166,14 @@ fn verify_command(field: bool, progress: &str, lines: &str, flags: &[String]) ->
     let mut entries = Modes::Empty;
     let mut exits = Modes::Both;
     let mut sample = None;
+    let mut spin_orders = false;
     let mut cross_check = false;
     let mut args = flags.iter();
     while let Some(arg) = args.next() {
+        if arg == "--spin-orders" {
+            spin_orders = true;
+            continue;
+        }
         if arg == "--audit" {
             cross_check = true;
             continue;
@@ -191,8 +197,17 @@ fn verify_command(field: bool, progress: &str, lines: &str, flags: &[String]) ->
     if plan.terminal() && exits != Modes::Both {
         return Err("there is no next bag after the fortieth single".into());
     }
+    if spin_orders && (plan.lines != 3 || plan.terminal()) {
+        return Err("--spin-orders requires three singles in a nonterminal bag".into());
+    }
     let c = if let Some(end) = target {
-        let (coverage, variants) = field_coverage(&plan, end)?;
+        let (coverage, variants) = if spin_orders {
+            let (coverage, plans) = field_layouts(&plan, end)?;
+            order_report::field(&plans, &coverage, entries, exits, cross_check)?;
+            (coverage, plans)
+        } else {
+            field_coverage(&plan, end)?
+        };
         if cross_check {
             print_field_audit(&variants, end, &coverage)?;
         }
@@ -202,6 +217,9 @@ fn verify_command(field: bool, progress: &str, lines: &str, flags: &[String]) ->
     } else {
         let graph = compile(&plan)?;
         let coverage = verify(&graph);
+        if spin_orders {
+            order_report::fixed(&plan, &graph, &coverage, entries, exits, cross_check)?;
+        }
         if cross_check {
             print_audit(&plan, &graph, &coverage)?;
         }

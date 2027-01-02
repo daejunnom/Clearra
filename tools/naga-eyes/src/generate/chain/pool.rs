@@ -53,6 +53,7 @@ impl Search {
         m.wait_cuts += s.wait_cuts;
         m.incidence_cuts += s.incidence_cuts;
         m.order_cuts += s.order_cuts;
+        m.spin_order_cuts += s.spin_order_cuts;
         m.list_builds += s.list_builds;
         m.list_hits += s.list_hits;
         m.witness_queries += s.witness_queries;

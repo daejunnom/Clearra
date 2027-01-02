@@ -10,8 +10,9 @@ pub use direct::{audit, check_route, direct, direct_stops, reference};
 mod bag;
 mod bounds;
 mod generate;
+mod spin_order;
 pub use bag::{compile, permutations, verify};
-pub use generate::{field_coverage, audit_field, Advance, Candidate, Generator, Stats, chain};
+pub use generate::{field_coverage, field_layouts, audit_field, Advance, Candidate, Generator, Stats, chain};
 
 pub const PIECES: &[u8; 7] = b"IOTSZJL";
 pub const KINDS: usize = 7;

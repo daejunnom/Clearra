@@ -12,7 +12,7 @@ mod physical;
 mod blocks;
 mod restore;
 mod field;
-pub use field::{field_coverage, audit_field};
+pub use field::{field_coverage, field_layouts, audit_field};
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 use physical::{Cache, Openings, Placement, Position, Prefix};
@@ -67,6 +67,7 @@ pub struct Stats {
     pub wait_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
+    pub spin_order_cuts: u64,
     pub repeated: u64,
     pub replays: u64,
     pub proof_hits: u64,
@@ -684,8 +685,19 @@ impl Generator {
             self.cache.stats.order_cuts += 1;
             return None;
         }
-        let g = bag::compile_with(&plan, |b, p, c| self.cache.lock(b, p, c))
-            .expect("generated disjoint slots");
+        let g = if plan.lines == 3 && !plan.terminal() {
+            // Here the requested object really is just this one diagram.
+            // In field mode this same test must include every assignment.
+            let mut orders = spin_order::SpinOrders::default();
+            let allowed = field::suffix(&plan, Some(&mut orders));
+            if orders.missing_queue().is_some() {
+                self.cache.stats.spin_order_cuts += 1;
+                return None;
+            }
+            bag::compile_allowed(&plan, &allowed, |b, p, c| self.cache.lock(b, p, c))
+        } else {
+            bag::compile_with(&plan, |b, p, c| self.cache.lock(b, p, c))
+        }.expect("generated disjoint slots");
         let mut masks = plan.terminal().then(|| Box::new([[[0; WORDS]; KINDS]; 2]));
         let coverage = bag::propagate(&g, masks.as_deref_mut());
         self.cache.stats.verified += 1;

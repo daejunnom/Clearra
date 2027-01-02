@@ -308,3 +308,51 @@ fn seven_bag_path_replays_from_empty_with_one_required_target_per_bag() {
     assert!(out.contains("bag=7 entry=Held exit=Held progress=7 lines=1"));
     assert_eq!(out.matches("exit=Held").count(), 7);
 }
+
+#[test]
+fn one_fixed_diagram_needs_two_different_last_spinners() {
+    let p = include_str!("../fixtures/spin-cycle.txt");
+    let out = invoke("verify 5 3 --entry both --exit H --spin-orders --audit", p, 0);
+    assert_eq!(out.lines().filter(|l| l.starts_with("order=")).count(), 4);
+    for entry in ["E", "H"] {
+        for (order, missing) in [("TLI", "IOSZJLT"), ("LIT", "IOTSZJL")] {
+            assert!(out.lines().any(|l| l.starts_with(&format!("order={order} entry={entry} "))
+                && l.ends_with(&format!("selected=3360 first_missing={missing}"))));
+        }
+        assert!(out.lines().any(|l| l.starts_with(&format!("triple=ILT last=any entry={entry} "))
+            && l.ends_with("selected=5040 first_missing=-")));
+    }
+    for fixed in ["", "--fixed"] {
+        let args = format!("generate 5 --lines 3 --entry both --workers 2 --audit {fixed}");
+        let out = invoke(&args, p, 0);
+        assert!(out.contains("entry=H to_E=0 to_H=5040 selected=5040"), "{out}");
+    }
+    invoke("verify 37 3 --spin-orders", p, 2);
+    invoke("verify 0 1 --spin-orders", PLAN, 2);
+}
+
+#[test]
+fn one_fixed_diagram_can_even_change_the_identity_of_a_clearer() {
+    let p = include_str!("../fixtures/spin-flexible.txt");
+    let out = invoke("verify 5 3 --entry H --exit H --spin-orders --audit", p, 0);
+    for (group, n) in [
+        ("IJZ last=Z", 4200), ("IJZ last=J", 1896), ("IJZ last=I", 2016),
+        ("IJZ last=any", 5040), ("IJT last=any", 4398),
+    ] {
+        assert!(out.contains(&format!("triple={group} entry=H to_E=0 to_H={n} selected={n} ")));
+    }
+}
+
+#[test]
+fn three_single_field_can_require_multiple_fixed_diagrams() {
+    let p = include_str!("../fixtures/spin-union.txt");
+    let out = invoke("verify-field 8 3 --entry H --exit H --spin-orders --audit", p, 0);
+    assert!(out.contains("scope=field layouts=2"), "{out}");
+    let counts: Vec<_> = out.lines().filter(|l| l.starts_with("all_orders "))
+        .map(|l| l.split("selected=").nth(1).unwrap().split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(counts, ["3600", "3360", "5040"]);
+    let hit = invoke("search 8 --entry H --lines 3 --workers 2 --steps 500 --until-bags 1", p, 3);
+    assert!(hit.contains("mode=field variants=2"));
+    assert!(hit.contains("bag=1 entry=Held exit=Held progress=8 lines=3"));
+}

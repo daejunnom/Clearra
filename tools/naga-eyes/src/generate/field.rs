@@ -72,18 +72,30 @@ fn restrict(g: &mut Graph, plan: &Plan, target: Board) -> bool {
 /// Exact four-channel coverage, including failed fields. The certificate
 /// needs only diagrams contributing at least one new (entry,exit,rank) bit.
 pub fn field_coverage(template: &Plan, target: Board) -> Result<(Coverage, Vec<Plan>), String> {
+    coverage_with_layouts::<false>(template, target)
+}
+
+/// Retain even redundant successes. A layout can prove a new spin order
+/// on a queue already covered by a different layout.
+pub fn field_layouts(template: &Plan, target: Board) -> Result<(Coverage, Vec<Plan>), String> {
+    coverage_with_layouts::<true>(template, target)
+}
+
+fn coverage_with_layouts<const KEEP_ALL: bool>(
+    template: &Plan, target: Board,
+) -> Result<(Coverage, Vec<Plan>), String> {
     bag::validate(template, true)?;
     validate_board(&target)?;
     let mut pins = template.clone();
     for slot in pins.slots.iter_mut().flatten() { slot.sort_unstable(); }
     let mut cache = Cache::default();
-    Ok(collect(&pins, target, None, &mut cache))
+    Ok(collect::<KEEP_ALL>(&pins, target, None, &mut cache))
 }
 
 // Start at the declared endpoint. Propagate only edges that could
 // geometrically land and leave a viable suffix. Spawn, ordered kicks,
 // actual last rotation and supply are still checked by the exact graph.
-fn suffix(plan: &Plan) -> [u8; ALL + 1] {
+pub(super) fn suffix(plan: &Plan, orders: Option<&mut crate::spin_order::SpinOrders>) -> [u8; ALL + 1] {
     let goal = plan.slots.iter().enumerate()
         .fold(0usize, |m, (i,c)| m | (usize::from(c.is_some()) << i));
     let mut edges = [0u8; ALL + 1];
@@ -108,10 +120,13 @@ fn suffix(plan: &Plan) -> [u8; ALL + 1] {
             for p in bits(used) { live[used ^ (1 << p)] |= 1 << p; }
         }
     }
+    if let Some(orders) = orders {
+        orders.include_suffix(&edges, &cuts);
+    }
     edges
 }
 
-pub(super) fn collect(
+fn collect<const KEEP_ALL: bool>(
     template: &Plan, target: Board, root: Option<&Openings>, cache: &mut Cache,
 ) -> (Coverage, Vec<Plan>) {
     let mut combined = [[[0; WORDS]; 2]; 2];
@@ -183,18 +198,38 @@ pub(super) fn collect(
             }
         }
     }
+    // Only universal discovery can discard a partial coverage. For an
+    // ordinary three-single bag, project all plausible spin orders onto
+    // the actual P7 supply before compiling costly physical witnesses.
+    // Keep each computed suffix. Once the blocking constraints cycle,
+    // later variants cannot make them acyclic again.
+    let mut prepared = Vec::new();
+    if root.is_some() && template.lines == 3 && !template.terminal() {
+        let mut orders = crate::spin_order::SpinOrders::default();
+        let possible = layouts.iter().any(|plan| {
+            prepared.push(suffix(plan, Some(&mut orders)));
+            orders.missing_queue().is_none()
+        });
+        if !possible {
+            cache.stats.spin_order_cuts += 1;
+            return (combined, variants);
+        }
+    }
+    let mut prepared = prepared.into_iter();
     for plan in layouts {
-        let allowed = suffix(&plan);
+        let allowed = prepared.next().unwrap_or_else(|| suffix(&plan, None));
         if allowed[0] == 0 { continue; }
         let mut g = bag::compile_allowed(&plan, &allowed, |b,p,c| cache.lock(b,p,c))
             .expect("restorations use disjoint slots");
         if !restrict(&mut g, &plan, target) { continue; }
         cache.stats.verified += 1;
-        if merge(&mut combined, &verify(&g)) {
+        let bits = verify(&g);
+        let improved = merge(&mut combined, &bits);
+        if improved || (KEEP_ALL && bits.iter().flatten().flatten().any(|&v| v != 0)) {
             variants.push(plan);
             // H -> E is impossible. Do not stop merely on a complete
             // union: a second independent exit may still become universal.
-            if [(E,E),(E,H),(H,H)].iter().all(|&(a,b)| count(&combined[a][b]) == RANKS) {
+            if !KEEP_ALL && [(E,E),(E,H),(H,H)].iter().all(|&(a,b)| count(&combined[a][b]) == RANKS) {
                 break;
             }
         }
@@ -245,7 +280,7 @@ impl Generator {
     }
 
     pub(super) fn certify_field(&mut self, target: Board) -> Option<Candidate> {
-        let (coverage, variants) = collect(&self.template, target, self.root.as_deref(), &mut self.cache);
+        let (coverage, variants) = collect::<false>(&self.template, target, self.root.as_deref(), &mut self.cache);
         if !universal(&coverage, self.entries, Modes::Both) { return None; }
         let exits = if self.template.terminal() { Vec::new() } else { minimal_exits(&coverage,self.entries) };
         self.cache.stats.emitted += 1;

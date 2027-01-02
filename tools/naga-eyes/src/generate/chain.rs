@@ -51,6 +51,7 @@ pub struct Metrics {
     pub wait_cuts: u64,
     pub incidence_cuts: u64,
     pub order_cuts: u64,
+    pub spin_order_cuts: u64,
     pub list_builds: u64,
     pub list_hits: u64,
     pub witness_queries: u64,
